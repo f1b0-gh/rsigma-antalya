@@ -2789,6 +2789,94 @@ index 0000000000000000000000000000000000000000..647d30e3c914a52daaa7207ea22c5436
 +    };
 +    Ok(result)
 +}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs b/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..341812b726e5e8d7b8e5fb627f16f69d618e93ce
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs
+@@ -0,0 +1,82 @@
++//! Exact field-reference semantics for canonical scalar event values.
++use super::{ClickHouseBackend, scalar};
++use crate::error::Result;
++use rsigma_ir::IrStrOp;
++
++// serde_json exposes unsigned integers beyond i64::MAX as EventValue::Float.
++// Smaller unsigned integers are EventValue::Int. Preserve that distinction for
++// cased equality, without coercing strings or losing large signed integers.
++fn event_scalar(value: &str) -> String {
++    let unsigned = format!("dynamicElement({value}, 'UInt64')");
++    format!(
++        "if(dynamicType({value}) = 'UInt64', if({unsigned} > toUInt64('9223372036854775807'), CAST(toFloat64({unsigned}), 'Dynamic'), CAST(toInt64({unsigned}), 'Dynamic')), {value})"
++    )
++}
++
++pub(super) fn compare(a: &str, b: &str, op: IrStrOp, case_insensitive: bool) -> String {
++    let text = |v: &str| {
++        let value = scalar::text(v, true);
++        if case_insensitive {
++            format!("lowerUTF8({value})")
++        } else {
++            value
++        }
++    };
++    match op {
++        IrStrOp::Exact if !case_insensitive => {
++            let comparisons = ["String", "Int64", "Float64", "Bool"]
++                .iter()
++                .map(|ty| {
++                    format!("ifNull(dynamicElement(l, '{ty}') = dynamicElement(r, '{ty}'), false)")
++                })
++                .collect::<Vec<_>>()
++                .join(" OR ");
++            format!(
++                "arrayElement(arrayMap((l, r) -> ({comparisons}) OR (isNull(l) AND isNull(r)), [{}], [{}]), 1)",
++                event_scalar(a),
++                event_scalar(b)
++            )
++        }
++        IrStrOp::Exact => format!(
++            "({} = {}) OR (isNull({a}) AND isNull({b}))",
++            text(a),
++            text(b)
++        ),
++        IrStrOp::Contains => format!("positionUTF8({}, {}) > 0", text(a), text(b)),
++        IrStrOp::StartsWith => format!("startsWith({}, {})", text(a), text(b)),
++        IrStrOp::EndsWith => format!("endsWith({}, {})", text(a), text(b)),
++    }
++}
++
++impl ClickHouseBackend {
++    pub(super) fn canonical_native_field_ref(
++        &self,
++        left: &str,
++        right: &str,
++        op: IrStrOp,
++        case_insensitive: bool,
++    ) -> Result<String> {
++        let operand = |field: &str| -> Result<(String, String)> {
++            let value = self.field_expr(field)?;
++            let present = if let Some((state, _)) = self.state_guard(field, None)? {
++                format!("{state} != 0")
++            } else if self.required_fields.contains(field) {
++                "true".into()
++            } else {
++                format!("isNotNull({value})")
++            };
++            Ok((scalar::dynamic(&value), present))
++        };
++        let (a, present_a) = operand(left)?;
++        let (b, present_b) = operand(right)?;
++        let comparison = compare(
++            "__rsigma_ref_left",
++            "__rsigma_ref_right",
++            op,
++            case_insensitive,
++        );
++        Ok(format!(
++            "arrayElement(arrayMap((__rsigma_ref_left, __rsigma_ref_right, __rsigma_left_present, __rsigma_right_present) -> ifNull(__rsigma_left_present AND __rsigma_right_present AND ({comparison}), false), [{a}], [{b}], [{present_a}], [{present_b}]), 1)"
++        ))
++    }
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_state.rs b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..280fabb7a8d07ff9e09af01c522ee50e4dd708be
@@ -3303,29 +3391,16 @@ index 0000000000000000000000000000000000000000..ab51c5ee014f48d374af95d7e4549735
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f637c5141f0d5ee40aa23111d9e510762e70e2c6
+index 0000000000000000000000000000000000000000..4c297d28fba7f9fc6c13349ac4fb63f27440004c
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs
-@@ -0,0 +1,73 @@
-+//! A scoped left operand and an event-root right operand, as in the evaluator.
-+use crate::{
-+    backends::clickhouse::{ClickHouseBackend, scalar},
-+    error::Result,
-+};
+@@ -0,0 +1,27 @@
++//! Root or scoped left operand and an event-root right operand.
++use crate::{backends::clickhouse::ClickHouseBackend, error::Result};
 +use rsigma_ir::IrStrOp;
 +
-+// serde_json exposes unsigned integers beyond i64::MAX as EventValue::Float.
-+// Smaller unsigned integers are EventValue::Int. Preserve that distinction for
-+// cased equality, without coercing strings or losing large signed integers.
-+fn event_scalar(value: &str) -> String {
-+    let unsigned = format!("dynamicElement({value}, 'UInt64')");
-+    format!(
-+        "if(dynamicType({value}) = 'UInt64', if({unsigned} > toUInt64('9223372036854775807'), CAST(toFloat64({unsigned}), 'Dynamic'), CAST(toInt64({unsigned}), 'Dynamic')), {value})"
-+    )
-+}
-+
 +impl ClickHouseBackend {
-+    pub(in crate::backends::clickhouse) fn scoped_field_ref(
++    pub(in crate::backends::clickhouse) fn text_field_ref(
 +        &self,
 +        left: &str,
 +        right: &str,
@@ -3341,40 +3416,7 @@ index 0000000000000000000000000000000000000000..f637c5141f0d5ee40aa23111d9e51076
 +        let right_raw = root.text_json_raw(right)?;
 +        let a = "__rsigma_ref_left";
 +        let b = "__rsigma_ref_right";
-+        let text = |v: &str| {
-+            let value = scalar::text(v, true);
-+            if case_insensitive {
-+                format!("lowerUTF8({value})")
-+            } else {
-+                value
-+            }
-+        };
-+        let compare = match op {
-+            IrStrOp::Exact if !case_insensitive => {
-+                let comparisons = ["String", "Int64", "Float64", "Bool"]
-+                    .iter()
-+                    .map(|ty| {
-+                        format!(
-+                            "ifNull(dynamicElement(l, '{ty}') = dynamicElement(r, '{ty}'), false)"
-+                        )
-+                    })
-+                    .collect::<Vec<_>>()
-+                    .join(" OR ");
-+                format!(
-+                    "arrayElement(arrayMap((l, r) -> ({comparisons}) OR (isNull(l) AND isNull(r)), [{}], [{}]), 1)",
-+                    event_scalar(a),
-+                    event_scalar(b)
-+                )
-+            }
-+            IrStrOp::Exact => format!(
-+                "({} = {}) OR (isNull({a}) AND isNull({b}))",
-+                text(a),
-+                text(b)
-+            ),
-+            IrStrOp::Contains => format!("positionUTF8({}, {}) > 0", text(a), text(b)),
-+            IrStrOp::StartsWith => format!("startsWith({}, {})", text(a), text(b)),
-+            IrStrOp::EndsWith => format!("endsWith({}, {})", text(a), text(b)),
-+        };
++        let compare = super::super::field_ref::compare(a, b, op, case_insensitive);
 +        Ok(format!(
 +            "arrayElement(arrayMap(({a}, {b}, __rsigma_ref_raw_left, __rsigma_ref_raw_right) -> if(throwIf(JSONType(__rsigma_ref_raw_left) IN ('Array', 'Object') OR JSONType(__rsigma_ref_raw_right) IN ('Array', 'Object'), 'RSigma: fieldref requires scalar fields') = 0, ifNull(notEmpty(__rsigma_ref_raw_left) AND notEmpty(__rsigma_ref_raw_right) AND ({compare}), false), false), [{left_value}], [{right_value}], [{left_raw}], [{right_raw}]), 1)"
 +        ))
@@ -3382,10 +3424,10 @@ index 0000000000000000000000000000000000000000..f637c5141f0d5ee40aa23111d9e51076
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..40c608eb07edcf295222d012f69a4a245a4bbe99
+index 0000000000000000000000000000000000000000..75d85c2d9a5105b84cd48e9bd27527299ce0387f
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,1736 @@
+@@ -0,0 +1,1783 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -3421,6 +3463,7 @@ index 0000000000000000000000000000000000000000..40c608eb07edcf295222d012f69a4a24
 +)]
 +
 +mod correlation;
++mod field_ref;
 +pub use correlation::CorrelationError;
 +mod re2;
 +pub use re2::RegexTranslationError;
@@ -3849,6 +3892,15 @@ index 0000000000000000000000000000000000000000..40c608eb07edcf295222d012f69a4a24
 +    /// Fixed retained scan origin; exact sessions require an observed initial quiet gap.
 +    pub session_history_start: Option<i64>,
 +    pub state_fields: std::collections::BTreeMap<String, FieldState>,
++    /// Canonical primitive values with typed field-reference semantics. Set by
++    /// data-contract qualification after checking physical scalar types.
++    pub canonical_field_refs: bool,
++    /// Treat displayed fields as literal names, including SQL-looking names.
++    /// Data-contract qualification enables this instead of raw expression syntax.
++    pub literal_select_fields: bool,
++    /// Canonical fields known to be present even when their value is SQL NULL.
++    /// Other flat fields require state metadata or treat SQL NULL as absent.
++    pub required_fields: HashSet<String>,
 +    pub config: &'static TextQueryConfig,
 +    /// Default table name (overridden by pipeline state `table` or the rule's
 +    /// `clickhouse.table` custom attribute). Quoted as one identifier, so an
@@ -4018,6 +4070,9 @@ index 0000000000000000000000000000000000000000..40c608eb07edcf295222d012f69a4a24
 +            json_field: None,
 +            json_string_field: None,
 +            state_fields: Default::default(),
++            canonical_field_refs: false,
++            literal_select_fields: false,
++            required_fields: HashSet::new(),
 +            session_history_start: None,
 +            json_scope: None,
 +            json_scope_depth: 0,
@@ -4911,9 +4966,9 @@ index 0000000000000000000000000000000000000000..40c608eb07edcf295222d012f69a4a24
 +        case_insensitive: bool,
 +        _state: &mut ConversionState,
 +    ) -> Result<ConvertResult> {
-+        if self.json_scope.is_some() {
++        if self.json_string_field.is_some() {
 +            return self
-+                .scoped_field_ref(field1, field2, op, case_insensitive)
++                .text_field_ref(field1, field2, op, case_insensitive)
 +                .map(ConvertResult::Query);
 +        }
 +        for field in [field1, field2] {
@@ -4923,6 +4978,11 @@ index 0000000000000000000000000000000000000000..40c608eb07edcf295222d012f69a4a24
 +                }
 +                .into());
 +            }
++        }
++        if self.canonical_field_refs && !self.has_json_storage() {
++            return self
++                .canonical_native_field_ref(field1, field2, op, case_insensitive)
++                .map(ConvertResult::Query);
 +        }
 +        let wrap = |f: &str| -> Result<String> {
 +            let e = self.any_text_expr(f)?;
@@ -4981,6 +5041,35 @@ index 0000000000000000000000000000000000000000..40c608eb07edcf295222d012f69a4a24
 +        state: &ConversionState,
 +    ) -> Result<String> {
 +        let table = self.resolve_table(&rule.custom_attributes, &state.processing_state)?;
++        if self.literal_select_fields
++            && state.get_state_str("query_expression_template").is_none()
++            && !rule.fields.is_empty()
++            && state.get_state_str("_output_format") != Some("_correlation_source")
++        {
++            // SELECT aliases are visible in WHERE and other projection expressions.
++            // Filter first, then qualify every source read so an output named like
++            // the payload (or another input column) cannot shadow that input.
++            let alias = "__rsigma_output_source";
++            let cols = rule
++                .fields
++                .iter()
++                .map(|field| {
++                    let value = if self.json_string_field.is_some() {
++                        self.text_json_value(field, Some(alias))?
++                    } else if self.json_field.is_some() {
++                        format!("{}.{}", quote_ident(alias)?, self.field_expr(field)?)
++                    } else {
++                        self.state_value(field, Some(alias))?
++                    };
++                    Ok(format!("{value} AS {}", quote_ident(field)?))
++                })
++                .collect::<Result<Vec<_>>>()?
++                .join(", ");
++            return Ok(format!(
++                "SELECT {cols} FROM (SELECT * FROM {table} WHERE {query}) AS {}",
++                quote_ident(alias)?
++            ));
++        }
 +        let cols = if rule.fields.is_empty()
 +            || state.get_state_str("_output_format") == Some("_correlation_source")
 +        {
@@ -5371,7 +5460,7 @@ index 0000000000000000000000000000000000000000..96ccd2391397a2d9123f6eb647b1fc0b
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/scalar.rs b/crates/rsigma-convert/src/backends/clickhouse/scalar.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..049a4d252061c776730e8aefa0ff244b7373018f
+index 0000000000000000000000000000000000000000..fd63bb2a7dc9130efb68ca13ec3226f1ef313ed2
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/scalar.rs
 @@ -0,0 +1,112 @@
@@ -5386,7 +5475,7 @@ index 0000000000000000000000000000000000000000..049a4d252061c776730e8aefa0ff244b
 +
 +/// CAST to Dynamic otherwise retains LowCardinality in its runtime tag.
 +/// Remove only that storage wrapper, preserving inner Nullable and bits.
-+fn dynamic(value: &str) -> String {
++pub(super) fn dynamic(value: &str) -> String {
 +    format!(
 +        "CAST(CAST({value}, if(startsWith(toTypeName({value}), 'LowCardinality('), substring(toTypeName({value}), 16, greatest(0, toInt64(length(toTypeName({value}))) - 16)), toTypeName({value}))), 'Dynamic')"
 +    )
@@ -9651,14 +9740,15 @@ index 0000000000000000000000000000000000000000..e4c48678643e77685228ac2875b4e456
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..196a8d6077c05dca204b76d41f30b5730797558c
+index 0000000000000000000000000000000000000000..e9173710ef3d07403c254f3ef0579a47b48c2d4f
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,85 @@
 +use super::*;
 +use rsigma_convert::backends::clickhouse::FieldState;
 +fn backend(array: bool) -> ClickHouseBackend {
 +    let mut b = ClickHouseBackend::new();
++    b.canonical_field_refs = true;
 +    b.state_fields.insert(
 +        "v".into(),
 +        FieldState {
@@ -9705,11 +9795,16 @@ index 0000000000000000000000000000000000000000..196a8d6077c05dca204b76d41f30b573
 +        ),
 +        (true, "Array(Int64)", vec!["([3],0)", "([3],1)", "([],3)"]),
 +    ] {
-+        for selection in [
++        let mut selections = vec![
 +            "'v|exists': true",
 +            "v: null",
 +            if array { "v: 3" } else { "v: x" },
-+        ] {
++        ];
++        if !array {
++            selections.push("'v|fieldref': v");
++            selections.push("'v|fieldref|cased': v");
++        }
++        for selection in selections {
 +            let yaml = format!(
 +                "title: test\nlogsource: {{category: test}}\ndetection: {{sel: {{{selection}}}, condition: sel}}\n"
 +            );

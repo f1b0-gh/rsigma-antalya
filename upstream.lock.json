@@ -5,8 +5,8 @@
   "patches": [
     {
       "path": "patches/rsigma/0001-clickhouse-antalya.patch",
-      "sha256": "1d7d8fa4f8680958b0de4ae369fd38ea6a358ad2df5fff263ea2f35748a4af67"
+      "sha256": "5188895197d6cdb6341a170554038f323fb82bd2f964ceec8d4d5550df07a008"
     }
   ],
-  "tree": "4b34dadd59779b7a567adfbf4aaf4998b42454b7"
+  "tree": "0ca80f540138c91d55e5eb2d22b293576731ddf2"
 }

@@ -1,0 +1,136 @@
+{
+  "id": "scalar_ref_float_state_cased",
+  "description": "Typed scalar fieldref with explicit presence: float state",
+  "family": "data_contract",
+  "rule": "title: scalar refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref|cased': B}, condition: sel}\n",
+  "schema": {
+    "A": "Nullable(Float64)",
+    "B": "Nullable(Float64)",
+    "A_state": "UInt8",
+    "B_state": "UInt8"
+  },
+  "events": [
+    {
+      "a": null,
+      "b": null,
+      "id": 0,
+      "t": 0
+    },
+    {
+      "a": null,
+      "b": 0.0,
+      "id": 1,
+      "t": 1
+    },
+    {
+      "a": 0.0,
+      "b": -0.0,
+      "id": 2,
+      "t": 2
+    },
+    {
+      "a": 1.0,
+      "b": 1.0,
+      "id": 3,
+      "t": 3
+    },
+    {
+      "a": 1.0,
+      "b": 1.0000000000000002,
+      "id": 4,
+      "t": 4
+    },
+    {
+      "a": 1e+300,
+      "b": 1e+300,
+      "id": 5,
+      "t": 5
+    },
+    {
+      "a": 5e-324,
+      "b": 5e-324,
+      "id": 6,
+      "t": 6
+    },
+    {
+      "id": 7,
+      "t": 7
+    },
+    {
+      "a": null,
+      "id": 8,
+      "t": 8
+    },
+    {
+      "b": null,
+      "id": 9,
+      "t": 9
+    }
+  ],
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 5
+    },
+    {
+      "id": 6
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 5
+    },
+    {
+      "id": 6
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "refs",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "float64",
+        "nullable": true,
+        "optional": true,
+        "state_column": "A_state"
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "float64",
+        "nullable": true,
+        "optional": true,
+        "state_column": "B_state"
+      }
+    }
+  }
+}

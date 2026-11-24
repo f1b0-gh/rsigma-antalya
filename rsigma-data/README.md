@@ -70,9 +70,9 @@ columns and **collapse missing and null into SQL NULL**. The version 2 profiles
 below preserve the distinction explicitly.
 
 Without explicit state metadata, qualification therefore refuses `value_count` over optional fields and `exists`
-on nullable fields. Exact field references require nonnullable operands with the
-same type; Float64 exact field references are refused because text conversion
-cannot preserve every numeric equality. A present,
+on nullable fields. Exact scalar field references support nullable, Float64 and
+mixed-type operands. Fields that are both optional and nullable require explicit
+state metadata, because SQL NULL alone cannot distinguish missing from null. A present,
 nullable field can be counted using the pinned evaluator/backend semantics.
 Optional or nullable whole arrays are also refused without state metadata;
 they are never substituted with empty arrays. Numeric types must match the
@@ -96,7 +96,7 @@ A version 2 contract selects exactly one of these profiles:
   Shapes are limited to depth 10, 1024 nodes and 64 properties per object; arrays
   to 4096 members. The encoded payload is limited to 1 MiB. Scoped and positional
   predicates are qualified against member shapes. Scoped scalar field references
-  resolve their right side at the event root and retain the exact-type checks;
+  resolve their right side at the event root and preserve scalar comparison types;
   implicit array traversal is refused. JSON distinct counts still require
   present nonnullable scalar values.
 - `state_column` on one or more flat fields: each named physical column must be
@@ -144,8 +144,7 @@ included in the report. Existing collections with parser diagnostics are refused
 | `column_missing` / `column_type_mismatch` | Physical metadata differs from the field contract |
 | `logsource_mismatch` | The declared source does not satisfy the rule logsource |
 | `presence_lost` / `array_presence_lost` | Flat encoding cannot preserve semantics required here |
-| `fieldref_semantics_unsupported` | Exact field comparison cannot preserve typed/null equality |
-| `output_expression_unsupported` | A displayed column would be interpreted as SQL syntax |
+| `fieldref_semantics_unsupported` | Field comparison lacks presence metadata or uses structured operands |
 | `backend_error_title_ambiguous` | A converter failure cannot be attributed uniquely among duplicate titles |
 | `scalar_required` | A grouping/value input is an array |
 | `dependency_unresolved` / `dependency_incompatible` | A referenced rule cannot be used |
@@ -154,10 +153,13 @@ included in the report. Existing collections with parser diagnostics are refused
 
 Native JSON, keyword detections, `clickhouse.*`/`rsigma.*` rule behavior overrides
 and approximate sessions are not qualified. Object scopes require version 2
-JSON-text storage. Exact nullable/Float64 field-reference limitations remain.
+JSON-text storage. Cased scalar field references preserve value types; default
+comparisons use evaluator scalar text. Explicit null equals explicit null; missing
+never matches. Field references follow the evaluator's promotion of UInt64 values
+above Int64::MAX to Float64; canonical storage still preserves their UInt64 bits.
 Correlation references use IDs/names; title-keyed field aliases are checked against
-the actual source field. Displayed column names interpreted by the backend as
-expressions, aliases or `*` are refused.
+the actual source field. Displayed names are always literal in qualified queries, including names such as
+`length(x)`, `x as y` or `*`; they must resolve to declared fields.
 The ordinary converter/evaluator APIs retain their existing capabilities.
 Exact sessions are qualified, subject to the backend's runtime limit of 4096 distinct
 timestamps per group, 16,384 numeric hits per session, and its numeric/value input guards; see the

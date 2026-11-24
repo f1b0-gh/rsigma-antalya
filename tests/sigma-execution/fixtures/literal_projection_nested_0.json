@@ -1,0 +1,68 @@
+{
+  "id": "literal_projection_nested_0",
+  "description": "Nested display paths must not execute SQL expressions or aliases",
+  "family": "data_contract",
+  "rule": "title: nested literal\nlogsource: {category: test}\ndetection: {sel: {ok: a}, condition: sel}\nfields: [\"1.0, currentUser()\"]\n",
+  "schema": {
+    "data": "String"
+  },
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "ok": "a",
+      "nested": {
+        "0, currentUser()": 0
+      }
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "ok": "b",
+      "nested": {
+        "0, currentUser()": 1
+      }
+    }
+  ],
+  "profiles": [
+    "json_string"
+  ],
+  "select": "`1.0, currentUser()` AS id",
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "nested",
+    "json_string_column": "data",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "ok": {
+        "path": [
+          "ok"
+        ],
+        "type": "string"
+      },
+      "1": {
+        "path": [
+          "nested"
+        ],
+        "type": "object",
+        "properties": {
+          "0, currentUser()": {
+            "type": "int64"
+          }
+        }
+      }
+    }
+  }
+}

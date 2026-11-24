@@ -1,0 +1,59 @@
+{
+  "id": "literal_projection_1_columns",
+  "description": "Literal displayed names are data, including SQL-looking names",
+  "family": "data_contract",
+  "rule": "title: literal output\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\nfields: [\"x as y\"]\n",
+  "schema": {
+    "E": "String",
+    "x as y": "Int64"
+  },
+  "events": [
+    {
+      "id": 0,
+      "t": 1,
+      "e": "match"
+    },
+    {
+      "id": 1,
+      "t": 2,
+      "e": "other"
+    }
+  ],
+  "profiles": [
+    "columns"
+  ],
+  "select": "`x as y` AS id",
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ],
+  "data_contract": {
+    "version": 1,
+    "dataset": "display",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string"
+      },
+      "x as y": {
+        "path": [
+          "id"
+        ],
+        "column": "x as y",
+        "type": "int64"
+      }
+    }
+  }
+}

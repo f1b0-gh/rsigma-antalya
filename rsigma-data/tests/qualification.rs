@@ -206,7 +206,7 @@ fn title_keyed_alias_must_validate_the_field_the_backend_reads() -> TestResult {
 }
 
 #[test]
-fn displayed_columns_cannot_be_interpreted_as_sql_expressions() -> TestResult {
+fn displayed_columns_are_literal_even_when_their_names_resemble_sql() -> TestResult {
     for column in ["length(secret)", "x as y", "*"] {
         let c = Contract::from_json(&serde_json::to_vec(
             &json!({"version":1,"dataset":"test","logsource":{"category":"test"},"fields":{"E":{"path":["e"],"column":"physical_e","type":"string","nullable":true},"Shown":{"path":["shown"],"column":column,"type":"string"}}}),
@@ -221,7 +221,7 @@ fn displayed_columns_cannot_be_interpreted_as_sql_expressions() -> TestResult {
             backend(),
         )?;
         assert!(
-            !q.report().is_compatible(),
+            q.report().is_compatible(),
             "column {column}: {:?}",
             q.report()
         );
@@ -255,14 +255,14 @@ fn exists_refuses_nullable_fields_but_accepts_optional_nonnullable() -> TestResu
 }
 
 #[test]
-fn exact_fieldrefs_refuse_nullable_or_differently_typed_operands() -> TestResult {
+fn exact_fieldrefs_support_required_nullable_or_differently_typed_operands() -> TestResult {
     for (left, right, modifier) in [
         ("string", "string", "fieldref"),
         ("int64", "string", "fieldref|cased"),
     ] {
         let nullable = left == "string";
         let c = Contract::from_json(&serde_json::to_vec(
-            &json!({"version":1,"dataset":"x","logsource":{"category":"test"},"fields":{"E":{"path":["e"],"column":"a","type":left,"nullable":nullable},"B":{"path":["b"],"column":"b","type":right,"nullable":nullable}}}),
+            &json!({"version":1,"dataset":"x","logsource":{"category":"test"},"fields":{"E":{"path":["e"],"column":"a","type":left,"nullable":nullable,"optional":false},"B":{"path":["b"],"column":"b","type":right,"nullable":nullable,"optional":false}}}),
         )?)?;
         let columns = c
             .fields()
@@ -274,7 +274,7 @@ fn exact_fieldrefs_refuse_nullable_or_differently_typed_operands() -> TestResult
             &RULE.replace("E: attack", &format!("E|{modifier}: B")),
         )?;
         assert!(
-            !qualify(&c, &rules, &columns, backend())?
+            qualify(&c, &rules, &columns, backend())?
                 .report()
                 .is_compatible()
         );

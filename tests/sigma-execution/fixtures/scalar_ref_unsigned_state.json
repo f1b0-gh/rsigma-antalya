@@ -1,0 +1,118 @@
+{
+  "id": "scalar_ref_unsigned_state",
+  "description": "Typed scalar fieldref with explicit presence: unsigned state",
+  "family": "data_contract",
+  "rule": "title: scalar refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref': B}, condition: sel}\n",
+  "schema": {
+    "A": "Nullable(UInt64)",
+    "B": "Nullable(Float64)",
+    "A_state": "UInt8",
+    "B_state": "UInt8"
+  },
+  "events": [
+    {
+      "a": null,
+      "b": null,
+      "id": 0,
+      "t": 0
+    },
+    {
+      "a": 9223372036854775808,
+      "b": 9.223372036854776e+18,
+      "id": 1,
+      "t": 1
+    },
+    {
+      "a": 9007199254740992,
+      "b": 9007199254740992.0,
+      "id": 2,
+      "t": 2
+    },
+    {
+      "a": 9007199254740993,
+      "b": 9007199254740992.0,
+      "id": 3,
+      "t": 3
+    },
+    {
+      "a": 18446744073709551615,
+      "b": 1.8446744073709552e+19,
+      "id": 4,
+      "t": 4
+    },
+    {
+      "id": 5,
+      "t": 5
+    },
+    {
+      "a": null,
+      "id": 6,
+      "t": 6
+    },
+    {
+      "b": null,
+      "id": 7,
+      "t": 7
+    }
+  ],
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 4
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "refs",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "uint64",
+        "nullable": true,
+        "optional": true,
+        "state_column": "A_state"
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "float64",
+        "nullable": true,
+        "optional": true,
+        "state_column": "B_state"
+      }
+    }
+  }
+}

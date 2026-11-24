@@ -86,6 +86,8 @@ fn scoped_and_positional_rules_are_qualified_against_member_shapes() -> TestResu
     for selection in [
         "    Connections[any]:\n      port: 443\n      label|exists: true",
         "    Connections[-1].port: 443",
+        "    Connections[any]:\n      port|fieldref: User",
+        "    Connections[any]:\n      metrics.ratio|fieldref|cased: User",
         "    Tags[all]: admin",
         "    Connections[any]:\n      label|fieldref|contains: User",
     ] {
@@ -107,7 +109,6 @@ fn scoped_and_positional_rules_are_qualified_against_member_shapes() -> TestResu
     for selection in [
         "    Connections[any]:\n      secret: x",
         "    Connections.port: 443",
-        "    Connections[any]:\n      port|fieldref: User",
         "    Connections[any]:\n      metrics[any]:\n        secret: x",
     ] {
         assert!(
@@ -166,7 +167,7 @@ fn nested_ingestion_rejects_duplicates_bounds_and_wrong_numeric_types() -> TestR
 }
 
 #[test]
-fn nested_display_names_cannot_become_sql_expressions_or_aliases() -> TestResult {
+fn nested_display_names_remain_literal_in_qualified_sql() -> TestResult {
     for property in ["0, currentUser()", "p as output", "p AS output"] {
         let c = Contract::from_json(&serde_json::to_vec(
             &json!({"version":2,"dataset":"nested","json_string_column":"data","logsource":{"category":"test"},"fields":{"ok":{"path":["ok"],"type":"string"},"1":{"path":["nested"],"type":"object","properties":{property:{"type":"string"}}}}}),
@@ -176,16 +177,21 @@ fn nested_display_names_cannot_become_sql_expressions_or_aliases() -> TestResult
         )?;
         rules.rules[0].fields = vec![format!("1.{property}")];
         let q = qualify(&c, &rules, &columns(), backend())?;
-        assert!(
-            !q.report().is_compatible(),
-            "accepted nested projection: {property}"
-        );
-        assert!(
-            q.report().rules[0]
-                .issues
-                .iter()
-                .any(|i| i.code == "output_expression_unsupported")
-        );
+        assert!(q.report().is_compatible(), "{:?}", q.report());
+        let (mapped, backend) = q
+            .into_executable()
+            .map_err(|r| TestError::Qualification(Box::new(r)))?;
+        let output = rsigma_convert::convert_collection(&backend, &mapped, &[], "default")?;
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        let query = output
+            .queries
+            .first()
+            .and_then(|r| r.queries.first())
+            .ok_or(TestError::Missing("literal projection"))?;
+        assert!(query.contains(&format!(
+            " AS {}",
+            rsigma_convert::backends::clickhouse::quote_ident(&format!("1.{property}"))?
+        )));
     }
     Ok(())
 }

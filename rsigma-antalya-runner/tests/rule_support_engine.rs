@@ -209,3 +209,53 @@ fn nested_ingestion_executes_through_qualified_preparation_with_required_setting
     assert_eq!(execute(&sql)?, "0\n");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn literal_output_and_nullable_fieldrefs_execute_after_runner_preparation() -> Result<(), TestError>
+{
+    let contract = rsigma_data::Contract::from_json(br#"{"version":2,"dataset":"test","json_string_column":"data","logsource":{"category":"test"},"fields":{"A":{"path":["a"],"type":"float64","optional":true,"nullable":true},"B":{"path":["b"],"type":"float64","optional":true,"nullable":true},"data":{"path":["label"],"type":"string"}}}"#)?;
+    let rules = rsigma_parser::parse_sigma_yaml(
+        "title: literal reference\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref|cased': B}, condition: sel}\nfields: [data]",
+    )?;
+    let mut backend = ClickHouseBackend::new();
+    backend.table = "events".into();
+    backend.as_of_unix_micros = Some(100);
+    backend.event_id_field = Some("id".into());
+    let draft = rsigma_antalya_runner::data::prepare_qualified(
+        &contract,
+        &rules,
+        &BTreeMap::from([
+            ("id".into(), "UInt32".into()),
+            ("data".into(), "String".into()),
+        ]),
+        backend,
+        BTreeMap::new(),
+    )?
+    .queries
+    .pop()
+    .ok_or(TestError::Missing("literal query"))?;
+    let mut sql = "CREATE TABLE events(id UInt32,data String) ENGINE=Memory;".to_owned();
+    for (id, raw) in [
+        r#"{"a":null,"b":null,"label":"nulls"}"#,
+        r#"{"a":0.0,"b":-0.0,"label":"zeros"}"#,
+        r#"{"a":1.0,"b":1.0000000000000002,"label":"different"}"#,
+        r#"{"a":null,"label":"missing"}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let row = contract.native_row(&contract.project_json(raw.as_bytes())?)?;
+        sql.push_str(&format!(
+            "INSERT INTO events VALUES ({id},{});",
+            str_literal(row["data"].as_str().ok_or(TestError::Missing("payload"))?)
+        ));
+    }
+    sql.push_str(&settings(&draft)?);
+    sql.push_str(&format!(
+        "SELECT toString(data) AS label FROM ({}) ORDER BY label;",
+        draft.sql()
+    ));
+    assert_eq!(execute(&sql)?, "nulls\nzeros\n");
+    Ok(())
+}

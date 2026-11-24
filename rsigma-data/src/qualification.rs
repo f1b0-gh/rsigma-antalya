@@ -236,6 +236,14 @@ pub fn qualify(
         .filter(|f| f.array && !json_text)
         .map(|f| f.column.clone())
         .collect();
+    backend.canonical_field_refs = true;
+    backend.literal_select_fields = true;
+    backend.required_fields = contract
+        .fields()
+        .values()
+        .filter(|field| !field.optional && !json_text)
+        .map(|field| field.column.clone())
+        .collect();
     backend.state_fields = contract
         .fields()
         .values()
@@ -315,29 +323,10 @@ pub fn qualify(
         }
         for (left, right) in required.exact_refs.iter().filter(|_| !json_text) {
             if let (Some(a), Some(b)) = (contract.fields().get(left), contract.fields().get(right))
-                && (a.nullable
-                    || b.nullable
-                    || a.kind != b.kind
-                    || a.kind == crate::ScalarType::Float64)
+                && ((a.optional && a.nullable && a.state_column.is_none())
+                    || (b.optional && b.nullable && b.state_column.is_none()))
             {
                 r.issue("fieldref_semantics_unsupported", Some(left));
-            }
-        }
-        for name in &rule.fields {
-            let column = if json_text {
-                Some(name.as_str())
-            } else {
-                contract.fields().get(name).map(|f| f.column.as_str())
-            };
-            if let Some(column) = column {
-                // The backend interprets these forms as projection syntax.
-                if column == "*"
-                    || (column.contains('(') && column.contains(')'))
-                    || column.contains(" as ")
-                    || column.contains(" AS ")
-                {
-                    r.issue("output_expression_unsupported", Some(name));
-                }
             }
         }
     }

@@ -88,7 +88,7 @@ converts UInt64 values above Int64's maximum through Float64 as the evaluator do
 | boolean | Case-insensitive `true`/`1`/`yes` and `false`/`0`/`no`, matching the evaluator. |
 | `null` value | `field IS NULL` |
 | `exists` | `field IS NOT NULL` / `field IS NULL` |
-| `fieldref` | `lowerUTF8(text_expr(a)) = lowerUTF8(text_expr(b))`; `contains`, `startswith`, `endswith` use `positionUTF8`, `startsWith`, `endsWith`. `cased` drops `lowerUTF8`. |
+| `fieldref` | Default comparison uses scalar text and `lowerUTF8`; `contains`, `startswith`, `endswith` use `positionUTF8`, `startsWith`, `endsWith`. JSON-text and qualified native profiles preserve presence and compare typed values for cased exact equality (including null/null). Raw native/native-JSON profiles retain their legacy text comparison; `cased` drops `lowerUTF8`. |
 | `neq`, `not` | `NOT ifNull(expr, false)` |
 | keywords | see [Keywords](#keywords) |
 

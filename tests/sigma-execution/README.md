@@ -46,7 +46,9 @@ correlation fixtures also execute the JSON-text profile. Object-scope fixtures
 exercise same-member matching, all four quantifiers, nested/conditional blocks,
 scalar members, null presence, positional paths, mixed numeric types, float
 identity, signed zero and date-like strings. Data-contract fixtures exercise
-flat-column, explicit-state and nested JSON-text qualification profiles. `report.json` lists each
+flat-column, explicit-state and nested JSON-text qualification profiles, nullable
+and mixed-type scalar references, and literal displayed names (including names
+that resemble SQL or collide with the payload column). `report.json` lists each
 case/profile with one of `executed`, `explicit_rejection`,
 `reference_and_conversion_only`, or `failed`. SQL, stdout and stderr are preserved
 for engine cases. Only `executed` establishes SQL execution; an explicit refusal

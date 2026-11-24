@@ -1,0 +1,59 @@
+{
+  "id": "literal_projection_payload_data",
+  "description": "Displayed canonical field colliding with payload or predicate key",
+  "family": "data_contract",
+  "rule": "title: literal output\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\nfields: [\"data\"]\n",
+  "schema": {
+    "data": "String"
+  },
+  "events": [
+    {
+      "id": 0,
+      "t": 1,
+      "e": "match"
+    },
+    {
+      "id": 1,
+      "t": 2,
+      "e": "other"
+    }
+  ],
+  "profiles": [
+    "json_string"
+  ],
+  "select": "`data` AS id",
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "display",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string"
+      },
+      "data": {
+        "path": [
+          "id"
+        ],
+        "column": "data",
+        "type": "int64"
+      }
+    },
+    "json_string_column": "data"
+  }
+}

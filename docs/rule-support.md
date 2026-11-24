@@ -6,9 +6,9 @@ checks succeed. Unsupported or ambiguous cases are refused rather than approxima
 
 | Area | Supported behavior | Conditions and limits |
 | --- | --- | --- |
-| Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier/regex subset; exact field references require compatible nonnullable types; qualified Float64 field references are refused |
+| Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier/regex subset; scalar field references support nullable values, Float64 and mixed types when presence is preserved |
 | Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar `fieldref` inside scopes; no implicit array traversal |
-| Displayed fields | Literal mapped columns or canonical paths | SQL expressions, aliases and wildcard projections are refused by qualification |
+| Displayed fields | Literal mapped columns or canonical paths | Names resembling SQL expressions, aliases or `*` are treated literally; each displayed field must be declared |
 | Presence | Missing, explicit null, empty string and empty array remain distinguishable | JSON-text payload or explicit UInt8 state column; legacy SQL NULL cannot recover a lost distinction |
 | Ordinary correlations | Event count, value count, sum, average, median, percentile, temporal and ordered temporal | Declared detection dependencies, scalar grouping/value fields, thresholds, boolean expressions and any/all/N selectors over declared references; undeclared references remain errors |
 | Windows | Sliding, tumbling and exact gap/span sessions | Explicit clocks for deterministic replay; no approximate sessions in qualification; numeric/session row validity and bounded state are checked during execution |
@@ -44,8 +44,15 @@ information already lost by ingestion.
 
 Scoped `fieldref` reads the left operand from the current array member and the
 right operand from the event root. The raw JSON-text backend preserves missing
-versus null and scalar types for cased equality; qualification retains the type
-restrictions above. Array/object operands remain outside this scalar profile.
+versus null and scalar types for cased equality. Qualified native columns use
+the same comparison semantics. Exact default comparisons use evaluator scalar
+text with lowercasing; `cased` compares values without coercing types.
+Explicit null equals explicit null, but missing never equals null or missing.
+For native fields that can be both missing and null, state metadata is required.
+Comparisons follow the evaluator's value model: UInt64 values through Int64::MAX
+are integers; larger UInt64 values are promoted to Float64 for field references.
+That promotion can merge distinct large unsigned values even when storage retains
+their original bits. Array/object operands remain outside this scalar profile.
 
 Temporal selectors (`1 of them`, `all of rule_*`, `N of ...`) are an RSigma
 extension implemented consistently in this patch's evaluator and SQL backend.
@@ -97,3 +104,25 @@ runner fixtures separately test transport, authorization and retained sources.
 Passing these tests does not establish production throughput or arbitrary
 late-arrival semantics. Performance comparison with pySigma/Elasticsearch is a
 separate benchmark; no relative performance claim is made here.
+
+## What SQL cannot recover
+
+The implementation limits above are not proofs that the rules are inexpressible
+in SQL. Antalya queries remain the execution target; the Rust evaluator is a
+differential test oracle, not an automatic execution fallback.
+
+A query cannot reconstruct information its inputs no longer contain. For example,
+if both `{}` and `{"x": null}` were stored as the same SQL NULL, no predicate on
+that column can distinguish their original presence. Likewise, two distinct
+integers rounded to the same Float64, discarded array members/order, or events
+removed by retention cannot be recovered from that storage. Preserve the original
+data or ingest it again using a faithful contract.
+
+A missing referenced rule has no defined detection predicate; a corrupt state
+code has no defined event meaning. Both are input errors, not SQL limitations.
+A finite snapshot also cannot determine whether a future or late event will
+arrive. Final session results therefore require an explicit completeness policy
+(or subsequent reconciliation). Cross-block windows require retained history or
+state; a materialized view evaluating only the current insert block lacks those
+inputs. These boundaries concern available information and execution lifecycle,
+not an assertion that valid Sigma correlations inherently require Rust execution.

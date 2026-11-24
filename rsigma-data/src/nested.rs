@@ -114,25 +114,10 @@ impl<'a> Checker<'a, '_> {
                                 self.report.issue("fieldref_semantics_unsupported", field);
                                 continue;
                             };
-                            if let Some(other) = self.resolve(None, &name.original, "") {
-                                let exact = !item.field.modifiers.iter().any(|m| {
-                                    matches!(
-                                        m,
-                                        Modifier::Contains
-                                            | Modifier::StartsWith
-                                            | Modifier::EndsWith
-                                    )
-                                });
-                                if other.array
-                                    || other.kind == ScalarType::Object
-                                    || (exact
-                                        && (shape.nullable
-                                            || other.nullable
-                                            || shape.kind != other.kind
-                                            || shape.kind == ScalarType::Float64))
-                                {
-                                    self.report.issue("fieldref_semantics_unsupported", field);
-                                }
+                            if let Some(other) = self.resolve(None, &name.original, "")
+                                && (other.array || other.kind == ScalarType::Object)
+                            {
+                                self.report.issue("fieldref_semantics_unsupported", field);
                             }
                         }
                     }
