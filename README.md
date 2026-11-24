@@ -68,6 +68,9 @@ and LO dependency bundle.
 Check a source contract and project raw events with [rsigma-data](rsigma-data/README.md).
 The opt-in runner API refuses incompatible contracts before preparing queries.
 
+See [qualified rule support and limits](docs/rule-support.md) for the execution
+matrix, storage requirements and explicit refusals.
+
 ## Tests
 
 ```sh

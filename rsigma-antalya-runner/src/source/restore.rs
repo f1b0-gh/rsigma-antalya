@@ -49,6 +49,8 @@ struct Window {
     history: i64,
     scan_from: i64,
     as_of: i64,
+    #[serde(default)]
+    session_history: Option<i64>,
 }
 
 impl SourceManifest {
@@ -87,7 +89,9 @@ impl SourceManifest {
         }
         let saved = Saved::deserialize(value)?;
         let projected = saved.source.sources.iter().any(|s| s.projection.is_some());
-        if projected != (saved.version == 4) {
+        if (saved.version != 5 && projected != (saved.version == 4))
+            || ((saved.version == 5) != saved.window.session_history.is_some())
+        {
             return Err(SourceError::Manifest);
         }
         let has_swarm = value
@@ -101,7 +105,7 @@ impl SourceManifest {
         match (saved.version, saved.source.swarm, saved.source.lease) {
             (1, None, None) if !has_swarm && !has_lease => {}
             (2, Some(cluster), None) if !has_lease => swarm_name(cluster)?,
-            (3, swarm, Some(_)) | (4, swarm, _) => {
+            (3, swarm, Some(_)) | (4, swarm, _) | (5, swarm, _) => {
                 if let Some(lease) = saved.source.lease {
                     if lease.len() != 64
                         || !lease
@@ -122,7 +126,10 @@ impl SourceManifest {
             _ => return Err(SourceError::Manifest),
         }
         let w = saved.window;
-        let window = ScanWindow::new(w.from, w.to, w.history)?;
+        let window = match w.session_history {
+            Some(origin) => ScanWindow::with_session_history(w.from, w.to, w.history, origin)?,
+            None => ScanWindow::new(w.from, w.to, w.history)?,
+        };
         if window.scan_from != w.scan_from || window.as_of != w.as_of {
             return Err(SourceError::Manifest);
         }

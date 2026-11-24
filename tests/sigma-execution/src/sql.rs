@@ -100,7 +100,17 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         } else {
             event
         };
-        let values = if matches!(profile, "json" | "json_string") {
+        let values = if profile == "json_string" && contract.is_some() {
+            let column = contract
+                .as_ref()
+                .and_then(rsigma_data::Contract::json_string_column)
+                .ok_or(Error::ContractPipeline)?;
+            let payload = physical
+                .get(column)
+                .and_then(Value::as_str)
+                .ok_or(Error::ContractPipeline)?;
+            str_literal(payload)
+        } else if matches!(profile, "json" | "json_string") {
             str_literal(&event.to_string())
         } else {
             case.schema

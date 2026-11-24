@@ -18,7 +18,7 @@ pub struct RuleReport {
     pub issues: Vec<Issue>,
 }
 impl RuleReport {
-    fn issue(&mut self, code: &str, field: Option<&str>) {
+    pub(crate) fn issue(&mut self, code: &str, field: Option<&str>) {
         self.compatible = false;
         let issue = Issue {
             code: code.into(),
@@ -77,6 +77,22 @@ fn field(
     usage: Use,
     r: &mut RuleReport,
 ) {
+    if contract.json_string_column().is_some() {
+        let Some(shape) = crate::shape::lookup(contract, None, name) else {
+            r.issue("field_unmapped", Some(name));
+            return;
+        };
+        r.fields.insert(name.into(), name.into());
+        if !matches!(usage, Use::Predicate)
+            && (shape.array || shape.kind == crate::ScalarType::Object)
+        {
+            r.issue("scalar_required", Some(name));
+        }
+        if matches!(usage, Use::Distinct) && (shape.optional || shape.nullable) {
+            r.issue("presence_lost", Some(name));
+        }
+        return;
+    }
     let Some(f) = contract.fields().get(name) else {
         r.issue("field_unmapped", Some(name));
         return;
@@ -87,13 +103,18 @@ fn field(
         Some(t) if t != &f.sql_type() => r.issue("column_type_mismatch", Some(name)),
         _ => {}
     }
-    if f.array && (f.optional || f.nullable) {
+    if let Some(state) = &f.state_column
+        && columns.get(state).map(String::as_str) != Some("UInt8")
+    {
+        r.issue("state_column_type_mismatch", Some(name));
+    }
+    if f.array && (f.optional || f.nullable) && f.state_column.is_none() {
         r.issue("array_presence_lost", Some(name));
     }
     if f.array && !matches!(usage, Use::Predicate) {
         r.issue("scalar_required", Some(name));
     }
-    if matches!(usage, Use::Distinct) && f.optional {
+    if matches!(usage, Use::Distinct) && f.optional && f.state_column.is_none() {
         r.issue("presence_lost", Some(name));
     }
 }
@@ -120,6 +141,13 @@ pub fn qualify(
     let mut input = InputBudget(4 * 1024 * 1024);
     serde_json::to_writer(&mut input, collection).map_err(Error::InputSerialization)?;
     let input_size = 4 * 1024 * 1024 - input.0;
+    let expanded;
+    let collection = if collection.filters.is_empty() {
+        collection
+    } else {
+        expanded = crate::expand_filters(collection)?;
+        &expanded
+    };
     let requirements: Vec<_> = collection
         .rules
         .iter()
@@ -163,12 +191,33 @@ pub fn qualify(
     if !collection.diagnostics.is_empty() {
         global("parser_diagnostics");
     }
-    if !collection.filters.is_empty() {
-        global("filters_not_qualified");
+    let json_text = contract.json_string_column().is_some();
+    if let Some(column) = contract.json_string_column() {
+        if backend.json_field.is_some()
+            || !backend.array_fields.is_empty()
+            || backend
+                .json_string_field
+                .as_deref()
+                .is_some_and(|c| c != column)
+        {
+            global("execution_profile_unsupported");
+        }
+        if columns.get(column).map(String::as_str) != Some("String") {
+            global("payload_column_type_mismatch");
+        }
+        backend.json_string_field = Some(column.into());
+    } else if backend.json_field.is_some() || backend.json_string_field.is_some() {
+        global("execution_profile_unsupported");
     }
-    if (backend.json_field.is_some() || backend.json_string_field.is_some())
-        || backend.allow_approximate_session
+    if contract
+        .fields()
+        .values()
+        .filter_map(|f| f.state_column.as_deref())
+        .any(|state| columns.get(state).map(String::as_str) != Some("UInt8"))
     {
+        global("state_column_type_mismatch");
+    }
+    if backend.allow_approximate_session {
         global("execution_profile_unsupported");
     }
     if let Some(id) = &backend.event_id_field
@@ -184,8 +233,25 @@ pub fn qualify(
     backend.array_fields = contract
         .fields()
         .values()
-        .filter(|f| f.array)
+        .filter(|f| f.array && !json_text)
         .map(|f| f.column.clone())
+        .collect();
+    backend.state_fields = contract
+        .fields()
+        .values()
+        .filter_map(|f| {
+            f.state_column.as_ref().map(|state| {
+                (
+                    f.column.clone(),
+                    rsigma_convert::backends::clickhouse::FieldState {
+                        column: state.clone(),
+                        optional: f.optional,
+                        nullable: f.nullable,
+                        array: f.array,
+                    },
+                )
+            })
+        })
         .collect();
     let mut references: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, (id, name, title)) in collection
@@ -223,18 +289,31 @@ pub fn qualify(
             r.issue("custom_behavior_not_qualified", None);
         }
         let required = &requirements[i];
-        if required.unsupported {
+        if json_text {
+            crate::nested::check(contract, &rule.detection, r);
+        }
+        if required.unsupported && !json_text {
             r.issue("detection_shape_unsupported", None);
         }
-        for name in required.fields.iter().chain(rule.fields.iter()) {
+        if !json_text {
+            for name in &required.fields {
+                field(contract, columns, name, Use::Predicate, r);
+            }
+        }
+        for name in &rule.fields {
             field(contract, columns, name, Use::Predicate, r);
         }
         for name in &required.exists {
-            if contract.fields().get(name).is_some_and(|f| f.nullable) {
+            if !json_text
+                && contract
+                    .fields()
+                    .get(name)
+                    .is_some_and(|f| f.nullable && f.state_column.is_none())
+            {
                 r.issue("presence_lost", Some(name));
             }
         }
-        for (left, right) in &required.exact_refs {
+        for (left, right) in required.exact_refs.iter().filter(|_| !json_text) {
             if let (Some(a), Some(b)) = (contract.fields().get(left), contract.fields().get(right))
                 && (a.nullable
                     || b.nullable
@@ -245,8 +324,12 @@ pub fn qualify(
             }
         }
         for name in &rule.fields {
-            if let Some(f) = contract.fields().get(name) {
-                let column = &f.column;
+            let column = if json_text {
+                Some(name.as_str())
+            } else {
+                contract.fields().get(name).map(|f| f.column.as_str())
+            };
+            if let Some(column) = column {
                 // The backend interprets these forms as projection syntax.
                 if column == "*"
                     || (column.contains('(') && column.contains(')'))
@@ -414,7 +497,7 @@ pub fn qualify(
     })
 }
 
-struct InputBudget(usize);
+pub(crate) struct InputBudget(pub(crate) usize);
 impl std::io::Write for InputBudget {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if bytes.len() > self.0 {

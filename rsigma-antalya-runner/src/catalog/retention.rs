@@ -184,6 +184,8 @@ struct Saved {
     from: i64,
     to: i64,
     history: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_history: Option<i64>,
     input: Input,
     catalog_url: String,
     tag_uuid: Uuid,
@@ -219,16 +221,18 @@ impl SnapshotPlan {
         let url = catalog_url(metadata_url)?;
         Self::checked(
             Saved {
-                version: 1,
+                version: if window.session_history_origin().is_some() {
+                    2
+                } else {
+                    1
+                },
                 logical_run,
                 tenant: copy(deployment.tenant())?,
                 revision: copy(deployment.revision())?,
                 from: window.from_micros(),
                 to: window.to_micros(),
-                history: window
-                    .from_micros()
-                    .checked_sub(window.scan_from_micros())
-                    .ok_or(RetentionError::Input)?,
+                history: window.history_micros(),
+                session_history: window.session_history_origin(),
                 input: input.0,
                 catalog_url: copy(url.as_str())?,
                 tag_uuid: Uuid::new_v4(),
@@ -242,7 +246,12 @@ impl SnapshotPlan {
         deployment: &Deployment,
         logical_run: Uuid,
     ) -> Result<Self, RetentionError> {
-        if saved.version != 1 || saved.logical_run.is_nil() || saved.tag_uuid.is_nil() {
+        if !matches!(
+            (saved.version, saved.session_history.is_some()),
+            (1, false) | (2, true)
+        ) || saved.logical_run.is_nil()
+            || saved.tag_uuid.is_nil()
+        {
             return Err(RetentionError::Input);
         }
         if saved.logical_run != logical_run
@@ -255,7 +264,12 @@ impl SnapshotPlan {
         if catalog_url(&saved.catalog_url)?.as_str() != saved.catalog_url {
             return Err(RetentionError::Input);
         }
-        deployment.validate_window(ScanWindow::new(saved.from, saved.to, saved.history)?)?;
+        deployment.validate_window(match saved.session_history {
+            Some(origin) => {
+                ScanWindow::with_session_history(saved.from, saved.to, saved.history, origin)?
+            }
+            None => ScanWindow::new(saved.from, saved.to, saved.history)?,
+        })?;
         let tag = format!("rsigma_{}", saved.tag_uuid.simple());
         let plan = Self { saved, tag };
         plan.encode()?;

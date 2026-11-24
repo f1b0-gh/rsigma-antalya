@@ -80,6 +80,8 @@ pub struct ScanWindow {
     scan_from: i64,
     as_of: i64,
     history: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_history: Option<i64>,
 }
 impl ScanWindow {
     pub fn new(from: i64, to: i64, history: i64) -> Result<Self, SourceError> {
@@ -90,9 +92,30 @@ impl ScanWindow {
             from,
             to,
             history,
+            session_history: None,
             scan_from: from.checked_sub(history).ok_or(SourceError::Bounds)?,
             as_of: to.checked_sub(1).ok_or(SourceError::Bounds)?,
         })
+    }
+    pub fn with_session_history(
+        from: i64,
+        to: i64,
+        history: i64,
+        origin: i64,
+    ) -> Result<Self, SourceError> {
+        let mut window = Self::new(from, to, history)?;
+        if origin > window.scan_from {
+            return Err(SourceError::InsufficientHistory);
+        }
+        window.scan_from = origin;
+        window.session_history = Some(origin);
+        Ok(window)
+    }
+    pub(crate) fn history_micros(&self) -> i64 {
+        self.history
+    }
+    pub(crate) fn session_history_origin(&self) -> Option<i64> {
+        self.session_history
     }
     pub fn scan_from_micros(&self) -> i64 {
         self.scan_from
@@ -345,6 +368,9 @@ pub struct SourceManifest {
     pub(crate) lease: Option<String>,
 }
 impl SourceManifest {
+    pub(crate) fn dataset(&self) -> &str {
+        &self.dataset
+    }
     pub(crate) fn binding(&self, window: ScanWindow) -> Result<SourceBinding, SourceError> {
         let source = self;
         #[derive(Serialize)]
@@ -354,7 +380,9 @@ impl SourceManifest {
             window: ScanWindow,
         }
         let manifest = serde_json::to_value(Manifest {
-            version: if source.sources.iter().any(|s| s.projection.is_some()) {
+            version: if window.session_history.is_some() {
+                5
+            } else if source.sources.iter().any(|s| s.projection.is_some()) {
                 4
             } else if source.lease.is_some() {
                 3
@@ -514,7 +542,50 @@ impl SourceManifest {
         }
         Ok(())
     }
-    fn prefix(&self) -> Result<String, SourceError> {
+    pub(crate) fn contract_backend(
+        &self,
+        payload: Option<&str>,
+    ) -> Result<(ClickHouseBackend, BTreeMap<String, String>), SourceError> {
+        let first = self.sources.first().ok_or(SourceError::Schema)?;
+        // The canonical payload is required String in every physical source.
+        if let Some(column) = payload {
+            for source in &self.sources {
+                if source.projection.is_some()
+                    || source.columns.get(column).map(String::as_str) != Some("String")
+                {
+                    return Err(SourceError::ColumnType);
+                }
+            }
+        }
+        let columns = if payload.is_none() {
+            if self
+                .sources
+                .iter()
+                .any(|s| s.projection.is_some() || s.columns != first.columns)
+            {
+                return Err(SourceError::Schema);
+            }
+            first.columns.clone()
+        } else {
+            first
+                .logical
+                .iter()
+                .map(|(name, ty)| {
+                    let required = name == &self.event_id
+                        || name == &self.timestamp
+                        || name == &self.tenant_field
+                        || payload == Some(name.as_str());
+                    (name.clone(), ty.sql(required))
+                })
+                .collect()
+        };
+        let mut backend = ClickHouseBackend::new();
+        backend.timestamp_field = self.timestamp.clone();
+        backend.event_id_field = Some(self.event_id.clone());
+        Ok((backend, columns))
+    }
+    fn prefix(&self, backend: &ClickHouseBackend) -> Result<String, SourceError> {
+        let payload = backend.json_string_field.as_deref();
         let schema = &self.sources.first().ok_or(SourceError::Schema)?.logical;
         let mut branches = Vec::with_capacity(self.sources.len());
         let names = schema
@@ -546,11 +617,18 @@ impl SourceManifest {
                 .map(|(name, ty)| {
                     let required = name == &self.event_id
                         || name == &self.timestamp
-                        || name == &self.tenant_field;
+                        || name == &self.tenant_field
+                        || payload == Some(name.as_str());
                     Ok(format!(
                         "accurateCast({}, {}) AS {}",
                         quote_ident(name)?,
-                        str_literal(&ty.sql(required)),
+                        str_literal(
+                            &if backend.state_fields.values().any(|s| s.column == *name) {
+                                "UInt8".into()
+                            } else {
+                                ty.sql(required)
+                            }
+                        ),
                         quote_ident(name)?
                     ))
                 })
@@ -587,6 +665,15 @@ pub fn prepare_scan(
     collection: &SigmaCollection,
     source: &SourceManifest,
     window: ScanWindow,
+) -> Result<Vec<PreparedSelect>, SourceError> {
+    prepare_scan_backend(collection, source, window, ClickHouseBackend::new())
+}
+
+pub(crate) fn prepare_scan_backend(
+    collection: &SigmaCollection,
+    source: &SourceManifest,
+    window: ScanWindow,
+    mut backend: ClickHouseBackend,
 ) -> Result<Vec<PreparedSelect>, SourceError> {
     let limits = PreparationLimits::default();
     if collection
@@ -644,11 +731,13 @@ pub fn prepare_scan(
         {
             return Err(SourceError::PartialBucket);
         }
+        if correlation.window == WindowMode::Session && window.session_history.is_none() {
+            return Err(SourceError::InsufficientHistory);
+        }
         if history > window.history {
             return Err(SourceError::InsufficientHistory);
         }
     }
-    let mut backend = ClickHouseBackend::new();
     backend.table = "__rsigma_input".into();
     backend.timestamp_field = source.timestamp.clone();
     backend.event_id_field = Some(source.event_id.clone());
@@ -656,10 +745,11 @@ pub fn prepare_scan(
     // The SQL rejects larger sets instead of emitting a truncated proof.
     backend.correlation_evidence_limit = Some(4096);
     backend.as_of_unix_micros = Some(window.as_of);
+    backend.session_history_start = window.session_history;
     let schema = &source.sources.first().ok_or(SourceError::Schema)?.logical;
     backend.array_fields = schema
         .iter()
-        .filter(|(_, ty)| ty.array)
+        .filter(|(_, ty)| ty.array && backend.json_string_field.is_none())
         .map(|(name, _)| name.clone())
         .collect();
     let mut settings = BTreeMap::from([
@@ -695,7 +785,10 @@ pub fn prepare_scan(
         ("rsigma_as_of".into(), Parameter::Int64(window.as_of)),
         ("rsigma_emit_from".into(), Parameter::Int64(window.from)),
     ]));
-    let prefix = source.prefix()?;
+    if backend.json_string_field.is_some() || !backend.state_fields.is_empty() {
+        source.contract_backend(backend.json_string_field.as_deref())?;
+    }
+    let prefix = source.prefix(&backend)?;
     let mut prepared = prepare(collection, backend, settings)?;
     let mut total = 0_usize;
     for draft in &mut prepared {
@@ -703,7 +796,30 @@ pub fn prepare_scan(
             .correlations
             .iter()
             .find(|r| r.id.as_deref() == Some(draft.rule_id.as_str()));
-        let suffix = if correlation.is_some_and(|r| r.window == WindowMode::Tumbling) {
+        if let Some(rule) = correlation.filter(|r| r.window == WindowMode::Session) {
+            let gap = rule
+                .gap
+                .as_ref()
+                .map(|g| g.seconds)
+                .unwrap_or(rule.timespan.seconds);
+            let gap = i64::try_from(gap.checked_mul(1_000_000).ok_or(SourceError::Bounds)?)
+                .map_err(|_| SourceError::Bounds)?;
+            let span = i64::try_from(
+                rule.timespan
+                    .seconds
+                    .checked_mul(1_000_000)
+                    .ok_or(SourceError::Bounds)?,
+            )
+            .map_err(|_| SourceError::Bounds)?;
+            // Inclusive session boundaries close on the next representable microsecond.
+            draft.sql = format!(
+                "SELECT *, accurateCast(least(toInt128(toUnixTimestamp64Micro(last_seen)) + {gap}, toInt128(toUnixTimestamp64Micro(first_seen)) + {span}) + 1, 'Int64') AS __rsigma_session_closed FROM ({})",
+                draft.sql
+            );
+        }
+        let suffix = if correlation.is_some_and(|r| r.window == WindowMode::Session) {
+            ") WHERE __rsigma_session_closed >= {rsigma_emit_from:Int64} AND __rsigma_session_closed <= {rsigma_as_of:Int64}"
+        } else if correlation.is_some_and(|r| r.window == WindowMode::Tumbling) {
             ") WHERE correlation_bucket >= {rsigma_emit_from:Int64} AND correlation_bucket <= {rsigma_as_of:Int64}"
         } else {
             ")"
@@ -734,7 +850,10 @@ pub fn prepare_scan(
                         column: "correlation_bucket".into(),
                     },
                     WindowMode::Sliding => HitAnchor::Evaluation,
-                    WindowMode::Session => return Err(SourceError::SourceOverride),
+                    WindowMode::Session => HitAnchor::Session {
+                        start: "first_seen".into(),
+                        closed: "__rsigma_session_closed".into(),
+                    },
                 },
             }
         } else {

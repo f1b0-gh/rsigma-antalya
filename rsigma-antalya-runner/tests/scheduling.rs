@@ -139,3 +139,36 @@ fn invalid_history_poisoning_and_duration_overflow_are_explicit() -> Result<(), 
     ));
     Ok(())
 }
+
+#[test]
+fn session_history_is_explicit_stable_across_intervals_and_replay() -> Result<(), TestError> {
+    let rules = parse_sigma_yaml(&format!(
+        "{RULE}\n---\ntitle: session\nid: fefb414c-fd05-45ab-9008-71fd0530f12a\ncorrelation: {{type: event_count, rules: [selected], timespan: 10s, window: session, gap: 3s, condition: {{gte: 2}}}}"
+    ))?;
+    assert!(matches!(
+        Schedule::new(20_000_000, 5_000_000, 2_000_000, 10, &rules),
+        Err(ScheduleError::Session)
+    ));
+    let schedule = Schedule::with_session_history(20_000_000, 5_000_000, 2_000_000, 10, &rules, 0)?;
+    assert!(schedule.due(20_000_000, 26_999_999)?.next().is_none());
+    let planned = schedule
+        .due(20_000_000, 32_000_000)?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(planned.len(), 2);
+    for interval in &planned {
+        assert_eq!(interval.window().scan_from_micros(), 0);
+    }
+    let replay = schedule
+        .backfill(20_000_000, 30_000_000, 30_000_000)?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (a, b) in planned.iter().zip(&replay) {
+        assert!(a.window() == b.window());
+    }
+    assert!(
+        Schedule::with_session_history(20_000_000, 5_000_000, 0, 10, &rules, 20_000_001).is_err()
+    );
+    assert!(
+        Schedule::with_session_history(20_000_000, 5_000_000, 0, 10, &rules, 19_000_000).is_err()
+    );
+    Ok(())
+}

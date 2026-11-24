@@ -12,6 +12,7 @@ pub enum ScalarType {
     #[serde(rename = "uint64")]
     UInt64,
     Float64,
+    Object,
 }
 impl ScalarType {
     pub fn sql(self) -> &'static str {
@@ -21,6 +22,7 @@ impl ScalarType {
             Self::Int64 => "Int64",
             Self::UInt64 => "UInt64",
             Self::Float64 => "Float64",
+            Self::Object => "String",
         }
     }
 }
@@ -47,6 +49,7 @@ impl SourceKind {
 #[serde(deny_unknown_fields)]
 pub struct Field {
     pub path: Vec<String>,
+    #[serde(default)]
     pub column: String,
     #[serde(rename = "type")]
     pub kind: ScalarType,
@@ -58,6 +61,10 @@ pub struct Field {
     pub nullable: bool,
     #[serde(default)]
     pub element_nullable: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, crate::shape::Shape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_column: Option<String>,
 }
 impl Field {
     pub fn sql_type(&self) -> String {
@@ -84,6 +91,8 @@ struct Wire {
     logsource: SourceKind,
     #[serde(deserialize_with = "unique_fields")]
     fields: BTreeMap<String, Field>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    json_string_column: Option<String>,
 }
 /// Construct only through `from_json`: version, bounds and mappings are validated.
 #[derive(Debug, Clone, Serialize)]
@@ -98,11 +107,27 @@ impl Contract {
         if bytes.len() > 1024 * 1024 {
             return Err(Error::Limit);
         }
-        let wire: Wire = serde_json::from_slice(bytes)?;
-        if wire.version != 1
+        // Reject duplicate keys before deserializing maps, including nested shapes.
+        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
+        crate::value::parse_raw(raw, 0)?;
+        let mut wire: Wire = serde_json::from_slice(bytes)?;
+        let has_states = wire.fields.values().any(|f| f.state_column.is_some());
+        let valid_version = match wire.version {
+            1 => wire.json_string_column.is_none() && !has_states,
+            2 => wire.json_string_column.is_some() != has_states,
+            _ => false,
+        };
+        if !valid_version
             || !identifier(&wire.dataset)
             || wire.fields.is_empty()
             || wire.fields.len() > 64
+        {
+            return Err(Error::Contract);
+        }
+        if wire
+            .json_string_column
+            .as_ref()
+            .is_some_and(|s| !identifier(s))
         {
             return Err(Error::Contract);
         }
@@ -118,7 +143,11 @@ impl Contract {
             return Err(Error::Contract);
         }
         let mut columns = BTreeSet::new();
-        for (name, f) in &wire.fields {
+        let mut shape_nodes = 0;
+        for (name, f) in &mut wire.fields {
+            if wire.json_string_column.is_some() && f.column.is_empty() {
+                f.column = name.clone();
+            }
             if !identifier(name)
                 || !identifier(&f.column)
                 || !columns.insert(&f.column)
@@ -127,6 +156,19 @@ impl Contract {
                 || f.path.iter().any(|s| !identifier(s))
                 || (!f.array && f.element_nullable)
             {
+                return Err(Error::Contract);
+            }
+            if let Some(state) = &f.state_column
+                && (!identifier(state) || !columns.insert(state))
+            {
+                return Err(Error::Contract);
+            }
+            if wire.json_string_column.is_some() {
+                if f.column != *name {
+                    return Err(Error::Contract);
+                }
+                crate::shape::validate((&*f).into(), 0, &mut shape_nodes)?;
+            } else if f.kind == ScalarType::Object || !f.properties.is_empty() {
                 return Err(Error::Contract);
             }
         }
@@ -148,8 +190,11 @@ impl Contract {
     pub fn logsource(&self) -> &SourceKind {
         &self.wire.logsource
     }
+    pub fn json_string_column(&self) -> Option<&str> {
+        self.wire.json_string_column.as_deref()
+    }
 }
-fn identifier(s: &str) -> bool {
+pub(crate) fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
         && !s.chars().any(char::is_control)

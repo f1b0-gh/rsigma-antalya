@@ -80,3 +80,35 @@ with no queries. This gate adds no network calls and does not replace source
 binding, row validation or authorization. The existing preparation APIs remain
 available. Build from the repository root so the sibling `rsigma-data` package is
 present as well as the prepared upstream and restored dependency bundle.
+
+Use `data::prepare_qualified_scan` to carry a qualified JSON-text or flat-state
+profile into a retained hot/Iceberg source scan. Required backend settings are
+kept in `PreparedSelect::settings` and forwarded by the runner.
+
+## Scheduled sessions and filters
+
+`Schedule::with_session_history` and `DeploymentConfig::session_history` retain an
+explicit history origin. Every scan includes that origin and must establish an
+initial quiet gap longer than the rule's session gap. Otherwise execution refuses
+an incomplete history; choose an earlier retained origin, never guess a session
+start. Normal timestamp/hit and query resource limits still apply.
+
+A session closes at `min(last_seen + gap, first_seen + timespan) + 1 microsecond`
+because the rule boundaries are inclusive. Only closures in the scheduled
+half-open interval are published, after allowed lateness. Identity uses the
+session start and grouping keys; the emission time is closure. Retained source
+manifest version 5 and deployment bundle version 2 bind the history origin.
+Retained hot-copy plans use version 3 and snapshot-retention plans version 2
+when a session origin is present. Non-session bundles retain their existing format. Restart and explicit backfill
+reuse the same interval/source contract. Late events outside the allowed-lateness
+policy require host reconciliation; this is not an arrival-order streaming engine.
+
+Validated Sigma Filters are expanded before mapping or deployment preparation.
+The retained original YAML, including filter content, contributes to the revision.
+Unresolved or incompatible filters fail with typed errors. No private durable
+scheduler or Detect dependency is introduced.
+
+`tests/rule_support_engine.rs` checks prepared nested queries and completed-session
+publication against the pinned local engine, including truncated-history refusal.
+CI executes it explicitly with `RSIGMA_CLICKHOUSE_LOCAL`; these checks complement
+the HTTP/LO fixtures above.

@@ -229,6 +229,8 @@ struct Saved {
     from: i64,
     to: i64,
     history: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_history: Option<i64>,
     endpoint: String,
     input: Input,
     copy_uuid: Uuid,
@@ -255,13 +257,20 @@ impl HotCopyPlan {
         }
         Endpoint::parse(endpoint)?;
         let saved = Saved {
-            version: if input.0.projection.is_some() { 2 } else { 1 },
+            version: if window.session_history.is_some() {
+                3
+            } else if input.0.projection.is_some() {
+                2
+            } else {
+                1
+            },
             logical_run,
             tenant: deployment.tenant().into(),
             revision: deployment.revision().into(),
             from: window.from,
             to: window.to,
             history: window.history,
+            session_history: window.session_history,
             endpoint: url::Url::parse(endpoint)?.into(),
             input: input.0,
             copy_uuid: Uuid::new_v4(),
@@ -274,7 +283,9 @@ impl HotCopyPlan {
         logical_run: Uuid,
     ) -> Result<Self, HotCopyError> {
         if saved.version
-            != (if saved.input.projection.is_some() {
+            != (if saved.session_history.is_some() {
+                3
+            } else if saved.input.projection.is_some() {
                 2
             } else {
                 1
@@ -298,7 +309,12 @@ impl HotCopyPlan {
             return Err(HotCopyError::Plan);
         }
         saved.input.validate()?;
-        let window = ScanWindow::new(saved.from, saved.to, saved.history)?;
+        let window = match saved.session_history {
+            Some(origin) => {
+                ScanWindow::with_session_history(saved.from, saved.to, saved.history, origin)?
+            }
+            None => ScanWindow::new(saved.from, saved.to, saved.history)?,
+        };
         deployment.validate_window(window)?;
         let table = format!("rsigma_hot_{}", saved.copy_uuid.simple());
         let plan = Self {

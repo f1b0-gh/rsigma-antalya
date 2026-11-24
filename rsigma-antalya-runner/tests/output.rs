@@ -59,6 +59,7 @@ fn prepare_rule(
             cadence: 100,
             allowed_lateness: 0,
             page_limit: 1,
+            session_history: None,
         },
         yaml,
     )?;

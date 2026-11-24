@@ -158,6 +158,10 @@ impl HitProfile {
                 match anchor {
                     HitAnchor::Evaluation => {}
                     HitAnchor::Bucket { column } => name(column)?,
+                    HitAnchor::Session { start, closed } => {
+                        name(start)?;
+                        name(closed)?;
+                    }
                     HitAnchor::Event {
                         timestamp,
                         event_id,
@@ -177,6 +181,10 @@ impl HitProfile {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HitAnchor {
     Evaluation,
+    Session {
+        start: String,
+        closed: String,
+    },
     Bucket {
         column: String,
     },
@@ -208,6 +216,10 @@ pub enum HitIdentity {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CorrelationAnchor {
+    Session {
+        start_micros: i64,
+        closed_micros: i64,
+    },
     Evaluation {
         as_of_micros: i64,
     },
@@ -352,6 +364,12 @@ fn validate_schema(schema: &Schema, profile: &HitProfile) -> Result<(), AlertErr
             }
             match anchor {
                 HitAnchor::Evaluation => {}
+                HitAnchor::Session { start, closed } => {
+                    time_field(schema, start)?;
+                    if field(schema, closed)?.data_type() != &DataType::Int64 {
+                        return Err(AlertError::FieldType);
+                    }
+                }
                 HitAnchor::Bucket { column } => {
                     if field(schema, column)?.data_type() != &DataType::Int64 {
                         return Err(AlertError::FieldType);
@@ -456,6 +474,10 @@ fn alert_key(scope: &HitScope, identity: &HitIdentity) -> Result<[u8; 32], Alert
                 frame(&mut hash, value.as_bytes())?;
             }
             match anchor {
+                CorrelationAnchor::Session { start_micros, .. } => {
+                    hash.update([3]);
+                    hash.update(start_micros.to_be_bytes());
+                }
                 CorrelationAnchor::Evaluation { as_of_micros } => {
                     hash.update([0]);
                     hash.update(as_of_micros.to_be_bytes());
@@ -524,6 +546,25 @@ fn decode_row<'a>(
                         CorrelationAnchor::Evaluation { as_of_micros: time },
                         time,
                         false,
+                    )
+                }
+                HitAnchor::Session { start, closed } => {
+                    let start_micros = timestamp(batch, start, row)?;
+                    let closed_micros = array(batch, closed, row)?
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .ok_or(AlertError::FieldType)?
+                        .value(row);
+                    if closed_micros <= start_micros {
+                        return Err(AlertError::InvalidScope);
+                    }
+                    (
+                        CorrelationAnchor::Session {
+                            start_micros,
+                            closed_micros,
+                        },
+                        closed_micros,
+                        true,
                     )
                 }
                 HitAnchor::Bucket { column } => {
@@ -856,6 +897,36 @@ mod tests {
                 .ok_or(TestError::Missing)?
                 .key
         );
+        Ok(())
+    }
+    #[test]
+    fn completed_session_anchor_uses_start_identity_and_completion_interval()
+    -> Result<(), TestError> {
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "start",
+                Arc::new(TimestampMicrosecondArray::from(vec![5, 5, 6]).with_timezone("UTC"))
+                    as ArrayRef,
+            ),
+            (
+                "closed",
+                Arc::new(Int64Array::from(vec![50, 60, 100])) as ArrayRef,
+            ),
+        ])?;
+        let profile = HitProfile::Correlation {
+            groups: vec![],
+            anchor: HitAnchor::Session {
+                start: "start".into(),
+                closed: "closed".into(),
+            },
+        };
+        let scope = scope("source", "run")?;
+        validate_schema(&batch.schema(), &profile)?;
+        let a = decode_row(&batch, 0, &profile, &scope)?.ok_or(TestError::Missing)?;
+        let b = decode_row(&batch, 1, &profile, &scope)?.ok_or(TestError::Missing)?;
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.event_time_micros, 50);
+        assert!(decode_row(&batch, 2, &profile, &scope)?.is_none());
         Ok(())
     }
     #[test]

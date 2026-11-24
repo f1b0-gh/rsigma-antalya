@@ -31,8 +31,8 @@ or `float64`. Dotted keys in a path component are literal keys, not separators.
 
 `optional` permits an absent path; `nullable` permits an explicit null at that
 path. Both default to false. `array` selects a scalar array; `element_nullable`
-permits null elements inside it. Objects, nested arrays and implicit conversions
-are rejected. Floating fields require JSON floating numbers; integers are not
+permits null elements inside it. Version 1 rejects objects and nested arrays. Implicit scalar conversions are
+rejected in every profile. Floating fields require JSON floating numbers; integers are not
 silently rounded into Float64. The canonical value retains its declared type.
 
 | Input | Canonical cell |
@@ -65,16 +65,16 @@ Use it at ingestion boundaries. `Contract::project` accepts already parsed value
 it cannot recover precision or original numeric types lost by the caller's parser.
 Both produce canonical cells. `CanonicalEvent::to_sigma_json`
 provides logical fields to the Rust evaluator. `Contract::native_row` produces the
-mapped flat values for storage: optional/nullable scalars use Nullable columns.
-This last encoding **collapses missing and null into SQL NULL**. The canonical
-cells retain the distinction; the existing SQL profile cannot recover it.
+mapped storage values. In legacy version 1, optional/nullable scalars use Nullable
+columns and **collapse missing and null into SQL NULL**. The version 2 profiles
+below preserve the distinction explicitly.
 
-Qualification therefore refuses `value_count` over optional fields and `exists`
+Without explicit state metadata, qualification therefore refuses `value_count` over optional fields and `exists`
 on nullable fields. Exact field references require nonnullable operands with the
 same type; Float64 exact field references are refused because text conversion
 cannot preserve every numeric equality. A present,
 nullable field can be counted using the pinned evaluator/backend semantics.
-Optional or nullable whole arrays are also refused in this storage profile;
+Optional or nullable whole arrays are also refused without state metadata;
 they are never substituted with empty arrays. Numeric types must match the
 physical schema exactly; this profile does not infer safe ingestion casts.
 
@@ -83,6 +83,46 @@ that historical rows obeyed the contract, or repair information already lost.
 The caller must use authoritative metadata, validate ingestion and reject drift.
 This increment does not change the ECSpect storage recipe: its existing scalar
 projection remains available, with its current null/presence limitations.
+
+## Version 2 storage profiles
+
+A version 2 contract selects exactly one of these profiles:
+
+- `json_string_column`: a required physical `String` column holding canonical
+  JSON with logical Sigma keys. Root `column` names must equal logical names
+  (omitting them uses the logical name); `path` maps raw input. Fields may declare
+  `type: object`, recursive `properties`, and scalar/object arrays. Missing/null/
+  empty values, nullable members and integer precision survive projection.
+  Shapes are limited to depth 10, 1024 nodes and 64 properties per object; arrays
+  to 4096 members. The encoded payload is limited to 1 MiB. Scoped and positional
+  predicates are qualified against member shapes. Scoped scalar field references
+  resolve their right side at the event root and retain the exact-type checks;
+  implicit array traversal is refused. JSON distinct counts still require
+  present nonnullable scalar values.
+- `state_column` on one or more flat fields: each named physical column must be
+  `UInt8`, distinct from every value/state column. `native_row` emits 0 for absent,
+  1 for explicit null and 2 for a value. Absent/null arrays use an empty physical
+  array plus their state, so a real empty array remains state 2. Exists/null
+  predicates and distinct counts use the state; runtime guards reject invalid
+  states and inconsistent state/value pairs. Fields without metadata retain the
+  legacy limitations. Existing rows must be re-ingested from a source that still
+  knows their state; SQL NULL cannot reconstruct it.
+
+See [nested JSON](examples/nested-contract.json) and
+[flat state](examples/state-contract.json) examples. Duplicate JSON keys are
+rejected during byte ingestion. `-0` is retained as floating negative zero and
+encoded as `-0.0`. Both guarded profiles require
+`short_circuit_function_evaluation=disable`; conflicting host settings fail.
+
+## Sigma Filters
+
+`expand_filters` validates stable ID/name targets and logsource containment, then
+uses upstream filter application exactly once before field mapping. Filter-only
+fields therefore participate in qualification and correlated dependencies.
+Unresolved/ambiguous targets, title-only references, incompatible Sigma majors or
+taxonomies, malformed conditions, custom runtime behavior and collisions with
+`__filter_` selection names produce typed `FilterError`s. Expansion is bounded
+before cloning. Invalid filter input is an error, not an ignored exclusion.
 
 ## Qualification
 
@@ -112,9 +152,9 @@ included in the report. Existing collections with parser diagnostics are refused
 | `timestamp_schema` / `event_identity_schema` | Required physical metadata is absent or incompatible |
 | `backend_*_unsupported` / `backend_unsupported` / `backend_approximation` | Conversion refused the rule or requires approximation |
 
-This is a conservative flat-column profile. Native JSON and JSON-text execution, keyword and
-object-scope detections, Sigma filter documents, `clickhouse.*`/`rsigma.*` rule
-behavior overrides and approximate sessions are not qualified.
+Native JSON, keyword detections, `clickhouse.*`/`rsigma.*` rule behavior overrides
+and approximate sessions are not qualified. Object scopes require version 2
+JSON-text storage. Exact nullable/Float64 field-reference limitations remain.
 Correlation references use IDs/names; title-keyed field aliases are checked against
 the actual source field. Displayed column names interpreted by the backend as
 expressions, aliases or `*` are refused.
@@ -132,8 +172,10 @@ the existing bounded `prepare` API. An incompatible report returns no prepared
 queries. The result keeps the report alongside the prepared queries; callers
 should retain it with execution evidence. Existing `prepare` APIs are unchanged.
 The host still owns snapshot binding, authorization, retention and execution.
-For the immutable scan APIs, qualify first and pass the returned mapped collection
-through the existing source preparation path using the same checked source schema.
+`data::prepare_qualified_scan` carries the checked backend into immutable hot or
+Iceberg scans. JSON payloads must be required String in every source; flat inputs
+must have identical physical schemas. ECSpect-projected sources require a separate
+adapter for this gate. Retain the report and contract alongside source evidence.
 
 ```sh
 cargo test --locked --manifest-path rsigma-data/Cargo.toml
@@ -142,7 +184,8 @@ cargo run --locked --manifest-path tests/sigma-execution/Cargo.toml -- \
 ```
 
 The engine fixtures compare independent expected results with the Rust evaluator
-and actual Antalya after raw-event projection, field mapping and flat storage.
+and actual Antalya after raw-event projection, field mapping, flat-state storage
+and nested JSON-text storage.
 They cover missing/null/empty detection and grouped distinct counting across
 adjacent integers above 2^53. Broader rule cases remain in the execution matrix.
 

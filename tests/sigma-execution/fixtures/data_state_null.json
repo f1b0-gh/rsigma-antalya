@@ -1,0 +1,87 @@
+{
+  "id": "data_state_null",
+  "description": "Explicit flat states preserve Sigma presence and array semantics",
+  "family": "data_contract",
+  "rule": "title: state\nlogsource: {category: test}\ndetection: {sel: {S: null, A: null}, condition: sel}\n",
+  "schema": {
+    "s": "Nullable(String)",
+    "s_state": "UInt8",
+    "a": "Array(Int64)",
+    "a_state": "UInt8"
+  },
+  "events": [
+    {
+      "id": 0,
+      "t": 0
+    },
+    {
+      "s": null,
+      "a": null,
+      "id": 1,
+      "t": 1
+    },
+    {
+      "s": "",
+      "a": [],
+      "id": 2,
+      "t": 2
+    },
+    {
+      "s": "x",
+      "a": [
+        3
+      ],
+      "id": 3,
+      "t": 3
+    }
+  ],
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "test",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "S": {
+        "path": [
+          "s"
+        ],
+        "column": "s",
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "state_column": "s_state"
+      },
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "a",
+        "type": "int64",
+        "array": true,
+        "optional": true,
+        "nullable": true,
+        "state_column": "a_state"
+      }
+    }
+  }
+}

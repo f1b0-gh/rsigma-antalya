@@ -114,6 +114,7 @@ fn deployment(tenant: &str) -> Result<Deployment, Error> {
             cadence: 10,
             allowed_lateness: 0,
             page_limit: 2,
+            session_history: None,
         },
         "title: selected\nid: 49f487da-7466-4025-9ee0-55ac847e418c\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}",
     )?)
@@ -305,5 +306,41 @@ fn correctly_hashed_malformed_plans_keep_typed_causes_and_reject_invalid_invaria
             .is_some_and(|source| source.is::<serde_json::Error>())
     );
     assert!(!format!("{error:?}").contains("sensitive-test-value"));
+    Ok(())
+}
+
+#[test]
+fn session_history_survives_retained_plan_restore() -> Result<(), Error> {
+    let deployment = Deployment::compile(
+        DeploymentConfig {
+            tenant: "dmz".into(),
+            stream: "sessions".into(),
+            release: "v1".into(),
+            rule_id: "22222222-2222-4222-8222-222222222222".into(),
+            compiler: [7; 32],
+            origin: 20_000_000,
+            cadence: 5_000_000,
+            allowed_lateness: 0,
+            page_limit: 2,
+            session_history: Some(0),
+        },
+        "title: input\nname: input\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: session\nid: 22222222-2222-4222-8222-222222222222\ncorrelation: {type: event_count, rules: [input], timespan: 10s, window: session, gap: 3s, condition: {gte: 2}}",
+    )?;
+    let window = ScanWindow::with_session_history(20_000_000, 25_000_000, 10_000_000, 0)?;
+    let run = Uuid::from_u128(2);
+    let plan = SnapshotPlan::new_for_route(
+        &deployment,
+        run,
+        window,
+        "http://127.0.0.1:1/v1/namespaces/security/tables/events",
+        SnapshotInput::new("ice", "security.events", Uuid::from_u128(1), 42)?,
+    )?;
+    let bytes = plan.encode()?;
+    let restored = SnapshotPlan::restore(&bytes, Sha256::digest(&bytes).into(), &deployment, run)?;
+    assert_eq!(restored.encode()?, bytes);
+    let saved: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(saved["session_history"], 0);
+    assert_eq!(saved["history"], 10_000_000);
+    assert_eq!(saved["version"], 2);
     Ok(())
 }

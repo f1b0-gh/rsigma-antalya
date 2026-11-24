@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "dataset": "nested",
+  "json_string_column": "data",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "Connections": {
+      "path": [
+        "raw",
+        "connections"
+      ],
+      "column": "Connections",
+      "type": "object",
+      "array": true,
+      "optional": true,
+      "nullable": true,
+      "element_nullable": true,
+      "properties": {
+        "port": {
+          "type": "int64"
+        },
+        "label": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        }
+      }
+    }
+  }
+}

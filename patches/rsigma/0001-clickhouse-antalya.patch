@@ -978,10 +978,10 @@ index 5148846dc4116833aab86989d55b07590eaa2a4a..94e56ade0b8f675f7c8fc4ca70d60ebf
      ///
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..80568f168ff775fd6ac470250be05e8cef26da55
+index 0000000000000000000000000000000000000000..320a808867916198292cd8db404bf7135aaab35e
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1261 @@
+@@ -0,0 +1,1292 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -1001,7 +1001,7 @@ index 0000000000000000000000000000000000000000..80568f168ff775fd6ac470250be05e8c
 +//! single-input count chains. Absent, malformed or unsupported dependencies
 +//! are rejected rather than scanning an unrestricted events table.
 +
-+use std::collections::HashSet;
++use std::collections::{BTreeSet, HashSet};
 +
 +use rsigma_eval::pipeline::state::PipelineState;
 +use rsigma_parser::*;
@@ -1010,6 +1010,7 @@ index 0000000000000000000000000000000000000000..80568f168ff775fd6ac470250be05e8c
 +use crate::error::{ConvertError, Result};
 +
 +mod chain;
++mod chain_replay;
 +
 +/// Invalid inputs to a ClickHouse correlation. Callers can distinguish absent
 +/// dependencies from malformed internal state without parsing error messages.
@@ -1086,6 +1087,7 @@ index 0000000000000000000000000000000000000000..80568f168ff775fd6ac470250be05e8c
 +/// The parts of a correlation query that depend on the rule, shared by the
 +/// window strategies.
 +struct Ctx {
++    session_history_start: Option<i64>,
 +    ts: String,
 +    window_secs: u64,
 +    window_micros: i64,
@@ -1237,6 +1239,7 @@ index 0000000000000000000000000000000000000000..80568f168ff775fd6ac470250be05e8c
 +                source,
 +            })?;
 +        let ctx = Ctx {
++            session_history_start: self.session_history_start,
 +            contributions: contribution_select(self.correlation_evidence_limit),
 +            ts: "__rsigma_timestamp".into(),
 +            window_secs: rule.timespan.seconds,
@@ -1489,6 +1492,8 @@ index 0000000000000000000000000000000000000000..80568f168ff775fd6ac470250be05e8c
 +        }
 +        let field = if self.json_string_field.is_some() {
 +            self.text_json_value(field, Some("__rsigma_source"))?
++        } else if !self.has_json_storage() {
++            self.state_value(field, Some("__rsigma_source"))?
 +        } else {
 +            format!("__rsigma_source.{}", self.field_expr(field)?)
 +        };
@@ -1632,7 +1637,9 @@ index 0000000000000000000000000000000000000000..80568f168ff775fd6ac470250be05e8c
 +            for (index, field) in fields.iter().enumerate() {
 +                let value = self.correlation_scalar(field)?;
 +                let value = if rule.correlation_type == CorrelationType::ValueCount {
-+                    if self.has_json_storage() {
++                    if let Some((state, _)) = self.state_guard(field, Some("__rsigma_source"))? {
++                        format!("if({state} = 0, NULL, ifNull({value}, 'null'))")
++                    } else if self.has_json_storage() {
 +                        // Native JSON erases the difference between explicit
 +                        // null (a distinct value in eval) and an absent path.
 +                        // Refuse ambiguous rows instead of returning a wrong count.
@@ -1757,9 +1764,32 @@ index 0000000000000000000000000000000000000000..80568f168ff775fd6ac470250be05e8c
 +            ConditionExpr::Not(child) => {
 +                Ok(format!("NOT ({})", Self::temporal_expression(child, rule)?))
 +            }
-+            ConditionExpr::Selector { .. } => Err(ConvertError::UnsupportedCorrelation(
-+                "selectors in temporal conditions are unsupported".into(),
-+            )),
++            ConditionExpr::Selector {
++                quantifier,
++                pattern,
++            } => {
++                let selected = rule
++                    .rules
++                    .iter()
++                    .filter(|name| pattern.matches_detection_name(name))
++                    .collect::<BTreeSet<_>>();
++                if selected.is_empty() {
++                    return Ok("false".into());
++                }
++                let threshold = match quantifier {
++                    Quantifier::Any => 1,
++                    Quantifier::All => selected.len() as u64,
++                    Quantifier::Count(n) => n.get(),
++                };
++                let names = selected
++                    .iter()
++                    .map(|name| str_literal(name))
++                    .collect::<Vec<_>>()
++                    .join(", ");
++                Ok(format!(
++                    "uniqExactIf(rule_name, rule_name IN ({names})) >= {threshold}"
++                ))
++            }
 +        }
 +    }
 +
@@ -1965,6 +1995,7 @@ index 0000000000000000000000000000000000000000..80568f168ff775fd6ac470250be05e8c
 +            format!(" + throwIf(__rsigma_invalid > 0, '{}')", g.message),
 +        )
 +    });
++    let history_guard = ctx.session_history_start.map(|origin| format!(" + throwIf(notEmpty(__rsigma_times) AND toInt128(__rsigma_times[1]) <= toInt128({origin}) + toInt128({gap_secs}) * 1000000, 'RSigma: incomplete session history; initial quiet gap required')")).unwrap_or_default();
 +    let reset = format!(
 +        "empty(a.3) OR toInt128(t) - toInt128(a.1) > toInt128({gap_secs}) * 1000000 OR toInt128(t) - toInt128(a.2) > {}",
 +        ctx.window_micros
@@ -1972,7 +2003,7 @@ index 0000000000000000000000000000000000000000..80568f168ff775fd6ac470250be05e8c
 +    format!(
 +        "__rsigma_session_inputs AS (SELECT * FROM {src}), \
 +         __rsigma_session_times AS (SELECT {prefix}arraySort(groupUniqArray(4097)(toUnixTimestamp64Micro({ts}))) AS __rsigma_times{validation} FROM __rsigma_session_inputs{gb}), \
-+         __rsigma_session_boundaries AS (SELECT {prefix}if(throwIf(length(__rsigma_times) > 4096, 'RSigma: session timestamp limit exceeded'){refusal} = 0, \
++         __rsigma_session_boundaries AS (SELECT {prefix}if(throwIf(length(__rsigma_times) > 4096, 'RSigma: session timestamp limit exceeded'){refusal}{history_guard} = 0, \
 +         arrayFold((a, t) -> (t, if({reset}, t, a.2), if({reset}, arrayPushBack(a.3, t), a.3)), __rsigma_times, (toInt64(0), toInt64(0), CAST([] AS Array(Int64)))).3, CAST([] AS Array(Int64))) AS __rsigma_starts FROM __rsigma_session_times), \
 +         sessions AS (SELECT s.*, arrayCount(t -> t <= toUnixTimestamp64Micro(s.{ts}), b.__rsigma_starts) AS session_id FROM __rsigma_session_inputs AS s {join})",
 +        ts = ctx.ts,
@@ -2245,24 +2276,24 @@ index 0000000000000000000000000000000000000000..80568f168ff775fd6ac470250be05e8c
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..31fb251f0f0f2cc9f4c0967a8c7b29194c574f96
+index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277daeabcc17a
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,344 @@
 +//! Bounded, deterministic count-alert replay for correlation dependencies.
 +//! Final root aggregates still use the ordinary ClickHouse window strategies.
 +use std::collections::{HashMap, HashSet};
 +
 +use rsigma_eval::pipeline::apply_pipelines_to_correlation;
 +use rsigma_eval::pipeline::state::PipelineState;
-+use rsigma_parser::{CorrelationRule, CorrelationType, WindowMode};
++use rsigma_parser::{CorrelationRule, CorrelationType};
 +
-+use super::{ClickHouseBackend, CorrelationError, group_by_clause, threshold};
++use super::{ClickHouseBackend, CorrelationError, group_by_clause};
 +use crate::backend::CorrelationSources;
 +use crate::backends::clickhouse::str_literal;
 +use crate::error::{ConvertError, Result};
 +
-+fn unsupported(reason: &'static str) -> ConvertError {
++pub(super) fn unsupported(reason: &'static str) -> ConvertError {
 +    CorrelationError::ChainedProfile { reason }.into()
 +}
 +
@@ -2407,6 +2438,9 @@ index 0000000000000000000000000000000000000000..31fb251f0f0f2cc9f4c0967a8c7b2919
 +        let mut seen_children = HashSet::new();
 +        let groups = self.group_columns();
 +        let prefix = prefix(&groups);
++        let value_columns = (0..self.backend.value_fields(owner)?.len())
++            .map(|i| format!(", __rsigma_value_{i}"))
++            .collect::<String>();
 +        for reference in &owner.rules {
 +            if !seen_references.insert(reference) {
 +                continue;
@@ -2477,15 +2511,17 @@ index 0000000000000000000000000000000000000000..31fb251f0f0f2cc9f4c0967a8c7b2919
 +                let mut detection = owner.clone();
 +                detection.rules = vec![tag.clone()];
 +                let normalized = self.backend.normalized_events(&detection, &state)?;
-+                let entries = guarded_entries(&normalized, &groups);
-+                (
++                let source = if value_columns.is_empty() {
++                    let entries = guarded_entries(&normalized, &groups);
 +                    format!(
 +                        "SELECT {prefix}fromUnixTimestamp64Micro(__chain_hit.1) AS __rsigma_timestamp, CAST(__chain_hit.2 AS Nullable(String)) AS __rsigma_event_id FROM ({entries}) ARRAY JOIN __chain_entries AS __chain_hit"
-+                    ),
-+                    tag.clone(),
-+                )
++                    )
++                } else {
++                    normalized
++                };
++                (source, tag.clone())
 +            };
-+            arms.push(format!("SELECT {prefix}__rsigma_timestamp, __rsigma_event_id, {} AS rule_name FROM ({source})", str_literal(&tag)));
++            arms.push(format!("SELECT {prefix}__rsigma_timestamp, __rsigma_event_id{value_columns}, {} AS rule_name FROM ({source})", str_literal(&tag)));
 +        }
 +        Ok(arms.join(" UNION ALL "))
 +    }
@@ -2515,50 +2551,40 @@ index 0000000000000000000000000000000000000000..31fb251f0f0f2cc9f4c0967a8c7b2919
 +                "all chain nodes require identical ordered group fields",
 +            ));
 +        }
-+        if rule.correlation_type != CorrelationType::EventCount
-+            || rule.rules.iter().collect::<HashSet<_>>().len() != 1
-+        {
++        if matches!(
++            rule.correlation_type,
++            CorrelationType::Temporal | CorrelationType::TemporalOrdered
++        ) {
++            return Err(unsupported("temporal intermediate nodes are unsupported"));
++        }
++        let child_indices = rule
++            .rules
++            .iter()
++            .filter_map(|r| self.correlations.iter().position(|c| identifies(c, r)))
++            .collect::<HashSet<_>>();
++        if rule.correlation_type != CorrelationType::EventCount && !child_indices.is_empty() {
 +            return Err(unsupported(
-+                "intermediate nodes require event_count and one distinct dependency",
++                "numeric and distinct intermediates require detection inputs",
 +            ));
 +        }
 +        let input = self.input(&rule, depth)?;
++        let mut waves = HashSet::new();
++        for reference in &rule.rules {
++            let wave = self
++                .correlations
++                .iter()
++                .position(|c| identifies(c, reference))
++                .and_then(|i| self.cache.get(&i).map(|(_, height)| *height))
++                .unwrap_or(0);
++            waves.insert(wave);
++        }
++        if waves.len() > 1 {
++            return Err(unsupported(
++                "intermediate inputs require one propagation depth",
++            ));
++        }
 +        let groups = self.group_columns();
-+        let entries = guarded_entries(&input, &groups);
-+        let window = micros(rule.timespan.seconds)?;
-+        let (anchor, queue) = match rule.window {
-+            WindowMode::Sliding => (
-+                "e.1".into(),
-+                format!(
-+                    "arrayPushBack(arrayFilter(t -> toInt128(t) >= toInt128(e.1) - {window}, a.3), e.1)"
-+                ),
-+            ),
-+            WindowMode::Tumbling => {
-+                let reset = format!("intDiv(e.1, {window}) != intDiv(a.1, {window})");
-+                (
-+                    "e.1".into(),
-+                    format!("if({reset}, [e.1], arrayPushBack(a.3, e.1))"),
-+                )
-+            }
-+            WindowMode::Session => {
-+                let gap = self.backend.session_gap(&rule)?;
-+                let reset = format!(
-+                    "empty(a.3) OR toInt128(e.1) - toInt128(a.1) > toInt128({gap}) * 1000000 OR toInt128(e.1) - toInt128(a.2) > {window}"
-+                );
-+                (
-+                    format!("if({reset}, e.1, a.2)"),
-+                    format!("if({reset}, [e.1], arrayPushBack(a.3, e.1))"),
-+                )
-+            }
-+        };
-+        let fold = format!(
-+            "arrayFold((a, e) -> (e.1, {anchor}, {queue}, arrayPushBack(a.4, (e.1, e.2, toUInt64(length({queue}))))), __chain_entries, (toInt64(0), toInt64(0), CAST([] AS Array(Int64)), CAST([] AS Array(Tuple(Int64, String, UInt64)))))"
-+        );
-+        let having = threshold(&rule.condition, "__chain_alert.3")?;
-+        let prefix = prefix(&groups);
-+        let query = format!(
-+            "SELECT {prefix}fromUnixTimestamp64Micro(__chain_alert.1) AS __rsigma_timestamp, CAST(__chain_alert.2 AS Nullable(String)) AS __rsigma_event_id FROM (SELECT {prefix}({fold}).4 AS __chain_alerts FROM ({entries})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE {having}"
-+        );
++        let query = super::chain_replay::replay(self.backend, &rule, &input, &groups)?;
 +        let name = format!("__rsigma_chain_{index}");
 +        self.ctes.push(format!("{name} AS ({query})"));
 +        let query = format!("SELECT * FROM {name}");
@@ -2598,14 +2624,268 @@ index 0000000000000000000000000000000000000000..31fb251f0f0f2cc9f4c0967a8c7b2919
 +        group_by_clause(groups)
 +    )
 +}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..647d30e3c914a52daaa7207ea22c5436a4ae6915
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
+@@ -0,0 +1,159 @@
++//! Replay intermediate count/distinct/numeric state before emitting child occurrences.
++use super::{
++    ClickHouseBackend, CorrelationError, group_by_clause, numeric_session_threshold, threshold,
++};
++use crate::error::Result;
++use rsigma_parser::{CorrelationCondition, CorrelationRule, CorrelationType, WindowMode};
++
++pub(super) fn replay(
++    backend: &ClickHouseBackend,
++    rule: &CorrelationRule,
++    input: &str,
++    groups: &[String],
++) -> Result<String> {
++    let prefix = if groups.is_empty() {
++        String::new()
++    } else {
++        format!("{}, ", groups.join(", "))
++    };
++    let fields = backend.value_fields(rule)?;
++    let count = rule.correlation_type == CorrelationType::EventCount;
++    let distinct = rule.correlation_type == CorrelationType::ValueCount;
++    let key = if distinct {
++        if fields.len() == 1 {
++            "__rsigma_value_0".into()
++        } else {
++            format!(
++                "concat({})",
++                (0..fields.len())
++                    .map(|i| format!("__rsigma_value_{i}"))
++                    .collect::<Vec<_>>()
++                    .join(", char(31), ")
++            )
++        }
++    } else {
++        "''".into()
++    };
++    let number = if count || distinct {
++        "toFloat64(0)"
++    } else {
++        "toFloat64OrNull(__rsigma_value_0)"
++    };
++    let valid = if count {
++        "true".into()
++    } else if distinct {
++        format!("isNotNull({key})")
++    } else {
++        format!(
++            "isNotNull({number}) AND isFinite({number}) AND match(ifNull(__rsigma_value_0, ''), '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')"
++        )
++    };
++    let nonfinite_guard = if count || distinct {
++        String::new()
++    } else {
++        format!(
++            " + throwIf(countIf((isNotNull({number}) AND NOT isFinite({number})) OR match(ifNull(__rsigma_value_0, ''), '(?i)^[+-]?(inf(inity)?|nan)$') OR (isNull({number}) AND match(ifNull(__rsigma_value_0, ''), '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$'))) > 0, 'RSigma: nonfinite intermediate input')"
++        )
++    };
++    let entries = format!(
++        "groupArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, ifNull({key}, ''), ifNull({number}, toFloat64(0)), toUInt8({valid})))"
++    );
++    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR toUnixTimestamp64Micro(__rsigma_timestamp) < 0 OR modulo(toUnixTimestamp64Micro(__rsigma_timestamp), 1000000) != 0) > 0";
++    let guarded = format!(
++        "SELECT {prefix}if(throwIf(count() > 4096 OR {invalid} OR length(arrayDistinct(arrayMap(e -> (e.2,e.3), {entries}))) != count() OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != length(arrayDistinct(arrayMap(e -> (e.1,e.2,e.4,reinterpretAsUInt64(e.5),e.6), {entries}))), 'RSigma: chain input exceeds capacity or has invalid replay identity/time'){nonfinite_guard} = 0, arraySort({entries}), CAST([] AS Array(Tuple(Int64,String,String,String,Float64,UInt8)))) AS __chain_entries FROM ({input}){}",
++        group_by_clause(groups)
++    );
++    let window = i64::try_from(rule.timespan.seconds.checked_mul(1_000_000).ok_or(
++        CorrelationError::DurationOverflow {
++            seconds: rule.timespan.seconds,
++        },
++    )?)
++    .map_err(|source| CorrelationError::DurationRange {
++        seconds: rule.timespan.seconds,
++        source,
++    })?;
++    let empty = "CAST([] AS Array(Tuple(Int64,String,Float64)))";
++    let retained = match rule.window {
++        WindowMode::Sliding => {
++            format!("arrayFilter(t -> toInt128(t.1) >= toInt128(e.1) - {window}, a.1)")
++        }
++        WindowMode::Tumbling => format!(
++            "if(empty(a.1) OR intDiv(e.1, {window}) != intDiv(a.1[1].1, {window}), {empty}, a.1)"
++        ),
++        WindowMode::Session => {
++            let gap = backend.session_gap(rule)?;
++            format!(
++                "if(empty(a.1) OR toInt128(e.1) - toInt128(a.1[-1].1) > toInt128({gap}) * 1000000 OR toInt128(e.1) - toInt128(a.1[1].1) > {window}, {empty}, a.1)"
++            )
++        }
++    };
++    let queue = format!("if(e.6 = 1, arrayPushBack({retained}, (e.1,e.4,e.5)), {retained})");
++    let aggregate = if count {
++        "toFloat64(length(q))".into()
++    } else if distinct {
++        "toFloat64(length(arrayDistinct(arrayMap(t -> t.2, q))))".into()
++    } else {
++        numeric(rule)?
++    };
++    let value = format!(
++        "if(throwIf(NOT isFinite({aggregate}), 'RSigma: nonfinite intermediate aggregate') = 0, {aggregate}, toFloat64(0))"
++    );
++    let emitted = format!("arrayPushBack(a.2,(e.1,e.2,{value}))");
++    let emitted = if matches!(
++        rule.correlation_type,
++        CorrelationType::ValueMedian | CorrelationType::ValuePercentile
++    ) {
++        format!("if(empty(q), a.2, {emitted})")
++    } else {
++        emitted
++    };
++    let fold = format!(
++        "arrayFold((a,e) -> arrayElement(arrayMap(q -> (q, {emitted}), [{queue}]),1), __chain_entries, ({empty},CAST([] AS Array(Tuple(Int64,String,Float64)))))"
++    );
++    let having = if count || distinct {
++        threshold(&rule.condition, "__chain_alert.3")?
++    } else {
++        numeric_session_threshold(&rule.condition)?.replace("__rsigma_result", "__chain_alert.3")
++    };
++    // Upstream propagates each fired child once per physical event and wave.
++    Ok(format!(
++        "SELECT DISTINCT {prefix}fromUnixTimestamp64Micro(__chain_alert.1) AS __rsigma_timestamp, CAST(__chain_alert.2 AS Nullable(String)) AS __rsigma_event_id FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE {having}"
++    ))
++}
++fn numeric(rule: &CorrelationRule) -> Result<String> {
++    let values = "arrayMap(t -> t.3, q)";
++    let sum = format!("arrayFold((s,x) -> s+x, {values}, toFloat64(0))");
++    let sorted = format!(
++        "arraySort(x -> (x, if(reinterpretAsUInt64(x) = toUInt64(9223372036854775808),0,1)), {values})"
++    );
++    let result = match rule.correlation_type {
++        CorrelationType::ValueSum => sum,
++        CorrelationType::ValueAvg => {
++            format!("if(empty(q),toFloat64(0),{sum}/toFloat64(length(q)))")
++        }
++        CorrelationType::ValueMedian => format!(
++            "if(empty(q),toFloat64(0),if(modulo(length(q),2)=0, ({sorted}[intDiv(length(q),2)]+{sorted}[intDiv(length(q),2)+1])/toFloat64(2), {sorted}[intDiv(length(q),2)+1]))"
++        ),
++        CorrelationType::ValuePercentile => {
++            let rank = match &rule.condition {
++                CorrelationCondition::Threshold {
++                    percentile: Some(p),
++                    ..
++                } => (*p).min(100) as f64 / 100.0,
++                _ => 0.5,
++            };
++            let pos = format!("toFloat64({rank})*toFloat64(greatest(toInt64(length(q))-1,0))");
++            let lo = format!("{sorted}[toUInt64(floor({pos}))+1]");
++            let hi = format!("{sorted}[toUInt64(ceil({pos}))+1]");
++            format!(
++                "if(empty(q),toFloat64(0),if(floor({pos})=ceil({pos}),{lo},{lo}+({pos}-floor({pos}))*({hi}-{lo})))"
++            )
++        }
++        _ => {
++            return Err(super::chain::unsupported(
++                "unsupported intermediate aggregate",
++            ));
++        }
++    };
++    Ok(result)
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_state.rs b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..280fabb7a8d07ff9e09af01c522ee50e4dd708be
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
+@@ -0,0 +1,81 @@
++//! Explicit flat-column missing/null/value metadata. Never infer presence from NULL.
++use super::{ClickHouseBackend, ConfigurationError, quote_ident};
++use crate::error::{ConvertError, Result};
++use std::{collections::HashSet, sync::Arc};
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct FieldState {
++    pub column: String,
++    pub optional: bool,
++    pub nullable: bool,
++    pub array: bool,
++}
++impl ClickHouseBackend {
++    pub(super) fn validate_states(&self) -> Result<()> {
++        let mut columns = HashSet::new();
++        if self.state_fields.len() > 64
++            || (!self.state_fields.is_empty() && self.has_json_storage())
++        {
++            return Err(invalid());
++        }
++        for (name, state) in &self.state_fields {
++            quote_ident(name)?;
++            quote_ident(&state.column)?;
++            if self.state_fields.contains_key(&state.column)
++                || !columns.insert(&state.column)
++                || state.array != self.array_fields.contains(name)
++            {
++                return Err(invalid());
++            }
++        }
++        Ok(())
++    }
++    pub(super) fn state_guard(
++        &self,
++        field: &str,
++        qualifier: Option<&str>,
++    ) -> Result<Option<(String, String)>> {
++        let Some(state) = self.state_fields.get(field) else {
++            return Ok(None);
++        };
++        let prefix = qualifier
++            .map(|q| quote_ident(q).map(|s| format!("{s}.")))
++            .transpose()?
++            .unwrap_or_default();
++        let value = format!("{prefix}{}", quote_ident(field)?);
++        let code = format!("{prefix}{}", quote_ident(&state.column)?);
++        let mut invalid = vec![format!("isNull({code}) OR {code} NOT IN (0, 1, 2)")];
++        if !state.optional {
++            invalid.push(format!("{code} = 0"));
++        }
++        if !state.nullable {
++            invalid.push(format!("{code} = 1"));
++        }
++        if state.array {
++            invalid.push(format!("({code} != 2 AND notEmpty({value}))"));
++        } else {
++            invalid.push(format!("(({code} = 2) = isNull({value}))"));
++        }
++        let guard = format!(
++            "throwIf({}, 'RSigma: invalid field state/value')",
++            invalid.join(" OR ")
++        );
++        Ok(Some((
++            format!("tupleElement(({code}, {guard}), 1)"),
++            format!("tupleElement(({value}, {guard}), 1)"),
++        )))
++    }
++    pub(super) fn state_value(&self, field: &str, qualifier: Option<&str>) -> Result<String> {
++        if let Some((_, value)) = self.state_guard(field, qualifier)? {
++            return Ok(value);
++        }
++        let prefix = qualifier
++            .map(|q| quote_ident(q).map(|s| format!("{s}.")))
++            .transpose()?
++            .unwrap_or_default();
++        Ok(format!("{prefix}{}", quote_ident(field)?))
++    }
++}
++fn invalid() -> ConvertError {
++    ConvertError::ClickHouseConfiguration(Arc::new(ConfigurationError::FieldState))
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..63a03ae1b6856d8e5676ca74314da6a91b8bd199
+index 0000000000000000000000000000000000000000..ab51c5ee014f48d374af95d7e4549735c3f9dbb7
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,419 @@
 +//! Read typed leaves from the original document. Raw fragments are structural
 +//! probes only: JSONExtractRaw normalizes numbers and cannot carry value types.
++mod fieldref;
++
 +use super::{ClickHouseBackend, quote_ident, str_literal};
 +use crate::{
 +    backend::Backend,
@@ -3021,12 +3301,91 @@ index 0000000000000000000000000000000000000000..63a03ae1b6856d8e5676ca74314da6a9
 +    }
 +    Ok(ops)
 +}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f637c5141f0d5ee40aa23111d9e510762e70e2c6
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs
+@@ -0,0 +1,73 @@
++//! A scoped left operand and an event-root right operand, as in the evaluator.
++use crate::{
++    backends::clickhouse::{ClickHouseBackend, scalar},
++    error::Result,
++};
++use rsigma_ir::IrStrOp;
++
++// serde_json exposes unsigned integers beyond i64::MAX as EventValue::Float.
++// Smaller unsigned integers are EventValue::Int. Preserve that distinction for
++// cased equality, without coercing strings or losing large signed integers.
++fn event_scalar(value: &str) -> String {
++    let unsigned = format!("dynamicElement({value}, 'UInt64')");
++    format!(
++        "if(dynamicType({value}) = 'UInt64', if({unsigned} > toUInt64('9223372036854775807'), CAST(toFloat64({unsigned}), 'Dynamic'), CAST(toInt64({unsigned}), 'Dynamic')), {value})"
++    )
++}
++
++impl ClickHouseBackend {
++    pub(in crate::backends::clickhouse) fn scoped_field_ref(
++        &self,
++        left: &str,
++        right: &str,
++        op: IrStrOp,
++        case_insensitive: bool,
++    ) -> Result<String> {
++        let mut root = self.clone();
++        root.json_scope = None;
++        root.json_scope_depth = 0;
++        let left_value = self.text_json_value(left, None)?;
++        let right_value = root.text_json_value(right, None)?;
++        let left_raw = self.text_json_raw(left)?;
++        let right_raw = root.text_json_raw(right)?;
++        let a = "__rsigma_ref_left";
++        let b = "__rsigma_ref_right";
++        let text = |v: &str| {
++            let value = scalar::text(v, true);
++            if case_insensitive {
++                format!("lowerUTF8({value})")
++            } else {
++                value
++            }
++        };
++        let compare = match op {
++            IrStrOp::Exact if !case_insensitive => {
++                let comparisons = ["String", "Int64", "Float64", "Bool"]
++                    .iter()
++                    .map(|ty| {
++                        format!(
++                            "ifNull(dynamicElement(l, '{ty}') = dynamicElement(r, '{ty}'), false)"
++                        )
++                    })
++                    .collect::<Vec<_>>()
++                    .join(" OR ");
++                format!(
++                    "arrayElement(arrayMap((l, r) -> ({comparisons}) OR (isNull(l) AND isNull(r)), [{}], [{}]), 1)",
++                    event_scalar(a),
++                    event_scalar(b)
++                )
++            }
++            IrStrOp::Exact => format!(
++                "({} = {}) OR (isNull({a}) AND isNull({b}))",
++                text(a),
++                text(b)
++            ),
++            IrStrOp::Contains => format!("positionUTF8({}, {}) > 0", text(a), text(b)),
++            IrStrOp::StartsWith => format!("startsWith({}, {})", text(a), text(b)),
++            IrStrOp::EndsWith => format!("endsWith({}, {})", text(a), text(b)),
++        };
++        Ok(format!(
++            "arrayElement(arrayMap(({a}, {b}, __rsigma_ref_raw_left, __rsigma_ref_raw_right) -> if(throwIf(JSONType(__rsigma_ref_raw_left) IN ('Array', 'Object') OR JSONType(__rsigma_ref_raw_right) IN ('Array', 'Object'), 'RSigma: fieldref requires scalar fields') = 0, ifNull(notEmpty(__rsigma_ref_raw_left) AND notEmpty(__rsigma_ref_raw_right) AND ({compare}), false), false), [{left_value}], [{right_value}], [{left_raw}], [{right_raw}]), 1)"
++        ))
++    }
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b2a212ae9
+index 0000000000000000000000000000000000000000..40c608eb07edcf295222d012f69a4a245a4bbe99
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,1701 @@
+@@ -0,0 +1,1736 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -3067,7 +3426,9 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +pub use re2::RegexTranslationError;
 +mod template;
 +pub use template::TemplateError;
++mod field_state;
 +mod json_text;
++pub use field_state::FieldState;
 +mod scalar;
 +#[cfg(test)]
 +mod tests;
@@ -3472,7 +3833,9 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +    Setting,
 +    #[error("precise_float_parsing must remain enabled (1 or true)")]
 +    ImpreciseFloatParsing,
-+    #[error("JSON text requires short_circuit_function_evaluation=disable")]
++    #[error("invalid flat field-state profile")]
++    FieldState,
++    #[error("guarded profiles require short_circuit_function_evaluation=disable")]
 +    JsonTextShortCircuit,
 +    #[error("unable to reserve required query settings")]
 +    SettingAllocation(#[source] std::collections::TryReserveError),
@@ -3483,6 +3846,9 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +/// ClickHouse / Project Antalya backend for Sigma rule conversion.
 +#[derive(Clone)]
 +pub struct ClickHouseBackend {
++    /// Fixed retained scan origin; exact sessions require an observed initial quiet gap.
++    pub session_history_start: Option<i64>,
++    pub state_fields: std::collections::BTreeMap<String, FieldState>,
 +    pub config: &'static TextQueryConfig,
 +    /// Default table name (overridden by pipeline state `table` or the rule's
 +    /// `clickhouse.table` custom attribute). Quoted as one identifier, so an
@@ -3543,6 +3909,22 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +        }
 +        if self.json_field.is_some() && self.json_string_field.is_some() {
 +            return Err(ArrayProfileError::ConflictingJsonProfiles);
++        }
++        let columns: Vec<_> = columns.into_iter().collect();
++        for state in self.state_fields.values() {
++            let ty = columns
++                .iter()
++                .find(|(name, _)| *name == state.column)
++                .map(|(_, ty)| *ty)
++                .ok_or_else(|| ArrayProfileError::MissingField {
++                    field: state.column.clone(),
++                })?;
++            if ty != "UInt8" {
++                return Err(ArrayProfileError::UnsupportedType {
++                    field: state.column.clone(),
++                    actual: ty.into(),
++                });
++            }
 +        }
 +        let mut seen = HashSet::new();
 +        for (name, ty) in columns {
@@ -3635,6 +4017,8 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +            correlation_evidence_limit: None,
 +            json_field: None,
 +            json_string_field: None,
++            state_fields: Default::default(),
++            session_history_start: None,
 +            json_scope: None,
 +            json_scope_depth: 0,
 +            array_fields: HashSet::new(),
@@ -3773,6 +4157,7 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +    /// # Errors
 +    /// Returns the typed constructor failure, retaining its original source.
 +    pub fn validate_options(&self) -> Result<()> {
++        self.validate_states()?;
 +        if self.json_field.is_some() && self.json_string_field.is_some() {
 +            return Err(ArrayProfileError::ConflictingJsonProfiles.into());
 +        }
@@ -3781,15 +4166,16 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +        }
 +        if let Some(field) = &self.json_string_field {
 +            quote_ident(field)?;
-+            if self
++        }
++        if (self.json_string_field.is_some() || !self.state_fields.is_empty())
++            && self
 +                .settings
 +                .iter()
 +                .any(|(k, v)| k == "short_circuit_function_evaluation" && v.trim() != "disable")
-+            {
-+                return Err(ConvertError::ClickHouseConfiguration(Arc::new(
-+                    ConfigurationError::JsonTextShortCircuit,
-+                )));
-+            }
++        {
++            return Err(ConvertError::ClickHouseConfiguration(Arc::new(
++                ConfigurationError::JsonTextShortCircuit,
++            )));
 +        }
 +        if self
 +            .correlation_evidence_limit
@@ -3828,7 +4214,7 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +        let mut settings = std::mem::take(&mut self.settings);
 +        settings.retain(|(key, _)| key != "precise_float_parsing");
 +        settings.insert(0, ("precise_float_parsing".into(), "1".into()));
-+        if self.json_string_field.is_some() {
++        if self.json_string_field.is_some() || !self.state_fields.is_empty() {
 +            settings.retain(|(k, _)| k != "short_circuit_function_evaluation");
 +            settings.push(("short_circuit_function_evaluation".into(), "disable".into()));
 +        }
@@ -3853,7 +4239,7 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +            .iter()
 +            .filter(|(key, _)| {
 +                key != "precise_float_parsing"
-+                    && !(self.json_string_field.is_some()
++                    && !((self.json_string_field.is_some() || !self.state_fields.is_empty())
 +                        && key == "short_circuit_function_evaluation")
 +            })
 +            .map(|(k, v)| {
@@ -3866,7 +4252,7 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +            .collect::<Result<Vec<_>>>()?;
 +        if self.emit_required_settings {
 +            parts.insert(0, "precise_float_parsing = 1".into());
-+            if self.json_string_field.is_some() {
++            if self.json_string_field.is_some() || !self.state_fields.is_empty() {
 +                parts.push("short_circuit_function_evaluation = 'disable'".into());
 +            }
 +        }
@@ -3919,7 +4305,7 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +                }
 +                Ok(expr)
 +            }
-+            None => quote_ident(field),
++            None => self.state_value(field, None),
 +        }
 +    }
 +
@@ -4434,6 +4820,9 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +    }
 +
 +    fn convert_field_eq_null(&self, field: &str, _state: &mut ConversionState) -> Result<String> {
++        if let Some((state, _)) = self.state_guard(field, None)? {
++            return Ok(format!("{state} != 2"));
++        }
 +        if let Some(raw) = self.json_raw_field(field)? {
 +            return Ok(format!("{raw} IN ('', 'null')"));
 +        }
@@ -4486,6 +4875,9 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +        exists: bool,
 +        _state: &mut ConversionState,
 +    ) -> Result<String> {
++        if let Some((state, _)) = self.state_guard(field, None)? {
++            return Ok(format!("{state} {} 0", if exists { "!=" } else { "=" }));
++        }
 +        if let Some(raw) = self.json_raw_field(field)? {
 +            if self.json_string_field.is_some() {
 +                return Ok(format!("{raw} {} ''", if exists { "!=" } else { "=" }));
@@ -4520,7 +4912,9 @@ index 0000000000000000000000000000000000000000..e27b4bf652d00714a13d64aa7d59c71b
 +        _state: &mut ConversionState,
 +    ) -> Result<ConvertResult> {
 +        if self.json_scope.is_some() {
-+            return Err(ConvertError::UnsupportedArrayMatching);
++            return self
++                .scoped_field_ref(field1, field2, op, case_insensitive)
++                .map(ConvertResult::Query);
 +        }
 +        for field in [field1, field2] {
 +            if self.array_fields.contains(field) {
@@ -6245,10 +6639,10 @@ index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c
                  .into_iter()
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..dcb537159cffbbb9422f236314d9c1d81ddf33f7
+index 0000000000000000000000000000000000000000..1a7995ecd9d853e671d066e660caaf0b60392281
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2581 @@
+@@ -0,0 +1,2583 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -6292,6 +6686,8 @@ index 0000000000000000000000000000000000000000..dcb537159cffbbb9422f236314d9c1d8
 +mod chains;
 +#[path = "clickhouse_regressions/contributions.rs"]
 +mod contributions;
++#[path = "clickhouse_regressions/field_state.rs"]
++mod field_state;
 +#[path = "clickhouse_regressions/json_text.rs"]
 +mod json_text;
 +#[path = "clickhouse_regressions/sessions.rs"]
@@ -8832,10 +9228,10 @@ index 0000000000000000000000000000000000000000..dcb537159cffbbb9422f236314d9c1d8
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9c3c32a89ad38f440d479b53f19ee9e33de5ff5a
+index 0000000000000000000000000000000000000000..3452c35dbf3ebca7e948b5ec015c8d7f14a9529f
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,284 @@
 +use super::*;
 +
 +fn yaml() -> &'static str {
@@ -8857,12 +9253,13 @@ index 0000000000000000000000000000000000000000..9c3c32a89ad38f440d479b53f19ee9e3
 +            .replace("rules: [child]", "rules: [a]"),
 +        yaml().replacen("group-by: [User]", "group-by: []", 1),
 +        yaml()
-+            .replacen("type: event_count", "type: value_count", 1)
++            .replace("type: event_count", "type: value_count")
 +            .replacen(
 +                "condition: {gte: 2}",
 +                "condition: {field: Value, gte: 2}",
 +                1,
-+            ),
++            )
++            .replace("condition: {gte: 1}", "condition: {field: Value, gte: 1}"),
 +        yaml().replace("name: child", "name: child\nrsigma.suppress: 1h"),
 +    ];
 +    for source in cases {
@@ -9066,6 +9463,59 @@ index 0000000000000000000000000000000000000000..9c3c32a89ad38f440d479b53f19ee9e3
 +    }
 +    Ok(())
 +}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_intermediate_nonfinite_inputs_are_explicit_refusals() -> TestResult<()> {
++    for kind in ["value_sum", "value_avg", "value_median", "value_percentile"] {
++        let yaml = yaml()
++            .replacen("type: event_count", &format!("type: {kind}"), 1)
++            .replacen(
++                "condition: {gte: 2}",
++                "condition: {field: Value, gte: 1}",
++                1,
++            );
++        let mut b = backend();
++        b.as_of_unix_micros = Some(1_000_000);
++        let output = convert_collection(&b, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++        assert!(output.errors.is_empty());
++        let q = output
++            .queries
++            .iter()
++            .find(|r| r.rule_title == "corr")
++            .and_then(|r| r.queries.first())
++            .ok_or(TestError::Missing("root"))?;
++        for value in ["1e999", "inf", "-inf", "NaN"] {
++            let error=execute(&format!("CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),id String,E String,User String,Value String) ENGINE=Memory;INSERT INTO security_events VALUES(fromUnixTimestamp64Micro(1000000),'1','a','alice',{});SELECT * FROM ({q});",rsigma_convert::backends::clickhouse::str_literal(value))).err().ok_or(TestError::Missing("nonfinite input refusal"))?;
++            assert!(
++                error.to_string().contains("nonfinite intermediate input"),
++                "{error}"
++            );
++        }
++    }
++    Ok(())
++}
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn overlapping_inputs_must_observe_one_value_for_each_physical_event() -> TestResult<()> {
++    let yaml=yaml().replace("---\ntitle: child","---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: b}, condition: s}\n---\ntitle: child").replace("rules: [a]","rules: [a,b]").replacen("type: event_count","type: value_count",1).replacen("condition: {gte: 2}","condition: {field: Value, gte: 2}",1);
++    let mut b = backend();
++    b.as_of_unix_micros = Some(1_000_000);
++    let output = convert_collection(&b, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++    assert!(output.errors.is_empty());
++    let q = output
++        .queries
++        .iter()
++        .find(|r| r.rule_title == "corr")
++        .and_then(|r| r.queries.first())
++        .ok_or(TestError::Missing("root"))?;
++    let error=execute(&format!("CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),id String,E String,User String,Value String) ENGINE=Memory;INSERT INTO security_events VALUES(fromUnixTimestamp64Micro(1000000),'1','a','alice','1'),(fromUnixTimestamp64Micro(1000000),'1','b','alice','2');SELECT * FROM ({q});")).err().ok_or(TestError::Missing("overlap refusal"))?;
++    assert!(
++        error.to_string().contains("invalid replay identity/time"),
++        "{error}"
++    );
++    Ok(())
++}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/contributions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/contributions.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..e4c48678643e77685228ac2875b4e456e56db3b0
@@ -9199,12 +9649,97 @@ index 0000000000000000000000000000000000000000..e4c48678643e77685228ac2875b4e456
 +    }
 +    Ok(())
 +}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..196a8d6077c05dca204b76d41f30b5730797558c
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
+@@ -0,0 +1,79 @@
++use super::*;
++use rsigma_convert::backends::clickhouse::FieldState;
++fn backend(array: bool) -> ClickHouseBackend {
++    let mut b = ClickHouseBackend::new();
++    b.state_fields.insert(
++        "v".into(),
++        FieldState {
++            column: "v_state".into(),
++            optional: true,
++            nullable: true,
++            array,
++        },
++    );
++    if array {
++        b.array_fields.insert("v".into());
++    }
++    b
++}
++#[test]
++fn state_schema_and_settings_are_explicit() -> TestResult<()> {
++    let mut b = backend(false);
++    assert!(
++        b.validate_schema([("v", "Nullable(String)"), ("v_state", "UInt8")])
++            .is_ok()
++    );
++    assert!(b.validate_schema([("v", "Nullable(String)")]).is_err());
++    assert!(
++        b.validate_schema([("v", "Nullable(String)"), ("v_state", "UInt64")])
++            .is_err()
++    );
++    assert!(
++        b.take_query_settings()?
++            .contains(&("short_circuit_function_evaluation".into(), "disable".into()))
++    );
++    b.settings
++        .push(("short_circuit_function_evaluation".into(), "enable".into()));
++    assert!(b.validate_options().is_err());
++    Ok(())
++}
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn invalid_state_rows_fail_for_predicates_and_presence() -> TestResult<()> {
++    for (array, ty, bad_values) in [
++        (
++            false,
++            "Nullable(String)",
++            vec!["(NULL,2)", "('x',0)", "('x',1)", "('x',3)"],
++        ),
++        (true, "Array(Int64)", vec!["([3],0)", "([3],1)", "([],3)"]),
++    ] {
++        for selection in [
++            "'v|exists': true",
++            "v: null",
++            if array { "v: 3" } else { "v: x" },
++        ] {
++            let yaml = format!(
++                "title: test\nlogsource: {{category: test}}\ndetection: {{sel: {{{selection}}}, condition: sel}}\n"
++            );
++            let output =
++                convert_collection(&backend(array), &parse_sigma_yaml(&yaml)?, &[], "default")?;
++            assert!(output.errors.is_empty());
++            let query = output
++                .queries
++                .first()
++                .and_then(|r| r.queries.first())
++                .ok_or(TestError::Missing("state query"))?;
++            for value in &bad_values {
++                let error=execute(&format!("CREATE TABLE security_events(v {ty},v_state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES {value}; SELECT * FROM ({query});")).err().ok_or(TestError::Missing("state refusal"))?;
++                assert!(
++                    error
++                        .to_string()
++                        .contains("RSigma: invalid field state/value"),
++                    "{error}"
++                );
++            }
++        }
++    }
++    Ok(())
++}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fe4bec998530305c0deca1c69bb5d79e96123db1
+index 0000000000000000000000000000000000000000..35a941bdac0eb3058acce8c3a853707cd7162f3e
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,269 @@
 +use super::*;
 +fn rule(field: &str) -> String {
 +    format!(
@@ -9446,6 +9981,32 @@ index 0000000000000000000000000000000000000000..fe4bec998530305c0deca1c69bb5d79e
 +        rsigma_convert::backends::clickhouse::str_literal(raw)
 +    );
 +    assert_eq!(execute(&sql)?, "1\n");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn scoped_fieldref_refuses_containers_even_after_a_matching_member() -> TestResult<()> {
++    let yaml = "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      x|fieldref: other\n  condition: sel";
++    let query = one_query(yaml, "default", &[("json_string_field", "data")])?;
++    for raw in [
++        r#"{"items":[{"x":"a"},{"x":["a"]}],"other":"a"}"#,
++        r#"{"items":[{"x":"a"}],"other":{"x":"a"}}"#,
++    ] {
++        let sql = format!(
++            "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++            rsigma_convert::backends::clickhouse::str_literal(raw)
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("scoped fieldref container refusal"))?;
++        assert!(
++            error
++                .to_string()
++                .contains("fieldref requires scalar fields"),
++            "{error}"
++        );
++    }
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs
@@ -12927,6 +13488,220 @@ index 0000000000000000000000000000000000000000..a43f77750e739a3addbce8e1b5066aba
 +fn golden_wildcard() -> Result<(), GoldenError> {
 +    run_golden("wildcard")
 +}
+diff --git a/crates/rsigma-eval/src/correlation/tests.rs b/crates/rsigma-eval/src/correlation/tests.rs
+index 2fdc1ad9d21f8e027896a3c266f3c427341a1a85..eafe698d3f36d49454269d3118617b557e7ff110 100644
+--- a/crates/rsigma-eval/src/correlation/tests.rs
++++ b/crates/rsigma-eval/src/correlation/tests.rs
+@@ -357,7 +357,7 @@ fn test_eval_temporal_expr_and() {
+         ConditionExpr::Identifier("rule_a".to_string()),
+         ConditionExpr::Identifier("rule_b".to_string()),
+     ]);
+-    assert!(eval_temporal_expr(&expr, &rule_hits));
++    assert!(eval_temporal_expr(&expr, &rule_hits, &[]));
+ }
+ 
+ #[test]
+@@ -370,7 +370,7 @@ fn test_eval_temporal_expr_and_incomplete() {
+         ConditionExpr::Identifier("rule_a".to_string()),
+         ConditionExpr::Identifier("rule_b".to_string()),
+     ]);
+-    assert!(!eval_temporal_expr(&expr, &rule_hits));
++    assert!(!eval_temporal_expr(&expr, &rule_hits, &[]));
+ }
+ 
+ #[test]
+@@ -382,7 +382,7 @@ fn test_eval_temporal_expr_or() {
+         ConditionExpr::Identifier("rule_a".to_string()),
+         ConditionExpr::Identifier("rule_b".to_string()),
+     ]);
+-    assert!(eval_temporal_expr(&expr, &rule_hits));
++    assert!(eval_temporal_expr(&expr, &rule_hits, &[]));
+ }
+ 
+ #[test]
+@@ -390,7 +390,7 @@ fn test_eval_temporal_expr_not() {
+     let rule_hits = HashMap::new();
+ 
+     let expr = ConditionExpr::Not(Box::new(ConditionExpr::Identifier("rule_a".to_string())));
+-    assert!(eval_temporal_expr(&expr, &rule_hits));
++    assert!(eval_temporal_expr(&expr, &rule_hits, &[]));
+ }
+ 
+ #[test]
+@@ -408,7 +408,7 @@ fn test_eval_temporal_expr_complex() {
+         ]),
+         ConditionExpr::Not(Box::new(ConditionExpr::Identifier("rule_c".to_string()))),
+     ]);
+-    assert!(eval_temporal_expr(&expr, &rule_hits));
++    assert!(eval_temporal_expr(&expr, &rule_hits, &[]));
+ }
+ 
+ #[test]
+@@ -763,7 +763,7 @@ fn test_extended_temporal_or_single_rule() {
+         ConditionExpr::Identifier("rule_a".to_string()),
+         ConditionExpr::Identifier("rule_b".to_string()),
+     ]);
+-    assert!(eval_temporal_expr(&expr, &rule_hits));
++    assert!(eval_temporal_expr(&expr, &rule_hits, &[]));
+ }
+ 
+ #[test]
+@@ -775,14 +775,14 @@ fn test_extended_temporal_empty_hits() {
+         ConditionExpr::Identifier("rule_a".to_string()),
+         ConditionExpr::Identifier("rule_b".to_string()),
+     ]);
+-    assert!(!eval_temporal_expr(&expr, &rule_hits));
++    assert!(!eval_temporal_expr(&expr, &rule_hits, &[]));
+ 
+     // "rule_a or rule_b" — nothing fired
+     let expr_or = ConditionExpr::Or(vec![
+         ConditionExpr::Identifier("rule_a".to_string()),
+         ConditionExpr::Identifier("rule_b".to_string()),
+     ]);
+-    assert!(!eval_temporal_expr(&expr_or, &rule_hits));
++    assert!(!eval_temporal_expr(&expr_or, &rule_hits, &[]));
+ }
+ 
+ #[test]
+@@ -797,7 +797,7 @@ fn test_extended_temporal_with_empty_deque() {
+         ConditionExpr::Identifier("rule_b".to_string()),
+     ]);
+     // rule_a has empty deque — should be treated as not fired
+-    assert!(!eval_temporal_expr(&expr, &rule_hits));
++    assert!(!eval_temporal_expr(&expr, &rule_hits, &[]));
+ }
+ 
+ #[test]
+diff --git a/crates/rsigma-eval/src/correlation/window.rs b/crates/rsigma-eval/src/correlation/window.rs
+index db421176eca7d619906f81939c5eb800f53de293..5d54de23266997658a3f756a2291ed73258971c8 100644
+--- a/crates/rsigma-eval/src/correlation/window.rs
++++ b/crates/rsigma-eval/src/correlation/window.rs
+@@ -1,6 +1,6 @@
+ use std::collections::{HashMap, HashSet, VecDeque};
+ 
+-use rsigma_parser::{ConditionExpr, CorrelationType, WindowMode};
++use rsigma_parser::{ConditionExpr, CorrelationType, Quantifier, WindowMode};
+ use serde::Serialize;
+ 
+ use super::CompiledCondition;
+@@ -233,7 +233,7 @@ impl WindowState {
+             (WindowState::Temporal { rule_hits }, CorrelationType::Temporal) => {
+                 // If an extended expression is provided, evaluate it
+                 if let Some(expr) = extended_expr {
+-                    if eval_temporal_expr(expr, rule_hits) {
++                    if eval_temporal_expr(expr, rule_hits, rule_refs) {
+                         return Some(count_fired_rules(rule_refs, rule_hits) as f64);
+                     } else {
+                         return None;
+@@ -244,7 +244,7 @@ impl WindowState {
+             (WindowState::Temporal { rule_hits }, CorrelationType::TemporalOrdered) => {
+                 // If an extended expression is provided, evaluate it first
+                 if let Some(expr) = extended_expr
+-                    && !eval_temporal_expr(expr, rule_hits)
++                    && !eval_temporal_expr(expr, rule_hits, rule_refs)
+                 {
+                     return None;
+                 }
+@@ -481,17 +481,40 @@ pub(super) fn check_temporal_ordered(
+ pub(super) fn eval_temporal_expr(
+     expr: &ConditionExpr,
+     rule_hits: &HashMap<String, VecDeque<i64>>,
++    rule_refs: &[String],
+ ) -> bool {
+     match expr {
+         ConditionExpr::Identifier(name) => rule_hits
+             .get(name.as_str())
+             .is_some_and(|ts| !ts.is_empty()),
+-        ConditionExpr::And(children) => children.iter().all(|c| eval_temporal_expr(c, rule_hits)),
+-        ConditionExpr::Or(children) => children.iter().any(|c| eval_temporal_expr(c, rule_hits)),
+-        ConditionExpr::Not(child) => !eval_temporal_expr(child, rule_hits),
+-        ConditionExpr::Selector { .. } => {
+-            // Selectors are not meaningful for temporal condition evaluation
+-            false
++        ConditionExpr::And(children) => children
++            .iter()
++            .all(|c| eval_temporal_expr(c, rule_hits, rule_refs)),
++        ConditionExpr::Or(children) => children
++            .iter()
++            .any(|c| eval_temporal_expr(c, rule_hits, rule_refs)),
++        ConditionExpr::Not(child) => !eval_temporal_expr(child, rule_hits, rule_refs),
++        ConditionExpr::Selector {
++            quantifier,
++            pattern,
++        } => {
++            let selected = rule_refs
++                .iter()
++                .filter(|name| pattern.matches_detection_name(name))
++                .collect::<HashSet<_>>();
++            let fired = selected
++                .iter()
++                .filter(|name| {
++                    rule_hits
++                        .get(name.as_str())
++                        .is_some_and(|hits| !hits.is_empty())
++                })
++                .count();
++            match quantifier {
++                Quantifier::Any => fired > 0,
++                Quantifier::All => !selected.is_empty() && fired == selected.len(),
++                Quantifier::Count(n) => fired as u64 >= n.get(),
++            }
+         }
+     }
+ }
+diff --git a/crates/rsigma-eval/tests/temporal_selectors.rs b/crates/rsigma-eval/tests/temporal_selectors.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bf4938f15c55b29a675340f89d303b6cad06e5f
+--- /dev/null
++++ b/crates/rsigma-eval/tests/temporal_selectors.rs
+@@ -0,0 +1,47 @@
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::correlation::{CompiledCondition, WindowState};
++use rsigma_parser::{ConditionOperator, CorrelationType, SigmaParserError, parse_condition};
++use std::collections::{HashMap, VecDeque};
++
++#[test]
++fn selectors_count_declared_references_not_events_or_observed_keys() -> Result<(), SigmaParserError>
++{
++    let refs = ["a", "a", "b", "_hidden"].map(str::to_owned);
++    let condition = CompiledCondition {
++        field: None,
++        predicates: vec![(ConditionOperator::Gte, 1.0)],
++        percentile: None,
++    };
++    for b in [VecDeque::new(), VecDeque::from([3])] {
++        let complete = !b.is_empty();
++        let state = WindowState::Temporal {
++            rule_hits: HashMap::from([
++                ("a".into(), VecDeque::from([1, 2, 3])),
++                ("b".into(), b),
++                ("not_declared".into(), VecDeque::from([3])),
++            ]),
++        };
++        for (expression, expected) in [
++            ("1 of them", true),
++            ("all of them", complete),
++            ("2 of them", complete),
++            ("3 of them", false),
++            ("2 of a*", false),
++            ("all of missing*", false),
++            ("not 1 of missing*", true),
++            ("all of _*", false),
++            ("all of a*", true),
++            ("1 of them and not 1 of missing*", true),
++        ] {
++            let expr = parse_condition(expression)?;
++            assert_eq!(
++                state
++                    .check_condition(&condition, CorrelationType::Temporal, &refs, Some(&expr))
++                    .is_some(),
++                expected,
++                "{expression}"
++            );
++        }
++    }
++    Ok(())
++}
 diff --git a/crates/rsigma-mcp/src/tools/convert_rules.rs b/crates/rsigma-mcp/src/tools/convert_rules.rs
 index 4c26066f4e527c78856d56dab36941fa49b92c80..34eef12d5f45f7881ce169f219252e31e7a87e96 100644
 --- a/crates/rsigma-mcp/src/tools/convert_rules.rs
@@ -13025,6 +13800,137 @@ index b0d02b5269534fa42f5e3165f24ba5c29e66e304..3d270bf8e46694a34c30aa42e4ba8ac0
          "lynxdb" => Some(Box::new(
              rsigma_convert::backends::lynxdb::LynxDbBackend::new(),
          )),
+diff --git a/crates/rsigma-parser/src/parser/filter.rs b/crates/rsigma-parser/src/parser/filter.rs
+index 061e6839bf7c481d5d4871076c9e81d438efc8a5..262b4c8e960f28c30ade3e62fa82e1bf8ddcfbcf 100644
+--- a/crates/rsigma-parser/src/parser/filter.rs
++++ b/crates/rsigma-parser/src/parser/filter.rs
+@@ -40,19 +40,33 @@ pub(super) fn parse_filter_rule(
+     let rules = match filter_mapping {
+         Some(fm) => match fm.get(val_key("rules")) {
+             Some(Value::String(s)) if s.eq_ignore_ascii_case("any") => FilterRuleTarget::Any,
+-            Some(Value::String(s)) => FilterRuleTarget::Specific(vec![s.clone()]),
++            Some(Value::String(s)) if !s.trim().is_empty() => {
++                FilterRuleTarget::Specific(vec![s.clone()])
++            }
++            // Preserve the upstream shorthand for all compatible rules.
++            Some(Value::Sequence(seq)) if seq.is_empty() => FilterRuleTarget::Any,
+             Some(Value::Sequence(seq)) => {
+-                let list: Vec<String> = seq
++                let list = seq
+                     .iter()
+-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+-                    .collect();
+-                if list.is_empty() {
+-                    FilterRuleTarget::Any
+-                } else {
+-                    FilterRuleTarget::Specific(list)
+-                }
++                    .map(|v| {
++                        v.as_str()
++                            .filter(|s| !s.trim().is_empty())
++                            .map(str::to_owned)
++                            .ok_or_else(|| {
++                                SigmaParserError::InvalidRule(
++                                    "filter.rules requires nonempty string references".into(),
++                                )
++                            })
++                    })
++                    .collect::<Result<Vec<_>>>()?;
++                FilterRuleTarget::Specific(list)
++            }
++            None => FilterRuleTarget::Any,
++            _ => {
++                return Err(SigmaParserError::InvalidRule(
++                    "filter.rules requires any or nonempty string references".into(),
++                ));
+             }
+-            _ => FilterRuleTarget::Any,
+         },
+         _ => FilterRuleTarget::Any,
+     };
+@@ -75,10 +89,29 @@ pub(super) fn parse_filter_rule(
+         return Err(SigmaParserError::MissingField("filter".into()));
+     };
+ 
+-    let logsource = Some(parse_logsource(
+-        m.get(val_key("logsource"))
+-            .ok_or_else(|| SigmaParserError::MissingField("logsource".into()))?,
+-    )?);
++    // Validate semantic dimensions before the permissive shared parser could
++    // erase malformed values and broaden a filter's target set.
++    let raw_source = m
++        .get(val_key("logsource"))
++        .ok_or_else(|| SigmaParserError::MissingField("logsource".into()))?;
++    let source_map = raw_source.as_mapping().ok_or_else(|| {
++        SigmaParserError::InvalidRule("filter.logsource requires a mapping".into())
++    })?;
++    if source_map.iter().any(|(key, value)| {
++        key.as_str().is_none() || value.as_str().is_none_or(|s| s.trim().is_empty())
++    }) {
++        return Err(SigmaParserError::InvalidRule(
++            "filter.logsource requires nonempty string dimensions".into(),
++        ));
++    }
++    if m.get(val_key("taxonomy"))
++        .is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
++    {
++        return Err(SigmaParserError::InvalidRule(
++            "filter.taxonomy requires a nonempty string".into(),
++        ));
++    }
++    let logsource = Some(parse_logsource(raw_source)?);
+ 
+     let standard_filter_keys: &[&str] = &[
+         "author",
+diff --git a/crates/rsigma-parser/tests/filter_validation.rs b/crates/rsigma-parser/tests/filter_validation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a39eeaa5dea1352d61f759fb458e16b11d93a928
+--- /dev/null
++++ b/crates/rsigma-parser/tests/filter_validation.rs
+@@ -0,0 +1,43 @@
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_parser::{SigmaParserError, parse_sigma_yaml};
++#[test]
++fn malformed_filter_semantics_are_diagnostics_instead_of_wildcards() -> Result<(), SigmaParserError>
++{
++    for target in ["42", "[42]", "[input, 42]", "''", "{}", "null"] {
++        let yaml = format!(
++            "title: exclude\nlogsource: {{category: test}}\nfilter: {{rules: {target}, sel: {{E: a}}, condition: not sel}}"
++        );
++        let c = parse_sigma_yaml(&yaml)?;
++        assert!(!c.diagnostics.is_empty(), "{target}");
++        assert!(c.filters.is_empty());
++    }
++    for source in [
++        "{category: test, product: [bad]}",
++        "{category: test, 42: value}",
++        "{category: test, product: null}",
++    ] {
++        let c = parse_sigma_yaml(&format!(
++            "title: exclude\nlogsource: {source}\nfilter: {{rules: any, sel: {{E: a}}, condition: not sel}}"
++        ))?;
++        assert!(!c.diagnostics.is_empty());
++        assert!(c.filters.is_empty());
++    }
++    Ok(())
++}
++#[test]
++fn intentional_wildcards_and_stable_filter_targets_remain_valid() -> Result<(), SigmaParserError> {
++    for target in [
++        "rules: any, ",
++        "rules: input, ",
++        "rules: [input], ",
++        "rules: [], ",
++        "",
++    ] {
++        let c = parse_sigma_yaml(&format!(
++            "title: exclude\nlogsource: {{category: test}}\nfilter: {{{target}sel: {{E: a}}, condition: not sel}}"
++        ))?;
++        assert!(c.diagnostics.is_empty());
++        assert_eq!(c.filters.len(), 1);
++    }
++    Ok(())
++}
 diff --git a/rust-toolchain.toml b/rust-toolchain.toml
 index 6043162090eeab02647fb43406b13048a1a2a015..1ef9e529ec9ea10426b10de5bd1f6b3691df8e19 100644
 --- a/rust-toolchain.toml

@@ -2,15 +2,22 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 mod contract;
+mod filters;
+pub use filters::{FilterError, expand_filters};
+mod nested;
 mod qualification;
 mod requirements;
+mod shape;
 mod value;
 pub use contract::{Contract, Field, ScalarType, SourceKind};
 pub use qualification::{Issue, Qualification, Report, RuleReport, qualify};
+pub use shape::Shape;
 pub use value::{CanonicalEvent, Cell, TypedValue};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("Sigma filter expansion failed")]
+    Filter(#[from] FilterError),
     #[error("invalid or oversized data contract")]
     Contract,
     #[error("input exceeds qualification limits")]

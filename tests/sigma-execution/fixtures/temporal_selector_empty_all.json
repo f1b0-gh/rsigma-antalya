@@ -1,8 +1,8 @@
 {
-  "id": "temporal_expression_selector_rejected",
-  "description": "Exact refusal of 1 of them",
+  "id": "temporal_selector_empty_all",
+  "description": "Temporal selector empty_all",
   "family": "temporal",
-  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: temporal\n  rules: [a,b]\n  group-by: [User]\n  timespan: 10s\n  window: sliding\n  condition: \"1 of them\"\n",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: temporal\n  rules: [a,b]\n  group-by: [User]\n  timespan: 10s\n  window: sliding\n  condition: \"all of missing*\"\n",
   "events": [
     {
       "id": 0,
@@ -47,7 +47,7 @@
   },
   "profiles": [
     "columns",
-    "json"
+    "json_string"
   ],
   "evaluation": "last",
   "target": "corr",
@@ -55,9 +55,5 @@
   "select": "User, distinct_rules AS value",
   "filter": "User='alice'",
   "expected": [],
-  "expected_eval": [],
-  "rejection": {
-    "kind": "unsupported_condition",
-    "message": "selectors in temporal conditions are unsupported"
-  }
+  "expected_eval": []
 }

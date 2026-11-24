@@ -21,7 +21,7 @@ pub enum ScheduleError {
     Limit,
     #[error("scheduled tumbling intervals must contain complete epoch-aligned buckets")]
     PartialBucket,
-    #[error("exact session scheduling is unsupported")]
+    #[error("exact session scheduling requires an explicit history origin")]
     Session,
     #[error("backfill cannot traverse uncommitted forward progress")]
     UncommittedReplay,
@@ -50,6 +50,7 @@ pub struct Schedule {
     cadence: i64,
     lateness: i64,
     history: i64,
+    session_history: Option<i64>,
     page_limit: u16,
 }
 impl Schedule {
@@ -63,6 +64,45 @@ impl Schedule {
         page_limit: u16,
         collection: &SigmaCollection,
     ) -> Result<Self, ScheduleError> {
+        Self::build(
+            origin,
+            cadence,
+            allowed_lateness,
+            page_limit,
+            collection,
+            None,
+        )
+    }
+    /// Retain a fixed scan origin. Execution must establish an observed quiet
+    /// gap after this origin before accepting any session anchor.
+    pub fn with_session_history(
+        origin: i64,
+        cadence: i64,
+        allowed_lateness: i64,
+        page_limit: u16,
+        collection: &SigmaCollection,
+        history_origin: i64,
+    ) -> Result<Self, ScheduleError> {
+        Self::build(
+            origin,
+            cadence,
+            allowed_lateness,
+            page_limit,
+            collection,
+            Some(history_origin),
+        )
+    }
+    fn build(
+        origin: i64,
+        cadence: i64,
+        allowed_lateness: i64,
+        page_limit: u16,
+        collection: &SigmaCollection,
+        session_history: Option<i64>,
+    ) -> Result<Self, ScheduleError> {
+        if session_history.is_some_and(|h| h > origin) {
+            return Err(ScheduleError::InvalidPolicy);
+        }
         if cadence <= 0 || allowed_lateness < 0 || !(1..=1024).contains(&page_limit) {
             return Err(ScheduleError::InvalidPolicy);
         }
@@ -86,7 +126,9 @@ impl Schedule {
                 return Err(ScheduleError::InvalidPolicy);
             }
             match rule.window {
-                WindowMode::Session => return Err(ScheduleError::Session),
+                WindowMode::Session if session_history.is_none() => {
+                    return Err(ScheduleError::Session);
+                }
                 WindowMode::Tumbling
                     if origin.rem_euclid(duration) != 0 || cadence.rem_euclid(duration) != 0 =>
                 {
@@ -96,11 +138,18 @@ impl Schedule {
             }
             history = history.max(duration);
         }
+        if let Some(start) = session_history {
+            let latest = origin.checked_sub(history).ok_or(ScheduleError::Bounds)?;
+            if start > latest {
+                return Err(ScheduleError::InvalidPolicy);
+            }
+        }
         Ok(Self {
             origin,
             cadence,
             lateness: allowed_lateness,
             history,
+            session_history,
             page_limit,
         })
     }
@@ -153,6 +202,7 @@ impl Schedule {
             to,
             cadence: self.cadence,
             history: self.history,
+            session_history: self.session_history,
             remaining: self.page_limit,
             backfill,
             failed: false,
@@ -166,6 +216,7 @@ pub struct PlanPage {
     to: i64,
     cadence: i64,
     history: i64,
+    session_history: Option<i64>,
     remaining: u16,
     backfill: bool,
     failed: bool,
@@ -188,7 +239,12 @@ impl Iterator for PlanPage {
                 .next_from
                 .checked_add(self.cadence)
                 .ok_or(ScheduleError::Bounds)?;
-            let window = ScanWindow::new(self.next_from, end, self.history)?;
+            let window = match self.session_history {
+                Some(origin) => {
+                    ScanWindow::with_session_history(self.next_from, end, self.history, origin)?
+                }
+                None => ScanWindow::new(self.next_from, end, self.history)?,
+            };
             self.next_from = end;
             self.remaining = self.remaining.checked_sub(1).ok_or(ScheduleError::Bounds)?;
             Ok(ScheduledInterval {

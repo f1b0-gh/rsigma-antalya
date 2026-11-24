@@ -28,8 +28,8 @@ pub enum DeploymentError {
     Identity,
     #[error("deployment must select one uniquely identified rule")]
     Rule,
-    #[error("deployment contains unsupported filters")]
-    Filters,
+    #[error("deployment filter validation failed")]
+    Filters(#[from] rsigma_data::FilterError),
     #[error("deployment contains parsing diagnostics")]
     Diagnostics(Vec<rsigma_parser::CollectionDiagnostic>),
     #[error("retained deployment does not match its revision")]
@@ -72,6 +72,8 @@ pub struct DeploymentConfig {
     pub cadence: i64,
     pub allowed_lateness: i64,
     pub page_limit: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_history: Option<i64>,
 }
 pub(crate) struct Binding {
     pub(crate) tenant: String,
@@ -140,6 +142,10 @@ impl Deployment {
         hash.update(config.cadence.to_be_bytes());
         hash.update(config.allowed_lateness.to_be_bytes());
         hash.update(config.page_limit.to_be_bytes());
+        if let Some(origin) = config.session_history {
+            hash.update(b"session-history-v1");
+            hash.update(origin.to_be_bytes());
+        }
         let mut revision = String::with_capacity(REVISION_PREFIX.len() + 64);
         revision.push_str(REVISION_PREFIX);
         for byte in hash.finalize() {
@@ -157,9 +163,7 @@ impl Deployment {
         if !rules.diagnostics.is_empty() {
             return Err(DeploymentError::Diagnostics(rules.diagnostics));
         }
-        if !rules.filters.is_empty() {
-            return Err(DeploymentError::Filters);
-        }
+        let rules = rsigma_data::expand_filters(&rules)?;
         let selected = rules
             .rules
             .iter()
@@ -170,13 +174,23 @@ impl Deployment {
         if selected != 1 {
             return Err(DeploymentError::Rule);
         }
-        let schedule = Schedule::new(
-            config.origin,
-            config.cadence,
-            config.allowed_lateness,
-            config.page_limit,
-            &rules,
-        )?;
+        let schedule = match config.session_history {
+            Some(origin) => Schedule::with_session_history(
+                config.origin,
+                config.cadence,
+                config.allowed_lateness,
+                config.page_limit,
+                &rules,
+                origin,
+            )?,
+            None => Schedule::new(
+                config.origin,
+                config.cadence,
+                config.allowed_lateness,
+                config.page_limit,
+                &rules,
+            )?,
+        };
         let binding = Arc::new(Binding {
             tenant: config.tenant.clone(),
             stream: config.stream.clone(),
@@ -230,7 +244,11 @@ impl Deployment {
     /// contains rule literals: it is confidential deployment data, not a log.
     pub fn encode(&self) -> Result<Vec<u8>, DeploymentError> {
         let bytes = serde_json::to_vec(&Encoded {
-            version: 1,
+            version: if self.config.session_history.is_some() {
+                2
+            } else {
+                1
+            },
             config: &self.config,
             yaml: &self.yaml,
         })?;
@@ -250,7 +268,10 @@ impl Deployment {
             return Err(DeploymentError::Limit);
         }
         let saved: Saved = serde_json::from_slice(bytes)?;
-        if saved.version != 1 {
+        if !matches!(
+            (saved.version, saved.config.session_history.is_some()),
+            (1, false) | (2, true)
+        ) {
             return Err(DeploymentError::Version);
         }
         if saved.config.compiler != running_compiler {

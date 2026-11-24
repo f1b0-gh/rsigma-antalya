@@ -1,0 +1,85 @@
+{
+  "id": "data_state_distinct",
+  "description": "Explicit flat states preserve Sigma presence and array semantics",
+  "family": "data_contract",
+  "rule": "title: input\nname: input\nlogsource: {category: test}\ndetection: {sel: {'S|exists': true}, condition: sel}\n---\ntitle: distinct\ncorrelation: {type: value_count, rules: [input], timespan: 10s, condition: {field: S, gte: 1}}\n",
+  "schema": {
+    "s": "Nullable(String)",
+    "s_state": "UInt8",
+    "a": "Array(Int64)",
+    "a_state": "UInt8"
+  },
+  "events": [
+    {
+      "id": 0,
+      "t": 0
+    },
+    {
+      "s": null,
+      "a": null,
+      "id": 1,
+      "t": 1
+    },
+    {
+      "s": "",
+      "a": [],
+      "id": 2,
+      "t": 2
+    },
+    {
+      "s": "x",
+      "a": [
+        3
+      ],
+      "id": 3,
+      "t": 3
+    }
+  ],
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "value": 3
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "test",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "S": {
+        "path": [
+          "s"
+        ],
+        "column": "s",
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "state_column": "s_state"
+      },
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "a",
+        "type": "int64",
+        "array": true,
+        "optional": true,
+        "nullable": true,
+        "state_column": "a_state"
+      }
+    }
+  },
+  "evaluation": "last",
+  "target": "distinct",
+  "as_of": 3,
+  "select": "value_count AS value"
+}

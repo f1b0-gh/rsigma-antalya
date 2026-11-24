@@ -228,6 +228,16 @@ impl MatchRun {
                     frame(&mut hash, value.as_bytes())?;
                 }
                 match anchor {
+                    CorrelationAnchor::Session {
+                        start_micros,
+                        closed_micros,
+                    } => {
+                        if closed_micros <= start_micros {
+                            return Err(OutputError::Identity);
+                        }
+                        hash.update([3]);
+                        hash.update(start_micros.to_be_bytes());
+                    }
                     CorrelationAnchor::Evaluation { as_of_micros } => {
                         hash.update([0]);
                         hash.update(as_of_micros.to_be_bytes());

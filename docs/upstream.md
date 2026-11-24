@@ -69,8 +69,9 @@ one reviewed Jujutsu change. No release or tag is needed.
 
 The maintained patch currently contains the ClickHouse backend and tests,
 correlation conversion hooks, CLI/MCP registration, CLI feature-gating fixes,
-the converter dependency lock change and the Rust toolchain adjustment.
-Unchanged parser/evaluator source and upstream documentation stay upstream.
+the converter dependency lock change, strict Sigma Filter target/logsource parsing,
+temporal selector evaluation, and the Rust toolchain adjustment. Unchanged parser/evaluator source and
+upstream documentation stay upstream.
 
 The initial patch is an exact functional extraction from the qualified code.
 Before proposing upstream PRs, split it into focused changes (for example,

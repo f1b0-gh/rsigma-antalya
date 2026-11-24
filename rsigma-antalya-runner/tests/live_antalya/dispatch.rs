@@ -155,6 +155,7 @@ pub(super) async fn qualify(
                 cadence: 1_000_000,
                 allowed_lateness: 0,
                 page_limit: 1,
+                session_history: None,
             },
             yaml,
         )?;

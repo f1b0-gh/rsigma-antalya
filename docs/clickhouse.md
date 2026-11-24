@@ -249,8 +249,12 @@ Positional paths are zero-based (`connections[0].destination.port`); negative
 indices count from the end. Out-of-range indices are absent. Exact flat keys
 have precedence over traversal, and escaped brackets address literal keys.
 Implicit traversal across arrays is refused at execution: use explicit scopes
-or indices. Field references inside scopes are refused because their right side
-refers to the outer event; unbound whole-event keywords require `keyword_field`.
+or indices. Scalar field references inside scopes compare the selected member's
+left operand with the right operand in the event root, including nested scopes.
+Cased equality retains scalar type identity; missing operands never match and
+explicit null equals explicit null. Other field-reference string operations use
+the evaluator's scalar text coercion. Array/object operands are refused.
+Unbound whole-event keywords require `keyword_field`.
 Ordinary scalar predicates retain the existing modifier and numeric limits.
 
 The profile limits a document to 1 MiB, each traversed array to 4096 members,
@@ -452,24 +456,32 @@ Custom `query_expression_template` pipelines are rejected for correlation inputs
 
 Every referenced detection must convert successfully in the same collection. Missing or malformed query state and unresolved correlation references or unsupported chain profiles return a typed `CorrelationError`. They never fall back to scanning all events or an inferred tagged-hit table. Temporal and temporal-ordered correlations support nested `and`, `or` and `not`
 conditions over declared rule references. Temporal ordering still requires the
-sequence declared by `rules`. Selectors inside temporal conditions and references
-outside that list are rejected. Expression references keep the evaluator's literal
+sequence declared by `rules`. The patched evaluator and SQL also support temporal
+selectors (`1 of them`, `all of a*`, `N of ...`) over distinct declared references.
+They count presence rather than event multiplicity, preserve hidden-name selector
+conventions, and treat an empty selection as false. This is an RSigma extension;
+undeclared literal references remain errors. Expression references keep the evaluator's literal
 ID-or-name identity; listing the same detection under two aliases does not turn
 one recorded hit into hits under both aliases.
 
 ### Chained correlations
 
-The collection converter can replay intermediate `event_count` alerts and feed
-those occurrences into a final `event_count`, `temporal` or `temporal_ordered`
-correlation. Each intermediate rule must use exactly one distinct rule reference,
-pointing to a detection or count correlation. A final rule may combine several children and detections.
+The collection converter replays intermediate event counts, distinct counts and
+numeric aggregates (sum, average, median and percentile), then feeds their
+occurrences into a final `event_count`, `temporal` or `temporal_ordered` rule.
+Intermediate event counts may combine multiple detections or child correlations
+at one propagation depth. Numeric/distinct intermediates require detection inputs:
+the upstream evaluator does not forward numeric aggregate payloads into parents.
+A final rule may combine several children and detections.
 For example, a failed-login count can precede a successful-login detection in an
 ordered temporal rule. Declare every dependency in the converted collection;
 document order does not determine dependency order.
 
 Intermediate rules are evaluated after each input hit in timestamp and textual
 event-ID order. Each satisfied condition emits one occurrence at the triggering
-hit's timestamp, carrying that hit's ID. The parent counts these occurrences,
+hit's timestamp, carrying that hit's ID. Multiple matched detections contribute
+separately to the intermediate aggregate; each fired child is propagated at most
+once per physical event and propagation wave. The parent counts these occurrences,
 not the child's original events or final aggregate. Sliding, tumbling and exact
 session windows are supported at each level. As with ordinary SQL correlations,
 the final query returns window aggregates; it does not return every transient
@@ -482,15 +494,17 @@ This bounded profile requires:
   history. Detection queries discard future rows before replay validation.
 - Identical ordered `group-by` fields throughout the chain, without aliases.
   Field-mapping pipelines remain supported. Missing group values are excluded.
-- Unique, nonempty event IDs of at most 1024 bytes per input group, and nonnegative
-  whole-second event times. Duplicate identities and subsecond times fail execution.
+- Unique detection/event pairs, nonempty event IDs of at most 1024 bytes, and
+  nonnegative whole-second event times. One event ID must have one timestamp
+  within a group. Duplicate copies and subsecond times fail execution.
 - At most 4096 hits per intermediate input group or directly referenced root
   detection group, ten correlation levels including the root, and 64 intermediate
   nodes per root. Overflow raises an error instead of truncating data. Host query
   time and memory budgets still govern the number of groups and total query work.
 
 Cycles, ambiguous identities, referring to one child by multiple aliases,
-multiple-input or numeric intermediate rules, custom `rsigma.*`/`clickhouse.*`
+mixed-depth intermediate inputs, temporal intermediates, numeric parents of
+correlations, custom `rsigma.*`/`clickhouse.*`
 behavior anywhere in the collection (including unreferenced rules), approximate
 sessions, correlation-window overrides, contribution evidence and per-event output
 formats are rejected. References resolve against declared IDs or names, never
@@ -516,3 +530,17 @@ RSIGMA_SIGMA_CORPUS=/path/to/pinned/sigma \
 ```
 
 `RSIGMA_CLICKHOUSE_LOCAL` is any command that reads `;`-terminated statements on stdin and prints TSV, such as `docker run -i --rm --entrypoint clickhouse altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf local`.
+
+### Qualified state and scheduled sessions
+
+The Rust backend exposes `state_fields` for the version 2 flat
+[data contract](../rsigma-data/README.md). Each `FieldState` declares its UInt8
+state column and permitted absent/null/array states. `validate_schema` verifies
+metadata; generated predicates and distinct-count expressions guard row states.
+These guards require the same disabled short-circuit setting as JSON text.
+The option is a typed integration API, not an inferred storage convention.
+
+The runner can set `session_history_start` when retaining a fixed scan origin.
+Exact sessions then require an observed quiet gap after that boundary before
+accepting session anchors. Scheduled queries publish only completed sessions;
+see the [runner](../rsigma-antalya-runner/README.md#scheduled-sessions-and-filters).

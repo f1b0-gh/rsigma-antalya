@@ -338,13 +338,12 @@ fn approximate_sessions_and_unprojected_json_are_not_publishable_profiles() -> R
 }
 
 #[test]
-fn json_text_is_not_a_publishable_flat_projection() -> Result<(), TestError> {
+fn json_text_preparation_retains_mandatory_guards() -> Result<(), TestError> {
     let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
     let mut raw = backend();
     raw.json_string_field = Some("data".into());
-    assert!(matches!(
-        prepare(&rules, raw, BTreeMap::new()),
-        Err(Error::UnsupportedProfile)
-    ));
+    let prepared = prepare(&rules, raw, BTreeMap::new())?;
+    assert_eq!(prepared.len(), 1);
+    assert!(prepared[0].sql().contains("JSONExtract"));
     Ok(())
 }

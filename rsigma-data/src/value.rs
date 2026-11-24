@@ -13,6 +13,7 @@ pub enum TypedValue {
     UInt64(u64),
     Float64(f64),
     Array(Vec<Option<TypedValue>>),
+    Object(BTreeMap<String, Cell>),
 }
 impl TypedValue {
     fn json(&self) -> Value {
@@ -27,6 +28,7 @@ impl TypedValue {
                     .map(|v| v.as_ref().map_or(Value::Null, Self::json))
                     .collect(),
             ),
+            Self::Object(fields) => cells_json(fields),
         }
     }
 }
@@ -51,17 +53,20 @@ impl CanonicalEvent {
     }
     /// Sigma field names become literal keys, matching JsonEvent's exact-key lookup.
     pub fn to_sigma_json(&self) -> Value {
-        Value::Object(
-            self.fields
-                .iter()
-                .filter_map(|(k, c)| match c {
-                    Cell::Missing => None,
-                    Cell::Null => Some((k.clone(), Value::Null)),
-                    Cell::Value(v) => Some((k.clone(), v.json())),
-                })
-                .collect(),
-        )
+        cells_json(&self.fields)
     }
+}
+fn cells_json(fields: &BTreeMap<String, Cell>) -> Value {
+    Value::Object(
+        fields
+            .iter()
+            .filter_map(|(k, c)| match c {
+                Cell::Missing => None,
+                Cell::Null => Some((k.clone(), Value::Null)),
+                Cell::Value(v) => Some((k.clone(), v.json())),
+            })
+            .collect(),
+    )
 }
 impl Contract {
     /// Parse original JSON numbers without first rounding oversized integers or
@@ -95,13 +100,20 @@ impl Contract {
                     _ => return Err(bad()),
                 };
             }
-            let cell = match value {
-                None if f.optional => Cell::Missing,
-                Some(Value::Null) if f.nullable => Cell::Null,
-                None | Some(Value::Null) => return Err(bad()),
-                Some(v) => {
+            let cell = if self.json_string_column().is_some() {
+                if let Some(v) = value {
                     measure(v, 0, &mut projected_budget)?;
-                    Cell::Value(typed(v, f).ok_or_else(bad)?)
+                }
+                crate::shape::project_cell(value, f.into(), name, &mut projected_budget)?
+            } else {
+                match value {
+                    None if f.optional => Cell::Missing,
+                    Some(Value::Null) if f.nullable => Cell::Null,
+                    None | Some(Value::Null) => return Err(bad()),
+                    Some(v) => {
+                        measure(v, 0, &mut projected_budget)?;
+                        Cell::Value(typed(v, f).ok_or_else(bad)?)
+                    }
                 }
             };
             fields.insert(name.clone(), cell);
@@ -118,10 +130,20 @@ impl Contract {
         if event.contract_id != self.id() {
             return Err(Error::Contract);
         }
+        if let Some(column) = self.json_string_column() {
+            let text = serde_json::to_string(&event.to_sigma_json())?;
+            if text.len() > 1024 * 1024 {
+                return Err(Error::Limit);
+            }
+            return Ok(serde_json::json!({column: text}));
+        }
         let mut row = serde_json::Map::new();
         for (name, field) in self.fields() {
             let cell = event.fields.get(name).ok_or(Error::Contract)?;
             let value = match cell {
+                Cell::Missing | Cell::Null if field.array && field.state_column.is_some() => {
+                    Value::Array(Vec::new())
+                }
                 Cell::Missing | Cell::Null if field.array => {
                     return Err(Error::Value {
                         field: name.clone(),
@@ -131,11 +153,21 @@ impl Contract {
                 Cell::Value(v) => v.json(),
             };
             row.insert(field.column.clone(), value);
+            if let Some(state) = &field.state_column {
+                row.insert(
+                    state.clone(),
+                    Value::from(match cell {
+                        Cell::Missing => 0_u8,
+                        Cell::Null => 1_u8,
+                        Cell::Value(_) => 2_u8,
+                    }),
+                );
+            }
         }
         Ok(Value::Object(row))
     }
 }
-fn scalar(v: &Value, t: ScalarType) -> Option<TypedValue> {
+pub(crate) fn scalar(v: &Value, t: ScalarType) -> Option<TypedValue> {
     match t {
         ScalarType::String => v.as_str().map(|v| TypedValue::String(v.into())),
         ScalarType::Bool => v.as_bool().map(TypedValue::Bool),
@@ -193,14 +225,14 @@ fn measure(v: &Value, depth: usize, budget: &mut usize) -> Result<()> {
 
 // RawValue keeps numeric lexemes intact. Rust's f64 parser gives correctly
 // rounded binary64; integer tokens must fit an integer, never fall back to f64.
-fn parse_raw(raw: &serde_json::value::RawValue, depth: usize) -> Result<Value> {
+pub(crate) fn parse_raw(raw: &serde_json::value::RawValue, depth: usize) -> Result<Value> {
     if depth > 32 {
         return Err(Error::Limit);
     }
     let s = raw.get();
     match s.as_bytes().first() {
         Some(b'{') => {
-            let map: BTreeMap<String, &serde_json::value::RawValue> = serde_json::from_str(s)?;
+            let map = unique_raw_map(s)?;
             map.into_iter()
                 .map(|(k, v)| Ok((k, parse_raw(v, depth + 1)?)))
                 .collect::<Result<serde_json::Map<_, _>>>()
@@ -215,7 +247,7 @@ fn parse_raw(raw: &serde_json::value::RawValue, depth: usize) -> Result<Value> {
                 .map(Value::Array)
         }
         Some(b'-' | b'0'..=b'9') => {
-            if s.contains(['.', 'e', 'E']) {
+            if s == "-0" || s.contains(['.', 'e', 'E']) {
                 let f: f64 = s.parse().map_err(Error::Float)?;
                 serde_json::Number::from_f64(f)
                     .map(Value::Number)
@@ -228,4 +260,32 @@ fn parse_raw(raw: &serde_json::value::RawValue, depth: usize) -> Result<Value> {
         }
         _ => Ok(serde_json::from_str(s)?),
     }
+}
+
+fn unique_raw_map(s: &str) -> Result<BTreeMap<String, &serde_json::value::RawValue>> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = BTreeMap<String, &'de serde_json::value::RawValue>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object with unique keys")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut fields = BTreeMap::new();
+            while let Some((key, value)) =
+                map.next_entry::<String, &serde_json::value::RawValue>()?
+            {
+                if fields.len() >= 65536 || fields.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom(
+                        "duplicate or excessive object keys",
+                    ));
+                }
+            }
+            Ok(fields)
+        }
+    }
+    use serde::de::Deserializer;
+    Ok(serde_json::Deserializer::from_str(s).deserialize_map(Visitor)?)
 }

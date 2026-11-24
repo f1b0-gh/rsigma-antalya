@@ -1,0 +1,242 @@
+//! Bounded schemas and typed projection for JSON-text contracts.
+use crate::{Cell, Contract, Error, Field, Result, ScalarType, TypedValue};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shape {
+    #[serde(rename = "type")]
+    pub kind: ScalarType,
+    #[serde(default)]
+    pub array: bool,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default)]
+    pub nullable: bool,
+    #[serde(default)]
+    pub element_nullable: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, Shape>,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct View<'a> {
+    pub kind: ScalarType,
+    pub array: bool,
+    pub optional: bool,
+    pub nullable: bool,
+    pub element_nullable: bool,
+    pub properties: &'a BTreeMap<String, Shape>,
+}
+impl<'a> From<&'a Field> for View<'a> {
+    fn from(f: &'a Field) -> Self {
+        Self {
+            kind: f.kind,
+            array: f.array,
+            optional: f.optional,
+            nullable: f.nullable,
+            element_nullable: f.element_nullable,
+            properties: &f.properties,
+        }
+    }
+}
+impl<'a> From<&'a Shape> for View<'a> {
+    fn from(f: &'a Shape) -> Self {
+        Self {
+            kind: f.kind,
+            array: f.array,
+            optional: f.optional,
+            nullable: f.nullable,
+            element_nullable: f.element_nullable,
+            properties: &f.properties,
+        }
+    }
+}
+impl View<'_> {
+    pub(crate) fn member(mut self) -> Self {
+        if self.array {
+            self.nullable = self.element_nullable;
+        }
+        self.array = false;
+        self.optional = false;
+        self.element_nullable = false;
+        self
+    }
+}
+pub(crate) fn validate(shape: View<'_>, depth: usize, nodes: &mut usize) -> Result<()> {
+    *nodes = nodes.saturating_add(1);
+    if depth > 10 || *nodes > 1024 || shape.properties.len() > 64 {
+        return Err(Error::Limit);
+    }
+    if (!shape.array && shape.element_nullable)
+        || (shape.kind != ScalarType::Object && !shape.properties.is_empty())
+    {
+        return Err(Error::Contract);
+    }
+    for (name, child) in shape.properties {
+        if !crate::contract::identifier(name) {
+            return Err(Error::Contract);
+        }
+        validate(child.into(), depth + 1, nodes)?;
+    }
+    Ok(())
+}
+pub(crate) fn project_cell(
+    value: Option<&Value>,
+    shape: View<'_>,
+    field: &str,
+    budget: &mut usize,
+) -> Result<Cell> {
+    charge(budget, 128)?;
+    let bad = || Error::Value {
+        field: field.into(),
+    };
+    match value {
+        None if shape.optional => Ok(Cell::Missing),
+        Some(Value::Null) if shape.nullable => Ok(Cell::Null),
+        None | Some(Value::Null) => Err(bad()),
+        Some(v) if shape.array => {
+            let items = v.as_array().ok_or_else(bad)?;
+            if items.len() > 4096 {
+                return Err(Error::Limit);
+            }
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                if item.is_null() && shape.element_nullable {
+                    charge(budget, 128)?;
+                    values.push(None);
+                } else {
+                    values.push(Some(project_value(item, shape.member(), field, budget)?));
+                }
+            }
+            Ok(Cell::Value(TypedValue::Array(values)))
+        }
+        Some(v) => Ok(Cell::Value(project_value(v, shape, field, budget)?)),
+    }
+}
+fn project_value(
+    value: &Value,
+    shape: View<'_>,
+    field: &str,
+    budget: &mut usize,
+) -> Result<TypedValue> {
+    charge(budget, 128)?;
+    if shape.kind != ScalarType::Object {
+        return crate::value::scalar(value, shape.kind).ok_or_else(|| Error::Value {
+            field: field.into(),
+        });
+    }
+    let object = value.as_object().ok_or_else(|| Error::Value {
+        field: field.into(),
+    })?;
+    let mut fields = BTreeMap::new();
+    for (name, child) in shape.properties {
+        charge(budget, name.len())?;
+        fields.insert(
+            name.clone(),
+            project_cell(object.get(name), child.into(), field, budget)?,
+        );
+    }
+    Ok(TypedValue::Object(fields))
+}
+
+fn charge(budget: &mut usize, bytes: usize) -> Result<()> {
+    *budget = budget.checked_add(bytes).ok_or(Error::Limit)?;
+    if *budget > 4 * 1024 * 1024 {
+        return Err(Error::Limit);
+    }
+    Ok(())
+}
+
+enum Op {
+    Key(String),
+    Index,
+}
+fn path_ops(path: &str) -> Option<Vec<Op>> {
+    use rsigma_parser::fieldpath::{first_unescaped, unescape_brackets};
+    let mut ops = Vec::new();
+    for part in path.split('.') {
+        let parsed = first_unescaped(part, b'[').and_then(|start| {
+            let mut rest = &part[start..];
+            let mut count = 0;
+            while !rest.is_empty() {
+                rest = rest.strip_prefix('[')?;
+                let end = rest.find(']')?;
+                rest[..end].parse::<i64>().ok()?;
+                count += 1;
+                rest = &rest[end + 1..];
+            }
+            Some((start, count))
+        });
+        if let Some((start, count)) = parsed {
+            if start > 0 {
+                ops.push(Op::Key(unescape_brackets(&part[..start]).into_owned()));
+            }
+            ops.extend((0..count).map(|_| Op::Index));
+        } else {
+            ops.push(Op::Key(unescape_brackets(part).into_owned()));
+        }
+    }
+    (ops.len() <= 32).then_some(ops)
+}
+/// Resolve the same explicit key/index paths as the JSON-text backend. A
+/// nullable/optional ancestor makes a descendant potentially absent. No fan-out.
+pub(crate) fn lookup<'a>(
+    contract: &'a Contract,
+    scope: Option<View<'a>>,
+    path: &str,
+) -> Option<View<'a>> {
+    let get = |name: &str| -> Option<View<'a>> {
+        match scope {
+            Some(v) if !v.array && v.kind == ScalarType::Object => {
+                v.properties.get(name).map(Into::into)
+            }
+            Some(_) => None,
+            None => contract.fields().get(name).map(Into::into),
+        }
+    };
+    let exact = get(path);
+    let ops = path_ops(path)?;
+    let mut current = scope;
+    let mut first = true;
+    let mut absent = false;
+    let navigated = (|| {
+        for op in ops {
+            match op {
+                Op::Key(key) => {
+                    let next = if first {
+                        get(&key)
+                    } else {
+                        let parent = current?;
+                        if parent.array || parent.kind != ScalarType::Object {
+                            return None;
+                        }
+                        absent |= parent.optional || parent.nullable;
+                        parent.properties.get(&key).map(Into::into)
+                    }?;
+                    current = Some(next);
+                }
+                Op::Index => {
+                    let array = current?;
+                    if !array.array {
+                        return None;
+                    }
+                    current = Some(array.member());
+                    absent = true;
+                }
+            }
+            first = false;
+        }
+        let mut result = current?;
+        result.optional |= absent;
+        Some(result)
+    })();
+    match exact {
+        // Optional literal dotted/indexed keys can fall through to a differently
+        // typed navigated field. Refuse this ambiguous schema instead of guessing.
+        Some(v) if v.optional && path.contains(['.', '[']) && navigated.is_some() => None,
+        Some(v) => Some(v),
+        None => navigated,
+    }
+}

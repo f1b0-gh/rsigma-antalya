@@ -15,6 +15,8 @@ pub enum QualifiedError {
     Incompatible(Box<Report>),
     #[error("qualified rule preparation failed")]
     Preparation(#[from] crate::Error),
+    #[error("qualified frozen-source preparation failed")]
+    Source(#[from] crate::source::SourceError),
 }
 #[derive(Debug)]
 pub struct QualifiedPreparation {
@@ -37,5 +39,28 @@ pub fn prepare_qualified(
         .into_executable()
         .map_err(|report| QualifiedError::Incompatible(Box::new(report)))?;
     let queries = prepare(&mapped, backend, host_settings)?;
+    Ok(QualifiedPreparation { report, queries })
+}
+
+/// Qualify against the source's actual normalized schema, then retain the same
+/// immutable source/snapshot binding as ordinary scans. JSON payloads must be
+/// required String in every input; projected payloads require a separate adapter.
+pub fn prepare_qualified_scan(
+    contract: &Contract,
+    collection: &SigmaCollection,
+    source: &crate::source::SourceManifest,
+    window: crate::source::ScanWindow,
+) -> Result<QualifiedPreparation, QualifiedError> {
+    if source.dataset() != contract.dataset() {
+        return Err(crate::source::SourceError::Schema.into());
+    }
+    let (mut backend, columns) = source.contract_backend(contract.json_string_column())?;
+    backend.as_of_unix_micros = Some(window.as_of_micros());
+    let qualified = rsigma_data::qualify(contract, collection, &columns, backend)?;
+    let report = qualified.report().clone();
+    let (mapped, backend) = qualified
+        .into_executable()
+        .map_err(|report| QualifiedError::Incompatible(Box::new(report)))?;
+    let queries = crate::source::prepare_scan_backend(&mapped, source, window, backend)?;
     Ok(QualifiedPreparation { report, queries })
 }

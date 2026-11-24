@@ -29,23 +29,24 @@ Engine errors, malformed output and timeouts fail the run.
 
 | Family | Cases exercised |
 | --- | --- |
-| Data contract | Raw-event projection, mapped fields, null/missing/empty, large integer distinct counts and qualified sessions/chains (flat columns) |
-| Detection | AND/OR/NOT, 1/all/N of selectors, nested and negated counts, lists, scalar arrays, missing/null/empty, case, wildcard, regex, numeric and large integer predicates, field references, CIDR, field mapping |
+| Data contract | Raw-event projection, mapped fields, null/missing/empty, large integer distinct counts and qualified sessions/chains (flat columns, explicit state and nested JSON text); qualified filters |
+| Detection | AND/OR/NOT, 1/all/N of selectors, nested and negated counts, scoped root field references, lists, scalar arrays, missing/null/empty, case, wildcard, regex, numeric and large integer predicates, field references, CIDR, field mapping |
 | Aggregation | Event count, distinct value count (including tuples), sum, average, median and percentile; repeated values, numeric strings and invalid values |
 | Thresholds | All six comparison operators, compound bounds and non-matching conditions |
 | Grouping | Independent users, absent keys, global aggregation, aliases and an unfiltered multi-group/multi-bucket result |
 | Temporal | Presence, ordered sequences, interleaving, missing steps, equal timestamps and nested boolean expressions |
 | Windows | Sliding checkpoints, tumbling buckets, exact sessions for all eight kinds, gap/span splitting and inclusive boundaries, duplicate timestamps, global/empty input, historical session output, expiry and future exclusion |
 | Triggering | Separate per-event sliding event-count expectations |
-| Chaining | Count-to-count and count-to-temporal, three levels, shared children, ties, storage ordering, empty/missing groups, all window modes and field mapping |
-| Explicit SQL refusals | Temporal selectors and undeclared temporal references |
+| Chaining | Multi-input count, distinct/numeric intermediates, count-to-temporal, three levels, shared children, ties, storage ordering, empty/missing groups, all window modes and field mapping |
+| Temporal selectors | Any/all/N and name patterns over distinct declared references, hidden names, empty selections, negation, ordering and window modes |
+| Explicit SQL refusals | Undeclared temporal references |
 
 The base fixtures run in flat columns and native JSON. Selected detection and
 correlation fixtures also execute the JSON-text profile. Object-scope fixtures
 exercise same-member matching, all four quantifiers, nested/conditional blocks,
 scalar members, null presence, positional paths, mixed numeric types, float
 identity, signed zero and date-like strings. Data-contract fixtures exercise
-the flat-column qualification profile. `report.json` lists each
+flat-column, explicit-state and nested JSON-text qualification profiles. `report.json` lists each
 case/profile with one of `executed`, `explicit_rejection`,
 `reference_and_conversion_only`, or `failed`. SQL, stdout and stderr are preserved
 for engine cases. Only `executed` establishes SQL execution; an explicit refusal

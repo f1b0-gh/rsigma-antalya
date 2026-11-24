@@ -86,9 +86,120 @@ fn qualified_chain_preparation_keeps_the_root_identity() -> Result<(), TestError
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
+    Source(#[from] rsigma_antalya_runner::source::SourceError),
+    #[error(transparent)]
     Data(#[from] rsigma_data::Error),
     #[error(transparent)]
     Parser(#[from] rsigma_parser::SigmaParserError),
     #[error(transparent)]
     Qualified(#[from] QualifiedError),
+}
+
+#[test]
+fn qualified_json_text_scopes_keep_required_settings_and_refuse_payload_drift()
+-> Result<(), TestError> {
+    let contract=Contract::from_json(br#"{"version":2,"dataset":"test","json_string_column":"data","logsource":{"category":"test"},"fields":{"Connections":{"path":["connections"],"column":"Connections","type":"object","array":true,"properties":{"port":{"type":"int64"}}}}}"#)?;
+    let rules = rsigma_parser::parse_sigma_yaml(
+        &RULE
+            .replace("title: test", "title: test\nsigma-version: 3")
+            .replace("sel: {E: attack}", "sel: {'Connections[any]': {port: 443}}"),
+    )?;
+    let mut b = ClickHouseBackend::new();
+    b.as_of_unix_micros = Some(100000000);
+    b.event_id_field = Some("id".into());
+    let columns = BTreeMap::from([
+        ("data".into(), "String".into()),
+        ("id".into(), "String".into()),
+    ]);
+    let prepared = prepare_qualified(&contract, &rules, &columns, b.clone(), BTreeMap::new())?;
+    assert_eq!(prepared.queries.len(), 1);
+    assert!(prepared.queries[0].sql().contains("JSONExtract"));
+    let conflict = BTreeMap::from([("short_circuit_function_evaluation".into(), "enable".into())]);
+    assert!(matches!(
+        prepare_qualified(&contract, &rules, &columns, b, conflict),
+        Err(QualifiedError::Preparation(
+            rsigma_antalya_runner::Error::SettingConflict
+        ))
+    ));
+    Ok(())
+}
+
+#[test]
+fn qualified_json_scan_binds_hot_and_iceberg_payload_schema() -> Result<(), TestError> {
+    use rsigma_antalya_runner::source::{ScanWindow, SourceManifest, SourceSpec, SourceVersion};
+    let contract=Contract::from_json(br#"{"version":2,"dataset":"test","json_string_column":"data","logsource":{"category":"test"},"fields":{"E":{"path":["e"],"type":"string"}}}"#)?;
+    let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    let window = ScanWindow::new(0, 100, 0)?;
+    for cold in [false, true] {
+        for payload_type in ["String", "Nullable(String)", "UInt64"] {
+            let version = if cold {
+                SourceVersion::Iceberg {
+                    table_uuid: uuid::Uuid::from_u128(1),
+                    snapshot_id: 42,
+                }
+            } else {
+                SourceVersion::SealedHot {
+                    table_uuid: uuid::Uuid::from_u128(1),
+                }
+            };
+            let spec = SourceSpec::new(
+                "fixture".into(),
+                "events".into(),
+                version,
+                vec![
+                    ("id".into(), "String".into()),
+                    ("ts".into(), "DateTime64(6, 'UTC')".into()),
+                    ("tenant".into(), "String".into()),
+                    ("data".into(), payload_type.into()),
+                ],
+            )?;
+            let source = SourceManifest::new(
+                "test".into(),
+                "a".into(),
+                "tenant".into(),
+                "id".into(),
+                "ts".into(),
+                vec![spec],
+            )?;
+            let result = rsigma_antalya_runner::data::prepare_qualified_scan(
+                &contract, &rules, &source, window,
+            );
+            if payload_type == "String" {
+                let other=Contract::from_json(br#"{"version":2,"dataset":"other","json_string_column":"data","logsource":{"category":"test"},"fields":{"E":{"path":["e"],"type":"string"}}}"#)?;
+                assert!(matches!(
+                    rsigma_antalya_runner::data::prepare_qualified_scan(
+                        &other, &rules, &source, window
+                    ),
+                    Err(QualifiedError::Source(
+                        rsigma_antalya_runner::source::SourceError::Schema
+                    ))
+                ));
+                let prepared = result?;
+                assert_eq!(prepared.queries.len(), 1);
+                let query = &prepared.queries[0];
+                assert!(
+                    query.sql().contains("accurateCast(data, 'String')"),
+                    "{}",
+                    query.sql()
+                );
+                assert!(query.source_manifest().is_some());
+                assert!(query.sql().contains("JSONExtract"));
+                let (restored, restored_window) = SourceManifest::restore(
+                    query
+                        .source_manifest()
+                        .ok_or(rsigma_antalya_runner::source::SourceError::Manifest)?,
+                )?;
+                let replay = rsigma_antalya_runner::data::prepare_qualified_scan(
+                    &contract,
+                    &rules,
+                    &restored,
+                    restored_window,
+                )?;
+                assert_eq!(query.sql(), replay.queries[0].sql());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+    Ok(())
 }

@@ -14,6 +14,7 @@ fn config() -> DeploymentConfig {
         cadence: 10,
         allowed_lateness: 5,
         page_limit: 2,
+        session_history: None,
     }
 }
 
@@ -210,5 +211,66 @@ fn deployment_rejects_oversize_and_invalid_input_with_typed_causes() -> Result<(
         .ok_or(DeploymentError::Mismatch)?;
     assert!(matches!(error, DeploymentError::Json(_)));
     assert!(std::error::Error::source(&error).is_some());
+    Ok(())
+}
+
+#[test]
+fn retained_filters_change_revision_and_survive_restart() -> Result<(), DeploymentError> {
+    let filter = "\n---\ntitle: exclude\nlogsource: {category: test}\nfilter: {rules: [49f487da-7466-4025-9ee0-55ac847e418c], sel: {E: b}, condition: not sel}\n";
+    let deployment = Deployment::compile(config(), &format!("{RULE}{filter}"))?;
+    let restored = Deployment::restore(
+        &deployment.encode()?,
+        deployment.revision(),
+        config().compiler,
+    )?;
+    assert_eq!(restored.revision(), deployment.revision());
+    let different = Deployment::compile(
+        config(),
+        &format!("{RULE}{}", filter.replace("E: b", "E: c")),
+    )?;
+    assert_ne!(deployment.revision(), different.revision());
+    assert!(matches!(
+        Deployment::compile(
+            config(),
+            &format!(
+                "{RULE}{}",
+                filter.replace("[49f487da-7466-4025-9ee0-55ac847e418c]", "[missing]")
+            )
+        ),
+        Err(DeploymentError::Filters(rsigma_data::FilterError::Target))
+    ));
+    Ok(())
+}
+#[test]
+fn session_history_is_part_of_retained_revision_and_manifest_version() -> Result<(), DeploymentError>
+{
+    let yaml = format!(
+        "{RULE}\n---\ntitle: session\nid: 22222222-2222-4222-8222-222222222222\ncorrelation: {{type: event_count, rules: [49f487da-7466-4025-9ee0-55ac847e418c], timespan: 10s, window: session, gap: 3s, condition: {{gte: 2}}}}"
+    );
+    let mut c = config();
+    c.rule_id = "22222222-2222-4222-8222-222222222222".into();
+    c.origin = 20_000_000;
+    c.cadence = 5_000_000;
+    c.session_history = Some(0);
+    let deployment = Deployment::compile(c.clone(), &yaml)?;
+    let saved = deployment.encode()?;
+    let mut value: serde_json::Value = serde_json::from_slice(&saved)?;
+    assert_eq!(value["version"], 2);
+    let restored = Deployment::restore(&saved, deployment.revision(), c.compiler)?;
+    assert_eq!(deployment.revision(), restored.revision());
+    c.session_history = Some(-1);
+    assert_ne!(
+        Deployment::compile(c, &yaml)?.revision(),
+        deployment.revision()
+    );
+    value["version"] = serde_json::json!(1);
+    assert!(matches!(
+        Deployment::restore(
+            &serde_json::to_vec(&value)?,
+            deployment.revision(),
+            config().compiler
+        ),
+        Err(DeploymentError::Version)
+    ));
     Ok(())
 }

@@ -1,0 +1,99 @@
+# Qualified rule support and limits
+
+This describes the supported Antalya integration, not universal Sigma compliance.
+A parsed rule is executable only after its schema, conversion, source and runtime
+checks succeed. Unsupported or ambiguous cases are refused rather than approximated.
+
+| Area | Supported behavior | Conditions and limits |
+| --- | --- | --- |
+| Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier/regex subset; exact field references require compatible nonnullable types; qualified Float64 field references are refused |
+| Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar `fieldref` inside scopes; no implicit array traversal |
+| Displayed fields | Literal mapped columns or canonical paths | SQL expressions, aliases and wildcard projections are refused by qualification |
+| Presence | Missing, explicit null, empty string and empty array remain distinguishable | JSON-text payload or explicit UInt8 state column; legacy SQL NULL cannot recover a lost distinction |
+| Ordinary correlations | Event count, value count, sum, average, median, percentile, temporal and ordered temporal | Declared detection dependencies, scalar grouping/value fields, thresholds, boolean expressions and any/all/N selectors over declared references; undeclared references remain errors |
+| Windows | Sliding, tumbling and exact gap/span sessions | Explicit clocks for deterministic replay; no approximate sessions in qualification; numeric/session row validity and bounded state are checked during execution |
+| Chains | Multiple detection inputs, event-count children, distinct/numeric intermediates, count/temporal roots | Identical ordered groups without aliases; numeric/distinct intermediates take detections, not aggregate payloads; intermediate inputs must share propagation depth; no temporal intermediates |
+| Scheduled sessions | Complete sessions published in exactly their closure interval; restart/backfill preserves source/window identity | Fixed retained history origin, initial observed quiet gap, allowed-lateness policy and frozen source; hot-copy and Iceberg plans retain the same history |
+| Filters | Validated upstream Sigma Filters before mapping, qualification and deployment | Stable ID/name targets, compatible logsource/version/taxonomy, bounded expansion; invalid targets/conditions, namespace collisions and runtime overrides are rejected |
+
+An omitted filter target, `rules: any` or `rules: []` retains upstream semantics:
+apply to all compatible detection rules. Non-string targets and mixed-type lists
+are rejected; an empty list is an intentional wildcard, not a malformed target.
+
+## Data and source boundaries
+
+Version 2 JSON text requires a physical nonnullable `String` payload. Recursive
+contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,
+4096 members per array and a 1 MiB payload. Projection has a cumulative 4 MiB
+structural/output budget, including declared-but-absent nested cells. Oversized
+integer tokens, duplicate JSON keys and implicit scalar coercions are rejected.
+
+Flat state columns encode 0=missing, 1=null, 2=value and must all have exact UInt8
+metadata, including unused declared state columns. Invalid codes and inconsistent
+state/value rows fail execution. Fields without state metadata keep legacy
+presence restrictions. JSON distinct counts require present, nonnullable scalar
+values. A native JSON column is supported by the raw converter but is not a
+qualified data-contract profile.
+
+Qualified scans support retained hot tables and explicit Iceberg snapshots.
+They require authoritative metadata, stable event identity and source retention.
+JSON payload columns must be String in every physical source; qualified flat
+sources require matching physical schemas. ECSpect-projected sources need a
+separate adapter for the data-contract scan gate. No source check can restore
+information already lost by ingestion.
+
+Scoped `fieldref` reads the left operand from the current array member and the
+right operand from the event root. The raw JSON-text backend preserves missing
+versus null and scalar types for cased equality; qualification retains the type
+restrictions above. Array/object operands remain outside this scalar profile.
+
+Temporal selectors (`1 of them`, `all of rule_*`, `N of ...`) are an RSigma
+extension implemented consistently in this patch's evaluator and SQL backend.
+They count distinct declared literal references, not events. Empty selections
+are false; `them` and ordinary patterns exclude names beginning with `_` unless
+the pattern explicitly begins with `_`, as in detection selectors. Ordered
+correlations still require the full declared sequence. Do not assume these
+extended string conditions are portable to all Sigma backends; the
+[Sigma correlation specification](https://github.com/SigmaHQ/sigma-specification/blob/main/specification/sigma-correlation-rules-specification.md)
+describes the standard correlation model.
+
+## Correlation boundaries
+
+Chained replay requires fixed `as_of_unix_micros`, stable event IDs (1–1024 bytes),
+nonnegative whole-second timestamps, at most 4096 occurrences per intermediate
+group, ten correlation levels including the root and 64 intermediate nodes.
+Two detections may match one event, but their observations of its time and value
+must agree. Child emissions are deduplicated per physical event and propagation
+wave. Invalid numeric strings do not enter numeric state; parsed nonfinite inputs
+and nonfinite computed aggregates are explicitly refused. Empty median/percentile
+state has no aggregate and emits nothing.
+
+Chains do not support contribution evidence, per-event output formats, mixed-depth
+intermediate inputs, custom runtime attributes or window overrides. Therefore the
+ordinary prepared-query API can run supported chains, while the frozen scan API
+that requires complete contribution evidence still refuses them. Final chain SQL
+returns checkpoint/window aggregates, not every transient streaming root alert.
+
+Exact ordinary sessions allow at most 4096 distinct timestamps per group and
+16384 numeric hits per session. Numeric sessions require valid finite values;
+missing/invalid values that could change session anchors are refused. Scheduled
+sessions close at `min(last + gap, first + timespan) + 1 microsecond`. A scan whose
+first matching event could connect to an unseen predecessor is refused. Events
+arriving beyond the allowed-lateness policy need explicit host reconciliation.
+Each scheduled scan rereads history from its retained origin; there is no persisted
+incremental session state. Read cost grows with retained history, and the bounds
+above still apply. Changing the origin requires a new checked history boundary.
+
+The runner also bounds SQL bytes, rule counts, settings, rows, memory and execution
+time. A large valid rule can exceed those operational limits. See the detailed
+[backend](clickhouse.md), [data contract](../rsigma-data/README.md), and
+[runner](../rsigma-antalya-runner/README.md) references.
+
+## Evidence and performance
+
+The executable matrix compares independent expected results with the pinned Rust
+evaluator and actual Antalya SQL. Engine guard tests check explicit refusals;
+runner fixtures separately test transport, authorization and retained sources.
+Passing these tests does not establish production throughput or arbitrary
+late-arrival semantics. Performance comparison with pySigma/Elasticsearch is a
+separate benchmark; no relative performance claim is made here.

@@ -31,6 +31,8 @@ use std::{
 
 #[derive(thiserror::Error)]
 pub enum Error {
+    #[error("Sigma filter validation failed")]
+    Filter(#[from] rsigma_data::FilterError),
     #[error("unsupported execution profile")]
     UnsupportedProfile,
     #[error("fixed evaluation time is required")]
@@ -337,6 +339,13 @@ pub fn prepare_with_limits(
         .and_then(|count| count.checked_add(collection.filters.len()))
         .ok_or(Error::Limit(Resource::Rules))?;
     check_limit(rules, limits.max_rules, Resource::Rules)?;
+    let expanded;
+    let collection = if collection.filters.is_empty() {
+        collection
+    } else {
+        expanded = rsigma_data::expand_filters(collection)?;
+        &expanded
+    };
     backend.validate_options()?;
     let evaluation_time_micros = backend
         .as_of_unix_micros
@@ -344,9 +353,7 @@ pub fn prepare_with_limits(
     if backend.event_id_field.as_deref().is_none_or(str::is_empty) {
         return Err(Error::MissingEventIdentity);
     }
-    if backend.allow_approximate_session
-        || (backend.json_field.is_some() || backend.json_string_field.is_some())
-    {
+    if backend.allow_approximate_session || backend.json_field.is_some() {
         return Err(Error::UnsupportedProfile);
     }
     check_limit(
