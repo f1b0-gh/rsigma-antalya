@@ -1,0 +1,95 @@
+{
+  "id": "session_independent_groups_and_future",
+  "description": "Both groups split independently and future hits are excluded",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: event_count\n  rules: [a,b]\n  group-by: [User]\n  timespan: 10s\n  window: session\n  gap: 10s\n  condition: {gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "bob",
+      "Value": 1
+    },
+    {
+      "id": 2,
+      "t": 106,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 3,
+      "t": 107,
+      "E": "a",
+      "User": "bob",
+      "Value": 1
+    },
+    {
+      "id": 4,
+      "t": 112,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 5,
+      "t": 113,
+      "E": "a",
+      "User": "bob",
+      "Value": 1
+    },
+    {
+      "id": 6,
+      "t": 999,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 113,
+  "select": "User, event_count AS value",
+  "filter": "",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "User": "bob",
+      "value": 2
+    },
+    {
+      "User": "bob",
+      "value": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "bob",
+      "value": 1
+    }
+  ]
+}

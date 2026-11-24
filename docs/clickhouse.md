@@ -316,11 +316,11 @@ The supported scalar correlation profile includes: `event_count`, `value_count`,
 |--------|-------------|
 | `sliding` (default) | aggregate over the inclusive interval `[as_of - timespan, as_of]`, grouped by `group-by`. With `-f sliding_window`, `event_count` uses ordered prefix counts and a strict ASOF history lookup to count each row's inclusive trailing window. |
 | `tumbling` | UTC epoch-aligned buckets computed in signed microseconds. `correlation_bucket` is the bucket start as an Int64 epoch-microsecond value, including before 1970. |
-| `session` | Rejected by default with `CorrelationError::SessionCapUnsupported`. With `allow_approximate_session=true`, gaps-and-islands SQL drops sessions exceeding the cap and emits a warning. It does not implement the evaluator's splitting behavior. |
+| `session` | Exact greedy splitting when the gap from the previous hit or span from the session start exceeds its limit. Equality stays in the session. Returns one final aggregate per qualifying session. `allow_approximate_session=true` retains the explicitly warned approximation that drops oversized sessions. |
 
 All methods exclude events later than `as_of_unix_micros`, or `now64(6, 'UTC')`
 when that option is omitted. Per-row counts anchor at each event time; tumbling
-and explicitly approximate session queries evaluate all source history up to
+and session queries evaluate all source history up to
 that upper bound. The execution host must bound its source interval with the
 required lookback. A fixed clock does not freeze the data: repeatable replay also
 requires a stable source snapshot. A late event deliberately changes recomputed
@@ -330,7 +330,38 @@ Correlation trailing windows include both endpoints. Checkpoint traversal is a
 separate host contract, normally half-open intervals; advancing a checkpoint must
 not silently exclude a correlation's lower-bound event.
 
-`value_sum`, `value_avg` and the percentiles require exactly one value field and cast it with `toFloat64OrNull`. Sum and average return zero for groups containing only invalid numeric values. Percentiles use `quantileExactInclusive` with linear interpolation, discard non-finite values, and default to the 50th percentile, matching the evaluator. An empty source never produces an alert.
+Exact sessions sort unique microsecond timestamps per group and compute starts
+with a bounded fold, then retain all original detection hits and contributions.
+At most **4096 distinct timestamps per group in the queried history** are accepted;
+4097 or more aborts execution rather than truncating. This bounds per-group fold
+work; total reads, groups, memory and execution time still require host limits.
+A source interval beginning halfway through a session changes its anchor; the
+caller must include complete preceding session history for exact replay.
+
+The SQL result contains final session aggregates, including historical sessions,
+not every intermediate streaming emission. For example, hits at 0, 6 and 12 seconds
+with `gap: 10s` and `timespan: 10s` form sessions of two hits and one hit. Restrict
+`last_seen`/`session_id` when selecting one session. `session_id` is the one-based
+ordinal within its group and input history, not a durable global identity.
+
+Exact numeric sessions require present, finite numeric values with decimal syntax;
+invalid, null and nonfinite values abort execution, because they must not bridge
+an evaluator session gap. Exact distinct-count sessions require present scalar
+normalized values; the native-column/null and JSON restrictions below still apply.
+Exact numeric sessions retain at most **16,384 hits per session** for deterministic
+arithmetic and refuse larger sessions. Sum and average replay values by timestamp,
+then textual event identity; conflicting values at the same timestamp/identity
+are refused. Supply `event_id_field` to disambiguate simultaneous different values.
+Without it, simultaneous equal values remain supported. Median and percentile use
+the evaluator's Float64 arithmetic; percentile ranks above 100 are clamped to 100.
+Nonfinite computed aggregates are refused instead of serialized as an ordinary
+result. Numeric `eq`/`neq` use the evaluator's absolute `f64::EPSILON` comparison.
+An incomplete `temporal_ordered` session has aggregate zero for threshold rules,
+which can satisfy `eq: 0` or `lte: 0`; boolean conditions still require their
+expression and a complete ordering. Gaps outside signed 64-bit seconds are refused.
+Approximate sessions remain excluded from qualified preparation.
+
+`value_sum`, `value_avg` and the percentiles require exactly one value field and cast it with `toFloat64OrNull`. Outside exact sessions, sum and average return zero for groups containing only invalid numeric values. Percentiles use `quantileExactInclusive` with linear interpolation, discard non-finite values, and default to the 50th percentile, matching the evaluator. An empty source never produces an alert.
 
 `value_count` supports multiple fields using the evaluator's scalar component encoding. For native columns, an explicit NULL counts as the string `null`; the source profile must treat those columns as present, since missing values lost during ingestion cannot be recovered. In JSON mode, `value_count` requires non-null scalar value fields: absent, null or structured values fail the scan explicitly. Native JSON cannot distinguish an absent path from explicit null, which the evaluator counts differently. The execution host must validate this profile before dispatch; the SQL guard also detects drift.
 

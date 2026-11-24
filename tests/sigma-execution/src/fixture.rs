@@ -109,7 +109,6 @@ pub fn compare(actual: &[Value], expected: &[Value], context: &str) -> Result<()
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Rejection {
-    SessionSpanCap,
     UnresolvedReference { reference: String },
     UnsupportedCondition { message: String },
 }
@@ -117,10 +116,6 @@ impl Rejection {
     pub fn matches(&self, error: &rsigma_convert::error::ConvertError) -> bool {
         use rsigma_convert::{backends::clickhouse::CorrelationError, error::ConvertError};
         match (self, error) {
-            (
-                Self::SessionSpanCap,
-                ConvertError::ClickHouseCorrelation(CorrelationError::SessionCapUnsupported),
-            ) => true,
             (
                 Self::UnresolvedReference { reference },
                 ConvertError::ClickHouseCorrelation(CorrelationError::UnresolvedReference {

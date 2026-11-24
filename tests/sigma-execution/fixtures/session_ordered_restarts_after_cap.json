@@ -1,0 +1,62 @@
+{
+  "id": "session_ordered_restarts_after_cap",
+  "description": "session ordered restarts after cap",
+  "family": "temporal_ordered",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: temporal_ordered\n  rules: [a,b]\n  group-by: [User]\n  timespan: 10s\n  window: session\n  gap: 10s\n  condition: {gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 1,
+      "t": 106,
+      "E": "b",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 2,
+      "t": 112,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 3,
+      "t": 113,
+      "E": "b",
+      "User": "alice",
+      "Value": 1
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 113,
+  "select": "User, distinct_rules AS value",
+  "filter": "User='alice' AND toUnixTimestamp64Micro(last_seen)=113000000",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ]
+}

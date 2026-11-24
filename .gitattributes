@@ -1,2 +1,4 @@
 patches/** -text -whitespace
 *.lock text eol=lf
+# Preserve the imported Rust reference byte-for-byte, including its whitespace.
+skills/rust-skills/** whitespace=-blank-at-eol,-blank-at-eof

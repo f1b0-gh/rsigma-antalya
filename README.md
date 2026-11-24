@@ -24,6 +24,7 @@ through regular code updates, without GitHub releases or prebuilt binaries.
 | `tests/sigma-execution/` | Independent expected-result fixtures for Sigma and Sigma Correlation, evaluated in Rust and Antalya |
 | `tests/wasm-smoke/` | Parser/evaluator portability test, executed in Wasmtime |
 | `docs/` | Our backend reference and upstream maintenance workflow |
+| `skills/rust-skills/` | Portable Rust guidance copied from LO, with source hashes and license |
 | `local/` | Ignored upstream checkouts, plans, history and test-run evidence |
 
 The runner's source package version is `0.1.0`. It is part of the maintained

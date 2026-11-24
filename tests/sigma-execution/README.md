@@ -29,15 +29,15 @@ Engine errors, malformed output and timeouts fail the run.
 
 | Family | Cases exercised |
 | --- | --- |
-| Data contract | Raw-event projection, mapped fields, null/missing/empty and large integer distinct counts (flat columns) |
+| Data contract | Raw-event projection, mapped fields, null/missing/empty, large integer distinct counts and qualified sessions (flat columns) |
 | Detection | AND/OR/NOT, 1/all/N of selectors, nested and negated counts, lists, scalar arrays, missing/null/empty, case, wildcard, regex, numeric and large integer predicates, field references, CIDR, field mapping |
 | Aggregation | Event count, distinct value count (including tuples), sum, average, median and percentile; repeated values, numeric strings and invalid values |
 | Thresholds | All six comparison operators, compound bounds and non-matching conditions |
 | Grouping | Independent users, absent keys, global aggregation, aliases and an unfiltered multi-group/multi-bucket result |
 | Temporal | Presence, ordered sequences, interleaving, missing steps, equal timestamps and nested boolean expressions |
-| Windows | Sliding checkpoints, tumbling buckets, inclusive lower bounds, expiry, future exclusion and shuffled storage insertion |
+| Windows | Sliding checkpoints, tumbling buckets, exact sessions for all eight kinds, gap/span splitting and inclusive boundaries, duplicate timestamps, global/empty input, historical session output, expiry and future exclusion |
 | Triggering | Separate per-event sliding event-count expectations |
-| Explicit SQL refusals | All eight session kinds, session span-cap splitting and chained correlation input |
+| Explicit SQL refusals | Chained correlation input |
 
 The base fixtures run in flat columns and native JSON. Data-contract fixtures
 exercise the new flat-column qualification profile. `report.json` lists each
@@ -62,10 +62,15 @@ a checkpoint at `as_of`, optionally restricted by the declared group/bucket filt
 The evaluator and SQL expectations are separate, explicit fixture fields; neither
 is derived from the other's output. Empty input cannot produce an alert.
 
-Sessions and chained correlations execute in the Rust evaluator but are rejected
-by the SQL backend in this matrix. Correct SQL support still requires session
-splitting at both gap and span limits, and materializing child correlation
-emissions with their event/group identities. Approximate session mode is not used.
+Exact sessions execute in both engines. Session fixtures either select the active
+session or declare historical SQL aggregates separately from the final evaluator
+emission. Additional converter engine tests cover microseconds, signed timestamps,
+contributions, numeric/order refusals, finite-result checks and timestamp/hit limits.
+Session regressions also cover Float64 summation order, near-zero equality, median
+arithmetic, percentile clamping and incomplete ordered thresholds.
+Chained correlations still require materializing child emissions with their
+event/group identities and remain explicitly refused. Approximate sessions are
+not used by this matrix.
 Native JSON also cannot recover distinctions lost at ingestion, such as explicit
 null versus an absent path for distinct counting. See the
 [backend limits](../../docs/clickhouse.md).

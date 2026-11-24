@@ -1,0 +1,53 @@
+{
+  "id": "session_ungrouped",
+  "description": "session ungrouped",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: event_count\n  rules: [a,b]\n  timespan: 10s\n  window: session\n  gap: 10s\n  condition: {gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 1,
+      "t": 103,
+      "E": "a",
+      "User": "bob",
+      "Value": 1
+    },
+    {
+      "id": 2,
+      "t": 111,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 111,
+  "select": "event_count AS value",
+  "filter": "toUnixTimestamp64Micro(last_seen)=111000000",
+  "expected": [
+    {
+      "value": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "value": 1
+    }
+  ]
+}

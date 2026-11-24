@@ -120,7 +120,7 @@ fn dependent_correlations_inherit_incompatible_detection_inputs() {
 #[test]
 fn backend_rejection_is_visible_without_rule_literals() {
     let yaml = format!(
-        "{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, window: session, gap: 5s, condition: {{gte: 1}}}}\n"
+        "{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [missing], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n"
     );
     let q = qualify(
         &contract(false),
@@ -138,7 +138,7 @@ fn backend_rejection_is_visible_without_rule_literals() {
     assert!(
         serde_json::to_string(q.report())
             .unwrap()
-            .contains("backend_session_unsupported")
+            .contains("backend_dependency_unresolved")
     );
 }
 #[test]
@@ -299,7 +299,7 @@ fn repeated_conditions_are_bounded_before_sql_expansion() {
 #[test]
 fn duplicate_titles_do_not_misattribute_backend_failure_categories() {
     let yaml = format!(
-        "{RULE}---\ntitle: test\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, window: session, gap: 5s, condition: {{gte: 1}}}}\n"
+        "{RULE}---\ntitle: test\ncorrelation: {{type: event_count, rules: [missing], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n"
     );
     let q = qualify(
         &contract(false),
@@ -319,6 +319,30 @@ fn duplicate_titles_do_not_misattribute_backend_failure_categories() {
         q.report().rules[0]
             .issues
             .iter()
-            .all(|i| i.code != "backend_session_unsupported")
+            .all(|i| i.code != "backend_dependency_unresolved")
+    );
+}
+
+#[test]
+fn exact_sessions_qualify_but_approximate_sessions_remain_refused() {
+    let yaml = format!(
+        "{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, window: session, gap: 5s, condition: {{gte: 1}}}}\n"
+    );
+    let rules = rsigma_parser::parse_sigma_yaml(&yaml).unwrap();
+    assert!(
+        qualify(&contract(false), &rules, &schema(), backend())
+            .unwrap()
+            .report()
+            .is_compatible()
+    );
+    let mut approximate = backend();
+    approximate.allow_approximate_session = true;
+    let q = qualify(&contract(false), &rules, &schema(), approximate).unwrap();
+    assert!(!q.report().is_compatible());
+    assert!(
+        q.report()
+            .issues
+            .iter()
+            .any(|i| i.code == "execution_profile_unsupported")
     );
 }

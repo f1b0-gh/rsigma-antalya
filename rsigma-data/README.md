@@ -119,6 +119,9 @@ Correlation references use IDs/names; title-keyed field aliases are checked agai
 the actual source field. Displayed column names interpreted by the backend as
 expressions, aliases or `*` are refused.
 The ordinary converter/evaluator APIs retain their existing capabilities.
+Exact sessions are qualified, subject to the backend's runtime limit of 4096 distinct
+timestamps per group, 16,384 numeric hits per session, and its numeric/value input guards; see the
+[session contract](../docs/clickhouse.md#correlations).
 Compatibility is not a guarantee of matches, performance, complete Sigma
 conformance, row quality, source authorization or runner preparation limits.
 
