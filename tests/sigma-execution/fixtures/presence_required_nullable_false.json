@@ -1,0 +1,49 @@
+{
+  "id": "presence_required_nullable_false",
+  "description": "A required nullable field remains present when its value is null",
+  "family": "data_contract",
+  "rule": "title: required presence\nlogsource: {category: test}\ndetection: {sel: {'E|exists': false}, condition: sel}\n",
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "data_contract": {
+    "version": 1,
+    "dataset": "presence",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string",
+        "optional": false,
+        "nullable": true
+      }
+    }
+  },
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "e": null
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "e": ""
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "e": "x"
+    }
+  ],
+  "profiles": [
+    "columns"
+  ],
+  "expected": [],
+  "expected_eval": []
+}

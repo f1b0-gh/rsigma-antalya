@@ -978,10 +978,10 @@ index 5148846dc4116833aab86989d55b07590eaa2a4a..94e56ade0b8f675f7c8fc4ca70d60ebf
      ///
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..320a808867916198292cd8db404bf7135aaab35e
+index 0000000000000000000000000000000000000000..d26ee1a1013f84d409fc22bb698cfb1c664d1c05
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1292 @@
+@@ -0,0 +1,1300 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -1440,19 +1440,7 @@ index 0000000000000000000000000000000000000000..320a808867916198292cd8db404bf713
 +        Ok(match rule.correlation_type {
 +            CorrelationType::EventCount => ("count()".into(), "event_count"),
 +            CorrelationType::ValueCount => {
-+                let value = if fields.len() == 1 {
-+                    "__rsigma_value_0".into()
-+                } else {
-+                    // The evaluator joins scalar components with ASCII US.
-+                    // concat preserves NULL so an absent component is excluded.
-+                    format!(
-+                        "concat({})",
-+                        (0..fields.len())
-+                            .map(|i| format!("__rsigma_value_{i}"))
-+                            .collect::<Vec<_>>()
-+                            .join(", char(31), ")
-+                    )
-+                };
++                let value = distinct_key(fields.len());
 +                (format!("count(DISTINCT {value})"), "value_count")
 +            }
 +            CorrelationType::ValueSum => (format!("ifNull(sum({num}), 0)"), "value_sum"),
@@ -1639,6 +1627,8 @@ index 0000000000000000000000000000000000000000..320a808867916198292cd8db404bf713
 +                let value = if rule.correlation_type == CorrelationType::ValueCount {
 +                    if let Some((state, _)) = self.state_guard(field, Some("__rsigma_source"))? {
 +                        format!("if({state} = 0, NULL, ifNull({value}, 'null'))")
++                    } else if self.json_string_field.is_some() {
++                        self.text_json_distinct_value(field, Some("__rsigma_source"))?
 +                    } else if self.has_json_storage() {
 +                        // Native JSON erases the difference between explicit
 +                        // null (a distinct value in eval) and an absent path.
@@ -1646,7 +1636,9 @@ index 0000000000000000000000000000000000000000..320a808867916198292cd8db404bf713
 +                        format!(
 +                            "if(throwIf(isNull({value}), 'RSigma: value_count requires non-null scalar JSON fields') = 0, {value}, NULL)"
 +                        )
-+                    } else if self.array_fields.contains(field) {
++                    } else if self.array_fields.contains(field)
++                        || self.optional_fields.contains(field)
++                    {
 +                        value
 +                    } else {
 +                        format!("ifNull({value}, 'null')")
@@ -2274,6 +2266,22 @@ index 0000000000000000000000000000000000000000..320a808867916198292cd8db404bf713
 +    let having = format!(" AND max(__step_{}) IS NOT NULL", rule.rules.len());
 +    (ctes, prev, having)
 +}
++
++/// Match evaluator tuple boundaries without reserving a character in user data.
++/// ClickHouse length(String) and Rust str::len both count UTF-8 bytes. Nullable
++/// concat propagates a missing component, excluding that tuple from the count.
++fn distinct_key(fields: usize) -> String {
++    if fields == 1 {
++        return "__rsigma_value_0".into();
++    }
++    format!(
++        "concat({})",
++        (0..fields)
++            .map(|i| format!("toString(length(__rsigma_value_{i})), ':', __rsigma_value_{i}"))
++            .collect::<Vec<_>>()
++            .join(", ")
++    )
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277daeabcc17a
@@ -2626,13 +2634,14 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..647d30e3c914a52daaa7207ea22c5436a4ae6915
+index 0000000000000000000000000000000000000000..4442ec6727e559ab9f124d32706b53435afec279
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,150 @@
 +//! Replay intermediate count/distinct/numeric state before emitting child occurrences.
 +use super::{
-+    ClickHouseBackend, CorrelationError, group_by_clause, numeric_session_threshold, threshold,
++    ClickHouseBackend, CorrelationError, distinct_key, group_by_clause, numeric_session_threshold,
++    threshold,
 +};
 +use crate::error::Result;
 +use rsigma_parser::{CorrelationCondition, CorrelationRule, CorrelationType, WindowMode};
@@ -2652,17 +2661,7 @@ index 0000000000000000000000000000000000000000..647d30e3c914a52daaa7207ea22c5436
 +    let count = rule.correlation_type == CorrelationType::EventCount;
 +    let distinct = rule.correlation_type == CorrelationType::ValueCount;
 +    let key = if distinct {
-+        if fields.len() == 1 {
-+            "__rsigma_value_0".into()
-+        } else {
-+            format!(
-+                "concat({})",
-+                (0..fields.len())
-+                    .map(|i| format!("__rsigma_value_{i}"))
-+                    .collect::<Vec<_>>()
-+                    .join(", char(31), ")
-+            )
-+        }
++        distinct_key(fields.len())
 +    } else {
 +        "''".into()
 +    };
@@ -2879,10 +2878,10 @@ index 0000000000000000000000000000000000000000..341812b726e5e8d7b8e5fb627f16f69d
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_state.rs b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..280fabb7a8d07ff9e09af01c522ee50e4dd708be
+index 0000000000000000000000000000000000000000..c96125337a2686b7548775e5fb5bfa92b8e34144
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,97 @@
 +//! Explicit flat-column missing/null/value metadata. Never infer presence from NULL.
 +use super::{ClickHouseBackend, ConfigurationError, quote_ident};
 +use crate::error::{ConvertError, Result};
@@ -2897,6 +2896,22 @@ index 0000000000000000000000000000000000000000..280fabb7a8d07ff9e09af01c522ee50e
 +}
 +impl ClickHouseBackend {
 +    pub(super) fn validate_states(&self) -> Result<()> {
++        let invalid_presence =
++            || ConvertError::ClickHouseConfiguration(Arc::new(ConfigurationError::FieldPresence));
++        if !self.required_fields.is_disjoint(&self.optional_fields)
++            || (self.has_json_storage()
++                && (!self.required_fields.is_empty() || !self.optional_fields.is_empty()))
++        {
++            return Err(invalid_presence());
++        }
++        for field in self.required_fields.iter().chain(&self.optional_fields) {
++            quote_ident(field)?;
++            if let Some(state) = self.state_fields.get(field)
++                && state.optional != self.optional_fields.contains(field)
++            {
++                return Err(invalid_presence());
++            }
++        }
 +        let mut columns = HashSet::new();
 +        if self.state_fields.len() > 64
 +            || (!self.state_fields.is_empty() && self.has_json_storage())
@@ -2966,10 +2981,10 @@ index 0000000000000000000000000000000000000000..280fabb7a8d07ff9e09af01c522ee50e
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ab51c5ee014f48d374af95d7e4549735c3f9dbb7
+index 0000000000000000000000000000000000000000..5026f129c60d041305454e63572b52e96ce87f4c
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,438 @@
 +//! Read typed leaves from the original document. Raw fragments are structural
 +//! probes only: JSONExtractRaw normalizes numbers and cannot carry value types.
 +mod fieldref;
@@ -3204,6 +3219,25 @@ index 0000000000000000000000000000000000000000..ab51c5ee014f48d374af95d7e4549735
 +        let locations = self.locations(field, source_alias)?;
 +        Ok(choose(&locations, Location::typed, "CAST(NULL AS Dynamic)"))
 +    }
++    /// A missing field contributes no distinct key; explicit null contributes
++    /// the evaluator's scalar key "null". Bind the source before aliasing it.
++    pub(super) fn text_json_distinct_value(
++        &self,
++        field: &str,
++        source_alias: Option<&str>,
++    ) -> Result<String> {
++        if self.json_scope.is_none() {
++            return self.bind_document(source_alias, |bound| {
++                bound.text_json_distinct_value(field, None)
++            });
++        }
++        let raw = self.text_json_raw(field)?;
++        let value = self.text_json_value(field, source_alias)?;
++        let text = super::scalar::text("__rsigma_count_value", true);
++        Ok(format!(
++            "arrayElement(arrayMap((__rsigma_count_raw, __rsigma_count_value) -> if(throwIf(JSONType(__rsigma_count_raw) IN ('Array', 'Object'), 'RSigma: value_count requires scalar JSON fields') = 0, if(empty(__rsigma_count_raw), NULL, if(JSONType(__rsigma_count_raw) = 'Null', 'null', {text})), NULL), [{raw}], [{value}]), 1)"
++        ))
++    }
 +    pub(super) fn text_json_values(&self, field: &str) -> Result<String> {
 +        if self.json_scope.is_none() {
 +            return self.bind_document(None, |bound| bound.text_json_values(field));
@@ -3424,10 +3458,10 @@ index 0000000000000000000000000000000000000000..4c297d28fba7f9fc6c13349ac4fb63f2
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..75d85c2d9a5105b84cd48e9bd27527299ce0387f
+index 0000000000000000000000000000000000000000..0050651e2cc7d51f6c5f0780166acf43be654cb2
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,1783 @@
+@@ -0,0 +1,1797 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -3878,6 +3912,8 @@ index 0000000000000000000000000000000000000000..75d85c2d9a5105b84cd48e9bd2752729
 +    ImpreciseFloatParsing,
 +    #[error("invalid flat field-state profile")]
 +    FieldState,
++    #[error("inconsistent native field presence declarations")]
++    FieldPresence,
 +    #[error("guarded profiles require short_circuit_function_evaluation=disable")]
 +    JsonTextShortCircuit,
 +    #[error("unable to reserve required query settings")]
@@ -3901,6 +3937,9 @@ index 0000000000000000000000000000000000000000..75d85c2d9a5105b84cd48e9bd2752729
 +    /// Canonical fields known to be present even when their value is SQL NULL.
 +    /// Other flat fields require state metadata or treat SQL NULL as absent.
 +    pub required_fields: HashSet<String>,
++    /// Native optional fields. Without state columns, presence-sensitive
++    /// qualification also requires their contract to prohibit explicit null.
++    pub optional_fields: HashSet<String>,
 +    pub config: &'static TextQueryConfig,
 +    /// Default table name (overridden by pipeline state `table` or the rule's
 +    /// `clickhouse.table` custom attribute). Quoted as one identifier, so an
@@ -4073,6 +4112,7 @@ index 0000000000000000000000000000000000000000..75d85c2d9a5105b84cd48e9bd2752729
 +            canonical_field_refs: false,
 +            literal_select_fields: false,
 +            required_fields: HashSet::new(),
++            optional_fields: HashSet::new(),
 +            session_history_start: None,
 +            json_scope: None,
 +            json_scope_depth: 0,
@@ -4941,6 +4981,14 @@ index 0000000000000000000000000000000000000000..75d85c2d9a5105b84cd48e9bd2752729
 +            return Ok(format!("{raw} {op} ('', 'null')"));
 +        }
 +        let f = self.field_expr(field)?;
++        if self.required_fields.contains(field) {
++            // Presence is guaranteed by the contract, including null. Still
++            // resolve the physical column so a dropped column fails analysis.
++            return Ok(format!(
++                "{}(toTypeName({f}))",
++                if exists { "notEmpty" } else { "empty" }
++            ));
++        }
 +        Ok(if exists {
 +            format!("{f} IS NOT NULL")
 +        } else {
@@ -9740,10 +9788,10 @@ index 0000000000000000000000000000000000000000..e4c48678643e77685228ac2875b4e456
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e9173710ef3d07403c254f3ef0579a47b48c2d4f
+index 0000000000000000000000000000000000000000..eb876f70fc02dfdd6f78f48c721f8a70e3ad45f0
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,135 @@
 +use super::*;
 +use rsigma_convert::backends::clickhouse::FieldState;
 +fn backend(array: bool) -> ClickHouseBackend {
@@ -9826,6 +9874,56 @@ index 0000000000000000000000000000000000000000..e9173710ef3d07403c254f3ef0579a47
 +                );
 +            }
 +        }
++    }
++    Ok(())
++}
++
++#[test]
++fn contradictory_presence_metadata_has_typed_errors() -> TestResult<()> {
++    use rsigma_convert::{backends::clickhouse::ConfigurationError, error::ConvertError};
++    let mut overlap = ClickHouseBackend::new();
++    overlap.required_fields.insert("v".into());
++    overlap.optional_fields.insert("v".into());
++    let mut json = ClickHouseBackend::from_options(&HashMap::from([(
++        "json_string_field".into(),
++        "data".into(),
++    )]));
++    json.required_fields.insert("v".into());
++    let mut state = backend(false);
++    state.required_fields.insert("v".into());
++    let mut optional_state = backend(false);
++    if let Some(field) = optional_state.state_fields.get_mut("v") {
++        field.optional = false;
++    }
++    optional_state.optional_fields.insert("v".into());
++    for b in [overlap, json, state, optional_state] {
++        let Err(ConvertError::ClickHouseConfiguration(error)) = b.validate_options() else {
++            return Err(TestError::Missing("typed presence configuration error"));
++        };
++        assert!(matches!(error.as_ref(), ConfigurationError::FieldPresence));
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn required_presence_still_resolves_the_physical_column() -> TestResult<()> {
++    let mut b = ClickHouseBackend::new();
++    b.required_fields.insert("v".into());
++    for exists in [true, false] {
++        let yaml = format!(
++            "title: presence\nlogsource: {{category: test}}\ndetection: {{sel: {{'v|exists': {exists}}}, condition: sel}}\n"
++        );
++        let output = convert_collection(&b, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++        assert!(output.errors.is_empty());
++        let query = output
++            .queries
++            .first()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("presence query"))?;
++        let error = execute(&format!("CREATE TABLE security_events(other String) ENGINE=Memory; INSERT INTO security_events VALUES ('x'); SELECT * FROM ({query});"))
++            .err().ok_or(TestError::Missing("missing column error"))?;
++        assert!(error.to_string().contains("UNKNOWN_IDENTIFIER"), "{error}");
 +    }
 +    Ok(())
 +}
@@ -10106,10 +10204,10 @@ index 0000000000000000000000000000000000000000..35a941bdac0eb3058acce8c3a853707c
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e024f10d3a045c8211767dc43673f1e68db9f570
+index 0000000000000000000000000000000000000000..ff0ed39fd70a20319c5a2a6565e3733e3155155c
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,310 @@
 +use super::*;
 +
 +fn rule(kind: &str) -> String {
@@ -10346,6 +10444,78 @@ index 0000000000000000000000000000000000000000..e024f10d3a045c8211767dc43673f1e6
 +        execute(&format!("{data} SELECT value_sum FROM ({query});"))?,
 +        "2\n"
 +    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_sessions_reject_missing_distinct_inputs_for_presence_profiles() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::FieldState;
++    for profile in ["json", "state", "optional"] {
++        let mut options = HashMap::from([
++            ("event_id_field".into(), "id".into()),
++            ("as_of_unix_micros".into(), "1000000".into()),
++        ]);
++        if profile == "json" {
++            options.insert("json_string_field".into(), "data".into());
++        }
++        let mut backend = ClickHouseBackend::from_options(&options);
++        if profile != "json" {
++            backend.optional_fields.insert("Value".into());
++        }
++        if profile == "state" {
++            backend.state_fields.insert(
++                "Value".into(),
++                FieldState {
++                    column: "Value_state".into(),
++                    optional: true,
++                    nullable: true,
++                    array: false,
++                },
++            );
++        }
++        let collection = parse_sigma_yaml(&rule("value_count"))?;
++        let output = convert_collection(&backend, &collection, &[], "default")?;
++        assert!(output.errors.is_empty(), "{profile}: {:?}", output.errors);
++        let query = output
++            .queries
++            .first()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("session distinct query"))?;
++        let (schema, rows) = match profile {
++            "json" => (
++                "data String",
++                "('{\"E\":\"a\",\"User\":\"alice\"}'),('{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"x\"}')",
++            ),
++            "state" => (
++                "E String,User String,Value Nullable(String),Value_state UInt8",
++                "('a','alice',NULL,0),('a','alice','x',2)",
++            ),
++            _ => (
++                "E String,User String,Value Nullable(String)",
++                "('a','alice',NULL),('a','alice','x')",
++            ),
++        };
++        let data = format!(
++            "CREATE TABLE security_events({schema},id String DEFAULT generateUUIDv4(),timestamp DateTime64(6,'UTC') DEFAULT fromUnixTimestamp64Micro(0)) ENGINE=Memory; INSERT INTO security_events ({}) VALUES {rows};",
++            if profile == "json" {
++                "data"
++            } else if profile == "state" {
++                "E,User,Value,Value_state"
++            } else {
++                "E,User,Value"
++            }
++        );
++        let error = execute(&format!("{data} SELECT * FROM ({query});"))
++            .err()
++            .ok_or(TestError::Missing("missing distinct session refusal"))?;
++        assert!(
++            error
++                .to_string()
++                .contains("session requires present scalar distinct values"),
++            "{profile}: {error}"
++        );
++    }
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_workload.rs b/crates/rsigma-convert/tests/clickhouse_workload.rs
@@ -13744,6 +13914,106 @@ index db421176eca7d619906f81939c5eb800f53de293..5d54de23266997658a3f756a2291ed73
          }
      }
  }
+diff --git a/crates/rsigma-eval/src/correlation_engine/mod.rs b/crates/rsigma-eval/src/correlation_engine/mod.rs
+index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..e81a728df7465240367b1e04aa39cf14ae408741 100644
+--- a/crates/rsigma-eval/src/correlation_engine/mod.rs
++++ b/crates/rsigma-eval/src/correlation_engine/mod.rs
+@@ -47,7 +47,8 @@ type RuleIdentity = (Option<String>, Option<String>);
+ // =============================================================================
+ 
+ /// Current snapshot schema version. Bump when the serialized format changes.
+-const SNAPSHOT_VERSION: u32 = 1;
++// Version 2 uses unambiguous byte-length-prefixed composite distinct keys.
++const SNAPSHOT_VERSION: u32 = 2;
+ 
+ /// Parent hops evaluated after a first-level correlation fire in one event.
+ /// The first-level result is produced by `feed_detections`; each loop
+@@ -1647,26 +1648,24 @@ fn value_to_string_for_count(v: &EventValue) -> Option<String> {
+ 
+ /// Build a composite distinct-key for `value_count` over one or more fields.
+ ///
+-/// Each field's value is rendered with [`value_to_string_for_count`] and the
+-/// rendered parts are joined with `\u{1f}` (the ASCII Unit Separator), which
+-/// is unlikely to occur in normal log data. If any field is missing or has a
+-/// type that does not produce a stable string representation, the event is
+-/// excluded from the distinct count (return `None`), matching the historical
+-/// single-field behavior.
++/// Each field's scalar text is prefixed by its UTF-8 byte length and a colon.
++/// No delimiter in a component can merge two different tuples. A missing or
++/// structured component excludes the event, matching single-field behavior.
+ fn composite_value_count_key(event: &impl Event, fields: &[String]) -> Option<String> {
+-    // Common case: exactly one field. Avoid the separator overhead.
+     if let [field_name] = fields {
+         let val = event.get_field(field_name)?;
+         return value_to_string_for_count(&val);
+     }
+ 
+-    let mut parts = Vec::with_capacity(fields.len());
++    let mut key = String::new();
+     for field_name in fields {
+         let val = event.get_field(field_name)?;
+         let rendered = value_to_string_for_count(&val)?;
+-        parts.push(rendered);
++        key.push_str(&rendered.len().to_string());
++        key.push(':');
++        key.push_str(&rendered);
+     }
+-    Some(parts.join("\u{1f}"))
++    Some(key)
+ }
+ 
+ /// Convert an [`EventValue`] to f64 for numeric aggregation.
+diff --git a/crates/rsigma-eval/src/correlation_engine/tests.rs b/crates/rsigma-eval/src/correlation_engine/tests.rs
+index 849cfb2ec0e3c715949aa380a6d485bb43f8454e..d16145c832f34ae067a469e53aa9027e39d32d71 100644
+--- a/crates/rsigma-eval/src/correlation_engine/tests.rs
++++ b/crates/rsigma-eval/src/correlation_engine/tests.rs
+@@ -4351,3 +4351,33 @@ score: 42
+     );
+     assert!(!det.header.custom_attributes.contains_key("title"));
+ }
++
++#[test]
++fn composite_distinct_keys_preserve_component_boundaries() {
++    let fields = vec!["a".to_string(), "b".to_string()];
++    let first = json!({"a": "a\u{1f}b", "b": "c"});
++    let second = json!({"a": "a", "b": "b\u{1f}c"});
++    let first_key = composite_value_count_key(&JsonEvent::borrow(&first), &fields);
++    let second_key = composite_value_count_key(&JsonEvent::borrow(&second), &fields);
++    assert!(first_key.is_some());
++    assert!(second_key.is_some());
++    assert_ne!(first_key, second_key);
++}
++
++#[test]
++fn composite_key_snapshot_version_rejects_legacy_keys() -> std::result::Result<(), serde_json::Error>
++{
++    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
++    let snapshot = engine.export_state();
++    assert!(engine.import_state(snapshot.clone()));
++    let mut legacy = snapshot;
++    legacy.version = 1;
++    assert!(!engine.import_state(legacy.clone()));
++    let mut json = serde_json::to_value(legacy)?;
++    if let serde_json::Value::Object(ref mut object) = json {
++        object.remove("version");
++    }
++    let unversioned = serde_json::from_value(json)?;
++    assert!(!engine.import_state(unversioned));
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/state_snapshot.rs b/crates/rsigma-eval/tests/state_snapshot.rs
+index 00ced0c25f39a3fef5cde2c0342edc51ba28d370..8604b5795d29bde6143aa5a29516fbe53db69b06 100644
+--- a/crates/rsigma-eval/tests/state_snapshot.rs
++++ b/crates/rsigma-eval/tests/state_snapshot.rs
+@@ -413,7 +413,7 @@ detection:
+     // Engine with only detection rules, no correlations
+     let mut engine = corr_engine(yaml);
+     let snapshot = CorrelationSnapshot {
+-        version: 1,
++        version: engine.export_state().version,
+         windows: Default::default(),
+         last_alert: Default::default(),
+         event_buffers: Default::default(),
 diff --git a/crates/rsigma-eval/tests/temporal_selectors.rs b/crates/rsigma-eval/tests/temporal_selectors.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..1bf4938f15c55b29a675340f89d303b6cad06e5f

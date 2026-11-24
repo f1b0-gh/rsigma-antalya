@@ -429,7 +429,17 @@ Approximate sessions remain excluded from qualified preparation.
 
 `value_sum`, `value_avg` and the percentiles require exactly one value field and cast it with `toFloat64OrNull`. Outside exact sessions, sum and average return zero for groups containing only invalid numeric values. Percentiles use `quantileExactInclusive` with linear interpolation, discard non-finite values, and default to the 50th percentile, matching the evaluator. An empty source never produces an alert.
 
-`value_count` supports multiple fields using the evaluator's scalar component encoding. For native columns, an explicit NULL counts as the string `null`; the source profile must treat those columns as present, since missing values lost during ingestion cannot be recovered. Both native JSON and JSON-text profiles conservatively require non-null scalar value fields for `value_count`: absent, null or structured values fail the scan explicitly. Native JSON cannot distinguish an absent path from explicit null, which the evaluator counts differently. The execution host must validate this profile before dispatch; the SQL guard also detects drift.
+`value_count` supports multiple fields with UTF-8 byte-length-prefixed scalar
+components, so embedded separators cannot merge distinct tuples. Scalar rendering
+follows the evaluator: explicit null and the literal string `"null"` share a key.
+JSON-text and state-column profiles exclude missing values; a composite key is
+excluded if any component is missing. Qualified native columns also support
+required nullable values and optional nonnullable values. Columns that permit
+both missing and null need explicit state metadata. Raw native conversion without
+presence metadata treats NULL as present null. Native JSON still requires non-null
+scalar inputs, because that storage loses the missing/null distinction. Structured
+JSON values are rejected. Exact sessions additionally reject missing distinct
+inputs. The execution host must validate the profile before dispatch.
 
 `temporal_ordered` checks the order with one `min(if(rule_name = ..., timestamp, NULL)) OVER (PARTITION BY ...)` step per referenced rule.
 

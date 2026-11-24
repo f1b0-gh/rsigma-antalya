@@ -31,9 +31,15 @@ integer tokens, duplicate JSON keys and implicit scalar coercions are rejected.
 Flat state columns encode 0=missing, 1=null, 2=value and must all have exact UInt8
 metadata, including unused declared state columns. Invalid codes and inconsistent
 state/value rows fail execution. Fields without state metadata keep legacy
-presence restrictions. JSON distinct counts require present, nonnullable scalar
-values. A native JSON column is supported by the raw converter but is not a
-qualified data-contract profile.
+presence restrictions only where both missing and null are possible. Required
+nullable fields support `exists`; optional nonnullable fields support distinct
+counts without extra state. JSON-text and state-backed scalar distinct counts
+exclude missing values and count explicit null using the evaluator's string key
+`null` (shared with the literal string `"null"`). Multi-field counts exclude a row
+if any component is missing and use byte-length prefixes to preserve component
+boundaries, even when strings contain separators. Exact sessions still reject
+missing distinct-count inputs at runtime. A native JSON column is supported by
+the raw converter but is not a qualified data-contract profile.
 
 Qualified scans support retained hot tables and explicit Iceberg snapshots.
 They require authoritative metadata, stable event identity and source retention.

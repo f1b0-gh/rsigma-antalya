@@ -90,3 +90,13 @@ Preparation never resets an existing checkout. If it reports local changes or
 a different pin, keep that checkout and use `--destination` for another one.
 The generated tree is ignored by the parent repository: export source changes
 before publishing, and keep local backups of work in progress.
+
+## Evaluator state compatibility
+
+The patched evaluator exports correlation snapshot schema version 2. Multi-field
+`value_count` keys use UTF-8 byte-length prefixes; embedded separators cannot merge
+distinct tuples. Version 1 and unversioned snapshots are rejected on import,
+because their composite keys cannot be decoded unambiguously. Rebuild evaluator
+state by replaying retained events; do not relabel an old snapshot as version 2.
+Single-field scalar rendering is unchanged, including null/string-null equivalence.
+This evaluator snapshot version is separate from runner source-plan versions.

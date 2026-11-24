@@ -230,7 +230,7 @@ fn displayed_columns_are_literal_even_when_their_names_resemble_sql() -> TestRes
 }
 
 #[test]
-fn exists_refuses_nullable_fields_but_accepts_optional_nonnullable() -> TestResult {
+fn exists_uses_known_presence_and_refuses_only_ambiguous_legacy_nulls() -> TestResult {
     for polarity in [true, false] {
         let yaml = RULE.replace("E: attack", &format!("E|exists: {polarity}"));
         let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
@@ -243,7 +243,17 @@ fn exists_refuses_nullable_fields_but_accepts_optional_nonnullable() -> TestResu
             polarity
         );
         let q = qualify(&contract(false)?, &rules, &schema(), backend())?;
-        assert!(!q.report().is_compatible());
+        assert!(q.report().is_compatible());
+        let ambiguous = qualify(&contract(true)?, &rules, &schema(), backend())?;
+        assert!(!ambiguous.report().is_compatible());
+        assert!(
+            ambiguous
+                .report()
+                .rules
+                .iter()
+                .flat_map(|r| &r.issues)
+                .any(|i| i.code == "presence_lost")
+        );
         let c = Contract::from_json(br#"{"version":1,"dataset":"x","logsource":{"category":"test"},"fields":{"E":{"path":["e"],"column":"physical_e","type":"string","optional":true}}}"#)?;
         assert!(
             qualify(&c, &rules, &schema(), backend())?

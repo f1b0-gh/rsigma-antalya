@@ -69,8 +69,10 @@ mapped storage values. In legacy version 1, optional/nullable scalars use Nullab
 columns and **collapse missing and null into SQL NULL**. The version 2 profiles
 below preserve the distinction explicitly.
 
-Without explicit state metadata, qualification therefore refuses `value_count` over optional fields and `exists`
-on nullable fields. Exact scalar field references support nullable, Float64 and
+Without explicit state metadata, qualification refuses presence-sensitive
+`value_count` and `exists` only when a field is both optional and nullable.
+Required nullable fields are always present; optional nonnullable fields use SQL
+NULL exclusively for missing values. Exact scalar field references support nullable, Float64 and
 mixed-type operands. Fields that are both optional and nullable require explicit
 state metadata, because SQL NULL alone cannot distinguish missing from null. A present,
 nullable field can be counted using the pinned evaluator/backend semantics.
@@ -97,8 +99,11 @@ A version 2 contract selects exactly one of these profiles:
   to 4096 members. The encoded payload is limited to 1 MiB. Scoped and positional
   predicates are qualified against member shapes. Scoped scalar field references
   resolve their right side at the event root and preserve scalar comparison types;
-  implicit array traversal is refused. JSON distinct counts still require
-  present nonnullable scalar values.
+  implicit array traversal is refused. Scalar distinct counts exclude missing
+  fields and include explicit null as the string key `null`; the literal string
+  `"null"` has the same key, following evaluator semantics. Composite counts
+  exclude rows with any missing component and preserve component boundaries.
+  Exact sessions still reject missing distinct-count inputs at runtime.
 - `state_column` on one or more flat fields: each named physical column must be
   `UInt8`, distinct from every value/state column. `native_row` emits 0 for absent,
   1 for explicit null and 2 for a value. Absent/null arrays use an empty physical

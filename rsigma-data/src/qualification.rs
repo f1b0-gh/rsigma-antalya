@@ -88,9 +88,6 @@ fn field(
         {
             r.issue("scalar_required", Some(name));
         }
-        if matches!(usage, Use::Distinct) && (shape.optional || shape.nullable) {
-            r.issue("presence_lost", Some(name));
-        }
         return;
     }
     let Some(f) = contract.fields().get(name) else {
@@ -114,7 +111,7 @@ fn field(
     if f.array && !matches!(usage, Use::Predicate) {
         r.issue("scalar_required", Some(name));
     }
-    if matches!(usage, Use::Distinct) && f.optional && f.state_column.is_none() {
+    if matches!(usage, Use::Distinct) && f.optional && f.nullable && f.state_column.is_none() {
         r.issue("presence_lost", Some(name));
     }
 }
@@ -244,6 +241,12 @@ pub fn qualify(
         .filter(|field| !field.optional && !json_text)
         .map(|field| field.column.clone())
         .collect();
+    backend.optional_fields = contract
+        .fields()
+        .values()
+        .filter(|field| field.optional && !json_text)
+        .map(|field| field.column.clone())
+        .collect();
     backend.state_fields = contract
         .fields()
         .values()
@@ -316,7 +319,7 @@ pub fn qualify(
                 && contract
                     .fields()
                     .get(name)
-                    .is_some_and(|f| f.nullable && f.state_column.is_none())
+                    .is_some_and(|f| f.optional && f.nullable && f.state_column.is_none())
             {
                 r.issue("presence_lost", Some(name));
             }

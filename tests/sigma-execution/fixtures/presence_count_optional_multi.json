@@ -1,0 +1,120 @@
+{
+  "id": "presence_count_optional_multi",
+  "description": "Missing values do not count; explicit null follows evaluator distinct-key semantics",
+  "family": "data_contract",
+  "data_contract": {
+    "version": 1,
+    "dataset": "presence",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string",
+        "optional": false
+      },
+      "User": {
+        "path": [
+          "user"
+        ],
+        "column": "User",
+        "type": "string",
+        "optional": false
+      },
+      "V": {
+        "path": [
+          "v"
+        ],
+        "column": "V",
+        "type": "string",
+        "optional": true,
+        "nullable": false
+      },
+      "W": {
+        "path": [
+          "w"
+        ],
+        "column": "W",
+        "type": "string",
+        "optional": true,
+        "nullable": false
+      }
+    }
+  },
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: count\ncorrelation:\n  type: value_count\n  rules: [hit]\n  group-by: [User]\n  timespan: 10s\n  condition: {field: [V, W], gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "e": "match",
+      "user": "alice"
+    },
+    {
+      "v": "a",
+      "id": 1,
+      "t": 1,
+      "e": "match",
+      "user": "alice"
+    },
+    {
+      "w": "b",
+      "id": 2,
+      "t": 2,
+      "e": "match",
+      "user": "alice"
+    },
+    {
+      "v": "",
+      "w": "b",
+      "id": 3,
+      "t": 3,
+      "e": "match",
+      "user": "alice"
+    },
+    {
+      "v": "a",
+      "w": "b",
+      "id": 4,
+      "t": 4,
+      "e": "match",
+      "user": "alice"
+    },
+    {
+      "v": "a",
+      "w": "b",
+      "id": 5,
+      "t": 5,
+      "e": "match",
+      "user": "alice"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "V": "Nullable(String)",
+    "W": "Nullable(String)"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "as_of": 5,
+  "evaluation": "last",
+  "target": "count",
+  "select": "User, value_count AS value",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ]
+}
