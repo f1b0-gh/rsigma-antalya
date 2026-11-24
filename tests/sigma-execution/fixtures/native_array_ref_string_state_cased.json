@@ -1,0 +1,126 @@
+{
+  "id": "native_array_ref_string_state_cased",
+  "description": "Native scalar arrays retain element types, whole-field state, order and strict nested case",
+  "family": "fieldref",
+  "data_contract": {
+    "version": 2,
+    "dataset": "arrays",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "string",
+        "array": true,
+        "element_nullable": true,
+        "optional": true,
+        "nullable": true,
+        "state_column": "A_state"
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "string",
+        "array": true,
+        "element_nullable": true,
+        "optional": true,
+        "nullable": true,
+        "state_column": "B_state"
+      }
+    }
+  },
+  "rule": "title: arrays\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref|cased': B}, condition: sel}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": [
+        "X"
+      ],
+      "b": [
+        "X"
+      ]
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": [
+        "X"
+      ],
+      "b": [
+        "x"
+      ]
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": [],
+      "b": []
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": null,
+      "b": null
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "a": [
+        null
+      ],
+      "b": []
+    },
+    {
+      "id": 5,
+      "t": 5
+    },
+    {
+      "id": 6,
+      "t": 6,
+      "a": null
+    },
+    {
+      "id": 7,
+      "t": 7,
+      "b": null
+    }
+  ],
+  "schema": {
+    "A": "Array(Nullable(String))",
+    "A_state": "UInt8",
+    "B": "Array(Nullable(String))",
+    "B_state": "UInt8"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ]
+}

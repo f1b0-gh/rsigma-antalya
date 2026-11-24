@@ -1,0 +1,152 @@
+{
+  "id": "native_array_op_contains",
+  "description": "String field-reference operators visit native array elements with evaluator scalar semantics",
+  "family": "fieldref",
+  "data_contract": {
+    "version": 2,
+    "dataset": "arrays",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "string",
+        "array": true,
+        "element_nullable": true,
+        "optional": true,
+        "nullable": true,
+        "state_column": "A_state"
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "string",
+        "array": false,
+        "element_nullable": false,
+        "optional": true,
+        "nullable": true,
+        "state_column": "B_state"
+      }
+    }
+  },
+  "rule": "title: array string refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref|contains': B}, condition: sel}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": [
+        "preXpost",
+        null
+      ],
+      "b": "X"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": [
+        "preXpost"
+      ],
+      "b": "x"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": [
+        null,
+        "abc"
+      ],
+      "b": "b"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": [],
+      "b": ""
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "a": [
+        ""
+      ],
+      "b": ""
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "a": [
+        null
+      ],
+      "b": ""
+    },
+    {
+      "id": 6,
+      "t": 6,
+      "a": null,
+      "b": null
+    },
+    {
+      "id": 7,
+      "t": 7,
+      "b": "X"
+    },
+    {
+      "id": 8,
+      "t": 8,
+      "a": [
+        "X"
+      ]
+    },
+    {
+      "id": 9,
+      "t": 9,
+      "a": [
+        "abc"
+      ],
+      "b": null
+    }
+  ],
+  "schema": {
+    "A": "Array(Nullable(String))",
+    "A_state": "UInt8",
+    "B": "Nullable(String)",
+    "B_state": "UInt8"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 4
+    }
+  ]
+}

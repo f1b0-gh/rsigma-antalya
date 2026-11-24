@@ -1,0 +1,102 @@
+{
+  "id": "native_array_ref_array_scalar",
+  "description": "Native field references preserve whole-field state across array/scalar and element-type boundaries",
+  "family": "fieldref",
+  "data_contract": {
+    "version": 2,
+    "dataset": "arrays",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "string",
+        "array": true,
+        "element_nullable": true,
+        "optional": true,
+        "nullable": true,
+        "state_column": "A_state"
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "string",
+        "array": false,
+        "element_nullable": false,
+        "optional": true,
+        "nullable": true,
+        "state_column": "B_state"
+      }
+    }
+  },
+  "rule": "title: native refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref': B}, condition: sel}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": [
+        "x"
+      ],
+      "b": "x"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": [],
+      "b": ""
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": [
+        null
+      ],
+      "b": null
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": null,
+      "b": null
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "a": null
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "b": null
+    },
+    {
+      "id": 6,
+      "t": 6
+    }
+  ],
+  "schema": {
+    "A": "Array(Nullable(String))",
+    "A_state": "UInt8",
+    "B": "Nullable(String)",
+    "B_state": "UInt8"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 3
+    }
+  ]
+}

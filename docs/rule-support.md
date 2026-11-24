@@ -6,8 +6,8 @@ checks succeed. Unsupported or ambiguous cases are refused rather than approxima
 
 | Area | Supported behavior | Conditions and limits |
 | --- | --- | --- |
-| Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier/regex subset; scalar field references support nullable values, Float64 and mixed types when presence is preserved |
-| Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced exact scalar/structured `fieldref` inside scopes; no implicit array traversal |
+| Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier/regex subset; field references support nullable scalars and declared native scalar arrays when presence is preserved |
+| Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar/structured `fieldref` inside scopes; no implicit array traversal |
 | Displayed fields | Literal mapped columns or canonical paths | Names resembling SQL expressions, aliases or `*` are treated literally; each displayed field must be declared |
 | Presence | Missing, explicit null, empty string and empty array remain distinguishable | JSON-text payload or explicit UInt8 state column; legacy SQL NULL cannot recover a lost distinction |
 | Ordinary correlations | Event count, value count, sum, average, median, percentile, temporal and ordered temporal | Declared detection dependencies, scalar grouping/value fields, thresholds, boolean expressions and any/all/N selectors over declared references; undeclared references remain errors |
@@ -64,8 +64,14 @@ their types and case even without `cased`. A container never equals a scalar.
 The comparison reads original JSON tokens so `1` and `1.0` remain distinct inside
 structures. It rejects duplicate keys, more than ten descendant levels, more than
 65,536 paired nodes, or arrays exceeding 4096 members. These are implementation
-budgets, not SQL expressibility limits. Native array references and string
-operations (`contains`, `startswith`, `endswith`) on containers remain unsupported.
+budgets, not SQL expressibility limits. Qualified native scalar arrays use the
+same exact member semantics, with state columns preserving whole-field null and
+absence when required. String operations (`contains`, `startswith`, `endswith`)
+visit left-array members, recursively for JSON-text arrays. They compare scalar
+text against a scalar right operand; objects, null and a right-hand container
+do not match. JSON-text array string operations enforce the same depth, node and
+array budgets without accepting an earlier match as a partial result. Native
+JSON field-reference containers retain their separate unsupported status.
 The raw JSON-text converter also compares arrays directly nested within arrays;
 qualified contracts retain their declared scalar-array and object-array shapes.
 

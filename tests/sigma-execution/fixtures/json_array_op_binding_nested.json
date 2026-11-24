@@ -1,0 +1,89 @@
+{
+  "id": "json_array_op_binding_nested",
+  "description": "Array string field references preserve root binding, paths, scalar tags and container semantics",
+  "family": "fieldref",
+  "rule": "title: array operations\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      children[all]:\n        V|fieldref|contains: W\n  condition: sel\n",
+  "events": [
+    {
+      "items": [
+        {
+          "children": [
+            {
+              "V": [
+                [
+                  "Hello"
+                ]
+              ],
+              "W": "no"
+            }
+          ]
+        }
+      ],
+      "W": "ell",
+      "id": 0,
+      "t": 0
+    },
+    {
+      "items": [
+        {
+          "children": [
+            {
+              "V": [
+                "Hello"
+              ]
+            },
+            {
+              "V": [
+                "no"
+              ]
+            }
+          ]
+        }
+      ],
+      "W": "ell",
+      "id": 1,
+      "t": 1
+    },
+    {
+      "items": [
+        {
+          "children": []
+        }
+      ],
+      "W": "ell",
+      "id": 2,
+      "t": 2
+    },
+    {
+      "items": [
+        {
+          "children": [
+            {
+              "V": [
+                "Hello"
+              ],
+              "W": "ell"
+            }
+          ]
+        }
+      ],
+      "W": "no",
+      "id": 3,
+      "t": 3
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ]
+}

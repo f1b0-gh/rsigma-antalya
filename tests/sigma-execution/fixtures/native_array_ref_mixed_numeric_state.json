@@ -1,0 +1,128 @@
+{
+  "id": "native_array_ref_mixed_numeric_state",
+  "description": "Native scalar arrays retain element types, whole-field state, order and strict nested case",
+  "family": "fieldref",
+  "data_contract": {
+    "version": 2,
+    "dataset": "arrays",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "int64",
+        "array": true,
+        "element_nullable": true,
+        "optional": true,
+        "nullable": true,
+        "state_column": "A_state"
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "float64",
+        "array": true,
+        "element_nullable": true,
+        "optional": true,
+        "nullable": true,
+        "state_column": "B_state"
+      }
+    }
+  },
+  "rule": "title: arrays\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref': B}, condition: sel}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": [
+        1
+      ],
+      "b": [
+        1.0
+      ]
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": [
+        0
+      ],
+      "b": [
+        0.0
+      ]
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": [
+        null
+      ],
+      "b": [
+        null
+      ]
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": [],
+      "b": []
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "a": null,
+      "b": null
+    },
+    {
+      "id": 5,
+      "t": 5
+    },
+    {
+      "id": 6,
+      "t": 6,
+      "a": null
+    },
+    {
+      "id": 7,
+      "t": 7,
+      "b": null
+    }
+  ],
+  "schema": {
+    "A": "Array(Nullable(Int64))",
+    "A_state": "UInt8",
+    "B": "Array(Nullable(Float64))",
+    "B_state": "UInt8"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 4
+    }
+  ]
+}

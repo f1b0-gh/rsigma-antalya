@@ -1,0 +1,122 @@
+{
+  "id": "native_array_ref_unsigned_float",
+  "description": "Native field references preserve whole-field state across array/scalar and element-type boundaries",
+  "family": "fieldref",
+  "data_contract": {
+    "version": 2,
+    "dataset": "arrays",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "uint64",
+        "array": true,
+        "element_nullable": true,
+        "optional": true,
+        "nullable": true,
+        "state_column": "A_state"
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "float64",
+        "array": true,
+        "element_nullable": true,
+        "optional": true,
+        "nullable": true,
+        "state_column": "B_state"
+      }
+    }
+  },
+  "rule": "title: native refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref|cased': B}, condition: sel}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": [
+        9223372036854775808
+      ],
+      "b": [
+        9.223372036854776e+18
+      ]
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": [
+        18446744073709551615
+      ],
+      "b": [
+        1.8446744073709552e+19
+      ]
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": [
+        9223372036854775807
+      ],
+      "b": [
+        9.223372036854776e+18
+      ]
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": [
+        1
+      ],
+      "b": [
+        1.0
+      ]
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "a": [
+        null
+      ],
+      "b": [
+        null
+      ]
+    }
+  ],
+  "schema": {
+    "A": "Array(Nullable(UInt64))",
+    "A_state": "UInt8",
+    "B": "Array(Nullable(Float64))",
+    "B_state": "UInt8"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 4
+    }
+  ]
+}

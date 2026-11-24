@@ -170,8 +170,11 @@ the converter cannot recover bits already discarded during ingestion. Nested JSO
 arrays require a different profile and are rejected
 by a runtime guard, even if an earlier element matched. The host must validate
 JSON row shapes before dispatch and treat later schema drift as execution failure.
-Native array/object `fieldref` remains unsupported: declared native arrays fail
-conversion and native JSON containers trigger a runtime guard. JSON-text exact
+Qualified native scalar-array `fieldref` supports exact and string comparisons.
+Array order, length and scalar member types are preserved, including null members;
+state columns distinguish missing, whole-field null and empty arrays. Raw native
+array references without a qualified contract remain refused. Native JSON
+field-reference containers still trigger a runtime guard. JSON-text exact
 `fieldref` supports arrays, objects and nested arrays, including scoped and
 positional left operands with a root-referenced right operand. It preserves array
 order, object key sets, nested types and case; object key order is irrelevant.
@@ -184,7 +187,15 @@ ten descendant levels and 65,536 paired nodes, with the existing 4096-member arr
 and document-size limits. Duplicate keys and capacity excess fail execution. The
 next frontier is checked before its nodes are read; no partial result is accepted
 as a truncated comparison. These ceilings do not guarantee a query fits its
-separate memory/time budget. String operations on containers remain unsupported.
+separate memory/time budget.
+
+For `contains`, `startswith` and `endswith`, the left array is searched for a
+matching scalar member (recursively in JSON-text). The right operand remains an
+event-root scalar. Objects and null have no scalar text; right-hand arrays or
+objects never match. JSON-text traversal uses the same depth, node and array
+ceilings, checks every visited array even after a match, and preserves scalar
+text formatting, including negative zero. It does not search inside object
+properties unless the rule explicitly selects them.
 The host must not publish partial results from a failed query.
 
 ### Regex compatibility

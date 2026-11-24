@@ -99,36 +99,20 @@ impl<'a> Checker<'a, '_> {
                         continue;
                     };
                     let field_ref = item.field.modifiers.contains(&Modifier::FieldRef);
-                    let exact_ref = field_ref
-                        && !item.field.modifiers.iter().any(|modifier| {
-                            matches!(
-                                modifier,
-                                Modifier::Contains | Modifier::StartsWith | Modifier::EndsWith
-                            )
-                        });
                     if shape.kind == ScalarType::Object
-                        && !exact_ref
+                        && !field_ref
                         && !item.field.modifiers.contains(&Modifier::Exists)
                         && !item.values.iter().all(|v| matches!(v, SigmaValue::Null))
                     {
                         self.report.issue("scalar_required", field);
                     }
                     if field_ref {
-                        if !exact_ref && (shape.array || shape.kind == ScalarType::Object) {
-                            self.report.issue("fieldref_semantics_unsupported", field);
-                            continue;
-                        }
                         for value in &item.values {
                             let SigmaValue::String(name) = value else {
                                 self.report.issue("fieldref_semantics_unsupported", field);
                                 continue;
                             };
-                            if let Some(other) = self.resolve(None, &name.original, "")
-                                && !exact_ref
-                                && (other.array || other.kind == ScalarType::Object)
-                            {
-                                self.report.issue("fieldref_semantics_unsupported", field);
-                            }
+                            self.resolve(None, &name.original, "");
                         }
                     }
                 }

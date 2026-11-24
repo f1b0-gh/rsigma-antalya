@@ -1,0 +1,66 @@
+{
+  "id": "json_array_op_binding_dotted",
+  "description": "Array string field references preserve root binding, paths, scalar tags and container semantics",
+  "family": "fieldref",
+  "rule": "title: array operations\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    outer.V|fieldref|contains: W\n  condition: sel\n",
+  "events": [
+    {
+      "outer": {
+        "V": [
+          [
+            "Hello"
+          ]
+        ]
+      },
+      "W": "ell",
+      "id": 0,
+      "t": 0
+    },
+    {
+      "outer": {
+        "V": [
+          "Hello"
+        ]
+      },
+      "outer.V": [
+        "no"
+      ],
+      "W": "ell",
+      "id": 1,
+      "t": 1
+    },
+    {
+      "outer": {
+        "V": [
+          "no"
+        ]
+      },
+      "outer.V": [
+        "Hello"
+      ],
+      "W": "ell",
+      "id": 2,
+      "t": 2
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ]
+}

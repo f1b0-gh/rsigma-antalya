@@ -2790,11 +2790,11 @@ index 0000000000000000000000000000000000000000..4442ec6727e559ab9f124d32706b5343
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs b/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..341812b726e5e8d7b8e5fb627f16f69d618e93ce
+index 0000000000000000000000000000000000000000..3c34a1132705fd04b49544b02facfbe1c6507917
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs
-@@ -0,0 +1,82 @@
-+//! Exact field-reference semantics for canonical scalar event values.
+@@ -0,0 +1,125 @@
++//! Field-reference semantics for canonical scalar and scalar-array event values.
 +use super::{ClickHouseBackend, scalar};
 +use crate::error::Result;
 +use rsigma_ir::IrStrOp;
@@ -2844,6 +2844,33 @@ index 0000000000000000000000000000000000000000..341812b726e5e8d7b8e5fb627f16f69d
 +    }
 +}
 +
++/// Qualified native scalar arrays normalize their storage wrapper to
++/// Array(Dynamic), while preserving each element's scalar type and value.
++fn compare_native_arrays(a: &str, b: &str, op: IrStrOp, case_insensitive: bool) -> String {
++    let scalar = compare(a, b, op, case_insensitive);
++    let left_array = format!("dynamicElement({a}, 'Array(Dynamic)')");
++    if op == IrStrOp::Exact {
++        let right_array = format!("dynamicElement({b}, 'Array(Dynamic)')");
++        // arrayZipUnaligned would introduce Nullable(Dynamic), which the engine
++        // rejects. Out-of-range indexed reads return Dynamic NULL; the separate
++        // length check ensures those cannot make unequal arrays match.
++        let element = compare(
++            "__rsigma_left_items[__rsigma_item_index]",
++            "__rsigma_right_items[__rsigma_item_index]",
++            IrStrOp::Exact,
++            false,
++        );
++        format!(
++            "if(dynamicType({a}) = 'Array(Dynamic)' OR dynamicType({b}) = 'Array(Dynamic)', dynamicType({a}) = 'Array(Dynamic)' AND dynamicType({b}) = 'Array(Dynamic)' AND arrayElement(arrayMap((__rsigma_left_items, __rsigma_right_items) -> length(__rsigma_left_items) = length(__rsigma_right_items) AND arrayAll(__rsigma_item_index -> ifNull({element}, false), arrayEnumerate(__rsigma_left_items)), [{left_array}], [{right_array}]), 1), {scalar})"
++        )
++    } else {
++        let element = compare("__rsigma_item", b, op, case_insensitive);
++        format!(
++            "if(dynamicType({a}) = 'Array(Dynamic)', arrayExists(__rsigma_item -> ifNull({element}, false), {left_array}), {scalar})"
++        )
++    }
++}
++
 +impl ClickHouseBackend {
 +    pub(super) fn canonical_native_field_ref(
 +        &self,
@@ -2854,18 +2881,34 @@ index 0000000000000000000000000000000000000000..341812b726e5e8d7b8e5fb627f16f69d
 +    ) -> Result<String> {
 +        let operand = |field: &str| -> Result<(String, String)> {
 +            let value = self.field_expr(field)?;
++            let array = self.array_fields.contains(field);
++            let mut dynamic = if array {
++                format!("CAST(CAST({value}, 'Array(Dynamic)'), 'Dynamic')")
++            } else {
++                scalar::dynamic(&value)
++            };
 +            let present = if let Some((state, _)) = self.state_guard(field, None)? {
++                if array {
++                    // Physical [] encodes both absent and whole-field null.
++                    // Only state 2 carries an actual array value.
++                    dynamic = format!("if({state} = 2, {dynamic}, CAST(NULL AS Dynamic))");
++                }
 +                format!("{state} != 0")
 +            } else if self.required_fields.contains(field) {
 +                "true".into()
 +            } else {
 +                format!("isNotNull({value})")
 +            };
-+            Ok((scalar::dynamic(&value), present))
++            Ok((dynamic, present))
 +        };
 +        let (a, present_a) = operand(left)?;
 +        let (b, present_b) = operand(right)?;
-+        let comparison = compare(
++        let comparator = if self.array_fields.contains(left) || self.array_fields.contains(right) {
++            compare_native_arrays
++        } else {
++            compare
++        };
++        let comparison = comparator(
 +            "__rsigma_ref_left",
 +            "__rsigma_ref_right",
 +            op,
@@ -3441,10 +3484,10 @@ index 0000000000000000000000000000000000000000..cbd312106e6e7a1a64941c7be34b81d6
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0448d96e54eca91f9ccb981869e5e7739c448f26
+index 0000000000000000000000000000000000000000..e419b2a77f9a232377eb81f6e026128517b25da0
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,56 @@
 +//! Root or scoped left operand and an event-root right operand.
 +use super::Location;
 +use crate::{backends::clickhouse::ClickHouseBackend, error::Result};
@@ -3459,7 +3502,7 @@ index 0000000000000000000000000000000000000000..0448d96e54eca91f9ccb981869e5e773
 +        case_insensitive: bool,
 +    ) -> Result<String> {
 +        if self.json_scope.is_none() {
-+            return self.bind_document_kind(None, op == IrStrOp::Exact, |bound| {
++            return self.bind_document_kind(None, true, |bound| {
 +                bound.text_field_ref(left, right, op, case_insensitive)
 +            });
 +        }
@@ -3495,17 +3538,18 @@ index 0000000000000000000000000000000000000000..0448d96e54eca91f9ccb981869e5e773
 +            ));
 +        }
 +
++        let array = self.text_array_string_ref(left, b, op, case_insensitive)?;
 +        Ok(format!(
-+            "arrayElement(arrayMap(({a}, {b}, __rsigma_ref_raw_left, __rsigma_ref_raw_right) -> if(throwIf(JSONType(__rsigma_ref_raw_left) IN ('Array', 'Object') OR JSONType(__rsigma_ref_raw_right) IN ('Array', 'Object'), 'RSigma: fieldref requires scalar fields') = 0, ifNull(notEmpty(__rsigma_ref_raw_left) AND notEmpty(__rsigma_ref_raw_right) AND ({compare}), false), false), [{left_value}], [{right_value}], [{left_raw}], [{right_raw}]), 1)"
++            "arrayElement(arrayMap(({a}, {b}, __rsigma_ref_raw_left, __rsigma_ref_raw_right) -> ifNull(notEmpty(__rsigma_ref_raw_left) AND notEmpty(__rsigma_ref_raw_right) AND if(JSONType(__rsigma_ref_raw_left) = 'Array', {array}, {compare}), false), [{left_value}], [{right_value}], [{left_raw}], [{right_raw}]), 1)"
 +        ))
 +    }
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d250c70d535ceb155bd2bf452512a526f7cb9226
+index 0000000000000000000000000000000000000000..30beb39b94f4cee55b09f488bf02b5cb91fc4a9a
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,204 @@
 +//! Preserve scalar types before raw subtree extraction normalizes JSON numbers.
 +//! Keys stay unchanged. Value strings and numbers receive disjoint tags; bools
 +//! and null retain their JSON types. The compact walk then needs no dynamic
@@ -3522,12 +3566,12 @@ index 0000000000000000000000000000000000000000..d250c70d535ceb155bd2bf452512a526
 +    while let Some(detection) = pending.pop() {
 +        match detection {
 +            IrDetection::AllOf(items) => {
-+                if items.iter().any(|item| exact_reference(&item.matcher)) {
++                if items.iter().any(|item| field_reference(&item.matcher)) {
 +                    return true;
 +                }
 +            }
 +            IrDetection::Keywords(matcher) => {
-+                if exact_reference(matcher) {
++                if field_reference(matcher) {
 +                    return true;
 +                }
 +            }
@@ -3538,13 +3582,11 @@ index 0000000000000000000000000000000000000000..d250c70d535ceb155bd2bf452512a526
 +    }
 +    false
 +}
-+fn exact_reference(matcher: &IrMatcher) -> bool {
++fn field_reference(matcher: &IrMatcher) -> bool {
 +    let mut pending = vec![matcher];
 +    while let Some(matcher) = pending.pop() {
 +        match matcher {
-+            IrMatcher::FieldRef {
-+                op: IrStrOp::Exact, ..
-+            } => return true,
++            IrMatcher::FieldRef { .. } => return true,
 +            IrMatcher::AnyOf(items) | IrMatcher::AllOf(items) => pending.extend(items),
 +            IrMatcher::Not(inner) | IrMatcher::TimestampPart { inner, .. } => pending.push(inner),
 +            _ => {}
@@ -3564,9 +3606,10 @@ index 0000000000000000000000000000000000000000..d250c70d535ceb155bd2bf452512a526
 +    let integer = "JSONExtract(__rsigma_token, 'Int64')";
 +    let unsigned = "JSONExtract(__rsigma_token, 'UInt64')";
 +    // EventValue promotes unsigned integers above Int64::MAX to Float64.
-+    // Float bits retain equality exactly, with signed zero normalized.
++    // Retain signed zero for string operators; structural equality handles
++    // the two zero encodings as equal without changing their text rendering.
 +    let number = format!(
-+        "if(JSONType(__rsigma_token) = 'Int64' OR (JSONType(__rsigma_token) = 'UInt64' AND {unsigned} <= toUInt64('9223372036854775807')), concat('\"i', toString({integer}), '\"'), concat('\"f', toString(reinterpretAsUInt64(if({value} = 0, toFloat64(0), {value}))), '\"'))"
++        "if(JSONType(__rsigma_token) = 'Int64' OR (JSONType(__rsigma_token) = 'UInt64' AND {unsigned} <= toUInt64('9223372036854775807')), concat('\"i', toString({integer}), '\"'), concat('\"f', toString(reinterpretAsUInt64({value})), '\"'))"
 +    );
 +    format!(
 +        "arrayStringConcat(arrayMap(__rsigma_token -> multiIf(endsWith(__rsigma_token, ':'), __rsigma_token, startsWith(__rsigma_token, '\"'), concat('\"s', substring(__rsigma_token, 2)), match(__rsigma_token, '^[-0-9]'), {number}, __rsigma_token), extractAll(__rsigma_original, {tokens})))"
@@ -3598,6 +3641,63 @@ index 0000000000000000000000000000000000000000..d250c70d535ceb155bd2bf452512a526
 +        ))
 +    }
 +
++    /// String field references recurse through left arrays only. Objects and
++    /// null have no scalar text; they must never be JSON-stringified.
++    pub(super) fn text_array_string_ref(
++        &self,
++        left: &str,
++        right_value: &str,
++        op: IrStrOp,
++        case_insensitive: bool,
++    ) -> Result<String> {
++        // Tags come exclusively from tagged_document. Safe numeric parsers are
++        // necessary because the engine may evaluate unused multiIf branches.
++        let decoded = "multiIf(JSONType(__rsigma_leaf) = 'Bool', CAST(JSONExtract(__rsigma_leaf, 'Bool'), 'Dynamic'), startsWith(__rsigma_tag, 's'), CAST(substring(__rsigma_tag, 2), 'Dynamic'), startsWith(__rsigma_tag, 'i'), CAST(toInt64OrZero(substring(__rsigma_tag, 2)), 'Dynamic'), startsWith(__rsigma_tag, 'f'), CAST(reinterpretAsFloat64(toUInt64OrZero(substring(__rsigma_tag, 2))), 'Dynamic'), CAST(NULL, 'Dynamic'))";
++        let compare = super::super::field_ref::compare(
++            "__rsigma_decoded",
++            "__rsigma_array_rhs",
++            op,
++            case_insensitive,
++        );
++        let matches = bind(
++            "__rsigma_tag",
++            "JSONExtractString(__rsigma_leaf)",
++            &bind(
++                "__rsigma_decoded",
++                decoded,
++                &format!("toUInt8(ifNull({compare}, false))"),
++            ),
++        );
++        let node = format!(
++            "({matches}, JSONExtractArrayRaw(__rsigma_leaf), toUInt8(length(JSONExtractArrayRaw(__rsigma_leaf)) > 4096))"
++        );
++        let evaluated = format!(
++            "arrayMap(__rsigma_leaf -> {node}, if(__rsigma_walk.4 OR __rsigma_walk.3 + length(__rsigma_walk.1) > {NODES}, [], __rsigma_walk.1))"
++        );
++        let step = bind(
++            "__rsigma_nodes",
++            &evaluated,
++            "(arrayFlatten(arrayMap(n -> n.2, __rsigma_nodes)), toUInt8(__rsigma_walk.2 OR arrayExists(n -> n.1, __rsigma_nodes)), __rsigma_walk.3 + length(__rsigma_walk.1), toUInt8(__rsigma_walk.4 OR arrayExists(n -> n.3, __rsigma_nodes)))",
++        );
++        let seed = "if(JSONType(__rsigma_array_root) = 'Array', [__rsigma_array_root], [])";
++        let fold = format!(
++            "arrayFold((__rsigma_walk, __rsigma_depth) -> {step}, range(if(empty({seed}), 0, {})), ({seed}, toUInt8(0), toUInt64(0), toUInt8(0)))",
++            DEPTH + 1,
++        );
++        let checked = bind(
++            "__rsigma_tree",
++            &fold,
++            &format!(
++                "if(throwIf(notEmpty(__rsigma_tree.1) OR __rsigma_tree.3 > {NODES} OR __rsigma_tree.4, 'RSigma: array fieldref depth, nodes or array limit') = 0, __rsigma_tree.2, toUInt8(0))"
++            ),
++        );
++        Ok(bind(
++            "__rsigma_array_root",
++            &self.tagged_json_raw(left)?,
++            &bind("__rsigma_array_rhs", right_value, &checked),
++        ))
++    }
++
 +    pub(super) fn text_structured_equal(
 +        &self,
 +        left: &str,
@@ -3613,7 +3713,7 @@ index 0000000000000000000000000000000000000000..d250c70d535ceb155bd2bf452512a526
 +        let children =
 +            |side| format!("if({side}.1 = 'Object', arrayMap(kv -> kv.2, {side}.2), {side}.3)");
 +        let invalid = "length(arrayDistinct(arrayMap(kv -> kv.1, l.2))) != length(l.2) OR length(arrayDistinct(arrayMap(kv -> kv.1, r.2))) != length(r.2) OR greatest(length(l.3), length(r.3)) > 4096";
-+        let equal = "l.1 = r.1 AND multiIf(l.1 = 'Object', arrayMap(kv -> kv.1, l.2) = arrayMap(kv -> kv.1, r.2), l.1 = 'Array', length(l.3) = length(r.3), l.1 = 'String', l.4 = r.4, l.5 = r.5)";
++        let equal = "l.1 = r.1 AND multiIf(l.1 = 'Object', arrayMap(kv -> kv.1, l.2) = arrayMap(kv -> kv.1, r.2), l.1 = 'Array', length(l.3) = length(r.3), l.1 = 'String', l.4 = r.4 OR (l.4 IN ('f0', 'f9223372036854775808') AND r.4 IN ('f0', 'f9223372036854775808')), l.5 = r.5)";
 +        let node = format!(
 +            "arrayElement(arrayMap((l, r) -> tuple(toUInt8({equal}), arrayMap(k -> (ifNull(k.1, ''), ifNull(k.2, '')), arrayZipUnaligned({}, {})), toUInt8({invalid})), [{}], [{}]), 1)",
 +            children("l"),
@@ -3656,7 +3756,7 @@ index 0000000000000000000000000000000000000000..d250c70d535ceb155bd2bf452512a526
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0050651e2cc7d51f6c5f0780166acf43be654cb2
+index 0000000000000000000000000000000000000000..917001d5279eb9b5b5222e6d09af5f58596649bf
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 @@ -0,0 +1,1797 @@
@@ -5217,6 +5317,11 @@ index 0000000000000000000000000000000000000000..0050651e2cc7d51f6c5f0780166acf43
 +                .text_field_ref(field1, field2, op, case_insensitive)
 +                .map(ConvertResult::Query);
 +        }
++        if self.canonical_field_refs && !self.has_json_storage() {
++            return self
++                .canonical_native_field_ref(field1, field2, op, case_insensitive)
++                .map(ConvertResult::Query);
++        }
 +        for field in [field1, field2] {
 +            if self.array_fields.contains(field) {
 +                return Err(ArrayProfileError::FieldReference {
@@ -5224,11 +5329,6 @@ index 0000000000000000000000000000000000000000..0050651e2cc7d51f6c5f0780166acf43
 +                }
 +                .into());
 +            }
-+        }
-+        if self.canonical_field_refs && !self.has_json_storage() {
-+            return self
-+                .canonical_native_field_ref(field1, field2, op, case_insensitive)
-+                .map(ConvertResult::Query);
 +        }
 +        let wrap = |f: &str| -> Result<String> {
 +            let e = self.any_text_expr(f)?;
@@ -9988,10 +10088,10 @@ index 0000000000000000000000000000000000000000..e4c48678643e77685228ac2875b4e456
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..eb876f70fc02dfdd6f78f48c721f8a70e3ad45f0
+index 0000000000000000000000000000000000000000..7abad94c29350c895f003a2bee063fe216868a37
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,191 @@
 +use super::*;
 +use rsigma_convert::backends::clickhouse::FieldState;
 +fn backend(array: bool) -> ClickHouseBackend {
@@ -10127,12 +10227,68 @@ index 0000000000000000000000000000000000000000..eb876f70fc02dfdd6f78f48c721f8a70
 +    }
 +    Ok(())
 +}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_array_fieldrefs_validate_both_state_columns_even_when_comparison_is_false()
++-> TestResult<()> {
++    let mut b = backend(true);
++    b.array_fields.insert("w".into());
++    b.state_fields.insert(
++        "w".into(),
++        FieldState {
++            column: "w_state".into(),
++            optional: true,
++            nullable: true,
++            array: true,
++        },
++    );
++    for modifier in ["", "|contains"] {
++        let yaml = format!(
++            "title: arrays\nlogsource: {{category: test}}\ndetection: {{sel: {{'v|fieldref{modifier}': w}}, condition: sel}}\n"
++        );
++        let output = convert_collection(&b, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++        assert!(output.errors.is_empty());
++        let query = output
++            .queries
++            .first()
++            .and_then(|r| r.queries.first())
++            .ok_or(TestError::Missing("native array reference query"))?;
++        for row in [
++            "(['x'],0,[],2)",
++            "([],3,[],2)",
++            "([],2,['x'],1)",
++            "([],0,[],3)",
++        ] {
++            let sql = format!(
++                "CREATE TABLE security_events(v Array(Nullable(String)),v_state UInt8,w Array(Nullable(String)),w_state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES {row}; SELECT count() FROM ({query});"
++            );
++            let error = execute(&sql)
++                .err()
++                .ok_or(TestError::Missing("array state refusal"))?;
++            assert!(
++                error
++                    .to_string()
++                    .contains("RSigma: invalid field state/value"),
++                "{error}"
++            );
++        }
++        let sql = format!(
++            "CREATE TABLE security_events(v Array(Nullable(String)),v_state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES ([],2); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("array field resolution"))?;
++        assert!(error.to_string().contains("UNKNOWN_IDENTIFIER"), "{error}");
++    }
++    Ok(())
++}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9637c98ea62d7cfbcdded03e7b3beeba013e26cb
+index 0000000000000000000000000000000000000000..2102ae1676861fab2b4da32d070996a408053dae
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,267 @@
 +use super::*;
 +fn rule(field: &str) -> String {
 +    format!(
@@ -10379,26 +10535,24 @@ index 0000000000000000000000000000000000000000..9637c98ea62d7cfbcdded03e7b3beeba
 +
 +#[test]
 +#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
-+fn scoped_string_fieldref_refuses_containers_even_after_a_matching_member() -> TestResult<()> {
++fn scoped_string_fieldref_traverses_arrays_and_ignores_objects() -> TestResult<()> {
 +    let yaml = "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      x|fieldref|contains: other\n  condition: sel";
 +    let query = one_query(yaml, "default", &[("json_string_field", "data")])?;
-+    for raw in [
-+        r#"{"items":[{"x":"a"},{"x":["a"]}],"other":"a"}"#,
-+        r#"{"items":[{"x":"a"}],"other":{"x":"a"}}"#,
++    for (raw, expected) in [
++        (r#"{"items":[{"x":"a"},{"x":["a"]}],"other":"a"}"#, "1\n"),
++        (r#"{"items":[{"x":[["abc"]]}],"other":"b"}"#, "1\n"),
++        (r#"{"items":[{"x":{"k":"abc"}}],"other":"b"}"#, "0\n"),
++        (r#"{"items":[{"x":"a"}],"other":{"x":"a"}}"#, "0\n"),
++        (
++            r#"{"items":[{"x":["abc"],"other":"b"}],"other":"z"}"#,
++            "0\n",
++        ),
 +    ] {
 +        let sql = format!(
 +            "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
 +            rsigma_convert::backends::clickhouse::str_literal(raw)
 +        );
-+        let error = execute(&sql)
-+            .err()
-+            .ok_or(TestError::Missing("scoped fieldref container refusal"))?;
-+        assert!(
-+            error
-+                .to_string()
-+                .contains("fieldref requires scalar fields"),
-+            "{error}"
-+        );
++        assert_eq!(execute(&sql)?, expected, "{raw}");
 +    }
 +    Ok(())
 +}
@@ -10720,10 +10874,10 @@ index 0000000000000000000000000000000000000000..ff0ed39fd70a20319c5a2a6565e3733e
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs b/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ec43744c6bd454226c6d0dedc355381ff24832d2
+index 0000000000000000000000000000000000000000..6c93add589773b00688263c39360018b58493df4
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,199 @@
 +use super::*;
 +
 +fn query(field: &str) -> TestResult<String> {
@@ -10812,6 +10966,8 @@ index 0000000000000000000000000000000000000000..ec43744c6bd454226c6d0dedc355381f
 +            "1\n",
 +        ),
 +        (r#"{"V":[-0.0],"W":[0]}"#, "0\n"),
++        (r#"{"V":[-0.0],"W":[0.0]}"#, "1\n"),
++        (r#"{"V":[0.0],"W":[-0.0]}"#, "1\n"),
 +    ] {
 +        assert_eq!(run(&query, document)?, expected, "{document}");
 +    }
@@ -10852,6 +11008,72 @@ index 0000000000000000000000000000000000000000..ec43744c6bd454226c6d0dedc355381f
 +    refused(
 +        &query,
 +        r#"{"items":[{"V":{"a":1}},{"V":{"a":1,"a":2}}],"W":{"a":1}}"#,
++    )?;
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn array_string_refs_enforce_depth_nodes_and_array_limits_after_matches() -> TestResult<()> {
++    let query = one_query(
++        "title: arrays\nlogsource: {category: test}\ndetection: {sel: {'V|fieldref|contains': W}, condition: sel}",
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    let nested = |depth: usize| format!("{}\"match\"{}", "[".repeat(depth), "]".repeat(depth));
++    assert_eq!(
++        run(&query, &format!(r#"{{"V":{},"W":"match"}}"#, nested(10)))?,
++        "1\n"
++    );
++    refused(&query, &format!(r#"{{"V":{},"W":"match"}}"#, nested(11)))?;
++    let wide = serde_json::json!(vec!["match"; 4097]);
++    refused(&query, &format!(r#"{{"V":{wide},"W":"match"}}"#))?;
++    let many = serde_json::json!(vec![vec!["match"; 4096]; 17]);
++    refused(&query, &format!(r#"{{"V":{many},"W":"match"}}"#))?;
++    // A prior match cannot hide an invalid later branch.
++    refused(
++        &query,
++        &format!(r#"{{"V":["match",{}],"W":"match"}}"#, nested(10)),
++    )?;
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn array_string_refs_preserve_raw_tokens_and_logical_path_presence() -> TestResult<()> {
++    let query_for = |field: &str| {
++        one_query(
++            &format!(
++                "title: arrays\nlogsource: {{category: test}}\ndetection: {{sel: {{'{field}|fieldref|contains': W}}, condition: sel}}"
++            ),
++            "default",
++            &[("json_string_field", "data")],
++        )
++    };
++    let root = query_for("V")?;
++    for (raw, expected) in [
++        (r#"{"V":[[-0.0]],"W":"-0"}"#, "1\n"),
++        (r#"{"V":[[1e-7]],"W":"0.0000001"}"#, "1\n"),
++        (r#"{"V":[["\u0061\"\\b"]],"W":"a\"\\b"}"#, "1\n"),
++        (r#"{"V":[["f0","i1","sX"]],"W":"f0"}"#, "1\n"),
++        (r#"{"V":[[{"k":"match"}]],"W":"match"}"#, "0\n"),
++    ] {
++        assert_eq!(run(&root, raw)?, expected, "{raw}");
++    }
++    let absent = query_for("items[0].V")?;
++    let too_deep = format!("{}0{}", "[".repeat(12), "]".repeat(12));
++    assert_eq!(
++        run(
++            &absent,
++            &format!(r#"{{"items":{{"V":{too_deep}}},"W":"0"}}"#)
++        )?,
++        "0\n"
++    );
++    let nested = query_for("outer.V")?;
++    refused(&nested, r#"{"outer":[{"V":["match"]}],"W":"match"}"#)?;
++    refused(
++        &nested,
++        r#"{"outer":{"V":["match"],"V":["other"]},"W":"match"}"#,
 +    )?;
 +    Ok(())
 +}

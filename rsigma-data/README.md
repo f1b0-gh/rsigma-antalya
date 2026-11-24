@@ -150,7 +150,7 @@ included in the report. Existing collections with parser diagnostics are refused
 | `column_missing` / `column_type_mismatch` | Physical metadata differs from the field contract |
 | `logsource_mismatch` | The declared source does not satisfy the rule logsource |
 | `presence_lost` / `array_presence_lost` | Flat encoding cannot preserve semantics required here |
-| `fieldref_semantics_unsupported` | Field comparison lacks presence metadata, or uses unsupported native arrays/container string operations |
+| `fieldref_semantics_unsupported` | Field comparison lacks presence metadata or uses a non-string field name |
 | `backend_error_title_ambiguous` | A converter failure cannot be attributed uniquely among duplicate titles |
 | `scalar_required` | A grouping/value input is an array |
 | `dependency_unresolved` / `dependency_incompatible` | A referenced rule cannot be used |

@@ -1,0 +1,92 @@
+{
+  "id": "json_array_op_qualified_object",
+  "description": "Array string field references preserve root binding, paths, scalar tags and container semantics",
+  "family": "fieldref",
+  "rule": "title: array operations\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    V|fieldref|contains: W\n  condition: sel\n",
+  "events": [
+    {
+      "v": {
+        "a": [
+          1
+        ],
+        "s": "Hello"
+      },
+      "w": {
+        "a": [
+          1
+        ],
+        "s": "Hello"
+      },
+      "id": 0,
+      "t": 0
+    },
+    {
+      "v": null,
+      "w": null,
+      "id": 1,
+      "t": 1
+    }
+  ],
+  "schema": {
+    "data": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [],
+  "expected_eval": [],
+  "data_contract": {
+    "version": 2,
+    "dataset": "structures",
+    "logsource": {
+      "category": "test"
+    },
+    "json_string_column": "data",
+    "fields": {
+      "V": {
+        "path": [
+          "v"
+        ],
+        "column": "V",
+        "type": "object",
+        "array": false,
+        "optional": true,
+        "nullable": true,
+        "properties": {
+          "a": {
+            "type": "int64",
+            "array": true,
+            "element_nullable": true
+          },
+          "s": {
+            "type": "string",
+            "optional": true,
+            "nullable": true
+          }
+        }
+      },
+      "W": {
+        "path": [
+          "w"
+        ],
+        "column": "W",
+        "type": "object",
+        "array": false,
+        "optional": true,
+        "nullable": true,
+        "properties": {
+          "a": {
+            "type": "int64",
+            "array": true,
+            "element_nullable": true
+          },
+          "s": {
+            "type": "string",
+            "optional": true,
+            "nullable": true
+          }
+        }
+      }
+    }
+  }
+}
