@@ -1,0 +1,22 @@
+[package]
+name = "rsigma-wasm-smoke"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# CI-only fixture that links rsigma-parser and rsigma-eval into a cdylib and
+# exports a self-test entry point. CI instantiates the module in Wasmtime to
+# verify that parsing and evaluation work without JavaScript imports.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rsigma-parser = { path = "../../local/upstream/rsigma/crates/rsigma-parser", default-features = false }
+rsigma-eval = { path = "../../local/upstream/rsigma/crates/rsigma-eval", default-features = false }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+# Abort on panic so a failed self-test assertion traps the module and the host
+# runtime exits non-zero, turning the smoke test red.
+panic = "abort"

@@ -1,0 +1,920 @@
+//! Bounded deduplication before predicates/correlation. A SealedHot reference
+//! requires a host-owned immutable copy retained for the run; a live mutable
+//! MergeTree table is not a replay snapshot. LO owns acquisition intent, writer
+//! isolation and publication-linked retention; this module validates references.
+use crate::{
+    PreparationLimits, PreparedSelect,
+    alerts::{HitAnchor, HitProfile},
+    prepare,
+};
+use antalya_rs::Parameter;
+use rsigma_convert::backends::clickhouse::{ClickHouseBackend, quote_ident, str_literal};
+use rsigma_parser::{SigmaCollection, WindowMode};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::{self, Write},
+    sync::Arc,
+};
+
+pub mod ecspect;
+pub mod hot;
+mod restore;
+
+#[derive(thiserror::Error)]
+pub enum SourceError {
+    #[error("the original ECSpect projection must be bound before preparing a scan")]
+    ProjectionRequired,
+    #[error("ECSpect projection does not match the retained source selection")]
+    ProjectionMismatch,
+    #[error("ECSpect source projection failed")]
+    Projection(#[source] Box<ecspect::ProjectionError>),
+    #[error("invalid or unsupported saved source manifest")]
+    Manifest,
+    #[error("source metadata or physical identity changed")]
+    ChangedSource,
+    #[error("source metadata query failed")]
+    Client(#[from] antalya_rs::Error),
+    #[error("Iceberg catalog verification failed")]
+    Catalog(#[from] crate::catalog::CatalogError),
+    #[error("invalid source scan bounds")]
+    Bounds,
+    #[error("source scan does not include required correlation history")]
+    InsufficientHistory,
+    #[error("tumbling source interval must contain complete epoch-aligned buckets")]
+    PartialBucket,
+    #[error("source schemas do not describe the same logical fields")]
+    Schema,
+    #[error("unsupported source column type")]
+    ColumnType,
+    #[error("source plan exceeds resource limits")]
+    Limit,
+    #[error("invalid source identity or scope")]
+    Identity,
+    #[error("source overrides are not allowed in scheduled rules")]
+    SourceOverride,
+    #[error("one independently pinned Iceberg source is supported per SELECT")]
+    MultipleIcebergSources,
+    #[error("source SQL conversion failed")]
+    Convert(#[from] rsigma_convert::ConvertError),
+    #[error("source output profile cannot produce bounded alerts")]
+    Profile(#[from] crate::alerts::AlertError),
+    #[error("source preparation failed")]
+    Prepare(#[from] crate::Error),
+    #[error("source manifest serialization failed")]
+    Json(#[from] serde_json::Error),
+    #[error("source identity encoding failed")]
+    Encoding(#[from] fmt::Error),
+}
+impl fmt::Debug for SourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+#[derive(Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct ScanWindow {
+    from: i64,
+    to: i64,
+    scan_from: i64,
+    as_of: i64,
+    history: i64,
+}
+impl ScanWindow {
+    pub fn new(from: i64, to: i64, history: i64) -> Result<Self, SourceError> {
+        if from >= to || history < 0 {
+            return Err(SourceError::Bounds);
+        }
+        Ok(Self {
+            from,
+            to,
+            history,
+            scan_from: from.checked_sub(history).ok_or(SourceError::Bounds)?,
+            as_of: to.checked_sub(1).ok_or(SourceError::Bounds)?,
+        })
+    }
+    pub fn scan_from_micros(&self) -> i64 {
+        self.scan_from
+    }
+    pub fn as_of_micros(&self) -> i64 {
+        self.as_of
+    }
+    pub fn from_micros(&self) -> i64 {
+        self.from
+    }
+    pub fn to_micros(&self) -> i64 {
+        self.to
+    }
+}
+#[derive(Clone, Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SourceVersion {
+    SealedHot {
+        table_uuid: uuid::Uuid,
+    },
+    Iceberg {
+        table_uuid: uuid::Uuid,
+        snapshot_id: i64,
+    },
+}
+impl SourceVersion {
+    fn validate(&self) -> Result<(), SourceError> {
+        match self {
+            Self::SealedHot { table_uuid } if table_uuid.is_nil() => Err(SourceError::Identity),
+            Self::Iceberg {
+                table_uuid,
+                snapshot_id,
+            } if table_uuid.is_nil() || *snapshot_id <= 0 => Err(SourceError::Identity),
+            _ => Ok(()),
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scalar {
+    Text,
+    Bool,
+    Int,
+    UInt,
+    Float,
+    Time,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LogicalType {
+    scalar: Scalar,
+    array: bool,
+}
+impl LogicalType {
+    fn parse(input: &str) -> Result<Self, SourceError> {
+        if input.len() > 256 {
+            return Err(SourceError::Limit);
+        }
+        let mut value = input;
+        let mut array = false;
+        for _ in 0..5 {
+            if let Some(inner) = value
+                .strip_prefix("Nullable(")
+                .and_then(|v| v.strip_suffix(')'))
+            {
+                value = inner;
+            } else if let Some(inner) = value
+                .strip_prefix("LowCardinality(")
+                .and_then(|v| v.strip_suffix(')'))
+            {
+                value = inner;
+            } else if let Some(inner) = value
+                .strip_prefix("Array(")
+                .and_then(|v| v.strip_suffix(')'))
+            {
+                if array {
+                    return Err(SourceError::ColumnType);
+                }
+                array = true;
+                value = inner;
+            } else {
+                break;
+            }
+        }
+        let scalar = match value {
+            "String" | "UUID" | "IPv4" | "IPv6" => Scalar::Text,
+            "Bool" => Scalar::Bool,
+            "Int8" | "Int16" | "Int32" | "Int64" => Scalar::Int,
+            "UInt8" | "UInt16" | "UInt32" | "UInt64" => Scalar::UInt,
+            "Float32" | "Float64" => Scalar::Float,
+            "DateTime" => Scalar::Time,
+            v if v.starts_with("DateTime(") && v.ends_with(')') => Scalar::Time,
+            v if v.starts_with("DateTime64(") && v.ends_with(')') => {
+                let body = v
+                    .strip_prefix("DateTime64(")
+                    .and_then(|v| v.strip_suffix(')'))
+                    .ok_or(SourceError::ColumnType)?;
+                let precision = body
+                    .split(',')
+                    .next()
+                    .ok_or(SourceError::ColumnType)?
+                    .trim();
+                if !matches!(precision, "0" | "1" | "2" | "3" | "4" | "5" | "6") {
+                    return Err(SourceError::ColumnType);
+                }
+                Scalar::Time
+            }
+            _ => return Err(SourceError::ColumnType),
+        };
+        if array && scalar == Scalar::Time {
+            return Err(SourceError::ColumnType);
+        }
+        Ok(Self { scalar, array })
+    }
+    fn sql(self, required: bool) -> String {
+        let scalar = match self.scalar {
+            Scalar::Text => "String",
+            Scalar::Bool => "Bool",
+            Scalar::Int => "Int64",
+            Scalar::UInt => "UInt64",
+            Scalar::Float => "Float64",
+            Scalar::Time => "DateTime64(6, 'UTC')",
+        };
+        if self.array {
+            format!("Array(Nullable({scalar}))")
+        } else if required {
+            scalar.into()
+        } else {
+            format!("Nullable({scalar})")
+        }
+    }
+}
+#[derive(Serialize)]
+pub struct SourceSpec {
+    database: String,
+    table: String,
+    version: SourceVersion,
+    columns: BTreeMap<String, String>,
+    #[serde(skip)]
+    logical: BTreeMap<String, LogicalType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projection: Option<ecspect::ProjectionBinding>,
+    #[serde(skip)]
+    compiled: Option<Arc<ecspect::Projection>>,
+}
+pub(crate) fn identifier(value: &str) -> Result<(), SourceError> {
+    if value.is_empty()
+        || value.len() > 128
+        || value.chars().any(char::is_control)
+        || value.starts_with("__rsigma_")
+    {
+        return Err(SourceError::Identity);
+    }
+    Ok(())
+}
+pub(crate) fn swarm_name(value: &str) -> Result<(), SourceError> {
+    if value.trim().is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+        return Err(SourceError::Identity);
+    }
+    Ok(())
+}
+impl SourceSpec {
+    /// `columns` must come from metadata read under the host-approved identity.
+    /// A sealed source's writer/retention contract remains the host's obligation.
+    pub fn new(
+        database: String,
+        table: String,
+        version: SourceVersion,
+        columns: Vec<(String, String)>,
+    ) -> Result<Self, SourceError> {
+        identifier(&database)?;
+        identifier(&table)?;
+        version.validate()?;
+        if columns.is_empty() || columns.len() > 64 {
+            return Err(SourceError::Limit);
+        }
+        let mut native = BTreeMap::new();
+        let mut logical = BTreeMap::new();
+        for (name, ty) in columns {
+            identifier(&name)?;
+            let kind = LogicalType::parse(&ty)?;
+            if logical.insert(name.clone(), kind).is_some() {
+                return Err(SourceError::Schema);
+            }
+            native.insert(name, ty);
+        }
+        Ok(Self {
+            database,
+            table,
+            version,
+            columns: native,
+            logical,
+            projection: None,
+            compiled: None,
+        })
+    }
+
+    /// Bind an explicitly compiled ECSpect selection to the original physical
+    /// schema and immutable table/snapshot identity. The host must validate SDK
+    /// publication provenance and retain the descriptor/mapping at `reference`.
+    pub fn projected(
+        database: String,
+        table: String,
+        version: SourceVersion,
+        columns: Vec<(String, String)>,
+        projection: Arc<ecspect::Projection>,
+        reference: String,
+    ) -> Result<Self, SourceError> {
+        let binding = ecspect::ProjectionBinding::new(&projection, reference);
+        let mut source = Self::detached(database, table, version, columns, binding)?;
+        source.compiled = Some(projection);
+        Ok(source)
+    }
+    fn detached(
+        database: String,
+        table: String,
+        version: SourceVersion,
+        columns: Vec<(String, String)>,
+        projection: ecspect::ProjectionBinding,
+    ) -> Result<Self, SourceError> {
+        ecspect::validate_raw_columns(columns.iter().map(|(n, t)| (n.as_str(), t.as_str())))?;
+        identifier(&database)?;
+        identifier(&table)?;
+        version.validate()?;
+        let logical = projection
+            .logical()?
+            .into_iter()
+            .map(|(name, ty)| (name.to_owned(), ty))
+            .collect();
+        Ok(Self {
+            database,
+            table,
+            version,
+            logical,
+            columns: columns.into_iter().collect(),
+            projection: Some(projection),
+            compiled: None,
+        })
+    }
+}
+#[derive(Serialize)]
+pub struct SourceManifest {
+    dataset: String,
+    tenant: String,
+    tenant_field: String,
+    event_id: String,
+    timestamp: String,
+    sources: Vec<SourceSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swarm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) lease: Option<String>,
+}
+impl SourceManifest {
+    pub(crate) fn binding(&self, window: ScanWindow) -> Result<SourceBinding, SourceError> {
+        let source = self;
+        #[derive(Serialize)]
+        struct Manifest<'a> {
+            version: u8,
+            source: &'a SourceManifest,
+            window: ScanWindow,
+        }
+        let manifest = serde_json::to_value(Manifest {
+            version: if source.sources.iter().any(|s| s.projection.is_some()) {
+                4
+            } else if source.lease.is_some() {
+                3
+            } else if source.swarm.is_some() {
+                2
+            } else {
+                1
+            },
+            source,
+            window,
+        })?;
+        let encoded = serde_json::to_vec(&manifest)?;
+        if encoded.len() > 32768 {
+            return Err(SourceError::Limit);
+        }
+        let mut id = String::with_capacity(64);
+        for byte in Sha256::digest(&encoded) {
+            write!(&mut id, "{byte:02x}")?;
+        }
+        Ok(SourceBinding {
+            manifest,
+            id,
+            tenant: source.tenant.clone(),
+            window,
+        })
+    }
+    pub fn new(
+        dataset: String,
+        tenant: String,
+        tenant_field: String,
+        event_id: String,
+        timestamp: String,
+        mut sources: Vec<SourceSpec>,
+    ) -> Result<Self, SourceError> {
+        identifier(&dataset)?;
+        identifier(&tenant_field)?;
+        identifier(&event_id)?;
+        identifier(&timestamp)?;
+        if tenant.is_empty() || tenant.len() > 1024 || tenant.chars().any(char::is_control) {
+            return Err(SourceError::Identity);
+        }
+        if sources.is_empty() || sources.len() > 2 {
+            return Err(SourceError::Limit);
+        }
+        if sources
+            .iter()
+            .filter(|s| matches!(s.version, SourceVersion::Iceberg { .. }))
+            .count()
+            > 1
+        {
+            return Err(SourceError::MultipleIcebergSources);
+        }
+        if tenant_field == event_id || tenant_field == timestamp || event_id == timestamp {
+            return Err(SourceError::Schema);
+        }
+        let first = sources.first().ok_or(SourceError::Schema)?;
+        for source in &sources {
+            if let Some(binding) = &source.projection
+                && (binding.dataset != dataset
+                    || tenant_field != "tenant"
+                    || event_id != "event_id"
+                    || timestamp != "ts")
+            {
+                return Err(SourceError::Schema);
+            }
+            if source.projection.is_none()
+                && source
+                    .columns
+                    .get(&timestamp)
+                    .is_some_and(|ty| ty.contains("Nullable("))
+            {
+                return Err(SourceError::Schema);
+            }
+            if source.logical != first.logical {
+                return Err(SourceError::Schema);
+            }
+        }
+        for (name, scalar) in [
+            (&event_id, Scalar::Text),
+            (&tenant_field, Scalar::Text),
+            (&timestamp, Scalar::Time),
+        ] {
+            if first.logical.get(name)
+                != Some(&LogicalType {
+                    scalar,
+                    array: false,
+                })
+            {
+                return Err(SourceError::Schema);
+            }
+        }
+        sources.sort_by(|a, b| (&a.database, &a.table).cmp(&(&b.database, &b.table)));
+        if sources.windows(2).any(|p| {
+            p.first()
+                .zip(p.get(1))
+                .is_some_and(|(a, b)| a.database == b.database && a.table == b.table)
+        }) {
+            return Err(SourceError::Identity);
+        }
+        Ok(Self {
+            dataset,
+            tenant,
+            tenant_field,
+            event_id,
+            timestamp,
+            sources,
+            swarm: None,
+            lease: None,
+        })
+    }
+    /// Freeze an explicit object-storage swarm route with this source manifest.
+    /// Cluster membership, worker grants and identical engine builds remain
+    /// host deployment obligations. Hot MergeTree scans stay on the initiator.
+    pub fn with_swarm(mut self, cluster: String) -> Result<Self, SourceError> {
+        swarm_name(&cluster)?;
+        self.swarm = Some(cluster);
+        Ok(self)
+    }
+    /// Original evidence references to resolve through the host's retained store.
+    /// No current/latest descriptor selection is performed during restoration.
+    pub fn projection_references(&self) -> impl Iterator<Item = (&str, &[u8; 32])> {
+        self.sources
+            .iter()
+            .filter_map(|s| s.projection.as_ref())
+            .map(|p| (p.reference.as_str(), &p.id))
+    }
+    /// Attach a recompiled original mapping. Every matching source is checked
+    /// before mutation; an unknown reference or changed mapping is refused.
+    pub fn bind_projection(
+        &mut self,
+        reference: &str,
+        projection: Arc<ecspect::Projection>,
+    ) -> Result<(), SourceError> {
+        let mut found = false;
+        for binding in self
+            .sources
+            .iter()
+            .filter_map(|s| s.projection.as_ref())
+            .filter(|p| p.reference == reference)
+        {
+            if !binding.matches(&projection) {
+                return Err(SourceError::ProjectionMismatch);
+            }
+            found = true;
+        }
+        if !found {
+            return Err(SourceError::ProjectionMismatch);
+        }
+        for source in &mut self.sources {
+            if source
+                .projection
+                .as_ref()
+                .is_some_and(|p| p.reference == reference)
+            {
+                source.compiled = Some(Arc::clone(&projection));
+            }
+        }
+        Ok(())
+    }
+    fn prefix(&self) -> Result<String, SourceError> {
+        let schema = &self.sources.first().ok_or(SourceError::Schema)?.logical;
+        let mut branches = Vec::with_capacity(self.sources.len());
+        let names = schema
+            .keys()
+            .map(|n| quote_ident(n))
+            .collect::<Result<Vec<_>, _>>()?;
+        for source in &self.sources {
+            let relation = match &source.projection {
+                Some(_) => {
+                    let projection = source
+                        .compiled
+                        .as_ref()
+                        .ok_or(SourceError::ProjectionRequired)?;
+                    format!(
+                        "({})",
+                        projection
+                            .select(&source.database, &source.table)
+                            .map_err(|e| SourceError::Projection(Box::new(e)))?
+                    )
+                }
+                None => format!(
+                    "{}.{}",
+                    quote_ident(&source.database)?,
+                    quote_ident(&source.table)?
+                ),
+            };
+            let projected = schema
+                .iter()
+                .map(|(name, ty)| {
+                    let required = name == &self.event_id
+                        || name == &self.timestamp
+                        || name == &self.tenant_field;
+                    Ok(format!(
+                        "accurateCast({}, {}) AS {}",
+                        quote_ident(name)?,
+                        str_literal(&ty.sql(required)),
+                        quote_ident(name)?
+                    ))
+                })
+                .collect::<Result<Vec<_>, SourceError>>()?;
+            branches.push(format!("SELECT {} FROM {relation} WHERE toString({}) = {{rsigma_tenant:String}} AND toUnixTimestamp64Micro(toDateTime64({}, 6, 'UTC')) >= {{rsigma_scan_from:Int64}} AND toUnixTimestamp64Micro(toDateTime64({}, 6, 'UTC')) <= {{rsigma_as_of:Int64}}", projected.join(", "), quote_ident(&self.tenant_field)?, quote_ident(&self.timestamp)?, quote_ident(&self.timestamp)?));
+        }
+        let fields = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("tupleElement(__rsigma_row, {}) AS {name}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // The integrity guard is inside the selected tuple's array index, so
+        // predicates cannot choose an arbitrary conflicting duplicate first.
+        let tuple = format!("tuple({})", names.join(", "));
+        Ok(format!(
+            "WITH __rsigma_raw AS ({}), __rsigma_input AS (SELECT {fields} FROM (SELECT arrayElement([any({tuple})], toUInt64(1) + throwIf(uniqExact({tuple}) != 1 OR empty({}), 'RSigma: conflicting or empty event identity')) AS __rsigma_row FROM __rsigma_raw GROUP BY {})) SELECT * FROM (",
+            branches.join(" UNION ALL "),
+            quote_ident(&self.event_id)?,
+            quote_ident(&self.event_id)?
+        ))
+    }
+}
+pub(crate) struct SourceBinding {
+    pub(crate) manifest: Value,
+    pub(crate) id: String,
+    pub(crate) tenant: String,
+    pub(crate) window: ScanWindow,
+}
+
+/// Prepare one SELECT per rule using a shared bounded, deduplicated source.
+/// Only declared immutable hot copies and one Iceberg snapshot are accepted.
+pub fn prepare_scan(
+    collection: &SigmaCollection,
+    source: &SourceManifest,
+    window: ScanWindow,
+) -> Result<Vec<PreparedSelect>, SourceError> {
+    let limits = PreparationLimits::default();
+    if collection
+        .rules
+        .len()
+        .saturating_add(collection.correlations.len())
+        > limits.max_rules
+    {
+        return Err(crate::Error::Limit(crate::Resource::Rules).into());
+    }
+    for attrs in collection
+        .rules
+        .iter()
+        .map(|r| &r.custom_attributes)
+        .chain(collection.correlations.iter().map(|r| &r.custom_attributes))
+    {
+        if attrs.keys().any(|k| k.starts_with("clickhouse.")) {
+            return Err(SourceError::SourceOverride);
+        }
+    }
+    let mut ids = BTreeSet::new();
+    for id in collection
+        .rules
+        .iter()
+        .filter_map(|r| r.id.as_deref())
+        .chain(
+            collection
+                .correlations
+                .iter()
+                .filter_map(|r| r.id.as_deref()),
+        )
+    {
+        if !ids.insert(id) {
+            return Err(SourceError::Identity);
+        }
+    }
+    for correlation in &collection.correlations {
+        // Reject before copying group names or expanding the correlation SQL.
+        if correlation.group_by.len() > crate::alerts::MAX_GROUPS {
+            return Err(crate::alerts::AlertError::Limit.into());
+        }
+        for group in &correlation.group_by {
+            identifier(group)?;
+        }
+        let micros = correlation
+            .timespan
+            .seconds
+            .checked_mul(1_000_000)
+            .ok_or(SourceError::Bounds)?;
+        let history = i64::try_from(micros).map_err(|_| SourceError::Bounds)?;
+        if correlation.window == WindowMode::Tumbling
+            && (history <= 0
+                || window.from.rem_euclid(history) != 0
+                || window.to.rem_euclid(history) != 0)
+        {
+            return Err(SourceError::PartialBucket);
+        }
+        if history > window.history {
+            return Err(SourceError::InsufficientHistory);
+        }
+    }
+    let mut backend = ClickHouseBackend::new();
+    backend.table = "__rsigma_input".into();
+    backend.timestamp_field = source.timestamp.clone();
+    backend.event_id_field = Some(source.event_id.clone());
+    // A correlation is publishable only with its complete bounded input set.
+    // The SQL rejects larger sets instead of emitting a truncated proof.
+    backend.correlation_evidence_limit = Some(4096);
+    backend.as_of_unix_micros = Some(window.as_of);
+    let schema = &source.sources.first().ok_or(SourceError::Schema)?.logical;
+    backend.array_fields = schema
+        .iter()
+        .filter(|(_, ty)| ty.array)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut settings = BTreeMap::from([
+        ("max_rows_to_read".into(), "1000000".into()),
+        ("max_bytes_to_read".into(), "268435456".into()),
+        ("read_overflow_mode".into(), "throw".into()),
+        ("max_memory_usage".into(), "536870912".into()),
+        ("max_execution_time".into(), "30".into()),
+        ("timeout_overflow_mode".into(), "throw".into()),
+        ("max_result_rows".into(), "100000".into()),
+        ("result_overflow_mode".into(), "throw".into()),
+        ("max_threads".into(), "2".into()),
+        ("enable_global_with_statement".into(), "1".into()),
+    ]);
+    if let Some(cluster) = &source.swarm {
+        settings.insert("object_storage_cluster".into(), cluster.clone());
+    }
+    for spec in &source.sources {
+        if let SourceVersion::Iceberg { snapshot_id, .. } = spec.version {
+            settings.insert("iceberg_snapshot_id".into(), snapshot_id.to_string());
+        }
+    }
+    let binding = Arc::new(source.binding(window)?);
+    let parameters = Arc::new(BTreeMap::from([
+        (
+            "rsigma_tenant".into(),
+            Parameter::String(source.tenant.clone()),
+        ),
+        (
+            "rsigma_scan_from".into(),
+            Parameter::Int64(window.scan_from),
+        ),
+        ("rsigma_as_of".into(), Parameter::Int64(window.as_of)),
+        ("rsigma_emit_from".into(), Parameter::Int64(window.from)),
+    ]));
+    let prefix = source.prefix()?;
+    let mut prepared = prepare(collection, backend, settings)?;
+    let mut total = 0_usize;
+    for draft in &mut prepared {
+        let correlation = collection
+            .correlations
+            .iter()
+            .find(|r| r.id.as_deref() == Some(draft.rule_id.as_str()));
+        let suffix = if correlation.is_some_and(|r| r.window == WindowMode::Tumbling) {
+            ") WHERE correlation_bucket >= {rsigma_emit_from:Int64} AND correlation_bucket <= {rsigma_as_of:Int64}"
+        } else {
+            ")"
+        };
+        let size = prefix
+            .len()
+            .checked_add(draft.sql.len())
+            .and_then(|v| v.checked_add(suffix.len()))
+            .ok_or(SourceError::Limit)?;
+        total = total.checked_add(size).ok_or(SourceError::Limit)?;
+        if size > limits.max_query_bytes || total > limits.max_total_sql_bytes {
+            return Err(SourceError::Limit);
+        }
+        let mut sql = String::with_capacity(size);
+        sql.push_str(&prefix);
+        sql.push_str(&draft.sql);
+        sql.push_str(suffix);
+        crate::statement::validate(&sql)?;
+        draft.sql = sql;
+        draft.database = Some("system".into());
+        draft.parameters = Arc::clone(&parameters);
+        draft.source = Some(Arc::clone(&binding));
+        draft.profile = Some(if let Some(rule) = correlation {
+            HitProfile::Correlation {
+                groups: rule.group_by.clone(),
+                anchor: match rule.window {
+                    WindowMode::Tumbling => HitAnchor::Bucket {
+                        column: "correlation_bucket".into(),
+                    },
+                    WindowMode::Sliding => HitAnchor::Evaluation,
+                    WindowMode::Session => return Err(SourceError::SourceOverride),
+                },
+            }
+        } else {
+            HitProfile::Detection {
+                event_id: source.event_id.clone(),
+                timestamp: source.timestamp.clone(),
+            }
+        });
+        if let Some(profile) = &draft.profile {
+            profile.validate()?;
+        }
+    }
+    Ok(prepared)
+}
+
+impl SourceBinding {
+    /// Bounded metadata observations under the same reviewed destination and
+    /// principal. The host still must retain immutable snapshots until the run
+    /// ends; this check is not a transaction spanning subsequent data reads.
+    pub(crate) async fn validate(
+        &self,
+        client: &antalya_rs::AntalyaClient,
+        endpoint: &antalya_rs::Endpoint,
+        receipt: &str,
+        principal: &str,
+        catalogs: Option<&crate::catalog::Catalogs>,
+    ) -> Result<(), SourceError> {
+        validate_manifest(
+            &self.manifest,
+            client,
+            endpoint,
+            receipt,
+            principal,
+            catalogs,
+            false,
+        )
+        .await
+    }
+}
+
+async fn validate_manifest(
+    manifest: &Value,
+    client: &antalya_rs::AntalyaClient,
+    endpoint: &antalya_rs::Endpoint,
+    receipt: &str,
+    principal: &str,
+    catalogs: Option<&crate::catalog::Catalogs>,
+    live_input: bool,
+) -> Result<(), SourceError> {
+    use antalya_rs::{AuthorizationContext, AuthorizedRequest, Format, Outcome, Query};
+    use arrow_array::{Array, StringArray};
+    let sources = manifest
+        .get("source")
+        .and_then(|s| s.get("sources"))
+        .and_then(Value::as_array)
+        .ok_or(SourceError::Schema)?;
+    for source in sources {
+        let database = source
+            .get("database")
+            .and_then(Value::as_str)
+            .ok_or(SourceError::Schema)?;
+        let table = source
+            .get("table")
+            .and_then(Value::as_str)
+            .ok_or(SourceError::Schema)?;
+        let expected = source
+            .get("columns")
+            .and_then(Value::as_object)
+            .ok_or(SourceError::Schema)?;
+        let version = source.get("version").ok_or(SourceError::Schema)?;
+        let hot = version.get("kind").and_then(Value::as_str) == Some("sealed_hot");
+        let expected_id = version
+            .get("table_uuid")
+            .and_then(Value::as_str)
+            .ok_or(SourceError::Schema)?;
+        if !hot {
+            let catalog = catalogs.ok_or(crate::catalog::CatalogError::MissingBinding)?;
+            catalog
+                .verify_source(
+                    database,
+                    table,
+                    uuid::Uuid::parse_str(expected_id)
+                        .map_err(crate::catalog::CatalogError::Uuid)?,
+                    version
+                        .get("snapshot_id")
+                        .and_then(Value::as_i64)
+                        .ok_or(SourceError::Schema)?,
+                )
+                .await?;
+        }
+        // DataLakeCatalog tables are not enumerated in system.tables or
+        // system.columns on the qualified Antalya version. DESCRIBE resolves
+        // their catalog schema under the same principal and snapshot setting.
+        let sql = if hot {
+            "SELECT toString(t.uuid) AS source_uuid,t.engine AS source_engine,toString(match(t.create_table_query,'(?i)(^|[[:space:]])TTL([[:space:]]|$)')) AS has_ttl,c.name AS column_name,c.type AS column_type FROM system.tables t INNER JOIN system.columns c ON t.database=c.database AND t.name=c.table WHERE t.database={db:String} AND t.name={table:String} ORDER BY c.position LIMIT 65".into()
+        } else {
+            format!(
+                "DESCRIBE TABLE {}.{}",
+                quote_ident(database)?,
+                quote_ident(table)?
+            )
+        };
+        let mut query = Query::new(sql, format!("rsigma-source-check-{}", uuid::Uuid::new_v4()))?
+            .database("system")?
+            .setting("max_execution_time", "1")?
+            .setting("timeout_overflow_mode", "throw")?
+            .setting("max_result_rows", "65")?
+            .setting("result_overflow_mode", "throw")?
+            .setting("max_memory_usage", "67108864")?
+            .setting("max_threads", "1")?;
+        if hot {
+            query = query
+                .parameter("db", Parameter::String(database.into()))?
+                .parameter("table", Parameter::String(table.into()))?;
+        } else {
+            query = query.iceberg_snapshot(
+                version
+                    .get("snapshot_id")
+                    .and_then(Value::as_i64)
+                    .ok_or(SourceError::Schema)?,
+            )?;
+        }
+        let request = AuthorizedRequest::new(
+            query,
+            endpoint.clone(),
+            Format::ArrowStream,
+            AuthorizationContext {
+                receipt_id: receipt.into(),
+                expected_principal: principal.into(),
+            },
+        )?;
+        let mut execution = client.fetch_authorized_arrow(request).await?;
+        let mut seen = BTreeSet::new();
+        while let Some(batch) = execution.next_batch().await? {
+            let column = |name| {
+                batch
+                    .column_by_name(name)
+                    .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+                    .ok_or(SourceError::ChangedSource)
+            };
+            let names = column(if hot { "column_name" } else { "name" })?;
+            let types = column(if hot { "column_type" } else { "type" })?;
+            if types.len() != names.len() {
+                return Err(SourceError::ChangedSource);
+            }
+            for (name, ty) in names.iter().zip(types.iter()) {
+                let name = name.ok_or(SourceError::ChangedSource)?;
+                if name.len() > 128
+                    || seen.len() >= 64
+                    || expected.get(name).and_then(Value::as_str) != ty
+                    || !seen.insert(name.to_owned())
+                {
+                    return Err(SourceError::ChangedSource);
+                }
+            }
+            if hot {
+                let identities = column("source_uuid")?;
+                let engines = column("source_engine")?;
+                let ttls = column("has_ttl")?;
+                if [identities.len(), engines.len(), ttls.len()]
+                    .iter()
+                    .any(|len| *len != names.len())
+                {
+                    return Err(SourceError::ChangedSource);
+                }
+                for ((identity, engine), ttl) in
+                    identities.iter().zip(engines.iter()).zip(ttls.iter())
+                {
+                    if identity != Some(expected_id)
+                        || engine != Some("MergeTree")
+                        || (!live_input && ttl != Some("0"))
+                    {
+                        return Err(SourceError::ChangedSource);
+                    }
+                }
+            }
+        }
+        if execution.outcome() != Outcome::Succeeded || seen.len() != expected.len() {
+            return Err(SourceError::ChangedSource);
+        }
+    }
+    Ok(())
+}

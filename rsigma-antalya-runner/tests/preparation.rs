@@ -1,0 +1,338 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+use antalya_rs::{AuthorizationContext, Endpoint};
+use rsigma_antalya_runner::{Error, PreparationLimits, Resource, prepare, prepare_with_limits};
+use rsigma_convert::backends::clickhouse::ClickHouseBackend;
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Debug, thiserror::Error)]
+enum TestError {
+    #[error(transparent)]
+    Parser(#[from] rsigma_parser::SigmaParserError),
+    #[error(transparent)]
+    Prepare(#[from] Error),
+    #[error(transparent)]
+    Client(#[from] antalya_rs::Error),
+    #[error("missing prepared query")]
+    Missing,
+}
+
+const RULE: &str = "title: detection\nid: 49f487da-7466-4025-9ee0-55ac847e418c\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}";
+
+#[test]
+fn converted_select_has_frozen_settings_and_fresh_attempt_identity() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    let options = HashMap::from([
+        ("as_of_unix_micros".into(), "1794312000000000".into()),
+        ("event_id_field".into(), "event_id".into()),
+        ("settings".into(), "max_threads=2".into()),
+        ("object_storage_cluster".into(), "swarm".into()),
+    ]);
+    let host = BTreeMap::from([
+        ("max_threads".into(), "2".into()),
+        ("readonly".into(), "1".into()),
+    ]);
+    let mut first = prepare(
+        &rules,
+        ClickHouseBackend::from_options(&options),
+        host.clone(),
+    )?;
+    let second = prepare(&rules, ClickHouseBackend::from_options(&options), host)?;
+    let draft = first.pop().ok_or(TestError::Missing)?;
+    let retry = second.first().ok_or(TestError::Missing)?;
+    assert!(draft.sql().starts_with("SELECT "));
+    assert!(!draft.sql().contains("SETTINGS"));
+    assert!(!draft.sql().ends_with(';'));
+    assert_eq!(
+        draft
+            .settings()
+            .get("precise_float_parsing")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        draft
+            .settings()
+            .get("object_storage_cluster")
+            .map(String::as_str),
+        Some("swarm")
+    );
+    assert_ne!(draft.query_id(), retry.query_id());
+    let id = draft.query_id().to_owned();
+    let approved = draft.authorize(
+        Endpoint::parse("http://127.0.0.1:8123")?,
+        AuthorizationContext {
+            receipt_id: "receipt".into(),
+            expected_principal: "reader".into(),
+        },
+    )?;
+    assert_eq!(approved.query_id(), id);
+    assert_eq!(approved.receipt_id(), "receipt");
+    Ok(())
+}
+
+fn backend() -> ClickHouseBackend {
+    let mut backend = ClickHouseBackend::new();
+    backend.as_of_unix_micros = Some(1_794_312_000_000_000);
+    backend.event_id_field = Some("event_id".into());
+    backend
+}
+
+#[test]
+fn conflicting_settings_are_rejected_before_authorization() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    let mut backend = backend();
+    backend.settings.push(("max_threads".into(), "4".into()));
+    assert!(matches!(
+        prepare(
+            &rules,
+            backend,
+            BTreeMap::from([("max_threads".into(), "2".into())])
+        ),
+        Err(Error::SettingConflict)
+    ));
+    Ok(())
+}
+
+#[test]
+fn required_numeric_setting_is_bounded_and_cannot_be_disabled() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    assert!(matches!(
+        prepare(
+            &rules,
+            backend(),
+            BTreeMap::from([("precise_float_parsing".into(), "0".into())])
+        ),
+        Err(Error::SettingConflict)
+    ));
+    let bytes = "precise_float_parsing".len() + 1;
+    let exact = PreparationLimits {
+        max_settings: 1,
+        max_setting_bytes: bytes,
+        ..Default::default()
+    };
+    assert!(prepare_with_limits(&rules, backend(), BTreeMap::new(), exact).is_ok());
+    assert!(matches!(
+        prepare_with_limits(
+            &rules,
+            backend(),
+            BTreeMap::new(),
+            PreparationLimits {
+                max_settings: 0,
+                ..exact
+            }
+        ),
+        Err(Error::Limit(Resource::Settings))
+    ));
+    assert!(matches!(
+        prepare_with_limits(
+            &rules,
+            backend(),
+            BTreeMap::new(),
+            PreparationLimits {
+                max_setting_bytes: bytes - 1,
+                ..exact
+            }
+        ),
+        Err(Error::Limit(Resource::SettingBytes))
+    ));
+    Ok(())
+}
+
+#[test]
+fn lifecycle_settings_cannot_enter_through_conversion() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    for key in [
+        "log_comment",
+        "log_queries",
+        "output_format_arrow_compression_method",
+        "query_id",
+        "access_token",
+    ] {
+        let mut backend = backend();
+        backend
+            .settings
+            .push((key.into(), "sensitive-value".into()));
+        assert!(
+            matches!(
+                prepare(&rules, backend, BTreeMap::new()),
+                Err(Error::Client(_))
+            ),
+            "reserved key {key}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn historical_execution_requires_clock_and_identity() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    let mut missing_clock = backend();
+    missing_clock.as_of_unix_micros = None;
+    assert!(matches!(
+        prepare(&rules, missing_clock, BTreeMap::new()),
+        Err(Error::MissingEvaluationTime)
+    ));
+    let mut missing_identity = backend();
+    missing_identity.event_id_field = None;
+    assert!(matches!(
+        prepare(&rules, missing_identity, BTreeMap::new()),
+        Err(Error::MissingEventIdentity)
+    ));
+    let rules = rsigma_parser::parse_sigma_yaml(
+        &RULE.replace("id: 49f487da-7466-4025-9ee0-55ac847e418c\n", ""),
+    )?;
+    assert!(matches!(
+        prepare(&rules, backend(), BTreeMap::new()),
+        Err(Error::MissingRuleIdentity)
+    ));
+    Ok(())
+}
+
+#[test]
+fn preparation_limits_fail_with_typed_resource_errors() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    for (limits, resource) in [
+        (
+            PreparationLimits {
+                max_rules: 0,
+                ..Default::default()
+            },
+            Resource::Rules,
+        ),
+        (
+            PreparationLimits {
+                max_query_bytes: 1,
+                ..Default::default()
+            },
+            Resource::QueryBytes,
+        ),
+        (
+            PreparationLimits {
+                max_total_sql_bytes: 1,
+                ..Default::default()
+            },
+            Resource::TotalSqlBytes,
+        ),
+        (
+            PreparationLimits {
+                max_settings: 0,
+                ..Default::default()
+            },
+            Resource::Settings,
+        ),
+        (
+            PreparationLimits {
+                max_setting_bytes: 1,
+                ..Default::default()
+            },
+            Resource::SettingBytes,
+        ),
+    ] {
+        let result = prepare_with_limits(
+            &rules,
+            backend(),
+            BTreeMap::from([("readonly".into(), "1".into())]),
+            limits,
+        );
+        assert!(
+            matches!(result, Err(Error::Limit(actual)) if actual == resource),
+            "{resource:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_collections_cannot_become_deployments() -> Result<(), TestError> {
+    let mut rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    rules
+        .diagnostics
+        .push(rsigma_parser::CollectionDiagnostic::warning(
+            rsigma_parser::DiagnosticKind::Metadata,
+            "ignored invalid metadata",
+        ));
+    assert!(matches!(
+        prepare(&rules, backend(), BTreeMap::new()),
+        Err(Error::CollectionDiagnostics)
+    ));
+    Ok(())
+}
+
+#[test]
+fn debugging_preserves_causes_without_printing_rule_or_setting_values() -> Result<(), TestError> {
+    use std::error::Error as _;
+    let rules = rsigma_parser::parse_sigma_yaml(&RULE.replace("E: a", "E: confidential-literal"))?;
+    let draft = prepare(
+        &rules,
+        backend(),
+        BTreeMap::from([("custom_setting".into(), "sensitive-value".into())]),
+    )?;
+    assert!(!format!("{draft:?}").contains("confidential-literal"));
+    assert!(!format!("{draft:?}").contains("sensitive-value"));
+    let mut invalid = backend();
+    invalid
+        .settings
+        .push(("access_token".into(), "secret-token".into()));
+    let Err(error) = prepare(&rules, invalid, BTreeMap::new()) else {
+        return Err(TestError::Missing);
+    };
+    assert!(error.source().is_some());
+    assert!(!format!("{error:?}: {error}").contains("secret-token"));
+    Ok(())
+}
+
+#[test]
+fn inline_setting_override_cannot_bypass_request_settings() -> Result<(), TestError> {
+    static OVERRIDE_CONFIG: rsigma_convert::TextQueryConfig = rsigma_convert::TextQueryConfig {
+        and_token: "AND 1 SETTINGS log_queries=0 --",
+        ..rsigma_convert::backends::clickhouse::CLICKHOUSE_CONFIG
+    };
+    let rules = rsigma_parser::parse_sigma_yaml(&RULE.replace("E: a", "E: a, User: alice"))?;
+    let mut backend = backend();
+    backend.config = &OVERRIDE_CONFIG;
+    assert!(matches!(
+        prepare(&rules, backend, BTreeMap::new()),
+        Err(Error::Statement)
+    ));
+    Ok(())
+}
+
+#[test]
+fn preparation_keeps_queries_separate_and_sql_like_literals_intact() -> Result<(), TestError> {
+    let second = RULE
+        .replace(
+            "49f487da-7466-4025-9ee0-55ac847e418c",
+            "fefb414c-fd05-45ab-9008-71fd0530f12a",
+        )
+        .replace("E: a", "E: '{rule.title}; SETTINGS log_comment=spoof'");
+    let rules = rsigma_parser::parse_sigma_yaml(&format!("{RULE}\n---\n{second}"))?;
+    let drafts = prepare(&rules, backend(), BTreeMap::new())?;
+    assert_eq!(drafts.len(), 2);
+    assert!(drafts.iter().any(|draft| {
+        // The underscore is separately escaped for LIKE by the renderer.
+        draft.sql().contains("'{rule.title}; SETTINGS log")
+    }));
+    for draft in drafts {
+        assert!(!draft.sql().ends_with(';'));
+    }
+    Ok(())
+}
+
+#[test]
+fn approximate_sessions_and_unprojected_json_are_not_publishable_profiles() -> Result<(), TestError>
+{
+    let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    let mut approximate = backend();
+    approximate.allow_approximate_session = true;
+    assert!(matches!(
+        prepare(&rules, approximate, BTreeMap::new()),
+        Err(Error::UnsupportedProfile)
+    ));
+    let mut json = backend();
+    json.json_field = Some("data".into());
+    assert!(matches!(
+        prepare(&rules, json, BTreeMap::new()),
+        Err(Error::UnsupportedProfile)
+    ));
+    Ok(())
+}

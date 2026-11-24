@@ -1,0 +1,177 @@
+//! Restore through checked constructors; never deserialize private invariants.
+use super::ecspect::ProjectionBinding;
+use super::{
+    ScanWindow, SourceError, SourceManifest, SourceSpec, SourceVersion, identifier, swarm_name,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved<'a> {
+    version: u8,
+    #[serde(borrow)]
+    source: Manifest<'a>,
+    window: Window,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest<'a> {
+    dataset: &'a str,
+    tenant: &'a str,
+    tenant_field: &'a str,
+    event_id: &'a str,
+    timestamp: &'a str,
+    #[serde(borrow)]
+    sources: Vec<Physical<'a>>,
+    #[serde(default)]
+    swarm: Option<&'a str>,
+    #[serde(default)]
+    lease: Option<&'a str>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Physical<'a> {
+    database: &'a str,
+    table: &'a str,
+    version: SourceVersion,
+    #[serde(borrow)]
+    columns: BTreeMap<&'a str, &'a str>,
+    #[serde(default, borrow)]
+    projection: Option<ProjectionBinding<&'a str>>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Window {
+    from: i64,
+    to: i64,
+    history: i64,
+    scan_from: i64,
+    as_of: i64,
+}
+
+impl SourceManifest {
+    /// Restore a persisted manifest and its window, including swarm/lease records
+    /// and detached v4 ECSpect selections. Bind original projections before SQL.
+    /// The caller owns the
+    /// already-parsed JSON buffer (the host must bound reads before parsing). Collection
+    /// counts are checked before deserializing; strings are borrowed until their
+    /// limits are checked. No SQL or current catalog snapshot is read here.
+    pub fn restore(value: &Value) -> Result<(Self, ScanWindow), SourceError> {
+        let sources = value
+            .get("source")
+            .and_then(|s| s.get("sources"))
+            .and_then(Value::as_array)
+            .ok_or(SourceError::Manifest)?;
+        if sources.is_empty() || sources.len() > 2 {
+            return Err(SourceError::Limit);
+        }
+        for source in sources {
+            let columns = source
+                .get("columns")
+                .and_then(Value::as_object)
+                .ok_or(SourceError::Manifest)?;
+            if columns.is_empty() || columns.len() > 64 {
+                return Err(SourceError::Limit);
+            }
+            if let Some(projection) = source.get("projection") {
+                let columns = projection
+                    .get("columns")
+                    .and_then(Value::as_array)
+                    .ok_or(SourceError::Manifest)?;
+                if columns.len() < 3 || columns.len() > 64 {
+                    return Err(SourceError::Limit);
+                }
+            }
+        }
+        let saved = Saved::deserialize(value)?;
+        let projected = saved.source.sources.iter().any(|s| s.projection.is_some());
+        if projected != (saved.version == 4) {
+            return Err(SourceError::Manifest);
+        }
+        let has_swarm = value
+            .get("source")
+            .and_then(Value::as_object)
+            .is_some_and(|source| source.contains_key("swarm"));
+        let has_lease = value
+            .get("source")
+            .and_then(Value::as_object)
+            .is_some_and(|source| source.contains_key("lease"));
+        match (saved.version, saved.source.swarm, saved.source.lease) {
+            (1, None, None) if !has_swarm && !has_lease => {}
+            (2, Some(cluster), None) if !has_lease => swarm_name(cluster)?,
+            (3, swarm, Some(_)) | (4, swarm, _) => {
+                if let Some(lease) = saved.source.lease {
+                    if lease.len() != 64
+                        || !lease
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return Err(SourceError::Manifest);
+                    }
+                } else if has_lease {
+                    return Err(SourceError::Manifest);
+                }
+                if let Some(cluster) = swarm {
+                    swarm_name(cluster)?;
+                } else if has_swarm {
+                    return Err(SourceError::Manifest);
+                }
+            }
+            _ => return Err(SourceError::Manifest),
+        }
+        let w = saved.window;
+        let window = ScanWindow::new(w.from, w.to, w.history)?;
+        if window.scan_from != w.scan_from || window.as_of != w.as_of {
+            return Err(SourceError::Manifest);
+        }
+        let m = saved.source;
+        for name in [m.dataset, m.tenant_field, m.event_id, m.timestamp] {
+            identifier(name)?;
+        }
+        if m.tenant.is_empty() || m.tenant.len() > 1024 || m.tenant.chars().any(char::is_control) {
+            return Err(SourceError::Identity);
+        }
+        let mut sources = Vec::with_capacity(m.sources.len());
+        for s in m.sources {
+            identifier(s.database)?;
+            identifier(s.table)?;
+            if let Some(projection) = &s.projection {
+                projection.logical()?;
+                super::ecspect::validate_raw_columns(s.columns.iter().map(|(n, t)| (*n, *t)))?;
+            }
+            let mut columns = Vec::with_capacity(s.columns.len());
+            for (name, ty) in s.columns {
+                identifier(name)?;
+                if ty.len() > if s.projection.is_some() { 8192 } else { 256 } {
+                    return Err(SourceError::Limit);
+                }
+                columns.push((name.to_owned(), ty.to_owned()));
+            }
+            sources.push(match s.projection {
+                Some(projection) => SourceSpec::detached(
+                    s.database.into(),
+                    s.table.into(),
+                    s.version,
+                    columns,
+                    projection.into_owned(),
+                )?,
+                None => SourceSpec::new(s.database.into(), s.table.into(), s.version, columns)?,
+            });
+        }
+        let mut source = Self::new(
+            m.dataset.to_owned(),
+            m.tenant.to_owned(),
+            m.tenant_field.to_owned(),
+            m.event_id.to_owned(),
+            m.timestamp.to_owned(),
+            sources,
+        )?;
+        if let Some(cluster) = m.swarm {
+            source = source.with_swarm(cluster.to_owned())?;
+        }
+        source.lease = m.lease.map(str::to_owned);
+        Ok((source, window))
+    }
+}

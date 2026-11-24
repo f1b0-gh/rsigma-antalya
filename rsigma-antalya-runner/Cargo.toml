@@ -1,0 +1,59 @@
+[package]
+name = "rsigma-antalya-runner"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "MIT"
+publish = false
+repository = "https://github.com/f1b0-gh/rsigma-antalya"
+description = "Bounded completion-verified Antalya adapter for LO-owned detection"
+
+[workspace]
+
+[features]
+default = ["tls"]
+tls = ["antalya-rs/tls", "reqwest/rustls"]
+
+[dependencies]
+rsigma-convert = { path = "../local/upstream/rsigma/crates/rsigma-convert" }
+rsigma-parser = { path = "../local/upstream/rsigma/crates/rsigma-parser" }
+antalya-rs = { version = "=0.1.1", path = "../../antalya-rs", default-features = false, features = ["arrow"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "=0.11.1"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+arrow-array = "=59.3.3"
+arrow-schema = "=59.3.3"
+reqwest = { version = "=0.13.5", default-features = false }
+url = "=2.5.8"
+lo-tasks = { path = "../../lo-boundaries/crates/lo-tasks", default-features = false, features = ["adaptive-tasks"] }
+# Existing LO signed HTTPS transport, now consumed at snapshot dispatch.
+lo-gnap-client = { path = "../../lo-boundaries/crates/lo-gnap/client" }
+
+# Preserve LO's reviewed dependency overrides in this standalone workspace.
+[patch.crates-io]
+object_store = { path = "../../lo-boundaries/vendor/object_store-0.14.2" }
+pingora-proxy = { path = "../../lo-boundaries/vendor/pingora-proxy-0.9.0" }
+rustls = { path = "../../lo-boundaries/vendor/rustls" }
+slh-dsa = { path = "../../lo-boundaries/vendor/slh-dsa" }
+
+[dev-dependencies]
+# Reuse already-resolved LO packages to qualify the existing signed request API.
+# These test dependencies reuse existing package versions and feature selections.
+lo-gnap-core = { path = "../../lo-boundaries/crates/lo-gnap/core" }
+lo-appkey = { path = "../../lo-boundaries/crates/lo-appkey" }
+lo-kernel = { path = "../../lo-boundaries/crates/lo-kernel" }
+# Real TLS fixture; identical already-resolved versions/features to LO's client.
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+arrow-ipc = "=59.3.3"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

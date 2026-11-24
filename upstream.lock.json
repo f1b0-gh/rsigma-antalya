@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "repository": "https://github.com/timescale/rsigma.git",
+  "revision": "59d20e22830ba2c5dc941df34c3de544c55d33b6",
+  "patches": [
+    {
+      "path": "patches/rsigma/0001-clickhouse-antalya.patch",
+      "sha256": "32bc310731c7caf88b07db07b52e470281c85585234712231466c91184e45f09"
+    }
+  ],
+  "tree": "e5877c73dcb0b4c71d0c20131f1aea9cfd0c3519"
+}

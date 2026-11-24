@@ -1,0 +1,373 @@
+# ClickHouse / Antalya Backend
+
+The `clickhouse` backend (aliases: `ch`, `antalya`) converts Sigma rules into ClickHouse SQL. It targets upstream ClickHouse and Altinity's [Project Antalya](https://docs.altinity.com/altinityantalya/) builds, where security logs live as Iceberg tables in object storage and queries fan out to stateless swarm clusters.
+
+The public backend generates SQL. It does not provide an Antalya execution
+adapter, durable orchestration, or alert publication. The engine tests use
+Antalya **26.6.8.20004.altinityantalya**; compatibility with other ClickHouse
+versions depends on their SQL and JSON support.
+
+The backend rejects unsupported regex semantics, object-scope paths, and
+unsupported correlation state. JSON null/missing collapse, ingestion-time
+numeric loss, and cross-field keyword matching remain semantic limits.
+
+After preparation, run `cargo run --locked --manifest-path local/upstream/rsigma/Cargo.toml -p rsigma -- backend convert --help` for the CLI options.
+
+```bash
+rsigma backend convert rules/ -t clickhouse \
+  -O database=ice -O table=security.windows \
+  -O object_storage_cluster=swarm
+```
+
+This selects from ``ice.`security.windows` `` and appends
+`SETTINGS precise_float_parsing = 1, object_storage_cluster = 'swarm'`.
+Generated predicates include typed scalar conversion expressions described below.
+
+## Backend options
+
+Pass options via `-O key=value`. Unknown keys are ignored.
+
+| Option | Default | Effect |
+|--------|---------|--------|
+| `table` | `security_events` | Events table. Quoted as one identifier, so an Iceberg table name such as `security.windows` stays whole. Overridden by pipeline `set_state` (`table`) and the per-rule `clickhouse.table` custom attribute. |
+| `database` | unset | Database qualifying the table (`database.table`), typically a `DataLakeCatalog` database on Antalya. Overridden by pipeline state (`database`, or `schema`) and the `clickhouse.database` custom attribute. |
+| `timestamp_field` | `timestamp` | `DateTime`/`DateTime64` column used by correlation windows. |
+| `as_of_unix_micros` | current query time | Signed 64-bit epoch microseconds fixing correlation evaluation time. Every correlation excludes later events. Required for reproducible scheduled or historical queries. |
+| `event_id_field` | unset | Physical column holding stable logical event identity, including in JSON mode. Required for deterministic per-row counts when timestamps tie. |
+| `correlation_evidence_limit` | unset | Include complete sorted `(detection, event_id, timestamp)` contributions in `__rsigma_contributions`. Requires `event_id_field` and a limit of 1 to 16,384. Missing/empty identities, duplicate detection/event pairs and excess contributions fail the query; they are never truncated. Detection names are limited to 256 bytes and event IDs to 1,024 bytes. Unsupported for per-event `sliding_window` event counts. |
+| `json_field` | unset | Events live in this native `JSON` column; see [JSON mode](#json-mode). |
+| `array_fields` | unset | Comma-separated flat columns declared as scalar arrays, for example `tags,EventIDs`. The execution host must validate the source schema before dispatch. Incompatible with `json_field`. |
+| `keyword_field` | unset | Column searched by keyword detections, such as a raw `message` column; see [Keywords](#keywords). |
+| `object_storage_cluster` | unset | Antalya swarm cluster: appends `SETTINGS object_storage_cluster = '<name>'` so scans of Iceberg/Parquet data run on the swarm. |
+| `settings` | unset | Extra query settings as comma-separated `name=value` pairs, for example `settings=use_iceberg_metadata_files_cache=1,max_threads=8`. Numbers and booleans are emitted bare, anything else quoted. Setting names must be identifiers. |
+| `alert_table` | unset | Target table of the [`materialized_view`](#materializedview) format (`TO <table>`). |
+| `correlation_method` | unset | `sliding`, `tumbling`, or `session`, overriding each correlation rule's own `window`. |
+| `gap` | unset | Default session gap (for example `5m`) when a session window is requested and the rule declares none. |
+| `allow_approximate_session` | `false` | Explicitly permit session SQL that drops oversized sessions instead of splitting them. This approximation is unsuitable for publishing qualified alerts. |
+
+Identifiers that are not plain (`[A-Za-z_][A-Za-z0-9_]*`) are backtick-quoted with backslash escaping, so any field or table name is safe to emit.
+
+Malformed evaluation times, gaps, session opt-ins and settings return typed
+configuration errors. The compatibility constructor `from_options` retains these
+errors; execution hosts should call `validate_options` before authorization.
+Conversion also checks them, so invalid values never silently select a default.
+
+Every generated query requires `precise_float_parsing = 1` for evaluator-compatible
+numeric string parsing, including subnormal values. Supplying a disabling value
+returns `ConfigurationError::ImpreciseFloatParsing`; explicit `1` and `true` are
+normalized to `1`. Settings also remain on materialized-view SELECTs when later
+inserts use a different session setting. Transport integrations can call
+`ClickHouseBackend::take_query_settings` to move settings out of generated SQL;
+they must forward all returned settings on every execution. The [Antalya runner](../rsigma-antalya-runner/README.md)
+does this through `antalya-rs`, accounts for the mandatory setting in its
+limits and rejects conflicting host settings before authorization.
+
+## Modifier mapping
+
+In this table, `text_expr(field)` denotes the emitted inline scalar conversion
+expression, not a server function to install. It preserves strings and NULL,
+formats physical Float64 and promoted Float32 values like the evaluator, and
+converts UInt64 values above Int64's maximum through Float64 as the evaluator does.
+
+| Sigma modifier | ClickHouse SQL |
+|----------------|----------------|
+| equality | `text_expr(field) ILIKE 'value'`. Values without letters use equality over the text representation. This preserves string semantics for typed columns, including leading zeroes in a rule value. |
+| `contains`, `startswith`, `endswith` | `text_expr(field) ILIKE '%value%'`, `'value%'`, `'%value'`. `%`, `_` and `\` in the value are escaped so they match literally. |
+| `contains` list | A field's list of plain `contains` values becomes `multiSearchAnyCaseInsensitiveUTF8(text_expr(field), ['a', 'b', ...])`, one call per 255 values. IOC lists stay compact (an `ILIKE` per value can exceed `max_query_size`) and share one text-conversion expression across search chunks. |
+| `cased` | `LIKE` instead of `ILIKE`; a plain `cased` equality is `text_expr(field) = 'value'`. |
+| wildcards `*`, `?` | `%`, `_` in a `LIKE` pattern. |
+| `re` | `match(text_expr(field), translated_pattern)`. A parsed translation resolves Unicode classes, case folding and inline flags into explicit code-point ranges and assertions. Unsupported semantics fail conversion with typed errors. |
+| `cidr` | `toIPv4OrNull(text_expr(field)) BETWEEN toIPv4('lo') AND toIPv4('hi')` (or `toIPv6OrNull` / `toIPv6`), with the range computed at conversion time. `isIPAddressInRange` is not used because it throws on a value that is not an address, failing the whole query. |
+| number, `lt`, `lte`, `gt`, `gte` | Integer literals use checked Int64 parsing and an integer comparison, falling back to a Float64 comparison for fractional or exponent values. The comparison branches remain separate to preserve all Int64 bits, including near 2^53. Invalid strings compare as NULL. Physical Float64/Float32 values retain their bits; float rule literals use `reinterpretAsFloat64(toUInt64(bits))` to avoid SQL decimal-parser rounding; equality follows the evaluator's absolute epsilon tolerance. |
+| boolean | Case-insensitive `true`/`1`/`yes` and `false`/`0`/`no`, matching the evaluator. |
+| `null` value | `field IS NULL` |
+| `exists` | `field IS NOT NULL` / `field IS NULL` |
+| `fieldref` | `lowerUTF8(text_expr(a)) = lowerUTF8(text_expr(b))`; `contains`, `startswith`, `endswith` use `positionUTF8`, `startsWith`, `endsWith`. `cased` drops `lowerUTF8`. |
+| `neq`, `not` | `NOT ifNull(expr, false)` |
+| keywords | see [Keywords](#keywords) |
+
+A comparison on a missing field is NULL, and `NOT NULL` is still NULL, so a plain `NOT` would drop an event Sigma matches: `selection and not filter` must match when the event lacks the filtered field. `ifNull(expr, false)` makes the negation true for it. `IS NOT TRUE` would do the same, but older ClickHouse releases lack it.
+
+Array object-scope matching (`field[any]` / `field[all]`) and positional `field[N]` paths are not supported and fail conversion.
+
+Numeric text conversion expands shortest scientific notation (`1e-7` becomes
+`0.0000001`) and resolves decimal ties to match Rust Display. It preserves negative
+zero and normalizes `NaN`. String, regex, field-reference and grouping predicates
+share this representation. Numeric predicates extract the physical float directly
+instead of reparsing its printed value. Native/JSON scalar and array regressions
+cover large integer boundaries, subnormal values, Nullable and LowCardinality
+wrappers, and explicit JSON path types. Separate Float64/Float32 bit-pattern
+field-reference checks exercise the text conversion against Rust's formatting.
+
+These guarantees start with the stored value. Query settings cannot repair bits
+lost during ingestion; mixed numeric JSON arrays may already have promoted large
+integers to Float64, and LowCardinality floating-point storage merges negative
+zero with positive zero. Validate that storage preserves the intended evaluator value.
+Native types that do not need float formatting use a constant type guard, allowing
+the engine to eliminate Dynamic dispatch. A one-million-row String equality probe
+on the pinned image reduced tracked query memory from 9,068,627 bytes before that
+guard to 1,089,095 to 2,140,622 bytes across three runs. The one-row case increased by
+about 1 KiB. A maintained regression executes the large case under a 4,000,000-byte
+query limit. These are server query-tracker measurements, not client or server
+process RSS; throughput and broader memory qualification remain open.
+
+For lists over 255 contains needles, the
+formatter is shared across chunks. A 20,000-needle regression decreased from
+381,609 to 207,531 SQL bytes and executes under the pinned server's default query
+size limit. This is a SQL-size measurement, not a process-memory measurement.
+
+String alternatives with at least nine leaves also share canonical text inside
+one scalar predicate. This includes exact, prefix, suffix and wildcard lists,
+and nested alternatives from `windash`. The compiler borrows the IR and keeps an
+iterator stack proportional to nesting depth; it does not clone the matcher tree.
+`all` remains outside this rewrite because its terms may match different array
+elements. Small lists retain their previous SQL shape.
+
+A 133-pattern regression shrank from 315,534 SQL bytes to below 32 KiB. All fifteen
+formerly oversized corpus rules now fit the default 256 KiB limit in native and
+JSON modes; the largest checked query is 236,497 bytes. The pinned differential
+passes for 1,588 selected rules in both modes. A separate release-profile probe
+retaining 64 outputs of a 133-pattern suffix rule measured converter peak RSS at
+25,268-25,392 KiB before sharing and 5,424-5,488 KiB after in native mode;
+JSON mode fell from 43,216-43,252 KiB to 5,696-5,760 KiB. On one million
+String rows, tracked server query memory fell from 160,073,490 to 8,415,333 bytes
+(native) and 265,563,080 to 20,955,303 bytes (JSON). Both large-rule variants used
+identically raised parser/AST ceilings so the old oversized query could execute;
+the default-limit corpus gate remains separate.
+
+The small-rule probe shows no demonstrated RSS or throughput gain. These figures
+measure converter process RSS and server query-tracker memory separately; they do
+not establish server process RSS or transport/Arrow buffering costs. The runner's
+`qualification.md` records inputs, build settings, small-input variation, a
+deliberately interrupted slow baseline repeat and the remaining resource gates.
+
+### Scalar arrays and schema profiles
+
+For flat storage, declare native scalar-array columns with `array_fields`.
+The backend emits `arrayExists` predicates over elements; `all` applies each
+predicate to the array, and negation applies to the complete match. Empty arrays
+match no scalar value. Native array columns are always present: they cannot
+recover missing-versus-empty information already discarded during ingestion.
+
+Before executing, pass authorized source metadata to
+`ClickHouseBackend::validate_schema`. It rejects missing declarations, undeclared
+array columns, scalar columns declared as arrays, nested arrays and unsupported
+element types. Supported element types are String, Bool, signed/unsigned integers
+through 64 bits, Float64, IPv4 and IPv6, optionally Nullable. This check is pure;
+the host obtains metadata through its authorized Antalya client.
+
+JSON mode handles scalars and scalar arrays dynamically, including mixed scalar
+element types. Predicates traverse typed Dynamic values without serializing and
+reparsing the array, preserving Float64 types and matches beside very large floats.
+Storage-time promotion of mixed numeric arrays can still lose integer precision;
+the converter cannot recover bits already discarded during ingestion. Nested JSON
+arrays require a different profile and are rejected
+by a runtime guard, even if an earlier element matched. The host must validate
+JSON row shapes before dispatch and treat later schema drift as execution failure.
+Array/object `fieldref` is unsupported: declared native arrays fail conversion,
+and JSON arrays/objects trigger a runtime guard. The host must not publish partial
+results from a failed query.
+
+### Regex compatibility
+
+Regex translation uses the same pinned Rust syntax parser as the evaluator.
+Unicode classes (`\w`, `\d`, `\s`, properties and class set operations) and
+case folding become explicit ranges, avoiding RE2's different class definitions.
+Dot/newline and multiline behavior are resolved before SQL rendering.
+
+Unicode word boundaries, CRLF-specific assertions, look-around and backreferences
+are rejected. An explicit ASCII boundary such as `(?-u:\b)` is supported when
+ASCII semantics are intended. Counted repetitions, including nested products,
+are limited to 1000. Input and translated patterns each have a 128 KiB size limit;
+translation may enlarge Unicode-heavy patterns. A pretranslation budget of 64
+Unicode/Perl class atoms prevents large class-table allocations, including classes
+inside brackets. These are expression limits, not a total process-memory claim.
+The repetition checks follow
+[RE2's syntax restrictions](https://github.com/google/re2/wiki/Syntax) and its
+[nested repetition validation](https://github.com/google/re2/blob/main/re2/parse.cc).
+
+### NULL and absent fields
+
+With flat columns, make event fields `Nullable` (or `LowCardinality(Nullable(String))`) so a missing field is NULL. A non-nullable `String` column stores a missing field as `''`, which matches `CommandLine: ''` and never matches `|exists: false`. A typed column, like ClickHouse's `JSON` type, cannot tell an explicit `null` from an absent field, so `exists` treats both as absent.
+
+## Keywords
+
+Keyword (unbound) detections search the event for the value, case-insensitively, with wildcards honored:
+
+- With `keyword_field`: `message ILIKE '%value%'` on that column. This is the fastest option and the one to use for raw log lines.
+- Flat columns: `arrayExists(v -> v ILIKE '%value%', [* APPLY toString])`, which tests each column of the row on its own, so a wildcard never spans two fields.
+- JSON mode: the event's JSON text, `replaceAll(toString(data), '\\/', '/') ILIKE '%value%'`, with the value JSON-escaped to match the encoded text. A wildcard can span fields here. Numeric keyword serialization is a separate path; Float32 promotion and floating-point spelling parity are not yet qualified.
+
+## JSON mode
+
+With `-O json_field=data`, events live in a native `JSON` column and a dotted Sigma field is a JSON subpath: `process.name` becomes `data.process.name`, and a segment that is not a plain identifier is quoted (`` data.`Event ID` ``). Subcolumns are `Dynamic`. Scalar predicates decode JSON scalars and use element-wise matching for scalar arrays. Objects and null elements do not become string values. `null` and `exists` inspect the raw JSON path so an object container is not mistaken for an absent scalar.
+
+```sql
+CREATE TABLE security_events
+(
+    timestamp DateTime64(3),
+    data JSON
+)
+ENGINE = MergeTree ORDER BY timestamp;
+```
+
+## Antalya: Iceberg tables and swarms
+
+On Antalya, an Iceberg catalog is attached as a `DataLakeCatalog` database, and its tables are named `namespace.table`. Point `database` at the catalog and `table` at the Iceberg table, and add the swarm cluster:
+
+```bash
+rsigma backend convert rules/windows -t antalya \
+  -O database=ice -O table=security.process_creation \
+  -O object_storage_cluster=swarm \
+  -O settings=use_iceberg_metadata_files_cache=1,use_parquet_metadata_cache=1
+```
+
+Per-logsource routing works through pipelines (`set_state` of `table` / `database`) or the per-rule custom attributes:
+
+```yaml
+custom_attributes:
+    clickhouse.database: ice
+    clickhouse.table: security.process_creation
+```
+
+Settings are appended to the outermost query only, so correlations that embed detection queries carry one `SETTINGS` clause.
+
+## Output formats
+
+### `default`
+
+One `SELECT` per rule, `;`-terminated in the CLI output so the file runs with `clickhouse-client --multiquery`.
+
+Detection pipelines can set `query_expression_template`. It expands `{query}` as
+the converted predicate and `{table}` as the resolved quoted table expression.
+`{rule.title}` and `{rule.id}` expand to complete escaped SQL string literals:
+
+```sql
+SELECT *, {rule.title} AS sigma_title, {rule.id} AS sigma_id
+FROM {table} WHERE {query}
+```
+
+Placeholders are expanded once, only from the original template. Braces inside
+inserted predicates, identifiers and metadata remain data. Put supported
+placeholders outside SQL quotes and comments; old forms such as `'{rule.title}'`
+are rejected with `TemplateError::QuotedPlaceholder` and must remove their outer
+quotes. An ID placeholder requires a rule ID. Unknown placeholders, including
+ClickHouse typed parameters such as `{tenant:String}`, remain unchanged.
+
+Templates are limited to 64 KiB and their rendered output to 1 MiB. Allocation
+failures retain typed sources. Unterminated quotes/comments, NUL and dollar-quoted
+forms are rejected explicitly. Templates are trusted SQL configuration, not a SQL
+authorization mechanism. Correlation-source templates remain unsupported because
+they may remove required fields.
+
+### `view`
+
+Condition lists are combined with OR into one query per rule, so an event matching
+several alternatives appears once. Single-rule view names remain stable. Batch
+output rejects collisions between generated view names; assign distinct stable
+rule IDs when titles sanitize to the same name. Consumers deploying individual
+queries must also enforce uniqueness across their deployment registry.
+
+`CREATE OR REPLACE VIEW sigma_<id> AS SELECT ...` per rule (and per correlation). Views are created in the current database, since a `DataLakeCatalog` database is read-only.
+
+### `materialized_view`
+
+For MergeTree sources: a materialized view evaluates the rule on every inserted block and stores matches with the rule's id, title and level. This abbreviated shape omits the scalar-conversion expression around `Image`:
+
+```sql
+CREATE MATERIALIZED VIEW IF NOT EXISTS sigma_1a2b TO sigma_alerts AS
+SELECT '1a2b' AS sigma_rule_id, 'Whoami' AS sigma_rule_title, 'high' AS sigma_rule_level, *
+FROM security_events WHERE Image ILIKE '%whoami.exe'
+SETTINGS precise_float_parsing = 1
+```
+
+With `-O alert_table=sigma_alerts` every rule writes into one alerts table (columns are matched by name); without it each view gets its own `ENGINE = MergeTree ORDER BY tuple()` storage. Iceberg tables do not trigger materialized views, and correlation rules are rejected in this format because a materialized view only sees one inserted block at a time.
+
+`IF NOT EXISTS` does not update an existing rule definition. Deployment consumers
+must track the rule revision and explicitly reconcile changed definitions, stored
+hits and historical backfill before resuming evaluation.
+
+The pinned bearer-server test exercises ordinary-view replacement, inserts into
+MergeTree sources, stable rule metadata, and the fact that `IF NOT EXISTS` leaves
+an existing materialized-view definition unchanged. It places a new revision in
+a separate writable database, populates pre-cutover history with an explicit
+disjoint scan, and retires the old view. The fixture's insertion boundary is
+deterministic. A production manager must coordinate concurrent ingestion and
+retain provenance and prior published alerts; the converter does not perform
+that coordination. Materialized-view rows remain optional hit inputs to durable
+publication, not already deduplicated public alerts.
+
+### `sliding_window`
+
+`event_count` correlations as per-row window functions (see below); other rules render as in `default`.
+
+## Correlations
+
+Correlation timestamps must use non-null `DateTime` or `DateTime64` with precision at most six. The host validates authorized source metadata with `validate_correlation_timestamp`; the generated SQL also rejects incompatible types to detect schema drift. Accepted timestamps are normalized to `DateTime64(6, 'UTC')`. Sliding row windows order by signed epoch microseconds, including dates before 1970, and durations are scaled with checked arithmetic. Nanosecond inputs are rejected instead of silently truncated.
+
+The supported scalar correlation profile includes: `event_count`, `value_count`, `value_sum`, `value_avg`, `value_percentile`, `value_median`, `temporal` and `temporal_ordered`. Aggregate types read the referenced rules' detection queries through a `combined_events` CTE; temporal types tag each referenced rule's query with a `rule_name` literal and `UNION ALL` them, so no pre-tagged table is needed.
+
+| Method | Query shape |
+|--------|-------------|
+| `sliding` (default) | aggregate over the inclusive interval `[as_of - timespan, as_of]`, grouped by `group-by`. With `-f sliding_window`, `event_count` uses ordered prefix counts and a strict ASOF history lookup to count each row's inclusive trailing window. |
+| `tumbling` | UTC epoch-aligned buckets computed in signed microseconds. `correlation_bucket` is the bucket start as an Int64 epoch-microsecond value, including before 1970. |
+| `session` | Rejected by default with `CorrelationError::SessionCapUnsupported`. With `allow_approximate_session=true`, gaps-and-islands SQL drops sessions exceeding the cap and emits a warning. It does not implement the evaluator's splitting behavior. |
+
+All methods exclude events later than `as_of_unix_micros`, or `now64(6, 'UTC')`
+when that option is omitted. Per-row counts anchor at each event time; tumbling
+and explicitly approximate session queries evaluate all source history up to
+that upper bound. The execution host must bound its source interval with the
+required lookback. A fixed clock does not freeze the data: repeatable replay also
+requires a stable source snapshot. A late event deliberately changes recomputed
+results when the source changes.
+
+Correlation trailing windows include both endpoints. Checkpoint traversal is a
+separate host contract, normally half-open intervals; advancing a checkpoint must
+not silently exclude a correlation's lower-bound event.
+
+`value_sum`, `value_avg` and the percentiles require exactly one value field and cast it with `toFloat64OrNull`. Sum and average return zero for groups containing only invalid numeric values. Percentiles use `quantileExactInclusive` with linear interpolation, discard non-finite values, and default to the 50th percentile, matching the evaluator. An empty source never produces an alert.
+
+`value_count` supports multiple fields using the evaluator's scalar component encoding. For native columns, an explicit NULL counts as the string `null`; the source profile must treat those columns as present, since missing values lost during ingestion cannot be recovered. In JSON mode, `value_count` requires non-null scalar value fields: absent, null or structured values fail the scan explicitly. Native JSON cannot distinguish an absent path from explicit null, which the evaluator counts differently. The execution host must validate this profile before dispatch; the SQL guard also detects drift.
+
+`temporal_ordered` checks the order with one `min(if(rule_name = ..., timestamp, NULL)) OVER (PARTITION BY ...)` step per referenced rule.
+
+Detection `fields:` projections affect displayed results only. Internal correlation sources project a common column order: timestamp, scalar grouping keys, scalar aggregate values and detection identity. Group aliases resolve against the detection ID and name before the UNION, so sources may have different column orders and unrelated fields. Missing, null and non-scalar JSON group keys are excluded.
+
+Two distinct detections matching one event contribute two hits, as in the evaluator. Referencing one detection by both ID and name contributes only one hit. Ambiguous detection references are rejected. Group labels must be unique and must not collide with generated output names (`rule_name`, aggregate labels, window/session labels, `first_seen`, `last_seen`) or the internal `__rsigma_` / `__step_` prefixes; conflicting labels return `CorrelationError::ConflictingGroupLabel`. Use a group alias to rename a conflicting source field. This does not deduplicate hot/cold copies of a logical event; the execution source must handle that before correlations.
+
+The experimental `sliding_window` result contains the group labels,
+`correlation_timestamp`, `correlation_event_id`, `rule_name` and
+`correlation_event_count`. It no longer includes arbitrary source event columns;
+hydrate payloads separately if required. Counts replay events in canonical order:
+event time, textual event ID, then referenced detection identity. This is event-time
+replay, not reproduction of arbitrary arrival order. A prefix count and a strict
+ASOF lookup below the window's lower endpoint preserve inclusive bounds without
+counting later peers at the same timestamp.
+
+Configure `event_id_field` for replayable alert processing. With it, missing IDs
+and duplicate `(event ID, detection identity)` pairs fail the scan, so hot/cold
+copies must be deduplicated beforehand. Without it, equal timestamps within a
+group fail explicitly; unique timestamps remain supported and the output event
+ID is NULL. Group labels cannot use `correlation_event_id` either.
+
+Custom `query_expression_template` pipelines are rejected for correlation inputs because an arbitrary template may remove required columns.
+
+Every referenced detection must convert successfully in the same collection. Missing or malformed query state and unresolved or chained correlation references return a typed `CorrelationError`. They never fall back to scanning all events or an inferred tagged-hit table. Extended boolean correlation conditions are not supported.
+
+## Testing against ClickHouse
+
+The engine tests run shared cases, correlation scenarios, targeted regressions
+and the SigmaHQ differential in `clickhouse local`, with typed columns and a JSON
+column. For the full suite, set `RSIGMA_SIGMA_CORPUS` to the workflow's pinned
+SigmaHQ revision `994da16651194500b607a3007186c29779e1f961`. The targeted corpus-size
+guard requires that checkout as well:
+
+```bash
+RSIGMA_CLICKHOUSE_LOCAL="clickhouse local" \
+RSIGMA_SIGMA_CORPUS=/path/to/pinned/sigma \
+  cargo test --locked --manifest-path local/upstream/rsigma/Cargo.toml -p rsigma-convert \
+    --test clickhouse_regressions --test engine_clickhouse \
+    -- --ignored --test-threads=1 --nocapture
+```
+
+`RSIGMA_CLICKHOUSE_LOCAL` is any command that reads `;`-terminated statements on stdin and prints TSV, such as `docker run -i --rm --entrypoint clickhouse altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf local`.

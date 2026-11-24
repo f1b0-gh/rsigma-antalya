@@ -1,0 +1,101 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-upstream
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: local/upstream/rsigma
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Preparation and corpus tests
+        run: |
+          python3 -m unittest discover -s tests -p 'test_*.py' -v
+          python3 -m unittest discover -s scripts/clickhouse-corpus -p 'test_export.py' -v
+      - name: Patched core and integration tests
+        run: |
+          cargo test --locked --manifest-path local/upstream/rsigma/Cargo.toml \
+            -p rsigma-convert -p rsigma-parser -p rsigma-eval
+          cargo test --locked --manifest-path local/upstream/rsigma/Cargo.toml \
+            -p rsigma --no-default-features --test cli_convert --test cli_tune --test cli_eval --test cli_daemon_delivery
+          cargo check --locked --manifest-path local/upstream/rsigma/Cargo.toml -p rsigma-mcp
+
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/setup-upstream
+      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        with:
+          tool: wasmtime@50.0.2
+      - name: Build and execute parser/evaluator self-test
+        run: |
+          cargo build --locked --release --target wasm32-unknown-unknown \
+            --manifest-path tests/wasm-smoke/Cargo.toml
+          wasmtime run --invoke run_selftest \
+            tests/wasm-smoke/target/wasm32-unknown-unknown/release/rsigma_wasm_smoke.wasm
+
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt,clippy
+      - uses: ./.github/actions/setup-upstream
+      - name: Restore verified Antalya and LO sources
+        run: |
+          python3 rsigma-antalya-runner/scripts/source_bundle.py restore \
+            --release rsigma-antalya-runner/dependencies --destination local/runner-dependencies
+          python3 - <<'PY'
+          from pathlib import Path
+          for name in ('antalya-rs', 'lo-boundaries'):
+              target = Path('..') / name
+              if target.exists() or target.is_symlink():
+                  raise SystemExit(f'Destination exists: {target}')
+          for name in ('antalya-rs', 'lo-boundaries'):
+              (Path('local/runner-dependencies') / name).rename(Path('..') / name)
+          PY
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rsigma-antalya-runner
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Catalogue and dependency boundary checks
+        run: |
+          python3 -m pip install --require-hashes -r rsigma-antalya-runner/scripts/catalogue-test-requirements.lock
+          python3 -m unittest discover -s rsigma-antalya-runner/scripts -p 'test_*.py' -v
+          python3 rsigma-antalya-runner/scripts/check_adapter_boundary.py
+      - name: Runner tests, format and lint
+        run: |
+          cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml --all-targets
+          cargo fmt --manifest-path rsigma-antalya-runner/Cargo.toml --package rsigma-antalya-runner --check
+          cargo clippy --locked --manifest-path rsigma-antalya-runner/Cargo.toml --all-targets --no-deps -- -D warnings

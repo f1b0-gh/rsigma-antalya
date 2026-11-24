@@ -1,0 +1,16 @@
+/local/
+**/target/
+**/__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+.env
+.env.*
+*.pem
+*.key
+.cargo/credentials.toml
+
+# Public, test-only HTTPS identity compiled by snapshot tests.
+!/rsigma-antalya-runner/tests/fixtures/snapshot-tls/test-only-ca.pem
+!/rsigma-antalya-runner/tests/fixtures/snapshot-tls/test-only-server-cert.pem
+!/rsigma-antalya-runner/tests/fixtures/snapshot-tls/test-only-server-key.pem

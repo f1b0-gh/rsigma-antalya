@@ -1,0 +1,1 @@
+[{"access":["iceberg:team1:identity.events:read"],"audience":"https://catalog.example/v1/namespaces/team1/tables/identity","method":"GET","resource_uri":"https://catalog.example/v1/namespaces/team1/tables/identity"}]

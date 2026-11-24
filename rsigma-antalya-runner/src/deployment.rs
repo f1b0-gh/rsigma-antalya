@@ -1,0 +1,293 @@
+//! Immutable retained rule bundles and content-bound scheduled revisions.
+//! The host retains encoded bundles and supplies the trusted running compiler's
+//! artifact digest. This module does not discover binaries or authorize requests.
+use crate::{
+    PreparedSelect,
+    scheduler::{Schedule, ScheduleError, ScheduledInterval},
+    source::{ScanWindow, SourceManifest, prepare_scan},
+};
+use rsigma_parser::SigmaCollection;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::{self, Write},
+    sync::Arc,
+};
+
+pub(crate) const REVISION_PREFIX: &str = "artifact-v1:";
+/// Maximum UTF-8 rule input, checked before copying or YAML parsing.
+pub const MAX_YAML_BYTES: usize = 262_144;
+/// Bound reads to this size plus one sentinel byte before calling `restore`.
+pub const MAX_BUNDLE_BYTES: usize = 2_097_152;
+
+#[derive(thiserror::Error)]
+pub enum DeploymentError {
+    #[error("deployment input exceeds its byte or document limit")]
+    Limit,
+    #[error("invalid deployment identity")]
+    Identity,
+    #[error("deployment must select one uniquely identified rule")]
+    Rule,
+    #[error("deployment contains unsupported filters")]
+    Filters,
+    #[error("deployment contains parsing diagnostics")]
+    Diagnostics(Vec<rsigma_parser::CollectionDiagnostic>),
+    #[error("retained deployment does not match its revision")]
+    Mismatch,
+    #[error("retained deployment requires another compiler artifact")]
+    Compiler,
+    #[error("unsupported deployment bundle version")]
+    Version,
+    #[error("deployment YAML parsing failed")]
+    Parse(#[from] rsigma_parser::SigmaParserError),
+    #[error("deployment scheduling failed")]
+    Schedule(#[from] ScheduleError),
+    #[error("deployment source preparation failed")]
+    Source(#[from] crate::source::SourceError),
+    #[error("deployment bundle encoding failed")]
+    Json(#[from] serde_json::Error),
+    #[error("deployment digest encoding failed")]
+    Encoding(#[from] fmt::Error),
+    #[error("deployment field length exceeds supported integer range")]
+    Integer(#[from] std::num::TryFromIntError),
+}
+impl fmt::Debug for DeploymentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// Host-reviewed deployment inputs. `compiler` is the SHA-256 of the retained
+/// executable/build artifact, supplied by the trusted launcher, not rule authors.
+/// A different stream or policy is a different effective revision.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeploymentConfig {
+    pub tenant: String,
+    pub stream: String,
+    pub release: String,
+    pub rule_id: String,
+    pub compiler: [u8; 32],
+    pub origin: i64,
+    pub cadence: i64,
+    pub allowed_lateness: i64,
+    pub page_limit: u16,
+}
+pub(crate) struct Binding {
+    pub(crate) tenant: String,
+    pub(crate) stream: String,
+    pub(crate) revision: String,
+}
+pub struct Deployment {
+    config: DeploymentConfig,
+    yaml: Box<str>,
+    rules: SigmaCollection,
+    schedule: Schedule,
+    binding: Arc<Binding>,
+}
+#[derive(Serialize)]
+struct Encoded<'a> {
+    version: u8,
+    config: &'a DeploymentConfig,
+    yaml: &'a str,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    version: u8,
+    config: DeploymentConfig,
+    yaml: String,
+}
+impl Deployment {
+    pub fn compile(config: DeploymentConfig, yaml: &str) -> Result<Self, DeploymentError> {
+        if yaml.len() > MAX_YAML_BYTES {
+            return Err(DeploymentError::Limit);
+        }
+        Self::build(config, yaml.into(), None)
+    }
+    fn build(
+        config: DeploymentConfig,
+        yaml: Box<str>,
+        expected: Option<&str>,
+    ) -> Result<Self, DeploymentError> {
+        if yaml.len() > MAX_YAML_BYTES {
+            return Err(DeploymentError::Limit);
+        }
+        for (value, max) in [
+            (&config.tenant, 1024),
+            (&config.stream, 256),
+            (&config.release, 1024),
+            (&config.rule_id, 1024),
+        ] {
+            if value.trim().is_empty() || value.len() > max || value.chars().any(char::is_control) {
+                return Err(DeploymentError::Identity);
+            }
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"rsigma-deployment-v1");
+        for field in [
+            &config.tenant,
+            &config.stream,
+            &config.release,
+            &config.rule_id,
+            yaml.as_ref(),
+        ] {
+            hash.update(u64::try_from(field.len())?.to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+        hash.update(config.compiler);
+        hash.update(config.origin.to_be_bytes());
+        hash.update(config.cadence.to_be_bytes());
+        hash.update(config.allowed_lateness.to_be_bytes());
+        hash.update(config.page_limit.to_be_bytes());
+        let mut revision = String::with_capacity(REVISION_PREFIX.len() + 64);
+        revision.push_str(REVISION_PREFIX);
+        for byte in hash.finalize() {
+            write!(&mut revision, "{byte:02x}")?;
+        }
+        if expected.is_some_and(|expected| expected != revision) {
+            return Err(DeploymentError::Mismatch);
+        }
+        let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
+        if rules.len().saturating_add(rules.diagnostics.len())
+            > crate::PreparationLimits::default().max_rules
+        {
+            return Err(DeploymentError::Limit);
+        }
+        if !rules.diagnostics.is_empty() {
+            return Err(DeploymentError::Diagnostics(rules.diagnostics));
+        }
+        if !rules.filters.is_empty() {
+            return Err(DeploymentError::Filters);
+        }
+        let selected = rules
+            .rules
+            .iter()
+            .map(|r| r.id.as_deref())
+            .chain(rules.correlations.iter().map(|r| r.id.as_deref()))
+            .filter(|id| *id == Some(config.rule_id.as_str()))
+            .count();
+        if selected != 1 {
+            return Err(DeploymentError::Rule);
+        }
+        let schedule = Schedule::new(
+            config.origin,
+            config.cadence,
+            config.allowed_lateness,
+            config.page_limit,
+            &rules,
+        )?;
+        let binding = Arc::new(Binding {
+            tenant: config.tenant.clone(),
+            stream: config.stream.clone(),
+            revision,
+        });
+        Ok(Self {
+            config,
+            yaml,
+            rules,
+            schedule,
+            binding,
+        })
+    }
+    pub fn revision(&self) -> &str {
+        &self.binding.revision
+    }
+    pub fn release(&self) -> &str {
+        &self.config.release
+    }
+    pub fn stream(&self) -> &str {
+        &self.config.stream
+    }
+    pub fn tenant(&self) -> &str {
+        &self.config.tenant
+    }
+    pub fn rule_id(&self) -> &str {
+        &self.config.rule_id
+    }
+    /// Digest of the exact retained rule bundle, including referenced rules.
+    /// Distinct from the deployment identity, which also pins compiler/policy.
+    pub fn rule_bundle_digest(&self) -> [u8; 32] {
+        Sha256::digest(self.yaml.as_bytes()).into()
+    }
+    pub(crate) fn correlation_type(&self) -> Option<rsigma_parser::CorrelationType> {
+        self.rules
+            .correlations
+            .iter()
+            .find(|rule| rule.id.as_deref() == Some(self.rule_id()))
+            .map(|rule| rule.correlation_type)
+    }
+    pub fn schedule(&self) -> Schedule {
+        self.schedule
+    }
+    pub fn origin(&self) -> i64 {
+        self.config.origin
+    }
+    pub fn page_limit(&self) -> u16 {
+        self.config.page_limit
+    }
+    /// Retain these bytes durably before admitting this deployment. The bundle
+    /// contains rule literals: it is confidential deployment data, not a log.
+    pub fn encode(&self) -> Result<Vec<u8>, DeploymentError> {
+        let bytes = serde_json::to_vec(&Encoded {
+            version: 1,
+            config: &self.config,
+            yaml: &self.yaml,
+        })?;
+        if bytes.len() > MAX_BUNDLE_BYTES {
+            return Err(DeploymentError::Limit);
+        }
+        Ok(bytes)
+    }
+    /// Size is checked before JSON decoding; exact identity is checked before
+    /// accepting the bundle. The caller must also bound file/network reads.
+    pub fn restore(
+        bytes: &[u8],
+        revision: &str,
+        running_compiler: [u8; 32],
+    ) -> Result<Self, DeploymentError> {
+        if bytes.len() > MAX_BUNDLE_BYTES {
+            return Err(DeploymentError::Limit);
+        }
+        let saved: Saved = serde_json::from_slice(bytes)?;
+        if saved.version != 1 {
+            return Err(DeploymentError::Version);
+        }
+        if saved.config.compiler != running_compiler {
+            return Err(DeploymentError::Compiler);
+        }
+        Self::build(saved.config, saved.yaml.into_boxed_str(), Some(revision))
+    }
+    fn bind(&self, mut draft: PreparedSelect) -> Result<PreparedSelect, DeploymentError> {
+        let source = draft.source.as_ref().ok_or(DeploymentError::Mismatch)?;
+        if draft.rule_id() != self.config.rule_id || source.tenant != self.config.tenant {
+            return Err(DeploymentError::Mismatch);
+        }
+        self.validate_window(source.window)?;
+        draft.deployment = Some(Arc::clone(&self.binding));
+        Ok(draft)
+    }
+    pub(crate) fn validate_window(&self, window: ScanWindow) -> Result<(), DeploymentError> {
+        let expected = self
+            .schedule
+            .backfill(window.from_micros(), window.to_micros(), window.to_micros())?
+            .next()
+            .ok_or(DeploymentError::Mismatch)??;
+        if expected.window() != window {
+            return Err(DeploymentError::Mismatch);
+        }
+        Ok(())
+    }
+    pub fn prepare(
+        &self,
+        source: &SourceManifest,
+        interval: ScheduledInterval,
+    ) -> Result<PreparedSelect, DeploymentError> {
+        self.validate_window(interval.window())?;
+        let draft = prepare_scan(&self.rules, source, interval.window())?
+            .into_iter()
+            .find(|draft| draft.rule_id() == self.config.rule_id)
+            .ok_or(DeploymentError::Rule)?;
+        self.bind(draft)
+    }
+}

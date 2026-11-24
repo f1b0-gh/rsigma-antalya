@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Add owned RustFS/REST Iceberg services to the sibling Antalya bearer fixture.
+
+Run as a child of ../antalya-rs/scripts/fixture.py. Only owned services are
+removed; the borrowed Antalya container is disconnected, never deleted here.
+All data and credentials are disposable synthetic fixtures.
+"""
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+S3_IMAGE = 'rustfs/rustfs@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2'
+CATALOG_IMAGE = 'altinity/ice-rest-catalog@sha256:84c3a93979b4a9da952fb45f4fb82ce0d8b7e2d9cd337c2eb373f64baaf61293'
+ICE_IMAGE = 'altinity/ice@sha256:079385f50e6a7b7c9dfa2a40e07867778f10dc787276dc394a809f9a1626b8f1'
+
+
+def command(args, *, sql=None, timeout=120, check=True):
+    result = subprocess.run(args, input=sql, text=True, capture_output=True, timeout=timeout)
+    if check and result.returncode:
+        raise RuntimeError(f'Fixture command failed: {args[:3]}: {result.stderr}')
+    return result
+
+
+def main():
+    ch = os.environ['ANTALYA_TEST_CONTAINER']
+    if not ch.startswith('antalya-rs-') or not all(c.isalnum() or c == '-' for c in ch):
+        raise RuntimeError('Expected owned sibling bearer fixture')
+    parent = Path('/tmp/rsigma-antalya-runner/fixtures')
+    parent.mkdir(parents=True, exist_ok=True)
+    if parent.is_symlink() or parent.stat().st_uid != os.getuid():
+        raise RuntimeError('Unsafe project fixture directory')
+    work = Path(tempfile.mkdtemp(prefix='iceberg-', dir=parent))
+    network = 'rsigma-ice-' + secrets.token_hex(6)
+    s3, catalog, loader = (network + suffix for suffix in ('-s3', '-catalog', '-loader'))
+    catalog_config = work / 'catalog.yaml'
+    cli_config = work / 'cli.yaml'
+    s3_config = '''s3:
+  endpoint: http://rustfs:9000
+  pathStyleAccess: true
+  accessKeyID: rsigmaprobe
+  secretAccessKey: rsigmaprobe-secret
+  region: us-east-1
+'''
+    catalog_config.write_text('uri: jdbc:sqlite:file:/tmp/catalog.sqlite?journal_mode=WAL&synchronous=OFF\nwarehouse: s3://warehouse\n' + s3_config + 'bearerTokens:\n  - value: rsigma-fixture-token\n')
+    cli_config.write_text('uri: http://ice-rest-catalog:5000\nbearerToken: rsigma-fixture-token\n' + s3_config)
+
+    def query(sql):
+        return command(['docker', 'exec', '-i', ch, 'clickhouse-client', '--max_threads', '1', '--multiquery'], sql=sql).stdout.strip()
+
+    def address(container):
+        return command(['docker', 'inspect', container, '--format', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}']).stdout.strip()
+
+    def observe(path):
+        request = urllib.request.Request(f'http://{address(catalog)}:5000/v1/{path}', headers={'Authorization': 'Bearer rsigma-fixture-token'})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=5) as response:
+            content = response.read(262145)
+            if len(content) > 262144:
+                raise RuntimeError('Catalog fixture response exceeded bound')
+            return json.loads(content)
+
+    def ice(*paths, create=False, table='logs.events_cold'):
+        return command(['docker', 'run', '--rm', '--name', loader, '--network', network,
+                        '--memory', '384m', '--memory-swap', '384m', '--cpus', '1',
+                        '-e', 'JAVA_TOOL_OPTIONS=-Xmx192m -XX:ActiveProcessorCount=2',
+                        '-e', 'AWS_REGION=us-east-1', '-e', 'AWS_ACCESS_KEY_ID=rsigmaprobe',
+                        '-e', 'AWS_SECRET_ACCESS_KEY=rsigmaprobe-secret',
+                        '-e', f'AWS_ENDPOINT_URL_S3=http://{address(s3)}:9000',
+                        '-v', f'{cli_config}:/etc/ice/cli.yaml:ro', ICE_IMAGE,
+                        '--config', '/etc/ice/cli.yaml', 'insert', table,
+                        *(['-p'] if create else []), '--force-no-copy', *paths], timeout=180)
+
+    connected = False
+    try:
+        command(['docker', 'network', 'create', network])
+        command(['docker', 'network', 'connect', '--alias', 'antalya', network, ch])
+        connected = True
+        command(['docker', 'run', '-d', '--name', s3, '--network', network, '--network-alias', 'rustfs',
+                 '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
+                 '-e', 'RUSTFS_ACCESS_KEY=rsigmaprobe', '-e', 'RUSTFS_SECRET_KEY=rsigmaprobe-secret',
+                 '-e', 'RUSTFS_CONSOLE_ENABLE=false', S3_IMAGE])
+        for _ in range(60):
+            result = command(['curl', '-fsS', '--max-time', '3', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                              '--user', 'rsigmaprobe:rsigmaprobe-secret', '-X', 'PUT', f'http://{address(s3)}:9000/warehouse'], check=False)
+            if result.returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError('RustFS bucket did not become ready')
+        command(['docker', 'run', '-d', '--name', catalog, '--network', network, '--network-alias', 'ice-rest-catalog',
+                 '--memory', '384m', '--memory-swap', '384m', '--cpus', '1',
+                 '-e', 'JAVA_TOOL_OPTIONS=-Xmx160m -XX:ActiveProcessorCount=2',
+                 '-v', f'{catalog_config}:/etc/ice/ice-rest-catalog.yaml:ro', CATALOG_IMAGE])
+        for _ in range(60):
+            try:
+                observe('config')
+                break
+            except (OSError, ValueError):
+                time.sleep(1)
+        else:
+            raise RuntimeError('REST catalog did not become ready')
+        query('''CREATE DATABASE rsigma_ice_fixture;
+CREATE TABLE rsigma_ice_fixture.hot (event_id UUID,ts DateTime64(6,'UTC'),host_group LowCardinality(String),E String,n Int64,arr Array(String)) ENGINE=MergeTree ORDER BY (ts,event_id);
+INSERT INTO rsigma_ice_fixture.hot VALUES
+('00000000-0000-0000-0000-000000000001','2026-11-10 12:00:00.100000','dmz','a',1,['x']),
+('00000000-0000-0000-0000-000000000002','2026-11-10 12:00:00.900000','dmz','a',2,['y']);
+CREATE TABLE rsigma_ice_fixture.cold_input AS rsigma_ice_fixture.hot;
+CREATE TABLE rsigma_ice_fixture.hot_after_migration AS rsigma_ice_fixture.hot;
+INSERT INTO rsigma_ice_fixture.cold_input VALUES
+('00000000-0000-0000-0000-000000000001','2026-11-10 12:00:00.100000','dmz','a',1,['x']),
+('00000000-0000-0000-0000-000000000003','2026-11-10 12:00:00.500000','dmz','a',3,[]),
+('00000000-0000-0000-0000-000000000010','2026-11-10 12:00:00.500000','other','a',10,[]);''')
+        export = "SELECT toString(event_id) AS event_id,ts,toString(host_group) AS host_group,E,n,arr FROM rsigma_ice_fixture.cold_input"
+        # Extra identical physical copies exercise swarm distribution and the
+        # existing pre-correlation event deduplication without changing results.
+        copies = 32 if os.environ.get('RSIGMA_ICEBERG_MULTIFILE') == '1' else 1
+        paths = []
+        for index in range(copies):
+            path = f'warehouse/staging/initial-{index}.parquet'
+            query(f"INSERT INTO FUNCTION s3('http://rustfs:9000/{path}','rsigmaprobe','rsigmaprobe-secret','Parquet') " + export)
+            paths.append('s3://' + path)
+        ice(*paths, create=True)
+        initial = observe('namespaces/logs/tables/events_cold')
+        query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/append.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT '00000000-0000-0000-0000-000000000004' AS event_id,toDateTime64('2026-11-10 12:00:00.700000',6,'UTC') AS ts,'dmz' AS host_group,'a' AS E,toInt64(4) AS n,CAST([], 'Array(String)') AS arr UNION ALL SELECT toString(event_id),ts,toString(host_group),E,n,arr FROM rsigma_ice_fixture.hot WHERE n=2")
+        ice('s3://warehouse/staging/append.parquet')
+        current = observe('namespaces/logs/tables/events_cold')
+        ecspect = None
+        if os.environ.get('RSIGMA_ICEBERG_ECSPECT') == '1':
+            # Register exact SDK Parquet bytes, preserving its nested layout.
+            parquet = Path(__file__).resolve().parent.parent / 'tests/fixtures/ecspect-scalar/native.parquet'
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect.parquet'])
+            ice('s3://warehouse/staging/ecspect.parquet', create=True, table='logs.ecspect')
+            ecspect_initial = observe('namespaces/logs/tables/ecspect')
+            raw = "s3('http://rustfs:9000/warehouse/staging/ecspect.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet')"
+            query(f"CREATE TABLE rsigma_ice_fixture.ecspect_raw ENGINE=MergeTree ORDER BY tuple() AS SELECT * FROM {raw}")
+            # A distinct producer yields a new publication occurrence without
+            # changing document.event.id or the descriptor-selected payload.
+            # Qualify the source columns: ClickHouse otherwise substitutes the
+            # SELECT replacement alias in WHERE, filtering out the intended row.
+            query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/ecspect-append.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT * REPLACE('new-producer' AS producer) FROM rsigma_ice_fixture.ecspect_raw AS raw WHERE raw.producer='p' AND raw.occurrence_id='1' LIMIT 1")
+            ice('s3://warehouse/staging/ecspect-append.parquet', table='logs.ecspect')
+            ecspect = {'initial': ecspect_initial, 'current': observe('namespaces/logs/tables/ecspect')}
+        query("""SET allow_experimental_database_iceberg=1;
+CREATE DATABASE rsigma_ice ENGINE=DataLakeCatalog('http://ice-rest-catalog:5000') SETTINGS catalog_type='rest',auth_header='Authorization: Bearer rsigma-fixture-token',storage_endpoint='http://rustfs:9000',warehouse='s3://warehouse',aws_access_key_id='rsigmaprobe',aws_secret_access_key='rsigmaprobe-secret';
+CREATE USER IF NOT EXISTS team_dmz IDENTIFIED WITH jwt SETTINGS max_threads=1,max_memory_usage=200000000;
+CREATE ROW POLICY dmz_cold ON rsigma_ice.`logs.events_cold` USING host_group='dmz' TO team_dmz;
+GRANT SELECT ON rsigma_ice.* TO team_dmz;
+GRANT SELECT ON rsigma_ice_fixture.* TO team_dmz;
+GRANT SELECT ON system.columns TO team_dmz;
+GRANT SELECT ON system.tables TO team_dmz;
+GRANT SELECT ON system.query_log TO team_dmz;
+GRANT KILL QUERY,SYSTEM FLUSH LOGS ON *.* TO team_dmz;""")
+        metadata = work / 'snapshots.json'
+        metadata.write_text(json.dumps({'initial': initial, 'current': current, 'ecspect': ecspect}))
+        (work / 'native-metadata.tsv').write_text(query("DESCRIBE TABLE rsigma_ice.`logs.events_cold`; SELECT count() FROM rsigma_ice.`logs.events_cold`; SELECT database,name,toString(uuid),engine FROM system.tables WHERE database='rsigma_ice'; SELECT name,type FROM system.columns WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_history; SELECT * FROM system.iceberg_history WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_files;"))
+        print(f'Iceberg append fixture ready; artifacts: {work}', flush=True)
+        return subprocess.run(sys.argv[1:], env=dict(os.environ, RSIGMA_ICEBERG_METADATA=str(metadata),
+            RSIGMA_ICEBERG_CATALOG_URL=f'http://{address(catalog)}:5000/v1/namespaces/logs/tables/events_cold',
+            RSIGMA_ICEBERG_CATALOG_TOKEN='rsigma-fixture-token')).returncode
+    finally:
+        for name in (loader, catalog, s3):
+            logs = command(['docker', 'logs', name], check=False)
+            (work / f'{name}.log').write_text(logs.stdout + logs.stderr)
+            command(['docker', 'rm', '-fv', name], check=False)
+        if connected:
+            command(['docker', 'network', 'disconnect', network, ch], check=False)
+        command(['docker', 'network', 'rm', network], check=False)
+
+
+if __name__ == '__main__':
+    sys.exit(main())
