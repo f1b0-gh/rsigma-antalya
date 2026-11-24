@@ -28,6 +28,25 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         .transpose()?
         .into_iter()
         .collect::<Vec<_>>();
+    let contract = case
+        .data_contract
+        .as_ref()
+        .map(|v| rsigma_data::Contract::from_json(&serde_json::to_vec(v)?))
+        .transpose()?;
+    let (collection, backend) = if let Some(contract) = &contract {
+        if !pipelines.is_empty() {
+            return Err("contract fixtures cannot add a second mapping pipeline".into());
+        }
+        let mut metadata = case.schema.clone();
+        metadata.insert("timestamp".into(), "DateTime64(6, 'UTC')".into());
+        metadata.insert("id".into(), "UInt32".into());
+        let qualified = rsigma_data::qualify(contract, &collection, &metadata, backend)?;
+        qualified
+            .into_executable()
+            .map_err(|r| format!("incompatible contract fixture: {r:?}"))?
+    } else {
+        (collection, backend)
+    };
     let result =
         rsigma_convert::convert_collection(&backend, &collection, &pipelines, &case.format)?;
     if let Some(reason) = &case.rejection {
@@ -66,12 +85,19 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
             .unwrap()
             .checked_mul(1_000_000)
             .ok_or("clock overflow")?;
+        let projected;
+        let physical = if let Some(contract) = &contract {
+            projected = contract.native_row(&contract.project(event)?)?;
+            &projected
+        } else {
+            event
+        };
         let values = if profile == "json" {
             str_literal(&event.to_string())
         } else {
             case.schema
                 .keys()
-                .map(|k| literal(event.get(k).unwrap_or(&Value::Null)))
+                .map(|k| literal(physical.get(k).unwrap_or(&Value::Null)))
                 .collect::<Vec<_>>()
                 .join(", ")
         };

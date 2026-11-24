@@ -4,6 +4,24 @@ use rsigma_eval::{CorrelationConfig, CorrelationEngine, Engine, JsonEvent};
 use serde_json::{Value, json};
 
 pub fn verify_reference(case: &Case) -> Result<Vec<Value>> {
+    let mut projected;
+    let case = if let Some(spec) = &case.data_contract {
+        let contract = rsigma_data::Contract::from_json(&serde_json::to_vec(spec)?)?;
+        projected = case.clone();
+        projected.events = case
+            .events
+            .iter()
+            .map(|event| {
+                let mut row = contract.project(event)?.to_sigma_json();
+                row["id"] = event["id"].clone();
+                row["t"] = event["t"].clone();
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        &projected
+    } else {
+        case
+    };
     let collection = rsigma_parser::parse_sigma_yaml(&case.rule)?;
     if !collection.diagnostics.is_empty() {
         return Err(format!(

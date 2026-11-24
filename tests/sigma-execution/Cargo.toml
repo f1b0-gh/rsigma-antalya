@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 [workspace]
 [dependencies]
+rsigma-data = { path = "../../rsigma-data" }
 rsigma-parser = { path = "../../local/upstream/rsigma/crates/rsigma-parser" }
 rsigma-eval = { path = "../../local/upstream/rsigma/crates/rsigma-eval" }
 rsigma-convert = { path = "../../local/upstream/rsigma/crates/rsigma-convert" }

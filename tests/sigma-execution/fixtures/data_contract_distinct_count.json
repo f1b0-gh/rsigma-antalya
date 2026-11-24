@@ -1,0 +1,92 @@
+{
+  "id": "data_contract_distinct_count",
+  "description": "Project and map group keys and distinct numeric values without precision loss",
+  "family": "data_contract",
+  "data_contract": {
+    "version": 1,
+    "dataset": "test",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "payload",
+          "e"
+        ],
+        "column": "physical_e",
+        "type": "string",
+        "optional": false,
+        "nullable": false
+      },
+      "N": {
+        "path": [
+          "n"
+        ],
+        "column": "physical_n",
+        "type": "int64"
+      },
+      "User": {
+        "path": [
+          "user"
+        ],
+        "column": "physical_user",
+        "type": "string"
+      }
+    }
+  },
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\ncorrelation:\n  type: value_count\n  rules: [a]\n  group-by: [User]\n  timespan: 10s\n  condition: {field: N, gte: 2}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "n": 9007199254740992,
+      "payload": {
+        "e": "a"
+      },
+      "user": "alice"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "n": 9007199254740993,
+      "payload": {
+        "e": "a"
+      },
+      "user": "alice"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "n": 9007199254740992,
+      "payload": {
+        "e": "a"
+      },
+      "user": "alice"
+    }
+  ],
+  "schema": {
+    "physical_e": "String",
+    "physical_n": "Int64",
+    "physical_user": "String"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 102,
+  "select": "physical_user AS User, value_count AS value",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ]
+}

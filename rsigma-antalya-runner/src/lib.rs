@@ -11,6 +11,7 @@
 
 pub mod alerts;
 pub mod catalog;
+pub mod data;
 pub mod deployment;
 pub mod execution;
 pub mod output;

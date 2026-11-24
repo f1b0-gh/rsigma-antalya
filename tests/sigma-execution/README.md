@@ -29,6 +29,7 @@ Engine errors, malformed output and timeouts fail the run.
 
 | Family | Cases exercised |
 | --- | --- |
+| Data contract | Raw-event projection, mapped fields, null/missing/empty and large integer distinct counts (flat columns) |
 | Detection | AND/OR/NOT, 1/all/N of selectors, nested and negated counts, lists, scalar arrays, missing/null/empty, case, wildcard, regex, numeric and large integer predicates, field references, CIDR, field mapping |
 | Aggregation | Event count, distinct value count (including tuples), sum, average, median and percentile; repeated values, numeric strings and invalid values |
 | Thresholds | All six comparison operators, compound bounds and non-matching conditions |
@@ -38,7 +39,8 @@ Engine errors, malformed output and timeouts fail the run.
 | Triggering | Separate per-event sliding event-count expectations |
 | Explicit SQL refusals | All eight session kinds, session span-cap splitting and chained correlation input |
 
-Every fixture runs in flat columns and native JSON. `report.json` lists each
+The base fixtures run in flat columns and native JSON. Data-contract fixtures
+exercise the new flat-column qualification profile. `report.json` lists each
 case/profile with one of `executed`, `explicit_rejection`,
 `reference_and_conversion_only`, or `failed`. SQL, stdout and stderr are preserved
 for engine cases. Only `executed` establishes SQL execution; an explicit refusal

@@ -1,0 +1,439 @@
+use crate::{Contract, Error, Result};
+use rsigma_convert::backends::clickhouse::ClickHouseBackend;
+use rsigma_eval::pipeline::{apply_pipelines, apply_pipelines_to_correlation, parse_pipeline};
+use rsigma_parser::{CorrelationCondition, CorrelationType, SigmaCollection};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Issue {
+    pub code: String,
+    pub field: Option<String>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleReport {
+    pub rule: String,
+    pub compatible: bool,
+    pub fields: BTreeMap<String, String>,
+    pub issues: Vec<Issue>,
+}
+impl RuleReport {
+    fn issue(&mut self, code: &str, field: Option<&str>) {
+        self.compatible = false;
+        let issue = Issue {
+            code: code.into(),
+            field: field.map(str::to_owned),
+        };
+        if !self.issues.contains(&issue) {
+            self.issues.push(issue);
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub version: u32,
+    pub contract_id: String,
+    pub dataset: String,
+    pub rules: Vec<RuleReport>,
+    pub issues: Vec<Issue>,
+}
+impl Report {
+    pub fn is_compatible(&self) -> bool {
+        self.issues.is_empty() && !self.rules.is_empty() && self.rules.iter().all(|r| r.compatible)
+    }
+}
+/// The checked collection/backend are kept private so callers cannot substitute
+/// untransformed rules when extracting an executable result.
+pub struct Qualification {
+    report: Report,
+    collection: SigmaCollection,
+    backend: ClickHouseBackend,
+}
+impl Qualification {
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+    pub fn into_executable(
+        self,
+    ) -> std::result::Result<(SigmaCollection, ClickHouseBackend), Report> {
+        if self.report.is_compatible() {
+            Ok((self.collection, self.backend))
+        } else {
+            Err(self.report)
+        }
+    }
+}
+#[derive(Clone, Copy)]
+enum Use {
+    Predicate,
+    Group,
+    Value,
+    Distinct,
+}
+fn field(
+    contract: &Contract,
+    columns: &BTreeMap<String, String>,
+    name: &str,
+    usage: Use,
+    r: &mut RuleReport,
+) {
+    let Some(f) = contract.fields().get(name) else {
+        r.issue("field_unmapped", Some(name));
+        return;
+    };
+    r.fields.insert(name.into(), f.column.clone());
+    match columns.get(&f.column) {
+        None => r.issue("column_missing", Some(name)),
+        Some(t) if t != &f.sql_type() => r.issue("column_type_mismatch", Some(name)),
+        _ => {}
+    }
+    if f.array && (f.optional || f.nullable) {
+        r.issue("array_presence_lost", Some(name));
+    }
+    if f.array && !matches!(usage, Use::Predicate) {
+        r.issue("scalar_required", Some(name));
+    }
+    if matches!(usage, Use::Distinct) && f.optional {
+        r.issue("presence_lost", Some(name));
+    }
+}
+fn label(id: &Option<String>, name: &Option<String>, title: &str) -> String {
+    id.as_ref()
+        .or(name.as_ref())
+        .cloned()
+        .unwrap_or_else(|| title.into())
+}
+/// Qualifies the declared flat-column profile against host-supplied metadata.
+/// This is a schema/conversion gate, not proof that ingestion obeyed the contract.
+pub fn qualify(
+    contract: &Contract,
+    collection: &SigmaCollection,
+    columns: &BTreeMap<String, String>,
+    mut backend: ClickHouseBackend,
+) -> Result<Qualification> {
+    if collection.rules.len() + collection.correlations.len() + collection.filters.len() > 1024
+        || columns.len() > 1024
+        || columns.iter().any(|(k, v)| k.len() > 128 || v.len() > 256)
+    {
+        return Err(Error::Limit);
+    }
+    let mut input = InputBudget(4 * 1024 * 1024);
+    serde_json::to_writer(&mut input, collection).map_err(|_| Error::Limit)?;
+    let input_size = 4 * 1024 * 1024 - input.0;
+    let requirements: Vec<_> = collection
+        .rules
+        .iter()
+        .map(|r| crate::requirements::collect(&r.detection))
+        .collect();
+    // Repeated selections and correlation branches can amplify a small AST into
+    // huge intermediate queries. Bound conservative expansion before conversion.
+    let repetitions = requirements
+        .iter()
+        .map(|r| r.expansion)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let branches = collection
+        .correlations
+        .iter()
+        .map(|c| c.rules.len())
+        .sum::<usize>()
+        .saturating_add(1);
+    if input_size
+        .saturating_mul(repetitions)
+        .saturating_mul(branches)
+        .saturating_mul(8)
+        > 64 * 1024 * 1024
+    {
+        return Err(Error::Limit);
+    }
+    let mut report = Report {
+        version: 1,
+        contract_id: contract.id(),
+        dataset: contract.dataset().into(),
+        rules: Vec::new(),
+        issues: Vec::new(),
+    };
+    let mut global = |code: &str| {
+        report.issues.push(Issue {
+            code: code.into(),
+            field: None,
+        })
+    };
+    if !collection.diagnostics.is_empty() {
+        global("parser_diagnostics");
+    }
+    if !collection.filters.is_empty() {
+        global("filters_not_qualified");
+    }
+    if backend.json_field.is_some() || backend.allow_approximate_session {
+        global("execution_profile_unsupported");
+    }
+    if let Some(id) = &backend.event_id_field
+        && !columns.get(id).is_some_and(|t| {
+            matches!(
+                t.as_str(),
+                "String" | "UUID" | "UInt64" | "UInt32" | "Int64"
+            )
+        })
+    {
+        global("event_identity_schema");
+    }
+    backend.array_fields = contract
+        .fields()
+        .values()
+        .filter(|f| f.array)
+        .map(|f| f.column.clone())
+        .collect();
+    let mut references: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, (id, name, title)) in collection
+        .rules
+        .iter()
+        .map(|r| (&r.id, &r.name, r.title.as_str()))
+        .chain(
+            collection
+                .correlations
+                .iter()
+                .map(|r| (&r.id, &r.name, r.title.as_str())),
+        )
+        .enumerate()
+    {
+        report.rules.push(RuleReport {
+            rule: label(id, name, title),
+            compatible: true,
+            fields: BTreeMap::new(),
+            issues: Vec::new(),
+        });
+        for key in id.iter().chain(name.iter()).collect::<BTreeSet<_>>() {
+            references.entry(key.clone()).or_default().push(idx);
+        }
+    }
+    for (i, rule) in collection.rules.iter().enumerate() {
+        let r = &mut report.rules[i];
+        if !contract.logsource().matches(&rule.logsource) {
+            r.issue("logsource_mismatch", None);
+        }
+        if rule
+            .custom_attributes
+            .keys()
+            .any(|k| k.starts_with("clickhouse.") || k.starts_with("rsigma."))
+        {
+            r.issue("custom_behavior_not_qualified", None);
+        }
+        let required = &requirements[i];
+        if required.unsupported {
+            r.issue("detection_shape_unsupported", None);
+        }
+        for name in required.fields.iter().chain(rule.fields.iter()) {
+            field(contract, columns, name, Use::Predicate, r);
+        }
+        for name in &required.exists {
+            if contract.fields().get(name).is_some_and(|f| f.nullable) {
+                r.issue("presence_lost", Some(name));
+            }
+        }
+        for (left, right) in &required.exact_refs {
+            if let (Some(a), Some(b)) = (contract.fields().get(left), contract.fields().get(right))
+                && (a.nullable
+                    || b.nullable
+                    || a.kind != b.kind
+                    || a.kind == crate::ScalarType::Float64)
+            {
+                r.issue("fieldref_semantics_unsupported", Some(left));
+            }
+        }
+        for name in &rule.fields {
+            if let Some(f) = contract.fields().get(name) {
+                let column = &f.column;
+                // The backend interprets these forms as projection syntax.
+                if column == "*"
+                    || (column.contains('(') && column.contains(')'))
+                    || column.contains(" as ")
+                    || column.contains(" AS ")
+                {
+                    r.issue("output_expression_unsupported", Some(name));
+                }
+            }
+        }
+    }
+    let mut dependencies = Vec::new();
+    for (offset, corr) in collection.correlations.iter().enumerate() {
+        let index = collection.rules.len() + offset;
+        let r = &mut report.rules[index];
+        let mut deps = BTreeSet::new();
+        if corr
+            .custom_attributes
+            .keys()
+            .any(|k| k.starts_with("clickhouse.") || k.starts_with("rsigma."))
+        {
+            r.issue("custom_behavior_not_qualified", None);
+        }
+        if backend
+            .validate_correlation_timestamp(columns.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .is_err()
+        {
+            r.issue("timestamp_schema", Some(&backend.timestamp_field));
+        }
+        for reference in &corr.rules {
+            let Some(indices) = references.get(reference).filter(|v| v.len() == 1) else {
+                r.issue("dependency_unresolved", None);
+                continue;
+            };
+            let dep = indices[0];
+            deps.insert(dep);
+            let Some(base) = collection.rules.get(dep) else {
+                r.issue("chained_correlation_unsupported", None);
+                continue;
+            };
+            for group in &corr.group_by {
+                let alias = corr.aliases.iter().find(|a| &a.alias == group);
+                let actual = alias
+                    .and_then(|a| {
+                        base.id
+                            .iter()
+                            .chain(base.name.iter())
+                            .chain(std::iter::once(&base.title))
+                            .find_map(|id| a.mapping.get(id))
+                    })
+                    .unwrap_or(group);
+                field(contract, columns, actual, Use::Group, r);
+            }
+        }
+        if let CorrelationCondition::Threshold {
+            field: Some(fields),
+            ..
+        } = &corr.condition
+        {
+            for name in fields {
+                field(
+                    contract,
+                    columns,
+                    name,
+                    if corr.correlation_type == CorrelationType::ValueCount {
+                        Use::Distinct
+                    } else {
+                        Use::Value
+                    },
+                    r,
+                );
+            }
+        }
+        dependencies.push((index, deps));
+    }
+    // Build exactly one mapping used by both conversion qualification and runner.
+    let mapping: BTreeMap<_, _> = contract
+        .fields()
+        .iter()
+        .map(|(name, f)| (name.clone(), f.column.clone()))
+        .collect();
+    let pipeline=parse_pipeline(&serde_json::json!({"name":"data_contract","transformations":[{"id":"data_contract_mapping","type":"field_name_mapping","mapping":mapping}]}).to_string()).map_err(|_|Error::Mapping)?;
+    let pipelines = [pipeline];
+    let mut mapped = collection.clone();
+    for r in &mut mapped.rules {
+        apply_pipelines(&pipelines, r).map_err(|_| Error::Mapping)?;
+    }
+    for c in &mut mapped.correlations {
+        apply_pipelines_to_correlation(&pipelines, c).map_err(|_| Error::Mapping)?;
+    }
+    // Conversion errors can contain rule values: expose stable codes only.
+    match rsigma_convert::convert_collection(&backend, &mapped, &[], "default") {
+        Err(_) => report.issues.push(Issue {
+            code: "backend_conversion_failed".into(),
+            field: None,
+        }),
+        Ok(output) => {
+            for (title, error) in output.errors {
+                let ambiguous = mapped
+                    .rules
+                    .iter()
+                    .map(|r| &r.title)
+                    .chain(mapped.correlations.iter().map(|r| &r.title))
+                    .filter(|t| *t == &title)
+                    .count()
+                    > 1;
+                for (i, rule_title) in mapped
+                    .rules
+                    .iter()
+                    .map(|r| &r.title)
+                    .chain(mapped.correlations.iter().map(|r| &r.title))
+                    .enumerate()
+                {
+                    if rule_title == &title {
+                        report.rules[i].issue(
+                            if ambiguous {
+                                "backend_error_title_ambiguous"
+                            } else {
+                                backend_issue(&error)
+                            },
+                            None,
+                        );
+                    }
+                }
+            }
+            for query in output.queries {
+                if !query.warnings.is_empty() {
+                    for (i, title) in mapped
+                        .rules
+                        .iter()
+                        .map(|r| &r.title)
+                        .chain(mapped.correlations.iter().map(|r| &r.title))
+                        .enumerate()
+                    {
+                        if title == &query.rule_title {
+                            report.rules[i].issue("backend_approximation", None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..=dependencies.len() {
+        let mut changed = false;
+        for (index, deps) in &dependencies {
+            if deps.iter().any(|i| !report.rules[*i].compatible) && report.rules[*index].compatible
+            {
+                report.rules[*index].issue("dependency_incompatible", None);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(Qualification {
+        report,
+        collection: mapped,
+        backend,
+    })
+}
+
+struct InputBudget(usize);
+impl std::io::Write for InputBudget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.0 {
+            return Err(std::io::Error::other("qualification input budget exceeded"));
+        }
+        self.0 -= bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn backend_issue(error: &rsigma_convert::ConvertError) -> &'static str {
+    use rsigma_convert::{ConvertError as E, backends::clickhouse::CorrelationError as C};
+    match error {
+        E::ClickHouseCorrelation(C::SessionCapUnsupported) => "backend_session_unsupported",
+        E::ClickHouseCorrelation(C::UnresolvedReference { .. }) => "backend_dependency_unresolved",
+        E::ClickHouseCorrelation(_) | E::UnsupportedCorrelation(_) => {
+            "backend_correlation_unsupported"
+        }
+        E::UnsupportedArrayMatching | E::ClickHouseArrayProfile(_) => "backend_array_unsupported",
+        E::ClickHouseRegex(_) | E::Regex(_) => "backend_regex_unsupported",
+        E::UnsupportedModifier(_) => "backend_modifier_unsupported",
+        E::ClickHouseConfiguration(_) => "backend_configuration_invalid",
+        E::ClickHouseTemplate(_) => "backend_template_unsupported",
+        _ => "backend_unsupported",
+    }
+}

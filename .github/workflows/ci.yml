@@ -32,6 +32,10 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p 'test_*.py' -v
           python3 -m unittest discover -s scripts/clickhouse-corpus -p 'test_export.py' -v
+      - name: Data contract and qualification tests
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/local/upstream/rsigma/target
+        run: cargo test --locked --manifest-path rsigma-data/Cargo.toml
       - name: Sigma execution fixture oracles
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/local/upstream/rsigma/target

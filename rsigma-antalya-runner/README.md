@@ -70,3 +70,13 @@ The default test profile uses Linux x86_64, default TLS and Cargo dev/test build
 These functional checks do not establish production capacity, distributed owner
 fencing or compatibility with an arbitrary LO workspace. Keep run-specific
 qualification evidence in `local/`, outside the maintained documentation.
+
+## Optional data contract gate
+
+Use `data::prepare_qualified` to check an explicit [data contract](../rsigma-data/README.md)
+and host-supplied column metadata before preparing mapped Sigma rules. It returns
+both the qualification report and prepared queries, or an incompatibility report
+with no queries. This gate adds no network calls and does not replace source
+binding, row validation or authorization. The existing preparation APIs remain
+available. Build from the repository root so the sibling `rsigma-data` package is
+present as well as the prepared upstream and restored dependency bundle.

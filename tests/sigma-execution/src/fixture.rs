@@ -36,6 +36,8 @@ pub struct Case {
     pub pipeline: Option<String>,
     #[serde(default)]
     pub rejection: Option<Rejection>,
+    #[serde(default)]
+    pub data_contract: Option<Value>,
 }
 fn detection() -> String {
     "detection".into()

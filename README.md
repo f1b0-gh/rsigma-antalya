@@ -15,6 +15,7 @@ through regular code updates, without GitHub releases or prebuilt binaries.
 
 | Path | Purpose |
 | --- | --- |
+| `rsigma-data/` | Typed event contracts, field mapping and rule applicability diagnostics |
 | `rsigma-antalya-runner/` | Execution adapter: bounded queries, snapshot selection, hot/cold deduplication and correlation evidence |
 | `patches/rsigma/` | ClickHouse backend, conversion hooks, CLI/MCP registration and regression tests |
 | `upstream.lock.json` | Exact upstream commit, patch hashes and reconstructed source-tree identity |
@@ -62,6 +63,9 @@ See the [backend reference](docs/clickhouse.md) for JSON fields, correlation
 windows, Iceberg table options and semantic limits. To execute queries, follow
 the [runner setup](rsigma-antalya-runner/README.md), including its pinned Antalya
 and LO dependency bundle.
+
+Check a source contract and project raw events with [rsigma-data](rsigma-data/README.md).
+The opt-in runner API refuses incompatible contracts before preparing queries.
 
 ## Tests
 
