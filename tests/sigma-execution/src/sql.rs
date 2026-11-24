@@ -1,4 +1,4 @@
-use crate::{Case, Result};
+use crate::{Case, Error, Result};
 use rsigma_convert::backends::clickhouse::{ClickHouseBackend, quote_ident, str_literal};
 use rsigma_eval::pipeline::parse_pipeline;
 use serde_json::Value;
@@ -13,11 +13,15 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         "as_of_unix_micros".into(),
         case.as_of
             .checked_mul(1_000_000)
-            .ok_or("clock overflow")?
+            .ok_or(Error::TimeOverflow)?
             .to_string(),
     );
     if profile == "json" {
         options.insert("json_field".into(), "data".into());
+        options.remove("array_fields");
+    }
+    if profile == "json_string" {
+        options.insert("json_string_field".into(), "data".into());
         options.remove("array_fields");
     }
     let backend = ClickHouseBackend::from_options(&options);
@@ -35,7 +39,7 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         .transpose()?;
     let (collection, backend) = if let Some(contract) = &contract {
         if !pipelines.is_empty() {
-            return Err("contract fixtures cannot add a second mapping pipeline".into());
+            return Err(Error::ContractPipeline);
         }
         let mut metadata = case.schema.clone();
         metadata.insert("timestamp".into(), "DateTime64(6, 'UTC')".into());
@@ -43,18 +47,22 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         let qualified = rsigma_data::qualify(contract, &collection, &metadata, backend)?;
         qualified
             .into_executable()
-            .map_err(|r| format!("incompatible contract fixture: {r:?}"))?
+            .map_err(|r| Error::IncompatibleContract(Box::new(r)))?
     } else {
         (collection, backend)
     };
     let result =
         rsigma_convert::convert_collection(&backend, &collection, &pipelines, &case.format)?;
     if let Some(reason) = &case.rejection {
-        validate_rejection(case, profile, reason, &result)?;
+        validate_rejection(case, profile, reason, result)?;
         return Ok(None);
     }
     if !result.errors.is_empty() {
-        return Err(format!("{} {profile}: {:?}", case.id, result.errors).into());
+        return Err(Error::Conversion {
+            case: case.id.clone(),
+            profile: profile.into(),
+            errors: result.errors,
+        });
     }
     let queries = result
         .queries
@@ -63,12 +71,14 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         .flat_map(|r| r.queries.iter())
         .collect::<Vec<_>>();
     if queries.is_empty() {
-        return Err(format!("{}: no generated queries for target", case.id).into());
+        return Err(Error::NoQueries(case.id.clone()));
     }
     let mut setup =
         "SET output_format_json_quote_64bit_integers=0; SET max_execution_time=20; ".to_string();
     let defs = if profile == "json" {
         "data JSON".into()
+    } else if profile == "json_string" {
+        "data String".into()
     } else {
         case.schema
             .iter()
@@ -80,11 +90,9 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         "CREATE TABLE events (timestamp DateTime64(6,'UTC'), id UInt32, {defs}) ENGINE=Memory;\n"
     ));
     for event in &case.events {
-        let ts = event["t"]
-            .as_i64()
-            .unwrap()
+        let ts = crate::fixture::timestamp(case, event)?
             .checked_mul(1_000_000)
-            .ok_or("clock overflow")?;
+            .ok_or(Error::TimeOverflow)?;
         let projected;
         let physical = if let Some(contract) = &contract {
             projected = contract.native_row(&contract.project(event)?)?;
@@ -92,7 +100,7 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         } else {
             event
         };
-        let values = if profile == "json" {
+        let values = if matches!(profile, "json" | "json_string") {
             str_literal(&event.to_string())
         } else {
             case.schema
@@ -134,7 +142,7 @@ fn validate_rejection(
     case: &Case,
     profile: &str,
     reason: &crate::fixture::Rejection,
-    result: &rsigma_convert::output::ConversionOutput,
+    result: rsigma_convert::output::ConversionOutput,
 ) -> Result<()> {
     if result.errors.len() != 1
         || (!case.target.is_empty() && result.errors[0].0 != case.target)
@@ -143,23 +151,23 @@ fn validate_rejection(
             (case.target.is_empty() || r.rule_title == case.target) && !r.queries.is_empty()
         })
     {
-        return Err(format!(
-            "{} {profile}: expected one explicit rejection {reason:?}, got {:?}",
-            case.id, result.errors
-        )
-        .into());
+        return Err(Error::Rejection {
+            case: case.id.clone(),
+            profile: profile.into(),
+            expected: reason.clone(),
+            errors: result.errors,
+        });
     }
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     #[test]
-    fn rejection_cannot_also_emit_a_target_query() {
-        let mut case = crate::load_cases()
-            .unwrap()
+    fn rejection_cannot_also_emit_a_target_query() -> crate::Result<()> {
+        let mut case = crate::load_cases()?
             .into_iter()
             .find(|c| c.id == "chained_count")
-            .unwrap();
+            .ok_or(crate::Error::MissingFixture("chained_count"))?;
         case.rejection = Some(crate::fixture::Rejection::UnresolvedReference {
             reference: "child".into(),
         });
@@ -179,8 +187,16 @@ mod tests {
             }],
         };
         assert!(
-            super::validate_rejection(&case, "columns", case.rejection.as_ref().unwrap(), &output)
-                .is_err()
+            super::validate_rejection(
+                &case,
+                "columns",
+                case.rejection
+                    .as_ref()
+                    .ok_or(crate::Error::MissingFixture("rejection"))?,
+                output
+            )
+            .is_err()
         );
+        Ok(())
     }
 }

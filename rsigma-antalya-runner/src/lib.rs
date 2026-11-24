@@ -344,7 +344,9 @@ pub fn prepare_with_limits(
     if backend.event_id_field.as_deref().is_none_or(str::is_empty) {
         return Err(Error::MissingEventIdentity);
     }
-    if backend.allow_approximate_session || backend.json_field.is_some() {
+    if backend.allow_approximate_session
+        || (backend.json_field.is_some() || backend.json_string_field.is_some())
+    {
         return Err(Error::UnsupportedProfile);
     }
     check_limit(

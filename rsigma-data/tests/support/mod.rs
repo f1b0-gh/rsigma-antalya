@@ -1,0 +1,26 @@
+#[derive(Debug, thiserror::Error)]
+pub enum TestError {
+    #[error(transparent)]
+    Data(#[from] rsigma_data::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Parser(#[from] rsigma_parser::SigmaParserError),
+    #[error(transparent)]
+    Convert(#[from] rsigma_convert::error::ConvertError),
+    #[error(transparent)]
+    Eval(#[from] rsigma_eval::error::EvalError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Clock(#[from] std::time::SystemTimeError),
+    #[error(transparent)]
+    Utf8(#[from] std::string::FromUtf8Error),
+    #[error(transparent)]
+    Float(#[from] std::num::ParseFloatError),
+    #[error("missing fixture value: {0}")]
+    Missing(&'static str),
+    #[error("incompatible fixture: {0:?}")]
+    Qualification(Box<rsigma_data::Report>),
+}
+pub type TestResult<T = ()> = Result<T, TestError>;

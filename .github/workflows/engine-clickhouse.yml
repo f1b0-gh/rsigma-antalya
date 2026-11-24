@@ -27,7 +27,6 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read # read repo for checkout
-    # Same pinned SigmaHQ commit as the corpus regression job in ci.yml.
     env:
       CLICKHOUSE_IMAGE: "altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf"
       SIGMA_CORPUS_SHA: "994da16651194500b607a3007186c29779e1f961"

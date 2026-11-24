@@ -118,7 +118,7 @@ pub fn qualify(
         return Err(Error::Limit);
     }
     let mut input = InputBudget(4 * 1024 * 1024);
-    serde_json::to_writer(&mut input, collection).map_err(|_| Error::Limit)?;
+    serde_json::to_writer(&mut input, collection).map_err(Error::InputSerialization)?;
     let input_size = 4 * 1024 * 1024 - input.0;
     let requirements: Vec<_> = collection
         .rules
@@ -166,7 +166,9 @@ pub fn qualify(
     if !collection.filters.is_empty() {
         global("filters_not_qualified");
     }
-    if backend.json_field.is_some() || backend.allow_approximate_session {
+    if (backend.json_field.is_some() || backend.json_string_field.is_some())
+        || backend.allow_approximate_session
+    {
         global("execution_profile_unsupported");
     }
     if let Some(id) = &backend.event_id_field
@@ -331,14 +333,14 @@ pub fn qualify(
         .iter()
         .map(|(name, f)| (name.clone(), f.column.clone()))
         .collect();
-    let pipeline=parse_pipeline(&serde_json::json!({"name":"data_contract","transformations":[{"id":"data_contract_mapping","type":"field_name_mapping","mapping":mapping}]}).to_string()).map_err(|_|Error::Mapping)?;
+    let pipeline=parse_pipeline(&serde_json::json!({"name":"data_contract","transformations":[{"id":"data_contract_mapping","type":"field_name_mapping","mapping":mapping}]}).to_string()).map_err(Error::Mapping)?;
     let pipelines = [pipeline];
     let mut mapped = collection.clone();
     for r in &mut mapped.rules {
-        apply_pipelines(&pipelines, r).map_err(|_| Error::Mapping)?;
+        apply_pipelines(&pipelines, r).map_err(Error::Mapping)?;
     }
     for c in &mut mapped.correlations {
-        apply_pipelines_to_correlation(&pipelines, c).map_err(|_| Error::Mapping)?;
+        apply_pipelines_to_correlation(&pipelines, c).map_err(Error::Mapping)?;
     }
     // Conversion errors can contain rule values: expose stable codes only.
     match rsigma_convert::convert_collection(&backend, &mapped, &[], "default") {

@@ -1,0 +1,58 @@
+{
+  "id": "objects_index",
+  "description": "index",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[-1].name: a\n  condition: sel\n",
+  "events": [
+    {
+      "items": [
+        {
+          "name": "b"
+        },
+        {
+          "name": "a"
+        }
+      ],
+      "id": 0,
+      "t": 100
+    },
+    {
+      "items": [
+        {
+          "name": "a"
+        },
+        {
+          "name": "b"
+        }
+      ],
+      "id": 1,
+      "t": 101
+    },
+    {
+      "items": [],
+      "id": 2,
+      "t": 102
+    },
+    {
+      "items": {
+        "name": "a"
+      },
+      "id": 3,
+      "t": 103
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ]
+}

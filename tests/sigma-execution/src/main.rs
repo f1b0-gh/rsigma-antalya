@@ -1,3 +1,6 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+mod error;
+use error::{Error, Result};
 mod fixture;
 mod process;
 mod reference;
@@ -5,7 +8,6 @@ mod sql;
 use fixture::{Case, compare, load_cases};
 use reference::verify_reference;
 use sql::convert;
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
@@ -22,40 +24,46 @@ fn run() -> Result<()> {
             "--engine" if !live => live = true,
             "--output" if output.is_none() => {
                 output = Some(std::path::PathBuf::from(
-                    args.next().ok_or("missing output directory")?,
+                    args.next()
+                        .ok_or(Error::Arguments("missing output directory"))?,
                 ))
             }
             "--filter" if filter.is_none() => {
-                filter = Some(args.next().ok_or("missing case filter")?)
+                filter = Some(args.next().ok_or(Error::Arguments("missing case filter"))?)
             }
-            _ => return Err(format!("unknown or duplicate argument: {arg}").into()),
+            _ => return Err(Error::UnknownArgument(arg)),
         }
     }
-    let out = output.ok_or("use --output NEW_DIRECTORY [--engine] [--filter ID_SUBSTRING]")?;
+    let out = output.ok_or(Error::Arguments(
+        "use --output NEW_DIRECTORY [--engine] [--filter ID_SUBSTRING]",
+    ))?;
     let cases = load_cases()?
         .into_iter()
         .filter(|c| filter.as_ref().is_none_or(|f| c.id.contains(f)))
         .collect::<Vec<_>>();
     if cases.is_empty() {
-        return Err("filter matched no cases".into());
+        return Err(Error::NoCases);
     }
     if out.exists() {
-        return Err("output directory already exists; preserve prior evidence".into());
+        return Err(Error::OutputExists(out));
     }
     std::fs::create_dir_all(&out)?;
     let mut records = Vec::new();
     let mut failures = 0;
     let mut sequence = 0;
     for case in cases {
-        let reference = verify_reference(&case);
+        let reference = verify_reference(&case).map_err(std::sync::Arc::new);
         if let Err(e) = &reference {
             eprintln!("{e}");
         }
         for profile in &case.profiles {
             sequence += 1;
             let result: Result<&str> = (|| {
-                if reference.is_err() {
-                    return Err("reference differs from the fixture oracle".into());
+                if let Err(source) = &reference {
+                    return Err(Error::Reference {
+                        case: case.id.clone(),
+                        source: std::sync::Arc::clone(source),
+                    });
                 }
                 match convert(&case, profile)? {
                     None => Ok("explicit_rejection"),
@@ -90,48 +98,53 @@ fn run() -> Result<()> {
         out.join("report.json").display()
     );
     if failures > 0 {
-        return Err("execution matrix failed".into());
+        return Err(Error::MatrixFailed { failures });
     }
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     #[test]
-    fn fixture_oracles_match_reference_and_declared_conversion_profiles() {
-        let cases = super::load_cases().unwrap();
+    fn fixture_oracles_match_reference_and_declared_conversion_profiles() -> super::Result<()> {
+        let cases = super::load_cases()?;
         assert!(!cases.is_empty());
         for case in &cases {
-            super::verify_reference(case).unwrap();
+            super::verify_reference(case)?;
             for profile in &case.profiles {
-                super::convert(case, profile).unwrap();
+                super::convert(case, profile)?;
             }
         }
+        Ok(())
     }
     #[test]
-    fn incorrect_oracle_is_a_failure() {
-        let mut case = super::load_cases().unwrap().remove(0);
+    fn incorrect_oracle_is_a_failure() -> super::Result<()> {
+        let mut case = super::load_cases()?
+            .into_iter()
+            .next()
+            .ok_or(super::Error::NoCases)?;
         case.expected_eval = vec![serde_json::json!({"id":99999})];
         assert!(super::verify_reference(&case).is_err());
+        Ok(())
     }
     #[test]
-    fn refusal_checks_the_missing_dependency() {
-        let mut case = super::load_cases()
-            .unwrap()
+    fn refusal_checks_the_missing_dependency() -> super::Result<()> {
+        let mut case = super::load_cases()?
             .into_iter()
             .find(|c| c.id == "chained_count")
-            .unwrap();
+            .ok_or(super::Error::MissingFixture("chained_count"))?;
         case.rule = case.rule.replace("rules: [child]", "rules: [missing]");
         case.rejection = Some(super::fixture::Rejection::UnresolvedReference {
             reference: "missing".into(),
         });
-        assert!(super::convert(&case, "columns").unwrap().is_none());
+        assert!(super::convert(&case, "columns")?.is_none());
         case.rejection = Some(super::fixture::Rejection::UnresolvedReference {
             reference: "child".into(),
         });
         assert!(super::convert(&case, "columns").is_err());
+        Ok(())
     }
     #[test]
-    fn duplicated_output_is_not_deduplicated_by_the_comparator() {
+    fn duplicated_output_is_not_deduplicated_by_the_comparator() -> super::Result<()> {
         assert!(
             super::compare(
                 &[serde_json::json!({"id":1}), serde_json::json!({"id":1})],
@@ -140,5 +153,6 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
     }
 }

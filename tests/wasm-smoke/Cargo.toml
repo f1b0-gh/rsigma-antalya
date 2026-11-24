@@ -20,3 +20,7 @@ opt-level = "s"
 # Abort on panic so a failed self-test assertion traps the module and the host
 # runtime exits non-zero, turning the smoke test red.
 panic = "abort"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

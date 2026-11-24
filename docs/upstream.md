@@ -53,8 +53,9 @@ output directory. Do not point the pin at a moving branch or tag.
 
 To adopt an export, copy its `patches/rsigma/` contents and `upstream.lock.json`
 together into this repository, removing superseded patch files only after
-review. Move the old `local/upstream/rsigma` checkout to a new history directory
-under `local/` (preserving any local work), then run `prepare` to reconstruct the
+review. Preserve any unexported work in the old `local/upstream/rsigma` checkout
+before replacing it. A clean, reproducible checkout can be removed; retain only
+useful verification evidence under `local/`. Run `prepare` to reconstruct the
 new canonical checkout. This makes the runner and WASM fixture resolve the
 candidate sources at their normal Cargo paths.
 

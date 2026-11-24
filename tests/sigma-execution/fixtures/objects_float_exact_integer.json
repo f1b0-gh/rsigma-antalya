@@ -1,0 +1,31 @@
+{
+  "id": "objects_float_exact_integer",
+  "description": "Original Float64 type survives nested navigation",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      x: 1234567890123456768\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "items": [
+        {
+          "x": 1.2345678901234568e+18
+        }
+      ]
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ]
+}

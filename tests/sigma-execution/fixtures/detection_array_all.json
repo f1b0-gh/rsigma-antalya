@@ -37,7 +37,8 @@
   },
   "profiles": [
     "columns",
-    "json"
+    "json",
+    "json_string"
   ],
   "expected": [
     {

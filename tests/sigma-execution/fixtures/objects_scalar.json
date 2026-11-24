@@ -1,0 +1,62 @@
+{
+  "id": "objects_scalar",
+  "description": "scalar",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    values[all]: [alpha,beta]\n  condition: sel\n",
+  "events": [
+    {
+      "values": [
+        "alpha",
+        "beta"
+      ],
+      "id": 0,
+      "t": 100
+    },
+    {
+      "values": [],
+      "id": 1,
+      "t": 101
+    },
+    {
+      "values": "alpha",
+      "id": 2,
+      "t": 102
+    },
+    {
+      "values": [
+        "alpha",
+        null
+      ],
+      "id": 3,
+      "t": 103
+    },
+    {
+      "values": [
+        "beta",
+        "gamma"
+      ],
+      "id": 4,
+      "t": 104
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ]
+}

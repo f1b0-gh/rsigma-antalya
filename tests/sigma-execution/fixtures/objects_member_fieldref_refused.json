@@ -1,0 +1,35 @@
+{
+  "id": "objects_member_fieldref_refused",
+  "description": "member_fieldref_refused",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      x|fieldref: other\n  condition: sel\n",
+  "events": [
+    {
+      "items": [
+        {
+          "x": "a"
+        }
+      ],
+      "other": "a",
+      "id": 0,
+      "t": 100
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ],
+  "rejection": {
+    "kind": "unsupported_array_matching"
+  }
+}

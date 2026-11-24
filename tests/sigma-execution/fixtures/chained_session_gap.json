@@ -40,7 +40,8 @@
   },
   "profiles": [
     "columns",
-    "json"
+    "json",
+    "json_string"
   ],
   "evaluation": "last",
   "target": "corr",

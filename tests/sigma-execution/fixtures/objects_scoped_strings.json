@@ -1,0 +1,85 @@
+{
+  "id": "objects_scoped_strings",
+  "description": "JSON strings must not infer dates or other native types",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      x: [\"2011-04-30\", \"2026-11-24 10:00:00\", \"192.0.2.1\", \"550e8400-e29b-41d4-a716-446655440000\"]\n  condition: sel\n",
+  "events": [
+    {
+      "items": [
+        {
+          "x": "2011-04-30"
+        }
+      ],
+      "id": 0,
+      "t": 100
+    },
+    {
+      "items": [
+        {
+          "x": "2026-11-24 10:00:00"
+        }
+      ],
+      "id": 1,
+      "t": 101
+    },
+    {
+      "items": [
+        {
+          "x": "192.0.2.1"
+        }
+      ],
+      "id": 2,
+      "t": 102
+    },
+    {
+      "items": [
+        {
+          "x": "550e8400-e29b-41d4-a716-446655440000"
+        }
+      ],
+      "id": 3,
+      "t": 103
+    },
+    {
+      "items": [
+        {
+          "x": "nomatch"
+        }
+      ],
+      "id": 4,
+      "t": 104
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ]
+}

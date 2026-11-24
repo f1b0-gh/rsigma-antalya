@@ -7,7 +7,7 @@ adapter, durable orchestration, or alert publication. The engine tests use
 Antalya **26.6.8.20004.altinityantalya**; compatibility with other ClickHouse
 versions depends on their SQL and JSON support.
 
-The backend rejects unsupported regex semantics, object-scope paths, and
+The backend rejects unsupported regex semantics, unsupported storage profiles, and
 unsupported correlation state. JSON null/missing collapse, ingestion-time
 numeric loss, and cross-field keyword matching remain semantic limits.
 
@@ -41,7 +41,8 @@ Pass options via `-O key=value`. Unknown keys are ignored.
 | `event_id_field` | unset | Physical column holding stable logical event identity, including in JSON mode. Required for deterministic per-row counts when timestamps tie. |
 | `correlation_evidence_limit` | unset | Include complete sorted `(detection, event_id, timestamp)` contributions in `__rsigma_contributions`. Requires `event_id_field` and a limit of 1 to 16,384. Missing/empty identities, duplicate detection/event pairs and excess contributions fail the query; they are never truncated. Detection names are limited to 256 bytes and event IDs to 1,024 bytes. Unsupported for per-event `sliding_window` event counts. |
 | `json_field` | unset | Events live in this native `JSON` column; see [JSON mode](#json-mode). |
-| `array_fields` | unset | Comma-separated flat columns declared as scalar arrays, for example `tags,EventIDs`. The execution host must validate the source schema before dispatch. Incompatible with `json_field`. |
+| `json_string_field` | unset | Events live in a validated `String` column containing JSON documents; supports [object scopes and positional paths](#json-text-and-object-scopes). Mutually exclusive with `json_field` and `array_fields`. |
+| `array_fields` | unset | Comma-separated flat columns declared as scalar arrays, for example `tags,EventIDs`. The execution host must validate the source schema before dispatch. Incompatible with both JSON profiles. |
 | `keyword_field` | unset | Column searched by keyword detections, such as a raw `message` column; see [Keywords](#keywords). |
 | `object_storage_cluster` | unset | Antalya swarm cluster: appends `SETTINGS object_storage_cluster = '<name>'` so scans of Iceberg/Parquet data run on the swarm. |
 | `settings` | unset | Extra query settings as comma-separated `name=value` pairs, for example `settings=use_iceberg_metadata_files_cache=1,max_threads=8`. Numbers and booleans are emitted bare, anything else quoted. Setting names must be identifiers. |
@@ -93,7 +94,7 @@ converts UInt64 values above Int64's maximum through Float64 as the evaluator do
 
 A comparison on a missing field is NULL, and `NOT NULL` is still NULL, so a plain `NOT` would drop an event Sigma matches: `selection and not filter` must match when the event lacks the filtered field. `ifNull(expr, false)` makes the negation true for it. `IS NOT TRUE` would do the same, but older ClickHouse releases lack it.
 
-Array object-scope matching (`field[any]` / `field[all]`) and positional `field[N]` paths are not supported and fail conversion.
+Array object scopes and positional paths require the [JSON text profile](#json-text-and-object-scopes); flat columns and native JSON refuse these constructs.
 
 Numeric text conversion expands shortest scientific notation (`1e-7` becomes
 `0.0000001`) and resolves decimal ties to match Rust Display. It preserves negative
@@ -215,6 +216,67 @@ CREATE TABLE security_events
 )
 ENGINE = MergeTree ORDER BY timestamp;
 ```
+
+## JSON text and object scopes
+
+Use `-O json_string_field=payload` for an event stored as original JSON text in a
+`String` column. Keep timestamps and event IDs as physical columns. This profile
+preserves object membership, explicit null presence and mixed numeric element
+types. Values are read with their original types directly from the source
+document, including date-like strings and floating-point leaves. `validate_schema` requires exactly `String` for the payload column.
+
+With `sigma-version: 3`, supported selectors are `[any]`, `[all]`,
+`[all_or_empty]` and `[none]`. Conditions within one block apply to the same
+member; nested blocks and named sub-selections with boolean or `N of` conditions
+are supported. Scalar bodies match members directly. An object or scalar
+container behaves as a single member; missing/null containers behave as empty.
+`all` requires a nonempty container; `all_or_empty` and `none` accept empty ones.
+An explicit null field still satisfies `exists: true`.
+
+```yaml
+sigma-version: 3
+title: Matching connection
+logsource: {category: network_connection}
+detection:
+  selection:
+    connections[any]:
+      destination.port: 443
+      destination.ip|cidr: 192.0.2.0/24
+  condition: selection
+```
+
+Positional paths are zero-based (`connections[0].destination.port`); negative
+indices count from the end. Out-of-range indices are absent. Exact flat keys
+have precedence over traversal, and escaped brackets address literal keys.
+Implicit traversal across arrays is refused at execution: use explicit scopes
+or indices. Field references inside scopes are refused because their right side
+refers to the outer event; unbound whole-event keywords require `keyword_field`.
+Ordinary scalar predicates retain the existing modifier and numeric limits.
+
+The profile limits a document to 1 MiB, each traversed array to 4096 members,
+paths to 32 navigation operations, nested scopes to ten levels and conversion
+to 2048 alternative paths. Complex rules can reach the host query-size limit
+before those maxima. Malformed or
+non-object document roots and duplicate keys on accessed objects fail predicates
+that read the payload. A keyword-only rule using a physical `keyword_field`
+does not inspect the payload.
+Hosts must validate ingestion and enforce query-wide time, memory and row budgets;
+these checks do not establish a global ingestion quarantine. Null and missing
+remain distinct. Integer tokens must fit Int64 or UInt64: the pinned engine
+rejects a document containing a larger integer token, even in an unrelated
+field. The integer spelling `-0` is also refused because the engine loses its
+sign; use the floating-point spelling `-0.0`. Floating-point values use Float64; arbitrary-precision numbers are not
+provided.
+
+The profile requires `short_circuit_function_evaluation = 'disable'` so a
+successful predicate cannot hide a later path guard. Generated queries include
+this setting; `take_query_settings` transfers it to the host together with
+`precise_float_parsing = 1`. Conflicting overrides are refused.
+
+The current `rsigma-data` contract and runner preparation APIs require a flat
+projection and explicitly refuse this profile, as they do native JSON. This is
+SQL conversion support; nested contract qualification and runner publication
+need a separate data-model extension.
 
 ## Antalya: Iceberg tables and swarms
 
@@ -363,7 +425,7 @@ Approximate sessions remain excluded from qualified preparation.
 
 `value_sum`, `value_avg` and the percentiles require exactly one value field and cast it with `toFloat64OrNull`. Outside exact sessions, sum and average return zero for groups containing only invalid numeric values. Percentiles use `quantileExactInclusive` with linear interpolation, discard non-finite values, and default to the 50th percentile, matching the evaluator. An empty source never produces an alert.
 
-`value_count` supports multiple fields using the evaluator's scalar component encoding. For native columns, an explicit NULL counts as the string `null`; the source profile must treat those columns as present, since missing values lost during ingestion cannot be recovered. In JSON mode, `value_count` requires non-null scalar value fields: absent, null or structured values fail the scan explicitly. Native JSON cannot distinguish an absent path from explicit null, which the evaluator counts differently. The execution host must validate this profile before dispatch; the SQL guard also detects drift.
+`value_count` supports multiple fields using the evaluator's scalar component encoding. For native columns, an explicit NULL counts as the string `null`; the source profile must treat those columns as present, since missing values lost during ingestion cannot be recovered. Both native JSON and JSON-text profiles conservatively require non-null scalar value fields for `value_count`: absent, null or structured values fail the scan explicitly. Native JSON cannot distinguish an absent path from explicit null, which the evaluator counts differently. The execution host must validate this profile before dispatch; the SQL guard also detects drift.
 
 `temporal_ordered` checks the order with one `min(if(rule_name = ..., timestamp, NULL)) OVER (PARTITION BY ...)` step per referenced rule.
 

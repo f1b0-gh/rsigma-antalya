@@ -1,4 +1,4 @@
-use crate::{Case, Result, compare};
+use crate::{Case, Error, Result, compare};
 use rsigma_eval::pipeline::parse_pipeline;
 use rsigma_eval::{CorrelationConfig, CorrelationEngine, Engine, JsonEvent};
 use serde_json::{Value, json};
@@ -24,11 +24,10 @@ pub fn verify_reference(case: &Case) -> Result<Vec<Value>> {
     };
     let collection = rsigma_parser::parse_sigma_yaml(&case.rule)?;
     if !collection.diagnostics.is_empty() {
-        return Err(format!(
-            "{}: parser diagnostics: {:?}",
-            case.id, collection.diagnostics
-        )
-        .into());
+        return Err(Error::Diagnostics {
+            case: case.id.clone(),
+            diagnostics: collection.diagnostics,
+        });
     }
     let mut actual = Vec::new();
     if case.evaluation == "detection" {
@@ -54,21 +53,21 @@ pub fn verify_reference(case: &Case) -> Result<Vec<Value>> {
         let mut events = case
             .events
             .iter()
-            .filter(|e| e["t"].as_i64().unwrap() <= case.as_of)
-            .collect::<Vec<_>>();
-        events.sort_by_key(|e| {
-            (
-                e["t"].as_i64().unwrap(),
-                e["id"].as_u64().unwrap().to_string(),
-            )
-        });
-        for event in events {
+            .map(|event| {
+                Ok((
+                    crate::fixture::timestamp(case, event)?,
+                    crate::fixture::event_id(case, event)?.to_string(),
+                    event,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        events.retain(|(t, _, _)| *t <= case.as_of);
+        events.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (timestamp, _, event) in events {
             if case.evaluation == "last" {
                 actual.clear();
             }
-            for result in
-                engine.process_event_at(&JsonEvent::borrow(event), event["t"].as_i64().unwrap())
-            {
+            for result in engine.process_event_at(&JsonEvent::borrow(event), timestamp) {
                 if result.header.rule_title != case.target {
                     continue;
                 }

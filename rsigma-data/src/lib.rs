@@ -1,5 +1,6 @@
 //! Explicit data fidelity and rule applicability for the pinned Antalya backend.
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 mod contract;
 mod qualification;
 mod requirements;
@@ -21,6 +22,14 @@ pub enum Error {
     #[error("invalid JSON document")]
     Json(#[from] serde_json::Error),
     #[error("field mapping could not be applied")]
-    Mapping,
+    Mapping(#[source] rsigma_eval::error::EvalError),
+    #[error("qualification input could not be serialized within its budget")]
+    InputSerialization(#[source] serde_json::Error),
+    #[error("event integer is outside its accepted range")]
+    Integer(#[source] std::num::ParseIntError),
+    #[error("invalid event floating-point value")]
+    Float(#[source] std::num::ParseFloatError),
+    #[error("event number is not finite")]
+    NonFiniteNumber,
 }
 pub type Result<T> = std::result::Result<T, Error>;

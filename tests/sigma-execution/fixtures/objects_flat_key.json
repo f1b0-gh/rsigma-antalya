@@ -1,0 +1,57 @@
+{
+  "id": "objects_flat_key",
+  "description": "flat_key",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel: {\"items[0].x\": a}\n  condition: sel\n",
+  "events": [
+    {
+      "items[0].x": "a",
+      "items": [
+        {
+          "x": "b"
+        }
+      ],
+      "id": 0,
+      "t": 100
+    },
+    {
+      "items[0].x": "b",
+      "items": [
+        {
+          "x": "a"
+        }
+      ],
+      "id": 1,
+      "t": 101
+    },
+    {
+      "items": [
+        {
+          "x": "a"
+        }
+      ],
+      "id": 2,
+      "t": 102
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ]
+}

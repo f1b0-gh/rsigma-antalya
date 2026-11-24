@@ -22,3 +22,7 @@ incremental = false
 [profile.test]
 debug = 0
 incremental = false
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

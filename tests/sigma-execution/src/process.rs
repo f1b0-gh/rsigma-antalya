@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{Error, Result};
 use serde_json::Value;
 use std::{
     fs::File,
@@ -50,12 +50,12 @@ fn execute_command(
     timeout: Duration,
 ) -> Result<Vec<Value>> {
     if sql.len() > 2 * 1024 * 1024 {
-        return Err("fixture SQL exceeds 2 MiB".into());
+        return Err(Error::SqlLimit);
     }
     std::fs::create_dir_all(dir)?;
     std::fs::write(dir.join("query.sql"), sql)?;
     if args.is_empty() {
-        return Err("empty engine command".into());
+        return Err(Error::EmptyCommand);
     }
     let mut command = Command::new(&args[0]);
     command.args(&args[1..]);
@@ -88,17 +88,16 @@ fn execute_command(
             if let Some(name) = container {
                 bounded_cleanup(Command::new("docker").args(["rm", "-f", name]));
             }
-            return Err(format!("engine timeout; evidence {}", dir.display()).into());
+            return Err(Error::EngineTimeout(dir.into()));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     if !status.success() {
-        return Err(format!(
-            "engine exit {status}; evidence {}: {}",
-            dir.display(),
-            bounded(&dir.join("stderr.log"))?
-        )
-        .into());
+        return Err(Error::EngineExit {
+            status,
+            evidence: dir.into(),
+            stderr: bounded(&dir.join("stderr.log"))?,
+        });
     }
     bounded(&dir.join("stdout.jsonl"))?
         .lines()
@@ -137,7 +136,7 @@ fn bounded(path: &Path) -> Result<String> {
         .take(4 * 1024 * 1024 + 1)
         .read_to_string(&mut s)?;
     if s.len() > 4 * 1024 * 1024 {
-        return Err("engine output exceeds 4 MiB".into());
+        return Err(Error::OutputLimit(path.into()));
     }
     Ok(s)
 }
@@ -176,12 +175,11 @@ mod tests {
     }
     #[test]
     fn engine_failure_is_not_an_empty_result() {
-        let err = run_script(
+        let result = run_script(
             "import sys; sys.stdin.read(); sys.exit(7)",
             Duration::from_secs(2),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("engine exit"));
+        );
+        assert!(matches!(result, Err(Error::EngineExit { .. })));
     }
     #[test]
     fn malformed_engine_rows_fail() {
@@ -195,8 +193,7 @@ mod tests {
     }
     #[test]
     fn engine_deadline_fails() {
-        let err =
-            run_script("import time; time.sleep(30)", Duration::from_millis(100)).unwrap_err();
-        assert!(err.to_string().contains("engine timeout"));
+        let result = run_script("import time; time.sleep(30)", Duration::from_millis(100));
+        assert!(matches!(result, Err(Error::EngineTimeout(_))));
     }
 }

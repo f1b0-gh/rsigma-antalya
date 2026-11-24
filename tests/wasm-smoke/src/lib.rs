@@ -6,6 +6,8 @@
 //! example a `wasm-bindgen` dependency pulled in transitively) fails to
 //! instantiate, and a semantic regression fails the assertion below.
 
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
 use rsigma_eval::{Engine, JsonEvent};
 use rsigma_parser::parse_sigma_yaml;
 
@@ -27,9 +29,40 @@ level: medium
 /// one event matches.
 #[unsafe(no_mangle)]
 pub extern "C" fn run_selftest() {
-    let collection = parse_sigma_yaml(RULE).expect("rule parses");
+    let result = selftest();
+    assert!(result.is_ok(), "WASM self-test failed: {result:?}");
+}
+
+#[derive(Debug)]
+enum SelfTestError {
+    Parse(rsigma_parser::SigmaParserError),
+    Evaluate(rsigma_eval::error::EvalError),
+    MatchCount { actual: usize },
+}
+impl std::fmt::Display for SelfTestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parse(e) => write!(f, "parse: {e}"),
+            Self::Evaluate(e) => write!(f, "evaluate: {e}"),
+            Self::MatchCount { actual } => write!(f, "expected one match, got {actual}"),
+        }
+    }
+}
+impl std::error::Error for SelfTestError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Parse(e) => Some(e),
+            Self::Evaluate(e) => Some(e),
+            Self::MatchCount { .. } => None,
+        }
+    }
+}
+fn selftest() -> Result<(), SelfTestError> {
+    let collection = parse_sigma_yaml(RULE).map_err(SelfTestError::Parse)?;
     let mut engine = Engine::new();
-    engine.add_collection(&collection).expect("rule compiles");
+    engine
+        .add_collection(&collection)
+        .map_err(SelfTestError::Evaluate)?;
 
     let matching = serde_json::json!({ "CommandLine": "cmd /c whoami" });
     let non_matching = serde_json::json!({ "CommandLine": "cmd /c dir" });
@@ -39,5 +72,8 @@ pub extern "C" fn run_selftest() {
         count += engine.evaluate(&JsonEvent::borrow(event)).len();
     }
 
-    assert_eq!(count, 1, "expected exactly one match, got {count}");
+    if count != 1 {
+        return Err(SelfTestError::MatchCount { actual: count });
+    }
+    Ok(())
 }

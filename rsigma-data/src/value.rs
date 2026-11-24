@@ -216,14 +216,14 @@ fn parse_raw(raw: &serde_json::value::RawValue, depth: usize) -> Result<Value> {
         }
         Some(b'-' | b'0'..=b'9') => {
             if s.contains(['.', 'e', 'E']) {
-                let f: f64 = s.parse().map_err(|_| Error::Event)?;
+                let f: f64 = s.parse().map_err(Error::Float)?;
                 serde_json::Number::from_f64(f)
                     .map(Value::Number)
-                    .ok_or(Error::Event)
+                    .ok_or(Error::NonFiniteNumber)
             } else if s.starts_with('-') {
-                s.parse::<i64>().map(Value::from).map_err(|_| Error::Event)
+                s.parse::<i64>().map(Value::from).map_err(Error::Integer)
             } else {
-                s.parse::<u64>().map(Value::from).map_err(|_| Error::Event)
+                s.parse::<u64>().map(Value::from).map_err(Error::Integer)
             }
         }
         _ => Ok(serde_json::from_str(s)?),

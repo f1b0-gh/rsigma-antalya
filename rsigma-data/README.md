@@ -112,7 +112,7 @@ included in the report. Existing collections with parser diagnostics are refused
 | `timestamp_schema` / `event_identity_schema` | Required physical metadata is absent or incompatible |
 | `backend_*_unsupported` / `backend_unsupported` / `backend_approximation` | Conversion refused the rule or requires approximation |
 
-This is a conservative flat-column profile. Native JSON execution, keyword and
+This is a conservative flat-column profile. Native JSON and JSON-text execution, keyword and
 object-scope detections, Sigma filter documents, `clickhouse.*`/`rsigma.*` rule
 behavior overrides and approximate sessions are not qualified.
 Correlation references use IDs/names; title-keyed field aliases are checked against

@@ -78,8 +78,12 @@ cargo test --locked --manifest-path local/upstream/rsigma/Cargo.toml \
 ```
 
 The [Sigma execution matrix](tests/sigma-execution/README.md) checks detection
-and correlation results in flat columns and native JSON, and reports unsupported
+and correlation results in flat columns, native JSON and JSON-text String columns, and reports unsupported
 combinations separately from successful execution.
+
+Maintained Rust code, tests and examples propagate typed errors and preserve
+underlying causes. Clippy rejects panicking `unwrap` and `expect` calls. This
+policy covers our upstream additions; unchanged upstream code is outside its scope.
 
 [Runner checks](rsigma-antalya-runner/README.md#checks) cover adapter behavior.
 [Corpus engine tests](scripts/clickhouse-corpus/README.md#tests) and the ClickHouse
@@ -107,6 +111,8 @@ proposed upstream later; the Antalya/LO execution adapter stays here.
 
 Keep maintained documentation about the current checkout. Plans, previous versions,
 reports and local evidence belong in ignored `local/`.
+Remove obsolete experiments, generated checkouts and build caches once their
+changes are exported and useful verification evidence is retained.
 
 ## License
 

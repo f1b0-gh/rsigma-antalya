@@ -15,3 +15,7 @@
   Keep plans, history and execution evidence in ignored `local/`.
 - Run checks appropriate to the changed behavior. Report executed tests,
   expected refusals, ignored tests and unavailable services separately.
+- Do not use panicking `unwrap` or `expect`, including in our tests and examples.
+  Propagate typed errors and retain their causes; avoid `Box<dyn Error>`,
+  `anyhow` and string-only error results in maintained code. Upstream code that
+  our patch does not change remains outside this policy.

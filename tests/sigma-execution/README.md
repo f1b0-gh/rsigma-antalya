@@ -40,8 +40,12 @@ Engine errors, malformed output and timeouts fail the run.
 | Chaining | Count-to-count and count-to-temporal, three levels, shared children, ties, storage ordering, empty/missing groups, all window modes and field mapping |
 | Explicit SQL refusals | Temporal selectors and undeclared temporal references |
 
-The base fixtures run in flat columns and native JSON. Data-contract fixtures
-exercise the new flat-column qualification profile. `report.json` lists each
+The base fixtures run in flat columns and native JSON. Selected detection and
+correlation fixtures also execute the JSON-text profile. Object-scope fixtures
+exercise same-member matching, all four quantifiers, nested/conditional blocks,
+scalar members, null presence, positional paths, mixed numeric types, float
+identity, signed zero and date-like strings. Data-contract fixtures exercise
+the flat-column qualification profile. `report.json` lists each
 case/profile with one of `executed`, `explicit_rejection`,
 `reference_and_conversion_only`, or `failed`. SQL, stdout and stderr are preserved
 for engine cases. Only `executed` establishes SQL execution; an explicit refusal

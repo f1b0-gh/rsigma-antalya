@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -72,25 +72,24 @@ pub fn load_cases() -> Result<Vec<Case>> {
             || case
                 .profiles
                 .iter()
-                .any(|p| !["columns", "json"].contains(&p.as_str()))
+                .any(|p| !["columns", "json", "json_string"].contains(&p.as_str()))
         {
-            return Err(format!("invalid or duplicate case: {}", path.display()).into());
+            return Err(Error::InvalidFixture(path));
         }
         for (index, event) in case.events.iter().enumerate() {
             if event.get("id").and_then(Value::as_u64) != Some(index as u64)
                 || event.get("t").and_then(Value::as_i64).is_none_or(|t| t < 0)
             {
-                return Err(format!(
-                    "{}: require explicit sequential id and nonnegative integer seconds t",
-                    case.id
-                )
-                .into());
+                return Err(Error::EventField {
+                    case: case.id.clone(),
+                    field: "sequential id and nonnegative integer seconds t",
+                });
             }
         }
         cases.push(case);
     }
     if cases.is_empty() {
-        return Err("no matrix fixtures".into());
+        return Err(Error::NoCases);
     }
     Ok(cases)
 }
@@ -101,7 +100,11 @@ pub fn compare(actual: &[Value], expected: &[Value], context: &str) -> Result<()
     a.sort();
     b.sort();
     if a != b {
-        return Err(format!("{context}\nexpected: {b:?}\nactual:   {a:?}").into());
+        return Err(Error::Mismatch {
+            context: context.into(),
+            expected: b,
+            actual: a,
+        });
     }
     Ok(())
 }
@@ -109,6 +112,7 @@ pub fn compare(actual: &[Value], expected: &[Value], context: &str) -> Result<()
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Rejection {
+    UnsupportedArrayMatching,
     UnresolvedReference { reference: String },
     UnsupportedCondition { message: String },
 }
@@ -116,6 +120,7 @@ impl Rejection {
     pub fn matches(&self, error: &rsigma_convert::error::ConvertError) -> bool {
         use rsigma_convert::{backends::clickhouse::CorrelationError, error::ConvertError};
         match (self, error) {
+            (Self::UnsupportedArrayMatching, ConvertError::UnsupportedArrayMatching) => true,
             (
                 Self::UnresolvedReference { reference },
                 ConvertError::ClickHouseCorrelation(CorrelationError::UnresolvedReference {
@@ -129,4 +134,20 @@ impl Rejection {
             _ => false,
         }
     }
+}
+
+pub fn timestamp(case: &Case, event: &Value) -> Result<i64> {
+    event["t"]
+        .as_i64()
+        .filter(|t| *t >= 0)
+        .ok_or_else(|| Error::EventField {
+            case: case.id.clone(),
+            field: "nonnegative integer timestamp",
+        })
+}
+pub fn event_id(case: &Case, event: &Value) -> Result<u64> {
+    event["id"].as_u64().ok_or_else(|| Error::EventField {
+        case: case.id.clone(),
+        field: "unsigned event id",
+    })
 }

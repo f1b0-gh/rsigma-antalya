@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 const RULE: &str = "title: test\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {category: test}\ndetection: {sel: {E: attack}, condition: sel}\n";
 #[test]
 fn qualified_preparation_maps_fields_and_refuses_drift_before_returning_queries()
--> Result<(), Box<dyn std::error::Error>> {
+-> Result<(), TestError> {
     let contract=Contract::from_json(br#"{"version":1,"dataset":"test","logsource":{"category":"test"},"fields":{"E":{"path":["e"],"column":"physical_e","type":"string"}}}"#)?;
     let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
     for (ty, ok) in [("String", true), ("Float64", false)] {
@@ -32,7 +32,7 @@ fn qualified_preparation_maps_fields_and_refuses_drift_before_returning_queries(
 }
 
 #[test]
-fn qualified_session_preparation_uses_exact_backend() -> Result<(), Box<dyn std::error::Error>> {
+fn qualified_session_preparation_uses_exact_backend() -> Result<(), TestError> {
     let contract=Contract::from_json(br#"{"version":1,"dataset":"test","logsource":{"category":"test"},"fields":{"E":{"path":["e"],"column":"physical_e","type":"string"}}}"#)?;
     let yaml = format!(
         "{RULE}---\ntitle: count\nid: 22222222-2222-4222-8222-222222222222\ncorrelation: {{type: event_count, rules: [11111111-1111-4111-8111-111111111111], timespan: 10s, window: session, gap: 5s, condition: {{gte: 2}}}}\n"
@@ -53,7 +53,7 @@ fn qualified_session_preparation_uses_exact_backend() -> Result<(), Box<dyn std:
 }
 
 #[test]
-fn qualified_chain_preparation_keeps_the_root_identity() -> Result<(), Box<dyn std::error::Error>> {
+fn qualified_chain_preparation_keeps_the_root_identity() -> Result<(), TestError> {
     let contract=Contract::from_json(br#"{"version":1,"dataset":"test","logsource":{"category":"test"},"fields":{"E":{"path":["e"],"column":"physical_e","type":"string"}}}"#)?;
     let yaml = format!(
         "{RULE}---\ntitle: child\nname: child\nid: 22222222-2222-4222-8222-222222222222\ncorrelation: {{type: event_count, rules: [11111111-1111-4111-8111-111111111111], timespan: 10s, condition: {{gte: 2}}}}\n---\ntitle: root\nid: 33333333-3333-4333-8333-333333333333\ncorrelation: {{type: event_count, rules: [child], timespan: 20s, condition: {{gte: 2}}}}\n"
@@ -81,4 +81,14 @@ fn qualified_chain_preparation_keeps_the_root_identity() -> Result<(), Box<dyn s
     );
     assert!(result.queries[0].sql().contains("physical_e"));
     Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum TestError {
+    #[error(transparent)]
+    Data(#[from] rsigma_data::Error),
+    #[error(transparent)]
+    Parser(#[from] rsigma_parser::SigmaParserError),
+    #[error(transparent)]
+    Qualified(#[from] QualifiedError),
 }
