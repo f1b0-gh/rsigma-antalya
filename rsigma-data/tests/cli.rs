@@ -1,16 +1,24 @@
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs,
+    path::PathBuf,
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
+static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 fn directory() -> PathBuf {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../local/data-cli-tests")
         .join(format!(
-            "{}-{}",
+            "{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-    fs::create_dir_all(&p).unwrap();
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::create_dir(&p).unwrap();
     p
 }
 #[test]

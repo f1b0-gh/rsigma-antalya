@@ -114,7 +114,7 @@ included in the report. Existing collections with parser diagnostics are refused
 
 This is a conservative flat-column profile. Native JSON execution, keyword and
 object-scope detections, Sigma filter documents, `clickhouse.*`/`rsigma.*` rule
-behavior overrides, approximate sessions and chained correlations are not qualified.
+behavior overrides and approximate sessions are not qualified.
 Correlation references use IDs/names; title-keyed field aliases are checked against
 the actual source field. Displayed column names interpreted by the backend as
 expressions, aliases or `*` are refused.
@@ -145,3 +145,7 @@ The engine fixtures compare independent expected results with the Rust evaluator
 and actual Antalya after raw-event projection, field mapping and flat storage.
 They cover missing/null/empty detection and grouped distinct counting across
 adjacent integers above 2^53. Broader rule cases remain in the execution matrix.
+
+Count chains are qualified when every dependency is compatible and the backend
+accepts their shape. Their replay identity, time and capacity checks remain runtime
+requirements; see [chained correlations](../docs/clickhouse.md#chained-correlations).

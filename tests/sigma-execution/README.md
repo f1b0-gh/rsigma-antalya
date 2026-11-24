@@ -29,7 +29,7 @@ Engine errors, malformed output and timeouts fail the run.
 
 | Family | Cases exercised |
 | --- | --- |
-| Data contract | Raw-event projection, mapped fields, null/missing/empty, large integer distinct counts and qualified sessions (flat columns) |
+| Data contract | Raw-event projection, mapped fields, null/missing/empty, large integer distinct counts and qualified sessions/chains (flat columns) |
 | Detection | AND/OR/NOT, 1/all/N of selectors, nested and negated counts, lists, scalar arrays, missing/null/empty, case, wildcard, regex, numeric and large integer predicates, field references, CIDR, field mapping |
 | Aggregation | Event count, distinct value count (including tuples), sum, average, median and percentile; repeated values, numeric strings and invalid values |
 | Thresholds | All six comparison operators, compound bounds and non-matching conditions |
@@ -37,7 +37,8 @@ Engine errors, malformed output and timeouts fail the run.
 | Temporal | Presence, ordered sequences, interleaving, missing steps, equal timestamps and nested boolean expressions |
 | Windows | Sliding checkpoints, tumbling buckets, exact sessions for all eight kinds, gap/span splitting and inclusive boundaries, duplicate timestamps, global/empty input, historical session output, expiry and future exclusion |
 | Triggering | Separate per-event sliding event-count expectations |
-| Explicit SQL refusals | Chained correlation input |
+| Chaining | Count-to-count and count-to-temporal, three levels, shared children, ties, storage ordering, empty/missing groups, all window modes and field mapping |
+| Explicit SQL refusals | Temporal selectors and undeclared temporal references |
 
 The base fixtures run in flat columns and native JSON. Data-contract fixtures
 exercise the new flat-column qualification profile. `report.json` lists each
@@ -68,9 +69,11 @@ emission. Additional converter engine tests cover microseconds, signed timestamp
 contributions, numeric/order refusals, finite-result checks and timestamp/hit limits.
 Session regressions also cover Float64 summation order, near-zero equality, median
 arithmetic, percentile clamping and incomplete ordered thresholds.
-Chained correlations still require materializing child emissions with their
-event/group identities and remain explicitly refused. Approximate sessions are
-not used by this matrix.
+Bounded count chains replay intermediate emissions with their event/group
+identities before computing the final correlation. Fixtures cover shared child
+nodes and distinct detections sharing an ID but referenced by unique names.
+Converter regressions separately check ambiguous references, graph/input limits
+and unsupported runtime behavior. Approximate sessions are not used by this matrix.
 Native JSON also cannot recover distinctions lost at ingestion, such as explicit
 null versus an absent path for distinct counting. See the
 [backend limits](../../docs/clickhouse.md).

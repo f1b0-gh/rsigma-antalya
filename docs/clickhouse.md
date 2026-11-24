@@ -356,7 +356,7 @@ Without it, simultaneous equal values remain supported. Median and percentile us
 the evaluator's Float64 arithmetic; percentile ranks above 100 are clamped to 100.
 Nonfinite computed aggregates are refused instead of serialized as an ordinary
 result. Numeric `eq`/`neq` use the evaluator's absolute `f64::EPSILON` comparison.
-An incomplete `temporal_ordered` session has aggregate zero for threshold rules,
+An incomplete `temporal_ordered` window has aggregate zero for threshold rules,
 which can satisfy `eq: 0` or `lte: 0`; boolean conditions still require their
 expression and a complete ordering. Gaps outside signed 64-bit seconds are refused.
 Approximate sessions remain excluded from qualified preparation.
@@ -388,12 +388,54 @@ ID is NULL. Group labels cannot use `correlation_event_id` either.
 
 Custom `query_expression_template` pipelines are rejected for correlation inputs because an arbitrary template may remove required columns.
 
-Every referenced detection must convert successfully in the same collection. Missing or malformed query state and unresolved or chained correlation references return a typed `CorrelationError`. They never fall back to scanning all events or an inferred tagged-hit table. Temporal and temporal-ordered correlations support nested `and`, `or` and `not`
+Every referenced detection must convert successfully in the same collection. Missing or malformed query state and unresolved correlation references or unsupported chain profiles return a typed `CorrelationError`. They never fall back to scanning all events or an inferred tagged-hit table. Temporal and temporal-ordered correlations support nested `and`, `or` and `not`
 conditions over declared rule references. Temporal ordering still requires the
 sequence declared by `rules`. Selectors inside temporal conditions and references
 outside that list are rejected. Expression references keep the evaluator's literal
 ID-or-name identity; listing the same detection under two aliases does not turn
 one recorded hit into hits under both aliases.
+
+### Chained correlations
+
+The collection converter can replay intermediate `event_count` alerts and feed
+those occurrences into a final `event_count`, `temporal` or `temporal_ordered`
+correlation. Each intermediate rule must use exactly one distinct rule reference,
+pointing to a detection or count correlation. A final rule may combine several children and detections.
+For example, a failed-login count can precede a successful-login detection in an
+ordered temporal rule. Declare every dependency in the converted collection;
+document order does not determine dependency order.
+
+Intermediate rules are evaluated after each input hit in timestamp and textual
+event-ID order. Each satisfied condition emits one occurrence at the triggering
+hit's timestamp, carrying that hit's ID. The parent counts these occurrences,
+not the child's original events or final aggregate. Sliding, tumbling and exact
+session windows are supported at each level. As with ordinary SQL correlations,
+the final query returns window aggregates; it does not return every transient
+root alert from streaming replay. Root tumbling/session results may include
+historical windows.
+
+This bounded profile requires:
+
+- A fixed `as_of_unix_micros` and `event_id_field`, with complete preceding input
+  history. Detection queries discard future rows before replay validation.
+- Identical ordered `group-by` fields throughout the chain, without aliases.
+  Field-mapping pipelines remain supported. Missing group values are excluded.
+- Unique, nonempty event IDs of at most 1024 bytes per input group, and nonnegative
+  whole-second event times. Duplicate identities and subsecond times fail execution.
+- At most 4096 hits per intermediate input group or directly referenced root
+  detection group, ten correlation levels including the root, and 64 intermediate
+  nodes per root. Overflow raises an error instead of truncating data. Host query
+  time and memory budgets still govern the number of groups and total query work.
+
+Cycles, ambiguous identities, referring to one child by multiple aliases,
+multiple-input or numeric intermediate rules, custom `rsigma.*`/`clickhouse.*`
+behavior anywhere in the collection (including unreferenced rules), approximate
+sessions, correlation-window overrides, contribution evidence and per-event output
+formats are rejected. References resolve against declared IDs or names, never
+titles; distinct declarations remain distinct even when they share an unused ID. Use `default` or `view`.
+A single-rule conversion call has no dependency context; use collection conversion
+or qualified runner preparation. `rsigma-data` propagates incompatible child
+contracts to their parents.
 
 ## Testing against ClickHouse
 

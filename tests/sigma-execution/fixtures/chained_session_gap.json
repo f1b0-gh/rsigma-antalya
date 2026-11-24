@@ -1,8 +1,8 @@
 {
-  "id": "chained_count_rejected",
-  "description": "chained count rejected",
+  "id": "chained_session_gap",
+  "description": "chained session gap",
   "family": "event_count",
-  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  timespan: 10s\n  condition: {gte: 2}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [User]\n  timespan: 10s\n  condition: {gte: 2}\n",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  timespan: 10s\n  window: session\n  gap: 3s\n  condition: {gte: 2}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [User]\n  timespan: 20s\n  condition: {gte: 1}\n",
   "events": [
     {
       "id": 0,
@@ -20,7 +20,14 @@
     },
     {
       "id": 2,
-      "t": 102,
+      "t": 110,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 3,
+      "t": 111,
       "E": "a",
       "User": "alice",
       "Value": 1
@@ -37,7 +44,7 @@
   ],
   "evaluation": "last",
   "target": "corr",
-  "as_of": 102,
+  "as_of": 111,
   "select": "User, event_count AS value",
   "filter": "User='alice'",
   "expected": [
@@ -51,9 +58,5 @@
       "User": "alice",
       "value": 2
     }
-  ],
-  "rejection": {
-    "kind": "unresolved_reference",
-    "reference": "child"
-  }
+  ]
 }

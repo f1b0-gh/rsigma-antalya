@@ -1,0 +1,119 @@
+{
+  "id": "chained_equal_timestamp",
+  "description": "chained equal timestamp",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  timespan: 10s\n  window: sliding\n  condition: {eq: 3}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [User]\n  timespan: 20s\n  condition: {gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 1,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 2,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 3,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 4,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 5,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 6,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 7,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 8,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 9,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 10,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 11,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 100,
+  "select": "User, event_count AS value",
+  "filter": "User='alice'",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 10,
+      "User": "alice",
+      "value": 1
+    }
+  ]
+}

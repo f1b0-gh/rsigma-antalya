@@ -282,7 +282,12 @@ pub fn qualify(
             let dep = indices[0];
             deps.insert(dep);
             let Some(base) = collection.rules.get(dep) else {
-                r.issue("chained_correlation_unsupported", None);
+                // Supported chains retain group fields from child emissions.
+                // The backend validates graph shape and replay constraints;
+                // dependency propagation below retains each child's diagnostics.
+                for group in &corr.group_by {
+                    field(contract, columns, group, Use::Group, r);
+                }
                 continue;
             };
             for group in &corr.group_by {

@@ -815,10 +815,34 @@ index 0000000000000000000000000000000000000000..0a6d9a4a4a598c85df8458793ae89942
 +    Ok(sql)
 +}
 diff --git a/crates/rsigma-convert/src/backend.rs b/crates/rsigma-convert/src/backend.rs
-index 5148846dc4116833aab86989d55b07590eaa2a4a..95b166da0f0d095f6c2dd611a974901287783571 100644
+index 5148846dc4116833aab86989d55b07590eaa2a4a..94e56ade0b8f675f7c8fc4ca70d60ebfe6806ad2 100644
 --- a/crates/rsigma-convert/src/backend.rs
 +++ b/crates/rsigma-convert/src/backend.rs
-@@ -141,12 +141,31 @@ pub trait Backend: Send + Sync {
+@@ -8,6 +8,23 @@ use rsigma_parser::*;
+ use crate::error::{ConvertError, Result};
+ use crate::state::{ConversionState, ConvertResult};
+ 
++/// Borrowed collection inputs for backends that can replay intermediate alerts.
++/// Other backends retain the ordinary per-correlation conversion path.
++pub struct CorrelationSources<'a> {
++    pub correlations: &'a [CorrelationRule],
++    pub pipelines: &'a [rsigma_eval::pipeline::Pipeline],
++    pub detections: &'a [CorrelationDetectionSource],
++}
++
++/// One transformed detection declaration, retained even when conversion fails.
++/// Declaration position, rather than an alias, identifies distinct rules.
++pub struct CorrelationDetectionSource {
++    pub id: Option<String>,
++    pub name: Option<String>,
++    pub custom_attributes: HashMap<String, yaml_serde::Value>,
++    pub query: Option<String>,
++}
++
+ /// Process-wide cache for compiled regexes keyed by pattern string.
+ static REGEX_CACHE: Mutex<Option<HashMap<&'static str, regex::Regex>>> = Mutex::new(None);
+ 
+@@ -141,12 +158,31 @@ pub trait Backend: Send + Sync {
          pipeline_state: &PipelineState,
      ) -> Result<Vec<String>>;
  
@@ -850,12 +874,31 @@ index 5148846dc4116833aab86989d55b07590eaa2a4a..95b166da0f0d095f6c2dd611a9749012
      /// Group `expr`, an operand whose top-level operator is `inner`, for use
      /// under `outer`.
      ///
+@@ -404,6 +440,18 @@ pub trait Backend: Send + Sync {
+         )
+     }
+ 
++    /// Collection-aware dispatch. The default preserves existing backends.
++    fn convert_correlation_with_sources(
++        &self,
++        rule: &CorrelationRule,
++        output_format: &str,
++        pipeline_state: &PipelineState,
++        warnings: &mut Vec<String>,
++        _sources: &CorrelationSources<'_>,
++    ) -> Result<Vec<String>> {
++        self.convert_correlation_rule_with_warnings(rule, output_format, pipeline_state, warnings)
++    }
++
+     /// Convert a correlation rule, appending any non-fatal diagnostics to
+     /// `warnings`.
+     ///
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b090c090b
+index 0000000000000000000000000000000000000000..eed0a5c6e91f5b373dafaec04e93bf7de73c4a33
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1225 @@
+@@ -0,0 +1,1256 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -871,9 +914,9 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +//! Aggregate correlations read the referenced rules' converted queries as a
 +//! `combined_events` CTE. Temporal correlations tag each referenced rule's
 +//! query with a `rule_name` literal and `UNION ALL` them, so they need no
-+//! pre-tagged table. Every dependency must have a converted detection query;
-+//! absent, malformed or chained inputs are rejected rather than scanning an
-+//! unrestricted events table.
++//! pre-tagged table. Collection conversion can additionally replay bounded
++//! single-input count chains. Absent, malformed or unsupported dependencies
++//! are rejected rather than scanning an unrestricted events table.
 +
 +use std::collections::HashSet;
 +
@@ -884,11 +927,15 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +use crate::backend::Backend;
 +use crate::error::{ConvertError, Result};
 +
++mod chain;
++
 +/// Invalid inputs to a ClickHouse correlation. Callers can distinguish absent
 +/// dependencies from malformed internal state without parsing error messages.
 +#[derive(Debug, thiserror::Error)]
 +#[non_exhaustive]
 +pub enum CorrelationError {
++    #[error("chained correlation profile: {reason}")]
++    ChainedProfile { reason: &'static str },
 +    #[error("correlation contributions require event_id_field")]
 +    EvidenceIdentity,
 +    #[error("per-event sliding_window contributions are not supported")]
@@ -1024,6 +1071,17 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +        pipeline_state: &PipelineState,
 +        warnings: &mut Vec<String>,
 +    ) -> Result<Vec<String>> {
++        self.convert_correlation_input(rule, output_format, pipeline_state, warnings, None)
++    }
++
++    fn convert_correlation_input(
++        &self,
++        rule: &CorrelationRule,
++        output_format: &str,
++        pipeline_state: &PipelineState,
++        warnings: &mut Vec<String>,
++        input: Option<&str>,
++    ) -> Result<Vec<String>> {
 +        self.validate_options()?;
 +        if self.correlation_evidence_limit.is_some() {
 +            if self.event_id_field.is_none() {
@@ -1118,7 +1176,10 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +        let window = self.resolve_window_mode(rule)?;
 +
 +        let query = if temporal {
-+            let matched = self.temporal_matched(rule, pipeline_state)?;
++            let matched = match input {
++                Some(sql) => sql.to_owned(),
++                None => self.temporal_matched(rule, pipeline_state)?,
++            };
 +            match window {
 +                WindowMode::Tumbling => self.temporal_tumbling(rule, &ctx, &matched, &having),
 +                WindowMode::Session => {
@@ -1128,7 +1189,10 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +                _ => self.temporal_sliding(rule, &ctx, &matched, &having),
 +            }
 +        } else {
-+            let source = self.combined_events(rule, pipeline_state)?;
++            let source = match input {
++                Some(sql) => format!("WITH combined_events AS ({sql}) "),
++                None => self.combined_events(rule, pipeline_state)?,
++            };
 +            let (agg, alias) = self.aggregate(rule)?;
 +            match window {
 +                WindowMode::Tumbling => tumbling_aggregate(&ctx, &source, &agg, alias, &having),
@@ -1622,8 +1686,9 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +        matched: &str,
 +        having: &str,
 +    ) -> String {
-+        let agg = "count(DISTINCT rule_name)";
-+        let (steps, source, order_having) = order_steps(rule, "matched", &ctx.ts, &ctx.group_exprs);
++        let (steps, source, mut order_having) =
++            order_steps(rule, "matched", &ctx.ts, &ctx.group_exprs);
++        let agg = temporal_aggregate(rule, &mut order_having);
 +        format!(
 +            "WITH matched AS (SELECT * FROM ({matched}) WHERE {}){steps} \
 +             SELECT {}{agg} AS distinct_rules, min({ts}) AS first_seen, max({ts}) AS last_seen{contributions} \
@@ -1631,7 +1696,7 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +            ctx.recent(),
 +            ctx.group_select(),
 +            group_by_clause(&ctx.group_exprs),
-+            having.replace("{agg}", agg),
++            having.replace("{agg}", &agg),
 +            ts = ctx.ts,
 +            contributions = ctx.contributions,
 +        )
@@ -1644,11 +1709,11 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +        matched: &str,
 +        having: &str,
 +    ) -> String {
-+        let agg = "count(DISTINCT rule_name)";
 +        let bucket = ctx.bucket();
 +        let mut gb = vec![bucket.clone()];
 +        gb.extend(ctx.group_exprs.iter().cloned());
-+        let (steps, source, order_having) = order_steps(rule, "matched", &ctx.ts, &gb);
++        let (steps, source, mut order_having) = order_steps(rule, "matched", &ctx.ts, &gb);
++        let agg = temporal_aggregate(rule, &mut order_having);
 +        format!(
 +            "WITH matched AS ({matched}){steps} \
 +             SELECT {bucket} AS correlation_bucket, {}{agg} AS distinct_rules, \
@@ -1656,7 +1721,7 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +             FROM {source}{} HAVING {}{order_having}",
 +            ctx.group_select(),
 +            group_by_clause(&gb),
-+            having.replace("{agg}", agg),
++            having.replace("{agg}", &agg),
 +            ts = ctx.ts,
 +            contributions = ctx.contributions,
 +        )
@@ -1676,15 +1741,8 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +        final_group.push("session_id".to_string());
 +        let (steps, source, mut order_having) =
 +            order_steps(rule, "sessions", &ctx.ts, &final_group);
-+        if !self.allow_approximate_session
-+            && rule.correlation_type == CorrelationType::TemporalOrdered
-+            && matches!(rule.condition, CorrelationCondition::Threshold { .. })
-+        {
-+            agg = format!(
-+                "if(isNotNull(max(__step_{})), count(DISTINCT rule_name), toUInt64(0))",
-+                rule.rules.len()
-+            );
-+            order_having.clear();
++        if !self.allow_approximate_session {
++            agg = temporal_aggregate(rule, &mut order_having);
 +        }
 +        let (ctes, cap) = if self.allow_approximate_session {
 +            warnings.push(session_warning(gap_secs, ctx.window_secs));
@@ -1727,6 +1785,22 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +        ConditionOperator::Gte => ">=",
 +        ConditionOperator::Eq => "=",
 +        ConditionOperator::Neq => "!=",
++    }
++}
++
++/// The evaluator exposes zero for incomplete ordered threshold windows.
++/// Extended boolean conditions additionally require the complete sequence.
++fn temporal_aggregate(rule: &CorrelationRule, order_having: &mut String) -> String {
++    if rule.correlation_type == CorrelationType::TemporalOrdered
++        && matches!(rule.condition, CorrelationCondition::Threshold { .. })
++    {
++        order_having.clear();
++        format!(
++            "if(isNotNull(max(__step_{})), count(DISTINCT rule_name), toUInt64(0))",
++            rule.rules.len()
++        )
++    } else {
++        "count(DISTINCT rule_name)".into()
 +    }
 +}
 +
@@ -2081,12 +2155,367 @@ index 0000000000000000000000000000000000000000..178fccbb41b7708f475352d77898fb0b
 +    let having = format!(" AND max(__step_{}) IS NOT NULL", rule.rules.len());
 +    (ctes, prev, having)
 +}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..31fb251f0f0f2cc9f4c0967a8c7b29194c574f96
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
+@@ -0,0 +1,349 @@
++//! Bounded, deterministic count-alert replay for correlation dependencies.
++//! Final root aggregates still use the ordinary ClickHouse window strategies.
++use std::collections::{HashMap, HashSet};
++
++use rsigma_eval::pipeline::apply_pipelines_to_correlation;
++use rsigma_eval::pipeline::state::PipelineState;
++use rsigma_parser::{CorrelationRule, CorrelationType, WindowMode};
++
++use super::{ClickHouseBackend, CorrelationError, group_by_clause, threshold};
++use crate::backend::CorrelationSources;
++use crate::backends::clickhouse::str_literal;
++use crate::error::{ConvertError, Result};
++
++fn unsupported(reason: &'static str) -> ConvertError {
++    CorrelationError::ChainedProfile { reason }.into()
++}
++
++impl ClickHouseBackend {
++    pub(in crate::backends::clickhouse) fn convert_chained_correlation(
++        &self,
++        rule: &CorrelationRule,
++        format: &str,
++        state: &PipelineState,
++        warnings: &mut Vec<String>,
++        sources: &CorrelationSources<'_>,
++    ) -> Result<Vec<String>> {
++        let chained = rule.rules.iter().any(|reference| {
++            sources
++                .correlations
++                .iter()
++                .any(|c| identifies(c, reference))
++        });
++        if !chained {
++            return self.convert_correlation(rule, format, state, warnings);
++        }
++        if self.as_of_unix_micros.is_none() || self.event_id_field.is_none() {
++            return Err(unsupported(
++                "fixed evaluation time and event_id_field are required",
++            ));
++        }
++        if self.correlation_evidence_limit.is_some()
++            || self.allow_approximate_session
++            || self.correlation_method.is_some()
++            || !matches!(format, "default" | "view")
++        {
++            return Err(unsupported(
++                "evidence, approximation, window overrides and per-event formats are unsupported",
++            ));
++        }
++        // Runtime attributes can affect the evaluator globally, including on
++        // unreferenced declarations. Inspect transformed metadata before replay.
++        let mut correlations = sources.correlations.to_vec();
++        for correlation in &mut correlations {
++            apply_pipelines_to_correlation(sources.pipelines, correlation)?;
++        }
++        if sources
++            .detections
++            .iter()
++            .any(|d| has_runtime_attributes(&d.custom_attributes))
++            || correlations
++                .iter()
++                .any(|c| has_runtime_attributes(&c.custom_attributes))
++        {
++            return Err(unsupported(
++                "custom runtime behavior is unsupported in chains",
++            ));
++        }
++        validate_rule(rule)?;
++        if !matches!(
++            rule.correlation_type,
++            CorrelationType::EventCount
++                | CorrelationType::Temporal
++                | CorrelationType::TemporalOrdered
++        ) {
++            return Err(unsupported(
++                "root must count events or correlate temporal presence",
++            ));
++        }
++        let mut builder = Builder {
++            backend: self,
++            sources,
++            correlations: &correlations,
++            groups: rule.group_by.clone(),
++            active: HashSet::new(),
++            visited: HashSet::new(),
++            cache: HashMap::new(),
++            ctes: Vec::new(),
++        };
++        let input = builder.input(rule, 1)?;
++        let matched = format!("WITH {} {input}", builder.ctes.join(", "));
++        self.convert_correlation_input(rule, format, state, warnings, Some(&matched))
++    }
++}
++
++fn identifies(rule: &CorrelationRule, reference: &str) -> bool {
++    rule.id.as_deref() == Some(reference) || rule.name.as_deref() == Some(reference)
++}
++
++fn validate_rule(rule: &CorrelationRule) -> Result<()> {
++    if !rule.aliases.is_empty() {
++        return Err(unsupported("group aliases are unsupported in chains"));
++    }
++    if has_runtime_attributes(&rule.custom_attributes) {
++        return Err(unsupported(
++            "custom runtime behavior is unsupported in chains",
++        ));
++    }
++    if rule.timespan.seconds == 0 {
++        return Err(CorrelationError::ZeroDuration.into());
++    }
++    micros(rule.timespan.seconds)?;
++    Ok(())
++}
++
++fn has_runtime_attributes(attributes: &HashMap<String, yaml_serde::Value>) -> bool {
++    attributes
++        .keys()
++        .any(|k| k.starts_with("rsigma.") || k.starts_with("clickhouse."))
++}
++
++fn micros(seconds: u64) -> Result<i64> {
++    let value = seconds
++        .checked_mul(1_000_000)
++        .ok_or(CorrelationError::DurationOverflow { seconds })?;
++    i64::try_from(value)
++        .map_err(|source| CorrelationError::DurationRange { seconds, source }.into())
++}
++
++struct Builder<'a, 'b> {
++    backend: &'a ClickHouseBackend,
++    sources: &'a CorrelationSources<'b>,
++    correlations: &'a [CorrelationRule],
++    groups: Vec<String>,
++    active: HashSet<usize>,
++    visited: HashSet<usize>,
++    cache: HashMap<usize, (String, usize)>,
++    ctes: Vec<String>,
++}
++
++impl Builder<'_, '_> {
++    fn group_columns(&self) -> Vec<String> {
++        self.groups
++            .iter()
++            .enumerate()
++            .map(|(i, _)| format!("__rsigma_group_{i}"))
++            .collect()
++    }
++
++    fn input(&mut self, owner: &CorrelationRule, depth: usize) -> Result<String> {
++        if owner.rules.is_empty() {
++            return Err(CorrelationError::EmptyReferences.into());
++        }
++        let mut arms = Vec::new();
++        let mut seen_references = HashSet::new();
++        let mut seen_detections = HashSet::new();
++        let mut seen_children = HashSet::new();
++        let groups = self.group_columns();
++        let prefix = prefix(&groups);
++        for reference in &owner.rules {
++            if !seen_references.insert(reference) {
++                continue;
++            }
++            let candidates = self
++                .correlations
++                .iter()
++                .enumerate()
++                .filter(|(_, rule)| identifies(rule, reference))
++                .map(|(i, _)| i)
++                .collect::<Vec<_>>();
++            let detections = self
++                .sources
++                .detections
++                .iter()
++                .enumerate()
++                .filter(|(_, d)| {
++                    d.id.as_deref() == Some(reference) || d.name.as_deref() == Some(reference)
++                })
++                .map(|(i, _)| i)
++                .collect::<Vec<_>>();
++            if candidates.len() + detections.len() > 1 {
++                return Err(ConvertError::AmbiguousRuleReference {
++                    reference: reference.clone(),
++                });
++            }
++            let (source, tag) = if let Some(&index) = candidates.first() {
++                if !seen_children.insert(index) {
++                    return Err(unsupported(
++                        "a child cannot be referenced by multiple aliases",
++                    ));
++                }
++                (self.stream(index, depth + 1)?, reference.clone())
++            } else {
++                let index =
++                    *detections
++                        .first()
++                        .ok_or_else(|| CorrelationError::UnresolvedReference {
++                            reference: reference.clone(),
++                        })?;
++                if !seen_detections.insert(index) {
++                    continue;
++                }
++                let declaration = &self.sources.detections[index];
++                let identities = declaration
++                    .id
++                    .iter()
++                    .chain(declaration.name.iter())
++                    .cloned()
++                    .collect::<Vec<_>>();
++                let tag = identities
++                    .iter()
++                    .find(|id| owner.rules.contains(id))
++                    .ok_or_else(|| CorrelationError::InvalidIdentities {
++                        reference: reference.clone(),
++                    })?;
++                let query = declaration.query.as_ref().ok_or_else(|| {
++                    CorrelationError::UnresolvedReference {
++                        reference: reference.clone(),
++                    }
++                })?;
++                let mut state = PipelineState::default();
++                state.set_state("_rule_queries".into(), serde_json::json!({tag:query}));
++                state.set_state(
++                    "_rule_identities".into(),
++                    serde_json::json!({tag:identities}),
++                );
++                let mut detection = owner.clone();
++                detection.rules = vec![tag.clone()];
++                let normalized = self.backend.normalized_events(&detection, &state)?;
++                let entries = guarded_entries(&normalized, &groups);
++                (
++                    format!(
++                        "SELECT {prefix}fromUnixTimestamp64Micro(__chain_hit.1) AS __rsigma_timestamp, CAST(__chain_hit.2 AS Nullable(String)) AS __rsigma_event_id FROM ({entries}) ARRAY JOIN __chain_entries AS __chain_hit"
++                    ),
++                    tag.clone(),
++                )
++            };
++            arms.push(format!("SELECT {prefix}__rsigma_timestamp, __rsigma_event_id, {} AS rule_name FROM ({source})", str_literal(&tag)));
++        }
++        Ok(arms.join(" UNION ALL "))
++    }
++
++    fn stream(&mut self, index: usize, depth: usize) -> Result<String> {
++        if depth > 10 {
++            return Err(unsupported("chain depth exceeds 10 correlation levels"));
++        }
++        if self.active.contains(&index) {
++            return Err(unsupported("correlation cycle"));
++        }
++        if let Some((query, height)) = self.cache.get(&index) {
++            if depth + height - 1 > 10 {
++                return Err(unsupported("chain depth exceeds 10 correlation levels"));
++            }
++            return Ok(query.clone());
++        }
++        self.visited.insert(index);
++        if self.visited.len() > 64 {
++            return Err(unsupported("chain exceeds 64 intermediate nodes"));
++        }
++        self.active.insert(index);
++        let rule = self.correlations[index].clone();
++        validate_rule(&rule)?;
++        if rule.group_by != self.groups {
++            return Err(unsupported(
++                "all chain nodes require identical ordered group fields",
++            ));
++        }
++        if rule.correlation_type != CorrelationType::EventCount
++            || rule.rules.iter().collect::<HashSet<_>>().len() != 1
++        {
++            return Err(unsupported(
++                "intermediate nodes require event_count and one distinct dependency",
++            ));
++        }
++        let input = self.input(&rule, depth)?;
++        let groups = self.group_columns();
++        let entries = guarded_entries(&input, &groups);
++        let window = micros(rule.timespan.seconds)?;
++        let (anchor, queue) = match rule.window {
++            WindowMode::Sliding => (
++                "e.1".into(),
++                format!(
++                    "arrayPushBack(arrayFilter(t -> toInt128(t) >= toInt128(e.1) - {window}, a.3), e.1)"
++                ),
++            ),
++            WindowMode::Tumbling => {
++                let reset = format!("intDiv(e.1, {window}) != intDiv(a.1, {window})");
++                (
++                    "e.1".into(),
++                    format!("if({reset}, [e.1], arrayPushBack(a.3, e.1))"),
++                )
++            }
++            WindowMode::Session => {
++                let gap = self.backend.session_gap(&rule)?;
++                let reset = format!(
++                    "empty(a.3) OR toInt128(e.1) - toInt128(a.1) > toInt128({gap}) * 1000000 OR toInt128(e.1) - toInt128(a.2) > {window}"
++                );
++                (
++                    format!("if({reset}, e.1, a.2)"),
++                    format!("if({reset}, [e.1], arrayPushBack(a.3, e.1))"),
++                )
++            }
++        };
++        let fold = format!(
++            "arrayFold((a, e) -> (e.1, {anchor}, {queue}, arrayPushBack(a.4, (e.1, e.2, toUInt64(length({queue}))))), __chain_entries, (toInt64(0), toInt64(0), CAST([] AS Array(Int64)), CAST([] AS Array(Tuple(Int64, String, UInt64)))))"
++        );
++        let having = threshold(&rule.condition, "__chain_alert.3")?;
++        let prefix = prefix(&groups);
++        let query = format!(
++            "SELECT {prefix}fromUnixTimestamp64Micro(__chain_alert.1) AS __rsigma_timestamp, CAST(__chain_alert.2 AS Nullable(String)) AS __rsigma_event_id FROM (SELECT {prefix}({fold}).4 AS __chain_alerts FROM ({entries})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE {having}"
++        );
++        let name = format!("__rsigma_chain_{index}");
++        self.ctes.push(format!("{name} AS ({query})"));
++        let query = format!("SELECT * FROM {name}");
++        self.active.remove(&index);
++        let height = 1 + rule
++            .rules
++            .iter()
++            .filter_map(|reference| {
++                self.correlations
++                    .iter()
++                    .position(|c| identifies(c, reference))
++                    .and_then(|child| self.cache.get(&child).map(|(_, height)| *height))
++            })
++            .max()
++            .unwrap_or(0);
++        self.cache.insert(index, (query.clone(), height));
++        Ok(query)
++    }
++}
++
++fn prefix(groups: &[String]) -> String {
++    if groups.is_empty() {
++        String::new()
++    } else {
++        format!("{}, ", groups.join(", "))
++    }
++}
++
++/// Bound retained state before sorting and reject ambiguous replay identities.
++/// A fixed as_of filter has already been applied by detection normalization.
++fn guarded_entries(input: &str, groups: &[String]) -> String {
++    let entries = "groupArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, '')))";
++    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR toUnixTimestamp64Micro(__rsigma_timestamp) < 0 OR modulo(toUnixTimestamp64Micro(__rsigma_timestamp), 1000000) != 0) > 0";
++    format!(
++        "SELECT {}if(throwIf(count() > 4096 OR {invalid} OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != count(), 'RSigma: chain input exceeds capacity or has invalid replay identity/time') = 0, arraySort({entries}), CAST([] AS Array(Tuple(Int64, String)))) AS __chain_entries FROM ({input}){}",
++        prefix(groups),
++        group_by_clause(groups)
++    )
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fae22b40b68150edefc51d5153a13aeac32c0362
+index 0000000000000000000000000000000000000000..e332dd974329e4ed0ca9110f5746e684dc5579ef
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,1567 @@
+@@ -0,0 +1,1578 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -3653,6 +4082,17 @@ index 0000000000000000000000000000000000000000..fae22b40b68150edefc51d5153a13aea
 +    ) -> Result<Vec<String>> {
 +        self.convert_correlation(rule, output_format, pipeline_state, warnings)
 +    }
++
++    fn convert_correlation_with_sources(
++        &self,
++        rule: &CorrelationRule,
++        output_format: &str,
++        pipeline_state: &PipelineState,
++        warnings: &mut Vec<String>,
++        sources: &crate::backend::CorrelationSources<'_>,
++    ) -> Result<Vec<String>> {
++        self.convert_chained_correlation(rule, output_format, pipeline_state, warnings, sources)
++    }
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/re2.rs b/crates/rsigma-convert/src/backends/clickhouse/re2.rs
 new file mode 100644
@@ -4894,7 +5334,7 @@ index ca6729d655e3c40f61836dc615fdc9207b43aba3..ae08fe67d68d6b1324b796a310e91da0
              };
  
 diff --git a/crates/rsigma-convert/src/convert.rs b/crates/rsigma-convert/src/convert.rs
-index 4cbd9ca1cd4fd6ddebc1d4c0ceaed13b0c7d2ce8..de3910343c50c92cbe5a08c41649649f4d2b256b 100644
+index 4cbd9ca1cd4fd6ddebc1d4c0ceaed13b0c7d2ce8..2a4b39d5b971a2ac681fb50dd36841fab49cedc6 100644
 --- a/crates/rsigma-convert/src/convert.rs
 +++ b/crates/rsigma-convert/src/convert.rs
 @@ -1,4 +1,4 @@
@@ -4903,7 +5343,7 @@ index 4cbd9ca1cd4fd6ddebc1d4c0ceaed13b0c7d2ce8..de3910343c50c92cbe5a08c41649649f
  
  use rsigma_eval::pipeline::{Pipeline, apply_pipelines_to_correlation, apply_pipelines_with_state};
  use rsigma_parser::{CorrelationRule, SigmaCollection};
-@@ -29,10 +29,17 @@ pub fn convert_collection(
+@@ -29,10 +29,18 @@ pub fn convert_collection(
          return Err(ConvertError::PipelineRequired);
      }
  
@@ -4918,16 +5358,28 @@ index 4cbd9ca1cd4fd6ddebc1d4c0ceaed13b0c7d2ce8..de3910343c50c92cbe5a08c41649649f
      let mut rule_schema_map: HashMap<String, String> = HashMap::new();
      let mut rule_query_map: HashMap<String, String> = HashMap::new();
 +    let mut rule_identity_map: HashMap<String, Vec<String>> = HashMap::new();
++    let mut detection_sources = Vec::new();
  
      for mut rule in rsigma_eval::apply_filters(collection) {
          let emit_standalone = !backend.supports_correlation()
-@@ -83,14 +90,54 @@ pub fn convert_collection(
+@@ -81,16 +89,63 @@ pub fn convert_collection(
+             rule_schema_map.insert(rule.title.clone(), schema.to_string());
+         }
  
++        let mut declaration = crate::backend::CorrelationDetectionSource {
++            id: rule.id.clone(),
++            name: rule.name.clone(),
++            custom_attributes: rule.custom_attributes.clone(),
++            query: None,
++        };
          match backend.convert_rule(&rule, output_format, &pipeline_state) {
              Ok(queries) => {
 -                if let Some(q) = queries.first() {
 -                    if let Some(id) = &rule.id {
 -                        rule_query_map.insert(id.clone(), q.clone());
+-                    }
+-                    if let Some(name) = &rule.name {
+-                        rule_query_map.insert(name.clone(), q.clone());
 +                let referenced = rule
 +                    .id
 +                    .iter()
@@ -4942,6 +5394,7 @@ index 4cbd9ca1cd4fd6ddebc1d4c0ceaed13b0c7d2ce8..de3910343c50c92cbe5a08c41649649f
 +                match source {
 +                    Ok(source) => {
 +                        if let Some(q) = source.as_ref().or_else(|| queries.first()) {
++                            declaration.query = Some(q.clone());
 +                            let mut identities = Vec::with_capacity(3);
 +                            for identity in rule
 +                                .id
@@ -4975,15 +5428,20 @@ index 4cbd9ca1cd4fd6ddebc1d4c0ceaed13b0c7d2ce8..de3910343c50c92cbe5a08c41649649f
 +                            }
 +                        }
                      }
--                    if let Some(name) = &rule.name {
--                        rule_query_map.insert(name.clone(), q.clone());
--                    }
 -                    rule_query_map.insert(rule.title.clone(), q.clone());
 +                    Err(error) => output.errors.push((rule.title.clone(), error)),
                  }
                  if emit_standalone {
                      output.queries.push(ConversionResult {
-@@ -131,9 +178,41 @@ pub fn convert_collection(
+@@ -105,6 +160,7 @@ pub fn convert_collection(
+                 output.errors.push((rule.title.clone(), e));
+             }
+         }
++        detection_sources.push(declaration);
+     }
+ 
+     if backend.supports_correlation() {
+@@ -131,16 +187,53 @@ pub fn convert_collection(
                      .unwrap_or(serde_json::Value::Object(Default::default()));
                  pipeline_state.set_state("_rule_schemas".to_string(), map_value);
              }
@@ -5027,7 +5485,20 @@ index 4cbd9ca1cd4fd6ddebc1d4c0ceaed13b0c7d2ce8..de3910343c50c92cbe5a08c41649649f
 +            );
  
              let mut warnings = Vec::new();
-             match backend.convert_correlation_rule_with_warnings(
+-            match backend.convert_correlation_rule_with_warnings(
++            match backend.convert_correlation_with_sources(
+                 &corr,
+                 output_format,
+                 &pipeline_state,
+                 &mut warnings,
++                &crate::backend::CorrelationSources {
++                    correlations: &collection.correlations,
++                    pipelines,
++                    detections: &detection_sources,
++                },
+             ) {
+                 Ok(queries) => {
+                     if emit_standalone {
 diff --git a/crates/rsigma-convert/src/error.rs b/crates/rsigma-convert/src/error.rs
 index 119727fa72706bc4ac652420f614b5e4ccdc9984..d88dd992f2fe4dd33b22bec1f9544569257f0e44 100644
 --- a/crates/rsigma-convert/src/error.rs
@@ -5059,10 +5530,10 @@ index 119727fa72706bc4ac652420f614b5e4ccdc9984..d88dd992f2fe4dd33b22bec1f9544569
  
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..834a02abcc114eb392ab105a6f78914d94a3ae33
+index 0000000000000000000000000000000000000000..4fca408aab1e76bcd2e4e72f1de42eea4da896e8
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2577 @@
+@@ -0,0 +1,2579 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -5102,6 +5573,8 @@ index 0000000000000000000000000000000000000000..834a02abcc114eb392ab105a6f78914d
 +}
 +
 +type TestResult<T> = Result<T, TestError>;
++#[path = "clickhouse_regressions/chains.rs"]
++mod chains;
 +#[path = "clickhouse_regressions/contributions.rs"]
 +mod contributions;
 +#[path = "clickhouse_regressions/sessions.rs"]
@@ -7638,6 +8111,242 @@ index 0000000000000000000000000000000000000000..834a02abcc114eb392ab105a6f78914d
 +        }
 +    }
 +    assert_eq!(execute(&sql)?, expected);
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c3c32a89ad38f440d479b53f19ee9e33de5ff5a
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
+@@ -0,0 +1,230 @@
++use super::*;
++
++fn yaml() -> &'static str {
++    "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {gte: 2}}\n---\ntitle: corr\ncorrelation: {type: event_count, rules: [child], group-by: [User], timespan: 20s, condition: {gte: 1}}\n"
++}
++fn backend() -> ClickHouseBackend {
++    let mut b = ClickHouseBackend::new();
++    b.event_id_field = Some("id".into());
++    b.as_of_unix_micros = Some(5_000_000_000);
++    b
++}
++#[test]
++fn chain_profiles_refuse_ambiguous_or_unrepresented_state() -> TestResult<()> {
++    let cases = [
++        yaml().replace("rules: [a]", "rules: [a, child]"),
++        yaml().replace("rules: [a]", "rules: [child]"),
++        yaml()
++            .replace("name: child", "name: a")
++            .replace("rules: [child]", "rules: [a]"),
++        yaml().replacen("group-by: [User]", "group-by: []", 1),
++        yaml()
++            .replacen("type: event_count", "type: value_count", 1)
++            .replacen(
++                "condition: {gte: 2}",
++                "condition: {field: Value, gte: 2}",
++                1,
++            ),
++        yaml().replace("name: child", "name: child\nrsigma.suppress: 1h"),
++    ];
++    for source in cases {
++        let parsed = parse_sigma_yaml(&source)?;
++        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
++        let output = convert_collection(&backend(), &parsed, &[], "default")?;
++        assert!(!output.errors.is_empty(), "accepted {source}");
++        assert!(
++            !output.queries.iter().any(|q| q.rule_title == "corr"),
++            "{output:?}"
++        );
++    }
++    for option in ["clock", "identity", "evidence", "approximation", "override"] {
++        let mut b = backend();
++        match option {
++            "clock" => b.as_of_unix_micros = None,
++            "identity" => b.event_id_field = None,
++            "evidence" => b.correlation_evidence_limit = Some(10),
++            "approximation" => b.allow_approximate_session = true,
++            _ => b.correlation_method = Some("sliding".into()),
++        }
++        let output = convert_collection(&b, &parse_sigma_yaml(yaml())?, &[], "default")?;
++        assert!(!output.errors.is_empty(), "accepted {option}");
++    }
++    Ok(())
++}
++#[test]
++fn shared_chain_still_enforces_depth_on_every_path() -> TestResult<()> {
++    let mut source = "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n".to_owned();
++    let mut previous = "a".to_owned();
++    for family in ["s", "h"] {
++        for i in 0..5 {
++            let name = format!("{family}{i}");
++            source.push_str(&format!("---\ntitle: {name}\nname: {name}\ncorrelation: {{type: event_count, rules: [{previous}], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n"));
++            previous = name;
++        }
++    }
++    source.push_str("---\ntitle: corr\ncorrelation: {type: event_count, rules: [s4,h4], group-by: [User], timespan: 10s, condition: {gte: 1}}\n");
++    let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], "default")?;
++    assert!(
++        output
++            .errors
++            .iter()
++            .any(|(name, e)| name == "corr" && e.to_string().contains("depth")),
++        "{output:?}"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn chain_replay_refuses_capacity_identity_and_time_drift() -> TestResult<()> {
++    let options = [
++        ("event_id_field", "id"),
++        ("as_of_unix_micros", "5000000000"),
++    ];
++    let header = "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory;";
++    for threshold in ["1", "999999"] {
++        let query = one_query(
++            &yaml().replace("gte: 1", &format!("gte: {threshold}")),
++            "default",
++            &options,
++        )?;
++        let sql = format!(
++            "{header} INSERT INTO security_events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000),'alice','a' FROM numbers(4097); SELECT * FROM ({query});"
++        );
++        let err = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("chain overflow refusal"))?;
++        assert!(err.to_string().contains("chain input"), "{err}");
++    }
++    let query = one_query(yaml(), "default", &options)?;
++    for values in [
++        "('same',fromUnixTimestamp64Micro(1000000),'alice','a'),('same',fromUnixTimestamp64Micro(2000000),'alice','a')",
++        "(NULL,fromUnixTimestamp64Micro(1000000),'alice','a')",
++        "('',fromUnixTimestamp64Micro(1000000),'alice','a')",
++        "('one',fromUnixTimestamp64Micro(-1000000),'alice','a')",
++        "('one',fromUnixTimestamp64Micro(1000001),'alice','a')",
++    ] {
++        let err = execute(&format!(
++            "{header} INSERT INTO security_events VALUES {values}; SELECT * FROM ({query});"
++        ))
++        .err()
++        .ok_or(TestError::Missing("invalid replay refusal"))?;
++        assert!(err.to_string().contains("chain input"), "{err}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn chain_replay_accepts_full_capacity_and_excludes_future_bad_identity() -> TestResult<()> {
++    let query = one_query(
++        yaml(),
++        "default",
++        &[
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "4095000000"),
++        ],
++    )?;
++    let data = "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000),'alice','a' FROM numbers(4096); INSERT INTO security_events VALUES (NULL,fromUnixTimestamp64Micro(5000000000),'alice','a');";
++    assert_eq!(
++        execute(&format!("{data} SELECT User,event_count FROM ({query});"))?,
++        "alice\t21\n"
++    );
++    Ok(())
++}
++
++#[test]
++fn chain_graph_limits_and_duplicate_aliases_are_explicit() -> TestResult<()> {
++    let mut source = "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n".to_owned();
++    for i in 0..65 {
++        source.push_str(&format!("---\ntitle: child{i}\nname: child{i}\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n"));
++    }
++    let refs = (0..65)
++        .map(|i| format!("child{i}"))
++        .collect::<Vec<_>>()
++        .join(",");
++    source.push_str(&format!("---\ntitle: corr\ncorrelation: {{type: event_count, rules: [{refs}], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n"));
++    let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], "default")?;
++    assert!(
++        output
++            .errors
++            .iter()
++            .any(|(name, e)| name == "corr" && e.to_string().contains("64 intermediate"))
++    );
++    let source = yaml()
++        .replace(
++            "name: child",
++            "name: child\nid: 22222222-2222-4222-8222-222222222222",
++        )
++        .replace(
++            "rules: [child]",
++            "rules: [child,22222222-2222-4222-8222-222222222222]",
++        );
++    let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], "default")?;
++    assert!(
++        output
++            .errors
++            .iter()
++            .any(|(name, e)| name == "corr" && e.to_string().contains("multiple aliases"))
++    );
++    Ok(())
++}
++
++#[test]
++fn chain_references_require_declared_identity_before_query_lookup() -> TestResult<()> {
++    let title_only = yaml()
++        .replace("title: a\n", "title: title_only\n")
++        .replace("rules: [a]", "rules: [title_only]");
++    let collision = "---\ntitle: colliding\nname: child\nlogsource: {category: test}\nfields: ['']\ndetection: {sel: {E: a}, condition: sel}\n";
++    let failed = yaml().replace("---\ntitle: corr", &format!("{collision}---\ntitle: corr"));
++    let duplicated = yaml().replace(
++        "---\ntitle: corr",
++        &format!(
++            "{}{}---\ntitle: corr",
++            collision.replace("fields: ['']\n", ""),
++            collision.replace("fields: ['']\n", "")
++        ),
++    );
++    for source in [title_only, failed, duplicated] {
++        let collection = parse_sigma_yaml(&source)?;
++        assert!(
++            collection.diagnostics.is_empty(),
++            "{:?}",
++            collection.diagnostics
++        );
++        let output = convert_collection(&backend(), &collection, &[], "default")?;
++        assert!(
++            output.errors.iter().any(|(title, _)| title == "corr"),
++            "root was accepted"
++        );
++        assert!(!output.queries.iter().any(|q| q.rule_title == "corr"));
++    }
++    Ok(())
++}
++
++#[test]
++fn chains_refuse_global_custom_behavior_even_on_unreferenced_rules() -> TestResult<()> {
++    for source in [
++        yaml().replace("name: a", "name: a\nrsigma.action: reset"),
++        yaml().replace("name: a", "name: a\nclickhouse.table: elsewhere"),
++        format!(
++            "{}---\ntitle: unrelated\nname: unrelated\nrsigma.suppress: 1m\nlogsource: {{category: test}}\ndetection: {{sel: {{E: b}}, condition: sel}}\n",
++            yaml()
++        ),
++        format!(
++            "{}---\ntitle: unrelated\nrsigma.action: reset\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}\n",
++            yaml()
++        ),
++    ] {
++        let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], "default")?;
++        assert!(
++            output
++                .errors
++                .iter()
++                .any(|(title, e)| title == "corr" && e.to_string().contains("custom")),
++            "custom behavior accepted"
++        );
++        assert!(!output.queries.iter().any(|q| q.rule_title == "corr"));
++    }
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/contributions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/contributions.rs
@@ -10427,11 +11136,11 @@ index 0000000000000000000000000000000000000000..a9ed74bce9d29f52014215713de2797c
 +    clickhouse.table: security.process_creation
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation.sql b/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..3813572d4bebe075fa8fabbc43acd869c2771cf3
+index 0000000000000000000000000000000000000000..66ce18f148e3fef840019a6107c6a1d567577374
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation.sql
 @@ -0,0 +1 @@
-+-- conversion error for Brute Force Then Login: rule reference many_failed_logins has no converted detection query; unresolved and chained correlations are unsupported
++-- conversion error for Brute Force Then Login: chained correlation profile: fixed evaluation time and event_id_field are required
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation.yml b/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation.yml
 new file mode 100644
 index 0000000000000000000000000000000000000000..227df0a0d369326402a9943e6415012f7c5e722f
@@ -10482,13 +11191,13 @@ index 0000000000000000000000000000000000000000..227df0a0d369326402a9943e6415012f
 +    timespan: 1h
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation_generate.sql b/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation_generate.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..c9f4d637a99c053b1d9b1406943c3d8d9614d3c3
+index 0000000000000000000000000000000000000000..1b5298683c38f31834033132c07f231ea2341130
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation_generate.sql
 @@ -0,0 +1,3 @@
 +SELECT * FROM security_events WHERE if(replaceAll(replaceAll(replaceAll(toTypeName(EventType), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64', 'UInt64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32'))), if(dynamicElement(__rsigma_scalar, 'UInt64') > toUInt64('9223372036854775807'), toFloat64(dynamicElement(__rsigma_scalar, 'UInt64')), NULL))]), 1), [toString(EventType)], [CAST(CAST(EventType, if(startsWith(toTypeName(EventType), 'LowCardinality('), substring(toTypeName(EventType), 16, greatest(0, toInt64(length(toTypeName(EventType))) - 16)), toTypeName(EventType))), 'Dynamic')]), 1), toString(EventType)) ILIKE 'login\\_success' SETTINGS precise_float_parsing = 1
 +WITH combined_events AS (SELECT * FROM (SELECT if(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64(__rsigma_source.timestamp, 6, 'UTC'), toDateTime64(0, 6, 'UTC')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64', 'UInt64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32'))), if(dynamicElement(__rsigma_scalar, 'UInt64') > toUInt64('9223372036854775807'), toFloat64(dynamicElement(__rsigma_scalar, 'UInt64')), NULL))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'failed_login' AS rule_name FROM (SELECT * FROM security_events WHERE if(replaceAll(replaceAll(replaceAll(toTypeName(EventType), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64', 'UInt64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32'))), if(dynamicElement(__rsigma_scalar, 'UInt64') > toUInt64('9223372036854775807'), toFloat64(dynamicElement(__rsigma_scalar, 'UInt64')), NULL))]), 1), [toString(EventType)], [CAST(CAST(EventType, if(startsWith(toTypeName(EventType), 'LowCardinality('), substring(toTypeName(EventType), 16, greatest(0, toInt64(length(toTypeName(EventType))) - 16)), toTypeName(EventType))), 'Dynamic')]), 1), toString(EventType)) ILIKE 'login\\_failure') AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL) SELECT __rsigma_group_0 AS User, count() AS event_count FROM combined_events WHERE toInt128(toUnixTimestamp64Micro(__rsigma_timestamp)) >= toInt128(toUnixTimestamp64Micro(now64(6, 'UTC'))) - 300000000 AND toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) GROUP BY __rsigma_group_0 HAVING count() >= 5 AND count() > 0 SETTINGS precise_float_parsing = 1
-+-- conversion error for Brute Force Then Login: rule reference many_failed_logins has no converted detection query; unresolved and chained correlations are unsupported
++-- conversion error for Brute Force Then Login: chained correlation profile: fixed evaluation time and event_id_field are required
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation_generate.yml b/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation_generate.yml
 new file mode 100644
 index 0000000000000000000000000000000000000000..19314ed1dd8c19880e77ab17cbda39ec0466d882
@@ -10907,11 +11616,11 @@ index 0000000000000000000000000000000000000000..888e07b524e95a775756916805df4f82
 +    timespan: 5m
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/temporal_ordered.sql b/crates/rsigma-convert/tests/golden/clickhouse/temporal_ordered.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..e2ec9f58eac11e12aae3cd0ebe06cd6b75518263
+index 0000000000000000000000000000000000000000..b2d4e1d8cd71ace90928cb619d27f2aa2962336e
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/golden/clickhouse/temporal_ordered.sql
 @@ -0,0 +1 @@
-+WITH matched AS (SELECT * FROM (SELECT * FROM (SELECT if(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64(__rsigma_source.timestamp, 6, 'UTC'), toDateTime64(0, 6, 'UTC')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64', 'UInt64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32'))), if(dynamicElement(__rsigma_scalar, 'UInt64') > toUInt64('9223372036854775807'), toFloat64(dynamicElement(__rsigma_scalar, 'UInt64')), NULL))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-whoami' AS rule_name FROM (SELECT * FROM security_events WHERE if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64', 'UInt64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32'))), if(dynamicElement(__rsigma_scalar, 'UInt64') > toUInt64('9223372036854775807'), toFloat64(dynamicElement(__rsigma_scalar, 'UInt64')), NULL))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine)) ILIKE '%whoami%') AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL UNION ALL SELECT * FROM (SELECT if(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64(__rsigma_source.timestamp, 6, 'UTC'), toDateTime64(0, 6, 'UTC')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64', 'UInt64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32'))), if(dynamicElement(__rsigma_scalar, 'UInt64') > toUInt64('9223372036854775807'), toFloat64(dynamicElement(__rsigma_scalar, 'UInt64')), NULL))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-ipconfig' AS rule_name FROM (SELECT * FROM security_events WHERE if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64', 'UInt64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32'))), if(dynamicElement(__rsigma_scalar, 'UInt64') > toUInt64('9223372036854775807'), toFloat64(dynamicElement(__rsigma_scalar, 'UInt64')), NULL))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine)) ILIKE '%ipconfig%') AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL) WHERE toInt128(toUnixTimestamp64Micro(__rsigma_timestamp)) >= toInt128(toUnixTimestamp64Micro(now64(6, 'UTC'))) - 300000000 AND toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC'))), ordered_1 AS (SELECT *, min(if(rule_name = 'recon-whoami', __rsigma_timestamp, NULL)) OVER (PARTITION BY __rsigma_group_0) AS __step_1 FROM matched), ordered_2 AS (SELECT *, min(if(rule_name = 'recon-ipconfig' AND __rsigma_timestamp >= __step_1, __rsigma_timestamp, NULL)) OVER (PARTITION BY __rsigma_group_0) AS __step_2 FROM ordered_1) SELECT __rsigma_group_0 AS User, count(DISTINCT rule_name) AS distinct_rules, min(__rsigma_timestamp) AS first_seen, max(__rsigma_timestamp) AS last_seen FROM ordered_2 GROUP BY __rsigma_group_0 HAVING count(DISTINCT rule_name) >= 2 AND count() > 0 AND max(__step_2) IS NOT NULL SETTINGS precise_float_parsing = 1
++WITH matched AS (SELECT * FROM (SELECT * FROM (SELECT if(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64(__rsigma_source.timestamp, 6, 'UTC'), toDateTime64(0, 6, 'UTC')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64', 'UInt64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32'))), if(dynamicElement(__rsigma_scalar, 'UInt64') > toUInt64('9223372036854775807'), toFloat64(dynamicElement(__rsigma_scalar, 'UInt64')), NULL))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-whoami' AS rule_name FROM (SELECT * FROM security_events WHERE if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64', 'UInt64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32'))), if(dynamicElement(__rsigma_scalar, 'UInt64') > toUInt64('9223372036854775807'), toFloat64(dynamicElement(__rsigma_scalar, 'UInt64')), NULL))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine)) ILIKE '%whoami%') AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL UNION ALL SELECT * FROM (SELECT if(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64(__rsigma_source.timestamp, 6, 'UTC'), toDateTime64(0, 6, 'UTC')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64', 'UInt64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32'))), if(dynamicElement(__rsigma_scalar, 'UInt64') > toUInt64('9223372036854775807'), toFloat64(dynamicElement(__rsigma_scalar, 'UInt64')), NULL))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-ipconfig' AS rule_name FROM (SELECT * FROM security_events WHERE if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64', 'UInt64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32'))), if(dynamicElement(__rsigma_scalar, 'UInt64') > toUInt64('9223372036854775807'), toFloat64(dynamicElement(__rsigma_scalar, 'UInt64')), NULL))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine)) ILIKE '%ipconfig%') AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL) WHERE toInt128(toUnixTimestamp64Micro(__rsigma_timestamp)) >= toInt128(toUnixTimestamp64Micro(now64(6, 'UTC'))) - 300000000 AND toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC'))), ordered_1 AS (SELECT *, min(if(rule_name = 'recon-whoami', __rsigma_timestamp, NULL)) OVER (PARTITION BY __rsigma_group_0) AS __step_1 FROM matched), ordered_2 AS (SELECT *, min(if(rule_name = 'recon-ipconfig' AND __rsigma_timestamp >= __step_1, __rsigma_timestamp, NULL)) OVER (PARTITION BY __rsigma_group_0) AS __step_2 FROM ordered_1) SELECT __rsigma_group_0 AS User, if(isNotNull(max(__step_2)), count(DISTINCT rule_name), toUInt64(0)) AS distinct_rules, min(__rsigma_timestamp) AS first_seen, max(__rsigma_timestamp) AS last_seen FROM ordered_2 GROUP BY __rsigma_group_0 HAVING if(isNotNull(max(__step_2)), count(DISTINCT rule_name), toUInt64(0)) >= 2 AND count() > 0 SETTINGS precise_float_parsing = 1
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/temporal_ordered.yml b/crates/rsigma-convert/tests/golden/clickhouse/temporal_ordered.yml
 new file mode 100644
 index 0000000000000000000000000000000000000000..36d94e35eb1b5f2c95d08167dc21457f5c5f59c3
@@ -10969,10 +11678,10 @@ index 0000000000000000000000000000000000000000..25dbfaac02c3b5c1d8507c731f1e3547
 +    condition: selection
 diff --git a/crates/rsigma-convert/tests/golden_clickhouse.rs b/crates/rsigma-convert/tests/golden_clickhouse.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..913f3943acacd69d9f003c92f223221cd3e07f13
+index 0000000000000000000000000000000000000000..a43f77750e739a3addbce8e1b5066aba8ab22f1b
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/golden_clickhouse.rs
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,176 @@
 +//! Golden tests for the ClickHouse backend.
 +//!
 +//! Each test case is a `.yml` Sigma rule and a `.sql` expected output file in
@@ -11015,7 +11724,9 @@ index 0000000000000000000000000000000000000000..913f3943acacd69d9f003c92f223221c
 +            output.errors.first(),
 +            Some((
 +                _,
-+                ConvertError::ClickHouseCorrelation(CorrelationError::UnresolvedReference { .. })
++                ConvertError::ClickHouseCorrelation(CorrelationError::ChainedProfile {
++                    reason: "fixed evaluation time and event_id_field are required"
++                })
 +            ))
 +        ));
 +    } else {

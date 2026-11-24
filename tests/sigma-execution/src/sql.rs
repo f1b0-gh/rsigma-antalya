@@ -155,11 +155,14 @@ fn validate_rejection(
 mod tests {
     #[test]
     fn rejection_cannot_also_emit_a_target_query() {
-        let case = crate::load_cases()
+        let mut case = crate::load_cases()
             .unwrap()
             .into_iter()
-            .find(|c| c.id == "chained_count_rejected")
+            .find(|c| c.id == "chained_count")
             .unwrap();
+        case.rejection = Some(crate::fixture::Rejection::UnresolvedReference {
+            reference: "child".into(),
+        });
         let output = rsigma_convert::output::ConversionOutput {
             errors: vec![(
                 "corr".into(),

@@ -118,9 +118,16 @@ mod tests {
         let mut case = super::load_cases()
             .unwrap()
             .into_iter()
-            .find(|c| c.id == "chained_count_rejected")
+            .find(|c| c.id == "chained_count")
             .unwrap();
         case.rule = case.rule.replace("rules: [child]", "rules: [missing]");
+        case.rejection = Some(super::fixture::Rejection::UnresolvedReference {
+            reference: "missing".into(),
+        });
+        assert!(super::convert(&case, "columns").unwrap().is_none());
+        case.rejection = Some(super::fixture::Rejection::UnresolvedReference {
+            reference: "child".into(),
+        });
         assert!(super::convert(&case, "columns").is_err());
     }
     #[test]

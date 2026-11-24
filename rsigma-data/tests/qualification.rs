@@ -346,3 +346,21 @@ fn exact_sessions_qualify_but_approximate_sessions_remain_refused() {
             .any(|i| i.code == "execution_profile_unsupported")
     );
 }
+
+#[test]
+fn count_chains_qualify_and_propagate_leaf_incompatibility() {
+    let yaml = format!(
+        "{RULE}---\ntitle: child\nname: child\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {{gte: 2}}}}\n---\ntitle: parent\ncorrelation: {{type: event_count, rules: [child], group-by: [User], timespan: 20s, condition: {{gte: 2}}}}\n"
+    );
+    let collection = rsigma_parser::parse_sigma_yaml(&yaml).unwrap();
+    let q = qualify(&contract(false), &collection, &schema(), backend()).unwrap();
+    assert!(q.report().is_compatible(), "{:?}", q.report());
+    let mut bad_schema = schema();
+    bad_schema.insert("physical_e".into(), "Float64".into());
+    let bad = qualify(&contract(false), &collection, &bad_schema, backend()).unwrap();
+    assert!(
+        bad.report().rules.iter().all(|r| !r.compatible),
+        "{:?}",
+        bad.report()
+    );
+}
