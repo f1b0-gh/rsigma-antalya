@@ -273,11 +273,13 @@ Positional paths are zero-based (`connections[0].destination.port`); negative
 indices count from the end. Out-of-range indices are absent. Exact flat keys
 have precedence over traversal, and escaped brackets address literal keys.
 Implicit traversal across arrays is refused at execution: use explicit scopes
-or indices. Scalar field references inside scopes compare the selected member's
+or indices. Field references inside scopes compare the selected member's
 left operand with the right operand in the event root, including nested scopes.
 Cased equality retains scalar type identity; missing operands never match and
 explicit null equals explicit null. Other field-reference string operations use
-the evaluator's scalar text coercion. Array/object operands are refused.
+the evaluator's scalar text coercion and recurse through left arrays. Exact
+array/object references preserve structure; string operations ignore objects
+and require a scalar right operand, as described above.
 Unbound whole-event keywords require `keyword_field`.
 Ordinary scalar predicates retain the existing modifier and numeric limits.
 
@@ -457,17 +459,21 @@ Approximate sessions remain excluded from qualified preparation.
 components, so embedded separators cannot merge distinct tuples. Scalar rendering
 follows the evaluator: explicit null and the literal string `"null"` share a key.
 JSON-text and state-column profiles exclude missing values; a composite key is
-excluded if any component is missing. Qualified native columns also support
+excluded if any component is missing or is a container. Qualified native columns also support
 required nullable values and optional nonnullable values. Columns that permit
 both missing and null need explicit state metadata. Raw native conversion without
 presence metadata treats NULL as present null. Native JSON still requires non-null
-scalar inputs, because that storage loses the missing/null distinction. Structured
-JSON values are rejected. Exact sessions additionally reject missing distinct
-inputs. The execution host must validate the profile before dispatch.
+scalar inputs, because that storage loses the missing/null distinction. JSON-text
+arrays/objects and declared native arrays do not contribute a distinct key; they
+are not flattened or serialized. Only a whole-field null contributes `"null"`.
+Excluded values still trigger evaluation of retained state in supported chains.
+Exact sessions additionally reject missing or structured distinct inputs, whose
+effect on session boundaries is not implemented yet. The execution host must
+validate the profile before dispatch.
 
 `temporal_ordered` checks the order with one `min(if(rule_name = ..., timestamp, NULL)) OVER (PARTITION BY ...)` step per referenced rule.
 
-Detection `fields:` projections affect displayed results only. Internal correlation sources project a common column order: timestamp, scalar grouping keys, scalar aggregate values and detection identity. Group aliases resolve against the detection ID and name before the UNION, so sources may have different column orders and unrelated fields. Missing, null and non-scalar JSON group keys are excluded.
+Detection `fields:` projections affect displayed results only. Internal correlation sources project a common column order: timestamp, scalar grouping keys, scalar aggregate values and detection identity. Group aliases resolve against the detection ID and name before the UNION, so sources may have different column orders and unrelated fields. Missing, null and container group keys are excluded. Native arrays still resolve their physical columns and validate state metadata before exclusion.
 
 Two distinct detections matching one event contribute two hits, as in the evaluator. Referencing one detection by both ID and name contributes only one hit. Ambiguous detection references are rejected. Group labels must be unique and must not collide with generated output names (`rule_name`, aggregate labels, window/session labels, `first_seen`, `last_seen`) or the internal `__rsigma_` / `__step_` prefixes; conflicting labels return `CorrelationError::ConflictingGroupLabel`. Use a group alias to rename a conflicting source field. This does not deduplicate hot/cold copies of a logical event; the execution source must handle that before correlations.
 

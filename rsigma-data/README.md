@@ -100,11 +100,11 @@ A version 2 contract selects exactly one of these profiles:
   predicates are qualified against member shapes. Exact field references support scalar and structured values, including scoped
   left operands. They resolve their right side at the event root; nested values
   retain types, array order and string case, independently of `cased`;
-  implicit array traversal is refused. Scalar distinct counts exclude missing
-  fields and include explicit null as the string key `null`; the literal string
+  implicit array traversal is refused. Distinct counts exclude missing and
+  structured fields and include explicit null as the string key `null`; the literal string
   `"null"` has the same key, following evaluator semantics. Composite counts
-  exclude rows with any missing component and preserve component boundaries.
-  Exact sessions still reject missing distinct-count inputs at runtime.
+  exclude rows with any missing/structured component and preserve component boundaries.
+  Exact sessions still reject missing/structured distinct-count inputs at runtime.
 - `state_column` on one or more flat fields: each named physical column must be
   `UInt8`, distinct from every value/state column. `native_row` emits 0 for absent,
   1 for explicit null and 2 for a value. Absent/null arrays use an empty physical
@@ -138,7 +138,7 @@ the report is compatible. The same upstream field-mapping transformation handles
 detection and displayed fields, field references, correlation keys, value fields and aliases.
 
 Checks include reachable selections (unused detections do not require fields),
-logsource compatibility, physical column names/types, scalar correlation inputs,
+logsource compatibility, physical column names/types, correlation input shapes,
 presence-sensitive counting, timestamp metadata, unsupported conversion and
 failed dependencies. Reports contain identifiers, field mappings and stable issue
 codes, not rule match literals. No query, event data or converter error text is
@@ -152,7 +152,7 @@ included in the report. Existing collections with parser diagnostics are refused
 | `presence_lost` / `array_presence_lost` | Flat encoding cannot preserve semantics required here |
 | `fieldref_semantics_unsupported` | Field comparison lacks presence metadata or uses a non-string field name |
 | `backend_error_title_ambiguous` | A converter failure cannot be attributed uniquely among duplicate titles |
-| `scalar_required` | A grouping/value input is an array |
+| `scalar_required` | A numeric aggregate input is a container |
 | `dependency_unresolved` / `dependency_incompatible` | A referenced rule cannot be used |
 | `timestamp_schema` / `event_identity_schema` | Required physical metadata is absent or incompatible |
 | `backend_*_unsupported` / `backend_unsupported` / `backend_approximation` | Conversion refused the rule or requires approximation |

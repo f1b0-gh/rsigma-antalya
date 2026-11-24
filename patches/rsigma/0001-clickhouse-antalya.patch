@@ -978,10 +978,10 @@ index 5148846dc4116833aab86989d55b07590eaa2a4a..94e56ade0b8f675f7c8fc4ca70d60ebf
      ///
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d26ee1a1013f84d409fc22bb698cfb1c664d1c05
+index 0000000000000000000000000000000000000000..4802e84638c9012214511a60b16037e333f07e05
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1300 @@
+@@ -0,0 +1,1307 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -1476,7 +1476,14 @@ index 0000000000000000000000000000000000000000..d26ee1a1013f84d409fc22bb698cfb1c
 +    /// substitution accidentally capturing a similarly named source column.
 +    fn correlation_scalar(&self, field: &str) -> Result<String> {
 +        if self.array_fields.contains(field) {
-+            return Ok("CAST(NULL AS Nullable(String))".into());
++            // Containers have no scalar key. Keep the physical read and state
++            // guard in the Dynamic expression rather than returning a constant
++            // NULL that would hide invalid rows or missing source columns.
++            let value = self.state_value(field, Some("__rsigma_source"))?;
++            return Ok(super::scalar::text(
++                &format!("CAST({value}, 'Dynamic')"),
++                true,
++            ));
 +        }
 +        let field = if self.json_string_field.is_some() {
 +            self.text_json_value(field, Some("__rsigma_source"))?
@@ -1626,7 +1633,7 @@ index 0000000000000000000000000000000000000000..d26ee1a1013f84d409fc22bb698cfb1c
 +                let value = self.correlation_scalar(field)?;
 +                let value = if rule.correlation_type == CorrelationType::ValueCount {
 +                    if let Some((state, _)) = self.state_guard(field, Some("__rsigma_source"))? {
-+                        format!("if({state} = 0, NULL, ifNull({value}, 'null'))")
++                        format!("if({state} = 1, 'null', {value})")
 +                    } else if self.json_string_field.is_some() {
 +                        self.text_json_distinct_value(field, Some("__rsigma_source"))?
 +                    } else if self.has_json_storage() {
@@ -3024,10 +3031,10 @@ index 0000000000000000000000000000000000000000..c96125337a2686b7548775e5fb5bfa92
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cbd312106e6e7a1a64941c7be34b81d67fade5a4
+index 0000000000000000000000000000000000000000..6f0fec301039c7787b8176c8befd6b2eab019ece
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,455 @@
 +//! Read typed leaves from the original document. Raw fragments are structural
 +//! probes only: JSONExtractRaw normalizes numbers and cannot carry value types.
 +mod fieldref;
@@ -3287,7 +3294,8 @@ index 0000000000000000000000000000000000000000..cbd312106e6e7a1a64941c7be34b81d6
 +        Ok(choose(&locations, Location::typed, "CAST(NULL AS Dynamic)"))
 +    }
 +    /// A missing field contributes no distinct key; explicit null contributes
-+    /// the evaluator's scalar key "null". Bind the source before aliasing it.
++    /// the evaluator's scalar key "null". Containers have no scalar text and
++    /// contribute no key. Bind the source before aliasing it.
 +    pub(super) fn text_json_distinct_value(
 +        &self,
 +        field: &str,
@@ -3302,7 +3310,7 @@ index 0000000000000000000000000000000000000000..cbd312106e6e7a1a64941c7be34b81d6
 +        let value = self.text_json_value(field, source_alias)?;
 +        let text = super::scalar::text("__rsigma_count_value", true);
 +        Ok(format!(
-+            "arrayElement(arrayMap((__rsigma_count_raw, __rsigma_count_value) -> if(throwIf(JSONType(__rsigma_count_raw) IN ('Array', 'Object'), 'RSigma: value_count requires scalar JSON fields') = 0, if(empty(__rsigma_count_raw), NULL, if(JSONType(__rsigma_count_raw) = 'Null', 'null', {text})), NULL), [{raw}], [{value}]), 1)"
++            "arrayElement(arrayMap((__rsigma_count_raw, __rsigma_count_value) -> if(empty(__rsigma_count_raw), NULL, if(JSONType(__rsigma_count_raw) = 'Null', 'null', {text})), [{raw}], [{value}]), 1)"
 +        ))
 +    }
 +    pub(super) fn text_json_values(&self, field: &str) -> Result<String> {
@@ -10088,10 +10096,10 @@ index 0000000000000000000000000000000000000000..e4c48678643e77685228ac2875b4e456
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7abad94c29350c895f003a2bee063fe216868a37
+index 0000000000000000000000000000000000000000..2af5c73dc471d01ca507550e10952648f01950cb
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,291 @@
 +use super::*;
 +use rsigma_convert::backends::clickhouse::FieldState;
 +fn backend(array: bool) -> ClickHouseBackend {
@@ -10279,6 +10287,106 @@ index 0000000000000000000000000000000000000000..7abad94c29350c895f003a2bee063fe2
 +        let error = execute(&sql)
 +            .err()
 +            .ok_or(TestError::Missing("array field resolution"))?;
++        assert!(error.to_string().contains("UNKNOWN_IDENTIFIER"), "{error}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn array_group_keys_validate_states_and_columns_before_exclusion() -> TestResult<()> {
++    let mut b = backend(true);
++    b.as_of_unix_micros = Some(10_000_000);
++    let yaml = "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: grouped\ncorrelation:\n  type: event_count\n  rules: [hit]\n  group-by: [v]\n  timespan: 10s\n  condition: {gte: 1}\n";
++    let output = convert_collection(&b, &parse_sigma_yaml(yaml)?, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    let query = output
++        .queries
++        .last()
++        .and_then(|q| q.queries.first())
++        .ok_or(TestError::Missing("array grouping query"))?;
++    for row in ["([],3)", "(['x'],0)", "(['x'],1)"] {
++        let sql = format!(
++            "CREATE TABLE security_events(E String DEFAULT 'match',timestamp DateTime64(6,'UTC') DEFAULT 1,v Array(Nullable(String)),v_state UInt8) ENGINE=Memory; INSERT INTO security_events(v,v_state) VALUES {row}; SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("array grouping state refusal"))?;
++        assert!(
++            error
++                .to_string()
++                .contains("RSigma: invalid field state/value"),
++            "{error}"
++        );
++    }
++    for state in [true, false] {
++        let mut b = b.clone();
++        if !state {
++            b.state_fields.clear();
++        }
++        let output = convert_collection(&b, &parse_sigma_yaml(yaml)?, &[], "default")?;
++        assert!(output.errors.is_empty(), "{:?}", output.errors);
++        let query = output
++            .queries
++            .last()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("array grouping query"))?;
++        let sql = format!(
++            "CREATE TABLE security_events(E String,timestamp DateTime64(6,'UTC'),v_state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES ('match',1,2); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("array grouping column refusal"))?;
++        assert!(error.to_string().contains("UNKNOWN_IDENTIFIER"), "{error}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn array_distinct_keys_validate_states_and_columns_before_exclusion() -> TestResult<()> {
++    let mut b = backend(true);
++    b.as_of_unix_micros = Some(10_000_000);
++    let yaml = "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: counted\ncorrelation:\n  type: value_count\n  rules: [hit]\n  timespan: 10s\n  condition: {field: v, gte: 1}\n";
++    let output = convert_collection(&b, &parse_sigma_yaml(yaml)?, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    let query = output
++        .queries
++        .last()
++        .and_then(|q| q.queries.first())
++        .ok_or(TestError::Missing("array count query"))?;
++    for row in ["([],3)", "(['x'],0)", "(['x'],1)"] {
++        let sql = format!(
++            "CREATE TABLE security_events(E String DEFAULT 'match',timestamp DateTime64(6,'UTC') DEFAULT 1,v Array(Nullable(String)),v_state UInt8) ENGINE=Memory; INSERT INTO security_events(v,v_state) VALUES {row}; SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("array count state refusal"))?;
++        assert!(
++            error
++                .to_string()
++                .contains("RSigma: invalid field state/value"),
++            "{error}"
++        );
++    }
++    for state in [true, false] {
++        let mut b = b.clone();
++        if !state {
++            b.state_fields.clear();
++        }
++        let output = convert_collection(&b, &parse_sigma_yaml(yaml)?, &[], "default")?;
++        assert!(output.errors.is_empty(), "{:?}", output.errors);
++        let query = output
++            .queries
++            .last()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("array count query"))?;
++        let sql = format!(
++            "CREATE TABLE security_events(E String,timestamp DateTime64(6,'UTC'),v_state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES ('match',1,2); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("array count column refusal"))?;
 +        assert!(error.to_string().contains("UNKNOWN_IDENTIFIER"), "{error}");
 +    }
 +    Ok(())

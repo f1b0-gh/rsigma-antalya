@@ -83,9 +83,7 @@ fn field(
             return;
         };
         r.fields.insert(name.into(), name.into());
-        if !matches!(usage, Use::Predicate)
-            && (shape.array || shape.kind == crate::ScalarType::Object)
-        {
+        if matches!(usage, Use::Value) && (shape.array || shape.kind == crate::ScalarType::Object) {
             r.issue("scalar_required", Some(name));
         }
         return;
@@ -108,7 +106,7 @@ fn field(
     if f.array && (f.optional || f.nullable) && f.state_column.is_none() {
         r.issue("array_presence_lost", Some(name));
     }
-    if f.array && !matches!(usage, Use::Predicate) {
+    if f.array && matches!(usage, Use::Value) {
         r.issue("scalar_required", Some(name));
     }
     if matches!(usage, Use::Distinct) && f.optional && f.nullable && f.state_column.is_none() {

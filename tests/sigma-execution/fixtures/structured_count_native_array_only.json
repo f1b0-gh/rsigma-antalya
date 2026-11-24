@@ -1,0 +1,85 @@
+{
+  "id": "structured_count_native_array_only",
+  "description": "An array never becomes the explicit-null distinct key, even if every event has an array",
+  "family": "data_contract",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: count\ncorrelation:\n  type: value_count\n  rules: [hit]\n  group-by: [User]\n  window: sliding\n  timespan: 10s\n  condition: {field: V, gte: 1}\n",
+  "events": [
+    {
+      "e": "match",
+      "user": "alice",
+      "v": [],
+      "id": 0,
+      "t": 0
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": [
+        "x"
+      ],
+      "id": 1,
+      "t": 1
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": [
+        null
+      ],
+      "id": 2,
+      "t": 2
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "V": "Array(Nullable(String))",
+    "V_state": "UInt8"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "as_of": 2,
+  "evaluation": "last",
+  "target": "count",
+  "select": "User, value_count AS value",
+  "expected": [],
+  "expected_eval": [],
+  "data_contract": {
+    "version": 2,
+    "dataset": "presence",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string",
+        "optional": false
+      },
+      "User": {
+        "path": [
+          "user"
+        ],
+        "column": "User",
+        "type": "string",
+        "optional": false
+      },
+      "V": {
+        "path": [
+          "v"
+        ],
+        "column": "V",
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "state_column": "V_state",
+        "array": true,
+        "element_nullable": true
+      }
+    }
+  }
+}

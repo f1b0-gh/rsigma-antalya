@@ -1,0 +1,95 @@
+{
+  "id": "structured_count_group_json_array_tumbling",
+  "description": "Structured values contribute no scalar group or distinct key; explicit null remains a distinct value",
+  "family": "data_contract",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: count\ncorrelation:\n  type: event_count\n  rules: [hit]\n  group-by: [V]\n  window: tumbling\n  timespan: 10s\n  condition: {gte: 1}\n",
+  "events": [
+    {
+      "e": "match",
+      "user": "alice",
+      "id": 0,
+      "t": 0
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": null,
+      "id": 1,
+      "t": 1
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": [],
+      "id": 2,
+      "t": 2
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": [
+        "x"
+      ],
+      "id": 3,
+      "t": 3
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": [
+        null
+      ],
+      "id": 4,
+      "t": 4
+    }
+  ],
+  "schema": {
+    "data": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 4,
+  "evaluation": "last",
+  "target": "count",
+  "select": "V, event_count AS value",
+  "expected": [],
+  "expected_eval": [],
+  "data_contract": {
+    "version": 2,
+    "dataset": "presence",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string",
+        "optional": false
+      },
+      "User": {
+        "path": [
+          "user"
+        ],
+        "column": "User",
+        "type": "string",
+        "optional": false
+      },
+      "V": {
+        "path": [
+          "v"
+        ],
+        "column": "V",
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "array": true,
+        "element_nullable": true
+      }
+    },
+    "json_string_column": "data"
+  }
+}

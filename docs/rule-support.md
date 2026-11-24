@@ -10,7 +10,7 @@ checks succeed. Unsupported or ambiguous cases are refused rather than approxima
 | Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar/structured `fieldref` inside scopes; no implicit array traversal |
 | Displayed fields | Literal mapped columns or canonical paths | Names resembling SQL expressions, aliases or `*` are treated literally; each displayed field must be declared |
 | Presence | Missing, explicit null, empty string and empty array remain distinguishable | JSON-text payload or explicit UInt8 state column; legacy SQL NULL cannot recover a lost distinction |
-| Ordinary correlations | Event count, value count, sum, average, median, percentile, temporal and ordered temporal | Declared detection dependencies, scalar grouping/value fields, thresholds, boolean expressions and any/all/N selectors over declared references; undeclared references remain errors |
+| Ordinary correlations | Event count, value count, sum, average, median, percentile, temporal and ordered temporal | Declared detection dependencies, scalar keys with explicit container exclusion, thresholds, boolean expressions and any/all/N selectors over declared references; undeclared references remain errors |
 | Windows | Sliding, tumbling and exact gap/span sessions | Explicit clocks for deterministic replay; no approximate sessions in qualification; numeric/session row validity and bounded state are checked during execution |
 | Chains | Multiple detection inputs, event-count children, distinct/numeric intermediates, count/temporal roots | Identical ordered groups without aliases; numeric/distinct intermediates take detections, not aggregate payloads; intermediate inputs must share propagation depth; no temporal intermediates |
 | Scheduled sessions | Complete sessions published in exactly their closure interval; restart/backfill preserves source/window identity | Fixed retained history origin, initial observed quiet gap, allowed-lateness policy and frozen source; hot-copy and Iceberg plans retain the same history |
@@ -33,13 +33,17 @@ metadata, including unused declared state columns. Invalid codes and inconsisten
 state/value rows fail execution. Fields without state metadata keep legacy
 presence restrictions only where both missing and null are possible. Required
 nullable fields support `exists`; optional nonnullable fields support distinct
-counts without extra state. JSON-text and state-backed scalar distinct counts
-exclude missing values and count explicit null using the evaluator's string key
-`null` (shared with the literal string `"null"`). Multi-field counts exclude a row
-if any component is missing and use byte-length prefixes to preserve component
-boundaries, even when strings contain separators. Exact sessions still reject
-missing distinct-count inputs at runtime. A native JSON column is supported by
-the raw converter but is not a qualified data-contract profile.
+counts without extra state. A native JSON column is supported by the raw
+converter but is not a qualified data-contract profile.
+
+Grouping excludes missing, null and container values. Distinct counts exclude
+missing and container values, but include a whole-field null as the key `null`.
+The string `"null"` shares that key. These semantics apply to JSON-text
+objects/arrays and qualified native arrays; containers are never flattened into
+member keys. Composite counts exclude a row if any component has no scalar key
+and use UTF-8 byte-length prefixes to preserve boundaries even when strings
+contain separators. Exact distinct-count sessions still refuse missing/structured
+inputs because their effect on session boundaries is not yet implemented.
 
 Qualified scans support retained hot tables and explicit Iceberg snapshots.
 They require authoritative metadata, stable event identity and source retention.
