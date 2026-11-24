@@ -1,0 +1,55 @@
+{
+  "id": "detection_boolean",
+  "description": "Selection and missing negative filter",
+  "family": "detection",
+  "rule": "title: boolean\nlogsource: {category: test}\ndetection:\n  selected: {E: attack}\n  filter: {User: trusted}\n  condition: selected and not filter\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "attack",
+      "User": "alice"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "attack",
+      "User": "trusted"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "safe",
+      "User": "alice"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "attack"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)",
+    "User": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    }
+  ]
+}

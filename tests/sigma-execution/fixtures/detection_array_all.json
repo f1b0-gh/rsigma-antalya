@@ -1,0 +1,61 @@
+{
+  "id": "detection_array_all",
+  "description": "detection array all",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E|contains|all: [alpha,beta]}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": [
+        "alpha",
+        "beta"
+      ]
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": [
+        "alphabeta"
+      ]
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": [
+        "alpha"
+      ]
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": []
+    }
+  ],
+  "schema": {
+    "E": "Array(String)"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ],
+  "options": {
+    "array_fields": "E"
+  }
+}

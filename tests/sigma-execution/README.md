@@ -1,0 +1,74 @@
+# Sigma execution matrix
+
+Executable detection and correlation fixtures for our pinned RSigma and Antalya.
+Each JSON file declares its rules, input events, storage schema, clock, and
+independent expected rows. Both the Rust evaluator and the generated SQL must
+match those expectations. Duplicate, missing and extra results fail the check.
+
+Prepare upstream first with `python3 scripts/upstream.py prepare`, then run:
+
+```sh
+cargo test --locked --manifest-path tests/sigma-execution/Cargo.toml
+cargo run --locked --manifest-path tests/sigma-execution/Cargo.toml -- \
+  --engine --output local/sigma-execution-run
+```
+
+`--output` must name a new directory. Without `--engine`, only reference evaluation
+and conversion are checked; that mode does **not** prove SQL execution.
+`--filter ID_SUBSTRING` selects cases for debugging and fails if none match.
+The unfiltered engine run is the CI gate.
+
+The engine command uses the pinned Antalya image from `src/process.rs` with an
+isolated Memory table per case, no network, two CPUs, a 1 GiB container limit,
+a 700 MB query memory limit and a 45-second deadline. Docker must be available.
+`RSIGMA_MATRIX_ENGINE_JSON` optionally supplies an argv array for a local engine;
+the report records this override and does not certify it as the pinned image.
+Engine errors, malformed output and timeouts fail the run.
+
+## Cases
+
+| Family | Cases exercised |
+| --- | --- |
+| Detection | AND/OR/NOT, 1/all/N of selectors, nested and negated counts, lists, scalar arrays, missing/null/empty, case, wildcard, regex, numeric and large integer predicates, field references, CIDR, field mapping |
+| Aggregation | Event count, distinct value count (including tuples), sum, average, median and percentile; repeated values, numeric strings and invalid values |
+| Thresholds | All six comparison operators, compound bounds and non-matching conditions |
+| Grouping | Independent users, absent keys, global aggregation, aliases and an unfiltered multi-group/multi-bucket result |
+| Temporal | Presence, ordered sequences, interleaving, missing steps, equal timestamps and nested boolean expressions |
+| Windows | Sliding checkpoints, tumbling buckets, inclusive lower bounds, expiry, future exclusion and shuffled storage insertion |
+| Triggering | Separate per-event sliding event-count expectations |
+| Explicit SQL refusals | All eight session kinds, session span-cap splitting and chained correlation input |
+
+Every fixture runs in flat columns and native JSON. `report.json` lists each
+case/profile with one of `executed`, `explicit_rejection`,
+`reference_and_conversion_only`, or `failed`. SQL, stdout and stderr are preserved
+for engine cases. Only `executed` establishes SQL execution; an explicit refusal
+is a tested limitation, not supported behavior. Refusals must match the error
+variant and payload exactly and must not emit a target query.
+
+## Semantic contract and limits
+
+The evaluator replays events by timestamp, then decimal textual event ID (so
+`10` sorts before `2`), matching SQL tie ordering, with integer-second clocks.
+This matrix does not establish parity for arbitrary late-arrival policies or
+subsecond event-time evaluation. Storage insertion order is deliberately separate
+from replay order.
+
+`evaluation: last` checks evaluator emissions on the final processed event. Its
+fixtures choose that event as the probe for the selected group/window. SQL evaluates
+a checkpoint at `as_of`, optionally restricted by the declared group/bucket filter.
+`evaluation: trace` checks every trigger and includes the triggering event ID.
+The evaluator and SQL expectations are separate, explicit fixture fields; neither
+is derived from the other's output. Empty input cannot produce an alert.
+
+Sessions and chained correlations execute in the Rust evaluator but are rejected
+by the SQL backend in this matrix. Correct SQL support still requires session
+splitting at both gap and span limits, and materializing child correlation
+emissions with their event/group identities. Approximate session mode is not used.
+Native JSON also cannot recover distinctions lost at ingestion, such as explicit
+null versus an absent path for distinct counting. See the
+[backend limits](../../docs/clickhouse.md).
+
+The fixture set is finite regression coverage, not a claim that every Sigma rule,
+modifier, stateful combination, or input distribution is supported. These local
+Memory-table checks establish expression semantics; runner transport, Iceberg
+snapshots, authorization, performance and durable scheduling have separate tests.

@@ -1,0 +1,40 @@
+{
+  "id": "detection_endswith",
+  "description": "detection endswith",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E|endswith: \".exe\"}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "CMD.EXE"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "exe"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "exe.x"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ]
+}

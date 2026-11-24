@@ -1,0 +1,40 @@
+{
+  "id": "detection_large_integer",
+  "description": "detection large integer",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {Value: 9007199254740993}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "Value": 9007199254740992
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "Value": 9007199254740993
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "Value": 9007199254740994
+    }
+  ],
+  "schema": {
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "expected": [
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    }
+  ]
+}

@@ -1,0 +1,73 @@
+{
+  "id": "event_count_all_groups_buckets",
+  "description": "event count all groups buckets",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: event_count\n  rules: [a,b]\n  group-by: [User]\n  timespan: 10s\n  window: tumbling\n  condition: {gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 99,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "bob",
+      "Value": 1
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "bob",
+      "Value": 1
+    },
+    {
+      "id": 3,
+      "t": 108,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 108,
+  "select": "correlation_bucket AS bucket, User, event_count AS value",
+  "filter": "",
+  "expected": [
+    {
+      "bucket": 90000000,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "bucket": 100000000,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "bucket": 100000000,
+      "User": "bob",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 1
+    }
+  ]
+}

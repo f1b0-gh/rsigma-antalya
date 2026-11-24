@@ -1,0 +1,51 @@
+{
+  "id": "detection_list",
+  "description": "detection list",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E: [a,b]}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "A"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "b"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "c"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": ""
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ]
+}

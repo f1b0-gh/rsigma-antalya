@@ -1,0 +1,48 @@
+{
+  "id": "value_sum_all_invalid",
+  "description": "value sum all invalid",
+  "family": "value_sum",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: value_sum\n  rules: [a,b]\n  group-by: [User]\n  timespan: 10s\n  window: sliding\n  condition: {field: Value, eq: 0}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": "invalid"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Value": null
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 101,
+  "select": "User, value_sum AS value",
+  "filter": "User='alice'",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 0
+    }
+  ]
+}

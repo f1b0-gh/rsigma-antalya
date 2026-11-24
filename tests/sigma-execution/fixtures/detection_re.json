@@ -1,0 +1,40 @@
+{
+  "id": "detection_re",
+  "description": "detection re",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E|re: \"^a[0-9]+$\"}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a12"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "xa12"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ]
+}

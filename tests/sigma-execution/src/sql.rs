@@ -1,0 +1,157 @@
+use crate::{Case, Result};
+use rsigma_convert::backends::clickhouse::{ClickHouseBackend, quote_ident, str_literal};
+use rsigma_eval::pipeline::parse_pipeline;
+use serde_json::Value;
+use std::collections::HashMap;
+
+pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
+    let collection = rsigma_parser::parse_sigma_yaml(&case.rule)?;
+    let mut options: HashMap<String, String> = case.options.clone().into_iter().collect();
+    options.insert("table".into(), "events".into());
+    options.insert("event_id_field".into(), "id".into());
+    options.insert(
+        "as_of_unix_micros".into(),
+        case.as_of
+            .checked_mul(1_000_000)
+            .ok_or("clock overflow")?
+            .to_string(),
+    );
+    if profile == "json" {
+        options.insert("json_field".into(), "data".into());
+        options.remove("array_fields");
+    }
+    let backend = ClickHouseBackend::from_options(&options);
+    let pipelines = case
+        .pipeline
+        .as_ref()
+        .map(|p| parse_pipeline(p))
+        .transpose()?
+        .into_iter()
+        .collect::<Vec<_>>();
+    let result =
+        rsigma_convert::convert_collection(&backend, &collection, &pipelines, &case.format)?;
+    if let Some(reason) = &case.rejection {
+        validate_rejection(case, profile, reason, &result)?;
+        return Ok(None);
+    }
+    if !result.errors.is_empty() {
+        return Err(format!("{} {profile}: {:?}", case.id, result.errors).into());
+    }
+    let queries = result
+        .queries
+        .iter()
+        .filter(|r| case.target.is_empty() || r.rule_title == case.target)
+        .flat_map(|r| r.queries.iter())
+        .collect::<Vec<_>>();
+    if queries.is_empty() {
+        return Err(format!("{}: no generated queries for target", case.id).into());
+    }
+    let mut setup =
+        "SET output_format_json_quote_64bit_integers=0; SET max_execution_time=20; ".to_string();
+    let defs = if profile == "json" {
+        "data JSON".into()
+    } else {
+        case.schema
+            .iter()
+            .map(|(k, v)| Ok(format!("{} {v}", quote_ident(k)?)))
+            .collect::<Result<Vec<_>>>()?
+            .join(", ")
+    };
+    setup.push_str(&format!(
+        "CREATE TABLE events (timestamp DateTime64(6,'UTC'), id UInt32, {defs}) ENGINE=Memory;\n"
+    ));
+    for event in &case.events {
+        let ts = event["t"]
+            .as_i64()
+            .unwrap()
+            .checked_mul(1_000_000)
+            .ok_or("clock overflow")?;
+        let values = if profile == "json" {
+            str_literal(&event.to_string())
+        } else {
+            case.schema
+                .keys()
+                .map(|k| literal(event.get(k).unwrap_or(&Value::Null)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        setup.push_str(&format!(
+            "INSERT INTO events VALUES (fromUnixTimestamp64Micro({ts}), {}, {values});\n",
+            event["id"]
+        ));
+    }
+    let filter = if case.filter.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", case.filter)
+    };
+    // Only output projection and declared probe-group selection wrap the actual SQL.
+    // Detection IDs are physical columns in both profiles.
+    for query in queries {
+        setup.push_str(&format!(
+            "SELECT {} FROM ({query}){filter} FORMAT JSONEachRow;\n",
+            case.select
+        ));
+    }
+    Ok(Some(setup))
+}
+fn literal(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".into(),
+        Value::String(v) => str_literal(v),
+        Value::Array(v) => format!("[{}]", v.iter().map(literal).collect::<Vec<_>>().join(", ")),
+        _ => v.to_string(),
+    }
+}
+
+fn validate_rejection(
+    case: &Case,
+    profile: &str,
+    reason: &crate::fixture::Rejection,
+    result: &rsigma_convert::output::ConversionOutput,
+) -> Result<()> {
+    if result.errors.len() != 1
+        || (!case.target.is_empty() && result.errors[0].0 != case.target)
+        || !reason.matches(&result.errors[0].1)
+        || result.queries.iter().any(|r| {
+            (case.target.is_empty() || r.rule_title == case.target) && !r.queries.is_empty()
+        })
+    {
+        return Err(format!(
+            "{} {profile}: expected one explicit rejection {reason:?}, got {:?}",
+            case.id, result.errors
+        )
+        .into());
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn rejection_cannot_also_emit_a_target_query() {
+        let case = crate::load_cases()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "chained_count_rejected")
+            .unwrap();
+        let output = rsigma_convert::output::ConversionOutput {
+            errors: vec![(
+                "corr".into(),
+                rsigma_convert::backends::clickhouse::CorrelationError::UnresolvedReference {
+                    reference: "child".into(),
+                }
+                .into(),
+            )],
+            queries: vec![rsigma_convert::output::ConversionResult {
+                rule_title: "corr".into(),
+                rule_id: None,
+                queries: vec!["SELECT 1".into()],
+                warnings: vec![],
+            }],
+        };
+        assert!(
+            super::validate_rejection(&case, "columns", case.rejection.as_ref().unwrap(), &output)
+                .is_err()
+        );
+    }
+}

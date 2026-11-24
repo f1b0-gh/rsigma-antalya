@@ -1,0 +1,55 @@
+{
+  "id": "detection_two_of_negated",
+  "description": "detection two of negated",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel_a: {E|contains: a}\n  sel_b: {E|contains: b}\n  sel_c: {E|contains: c}\n  blocked: {E: abc}\n  condition: not (2 of sel_*)\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "ab"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "bc"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "abc"
+    },
+    {
+      "id": 4,
+      "t": 104
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 4
+    }
+  ]
+}

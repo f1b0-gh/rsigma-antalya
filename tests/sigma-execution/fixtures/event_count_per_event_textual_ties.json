@@ -1,0 +1,114 @@
+{
+  "id": "event_count_per_event_textual_ties",
+  "description": "Equal timestamps use decimal textual event IDs, including multi-digit IDs",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: event_count\n  rules: [a,b]\n  group-by: [User]\n  timespan: 10s\n  window: sliding\n  condition: {gte: 2}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "noise",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 1,
+      "t": 100,
+      "E": "noise",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 2,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 3,
+      "t": 100,
+      "E": "noise",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 4,
+      "t": 100,
+      "E": "noise",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 5,
+      "t": 100,
+      "E": "noise",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 6,
+      "t": 100,
+      "E": "noise",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 7,
+      "t": 100,
+      "E": "noise",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 8,
+      "t": 100,
+      "E": "noise",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 9,
+      "t": 100,
+      "E": "noise",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 10,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 100,
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_event_count AS value",
+  "filter": "User='alice'",
+  "expected": [
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "format": "sliding_window"
+}

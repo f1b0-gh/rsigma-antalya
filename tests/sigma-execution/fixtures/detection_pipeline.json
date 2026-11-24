@@ -1,0 +1,36 @@
+{
+  "id": "detection_pipeline",
+  "description": "detection pipeline",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {CommandLine|contains: attack}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "attack"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "safe"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ],
+  "pipeline": "name: ecs\ntransformations:\n  - id: map\n    type: field_name_mapping\n    mapping: {CommandLine: E}\n"
+}

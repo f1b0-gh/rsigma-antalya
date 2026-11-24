@@ -20,6 +20,7 @@ through regular code updates, without GitHub releases or prebuilt binaries.
 | `upstream.lock.json` | Exact upstream commit, patch hashes and reconstructed source-tree identity |
 | `scripts/upstream.py` | Prepare pinned sources and export changes from a Jujutsu checkout |
 | `scripts/clickhouse-corpus/` | Corrected synthetic SQL corpus and engine regressions |
+| `tests/sigma-execution/` | Independent expected-result fixtures for Sigma and Sigma Correlation, evaluated in Rust and Antalya |
 | `tests/wasm-smoke/` | Parser/evaluator portability test, executed in Wasmtime |
 | `docs/` | Our backend reference and upstream maintenance workflow |
 | `local/` | Ignored upstream checkouts, plans, history and test-run evidence |
@@ -70,6 +71,10 @@ python3 -m unittest discover -s scripts/clickhouse-corpus -p 'test_export.py'
 cargo test --locked --manifest-path local/upstream/rsigma/Cargo.toml \
   -p rsigma-convert -p rsigma-parser -p rsigma-eval
 ```
+
+The [Sigma execution matrix](tests/sigma-execution/README.md) checks detection
+and correlation results in flat columns and native JSON, and reports unsupported
+combinations separately from successful execution.
 
 [Runner checks](rsigma-antalya-runner/README.md#checks) cover adapter behavior.
 [Corpus engine tests](scripts/clickhouse-corpus/README.md#tests) and the ClickHouse

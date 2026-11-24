@@ -64,6 +64,12 @@ jobs:
           version=$(docker run -i --rm --memory=1g --cpus=2 --entrypoint clickhouse \
             "${CLICKHOUSE_IMAGE}" local --max_threads=1 --query 'SELECT version()')
           test "${version}" = '26.6.8.20004.altinityantalya'
+      - name: Execute Sigma detection and correlation matrix
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/local/upstream/rsigma/target
+        run: |
+          cargo run --locked --manifest-path tests/sigma-execution/Cargo.toml -- \
+            --engine --output local/sigma-execution-ci
       - name: Run converter unit and golden tests
         run: |
           python3 -m unittest discover -s scripts/clickhouse-corpus -p 'test_export.py' -v
@@ -77,3 +83,11 @@ jobs:
           cargo test --manifest-path local/upstream/rsigma/Cargo.toml -p rsigma-convert --locked --test clickhouse_regressions \
             --test engine_clickhouse --test clickhouse_workload -- --ignored --test-threads=1 --nocapture
           python3 -m unittest discover -s scripts/clickhouse-corpus -p 'test_engine.py' -v
+      - name: Preserve Sigma execution evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sigma-execution
+          path: local/sigma-execution-ci/
+          if-no-files-found: ignore
+          retention-days: 14

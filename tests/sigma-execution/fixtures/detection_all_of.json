@@ -1,0 +1,51 @@
+{
+  "id": "detection_all_of",
+  "description": "detection all of",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  selection_a: {E|contains: a}\n  selection_b: {E|contains: b}\n  condition: all of selection_*\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "ab"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "B"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "Ba"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    }
+  ]
+}

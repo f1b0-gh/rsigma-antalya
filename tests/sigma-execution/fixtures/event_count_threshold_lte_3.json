@@ -1,0 +1,69 @@
+{
+  "id": "event_count_threshold_lte_3",
+  "description": "event count threshold lte 3",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: event_count\n  rules: [a,b]\n  group-by: [User]\n  timespan: 10s\n  window: sliding\n  condition: {lte: 3}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 2
+    },
+    {
+      "id": 1,
+      "t": 102,
+      "E": "noise",
+      "User": "alice",
+      "Value": 100
+    },
+    {
+      "id": 2,
+      "t": 104,
+      "E": "a",
+      "User": "bob",
+      "Value": 99
+    },
+    {
+      "id": 3,
+      "t": 106,
+      "E": "b",
+      "User": "alice",
+      "Value": 4
+    },
+    {
+      "id": 4,
+      "t": 108,
+      "E": "a",
+      "User": "alice",
+      "Value": 6
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 108,
+  "select": "User, event_count AS value",
+  "filter": "User='alice'",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ]
+}

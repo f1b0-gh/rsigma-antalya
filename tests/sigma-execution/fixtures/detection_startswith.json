@@ -1,0 +1,40 @@
+{
+  "id": "detection_startswith",
+  "description": "detection startswith",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E|startswith: \"cmd\"}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "CMD.exe"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "xcmd"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "cm"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ]
+}

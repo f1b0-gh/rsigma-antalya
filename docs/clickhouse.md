@@ -23,6 +23,11 @@ This selects from ``ice.`security.windows` `` and appends
 `SETTINGS precise_float_parsing = 1, object_storage_cluster = 'swarm'`.
 Generated predicates include typed scalar conversion expressions described below.
 
+Detection conditions support `N of` selectors by counting true selection
+predicates, including under negation and other boolean expressions. This avoids
+expanding every possible combination. The [execution matrix](../tests/sigma-execution/README.md)
+checks these cases against explicit expected results.
+
 ## Backend options
 
 Pass options via `-O key=value`. Unknown keys are ignored.
@@ -352,7 +357,12 @@ ID is NULL. Group labels cannot use `correlation_event_id` either.
 
 Custom `query_expression_template` pipelines are rejected for correlation inputs because an arbitrary template may remove required columns.
 
-Every referenced detection must convert successfully in the same collection. Missing or malformed query state and unresolved or chained correlation references return a typed `CorrelationError`. They never fall back to scanning all events or an inferred tagged-hit table. Extended boolean correlation conditions are not supported.
+Every referenced detection must convert successfully in the same collection. Missing or malformed query state and unresolved or chained correlation references return a typed `CorrelationError`. They never fall back to scanning all events or an inferred tagged-hit table. Temporal and temporal-ordered correlations support nested `and`, `or` and `not`
+conditions over declared rule references. Temporal ordering still requires the
+sequence declared by `rules`. Selectors inside temporal conditions and references
+outside that list are rejected. Expression references keep the evaluator's literal
+ID-or-name identity; listing the same detection under two aliases does not turn
+one recorded hit into hits under both aliases.
 
 ## Testing against ClickHouse
 
