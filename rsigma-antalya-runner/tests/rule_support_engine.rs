@@ -259,3 +259,54 @@ fn literal_output_and_nullable_fieldrefs_execute_after_runner_preparation() -> R
     assert_eq!(execute(&sql)?, "nulls\nzeros\n");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn structured_references_execute_after_contract_projection_and_runner_preparation()
+-> Result<(), TestError> {
+    let contract = rsigma_data::Contract::from_json(br#"{"version":2,"dataset":"test","json_string_column":"data","logsource":{"category":"test"},"fields":{"Members":{"path":["members"],"type":"object","array":true,"properties":{"value":{"type":"string","array":true,"element_nullable":true,"optional":true,"nullable":true}}},"Expected":{"path":["expected"],"type":"string","array":true,"element_nullable":true,"optional":true,"nullable":true}}}"#)?;
+    let rules = rsigma_parser::parse_sigma_yaml(
+        "title: structured reference\nid: 22222222-2222-4222-8222-222222222222\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    Members[any]:\n      value|fieldref: Expected\n  condition: sel\n",
+    )?;
+    let mut backend = ClickHouseBackend::new();
+    backend.table = "events".into();
+    backend.as_of_unix_micros = Some(100);
+    backend.event_id_field = Some("id".into());
+    let columns = BTreeMap::from([
+        ("id".into(), "UInt32".into()),
+        ("data".into(), "String".into()),
+    ]);
+    let draft = rsigma_antalya_runner::data::prepare_qualified(
+        &contract,
+        &rules,
+        &columns,
+        backend,
+        BTreeMap::new(),
+    )?
+    .queries
+    .pop()
+    .ok_or(TestError::Missing("structured query"))?;
+    let mut sql = "CREATE TABLE events(id UInt32,data String) ENGINE=Memory;".to_owned();
+    for (id, raw) in [
+        r#"{"members":[{"value":["X",null]}],"expected":["X",null]}"#,
+        r#"{"members":[{"value":["x"]}],"expected":["X"]}"#,
+        r#"{"members":[{"value":["a","b"]}],"expected":["b","a"]}"#,
+        r#"{"members":[{"value":[]}],"expected":[]}"#,
+        r#"{"members":[{"value":null}],"expected":null}"#,
+        r#"{"members":[{}],"expected":null}"#,
+        r#"{"members":[{"value":null}]}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let row = contract.native_row(&contract.project_json(raw.as_bytes())?)?;
+        sql.push_str(&format!(
+            "INSERT INTO events VALUES ({id},{});",
+            str_literal(row["data"].as_str().ok_or(TestError::Missing("payload"))?)
+        ));
+    }
+    sql.push_str(&settings(&draft)?);
+    sql.push_str(&format!("SELECT id FROM ({}) ORDER BY id;", draft.sql()));
+    assert_eq!(execute(&sql)?, "0\n3\n4\n");
+    Ok(())
+}

@@ -98,14 +98,23 @@ impl<'a> Checker<'a, '_> {
                         self.report.issue("detection_shape_unsupported", None);
                         continue;
                     };
+                    let field_ref = item.field.modifiers.contains(&Modifier::FieldRef);
+                    let exact_ref = field_ref
+                        && !item.field.modifiers.iter().any(|modifier| {
+                            matches!(
+                                modifier,
+                                Modifier::Contains | Modifier::StartsWith | Modifier::EndsWith
+                            )
+                        });
                     if shape.kind == ScalarType::Object
+                        && !exact_ref
                         && !item.field.modifiers.contains(&Modifier::Exists)
                         && !item.values.iter().all(|v| matches!(v, SigmaValue::Null))
                     {
                         self.report.issue("scalar_required", field);
                     }
-                    if item.field.modifiers.contains(&Modifier::FieldRef) {
-                        if shape.array || shape.kind == ScalarType::Object {
+                    if field_ref {
+                        if !exact_ref && (shape.array || shape.kind == ScalarType::Object) {
                             self.report.issue("fieldref_semantics_unsupported", field);
                             continue;
                         }
@@ -115,6 +124,7 @@ impl<'a> Checker<'a, '_> {
                                 continue;
                             };
                             if let Some(other) = self.resolve(None, &name.original, "")
+                                && !exact_ref
                                 && (other.array || other.kind == ScalarType::Object)
                             {
                                 self.report.issue("fieldref_semantics_unsupported", field);

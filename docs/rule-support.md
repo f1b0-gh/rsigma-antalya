@@ -7,7 +7,7 @@ checks succeed. Unsupported or ambiguous cases are refused rather than approxima
 | Area | Supported behavior | Conditions and limits |
 | --- | --- | --- |
 | Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier/regex subset; scalar field references support nullable values, Float64 and mixed types when presence is preserved |
-| Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar `fieldref` inside scopes; no implicit array traversal |
+| Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced exact scalar/structured `fieldref` inside scopes; no implicit array traversal |
 | Displayed fields | Literal mapped columns or canonical paths | Names resembling SQL expressions, aliases or `*` are treated literally; each displayed field must be declared |
 | Presence | Missing, explicit null, empty string and empty array remain distinguishable | JSON-text payload or explicit UInt8 state column; legacy SQL NULL cannot recover a lost distinction |
 | Ordinary correlations | Event count, value count, sum, average, median, percentile, temporal and ordered temporal | Declared detection dependencies, scalar grouping/value fields, thresholds, boolean expressions and any/all/N selectors over declared references; undeclared references remain errors |
@@ -58,7 +58,16 @@ For native fields that can be both missing and null, state metadata is required.
 Comparisons follow the evaluator's value model: UInt64 values through Int64::MAX
 are integers; larger UInt64 values are promoted to Float64 for field references.
 That promotion can merge distinct large unsigned values even when storage retains
-their original bits. Array/object operands remain outside this scalar profile.
+their original bits. JSON-text exact references also compare arrays and objects:
+array order and length matter, object key order does not, and nested values retain
+their types and case even without `cased`. A container never equals a scalar.
+The comparison reads original JSON tokens so `1` and `1.0` remain distinct inside
+structures. It rejects duplicate keys, more than ten descendant levels, more than
+65,536 paired nodes, or arrays exceeding 4096 members. These are implementation
+budgets, not SQL expressibility limits. Native array references and string
+operations (`contains`, `startswith`, `endswith`) on containers remain unsupported.
+The raw JSON-text converter also compares arrays directly nested within arrays;
+qualified contracts retain their declared scalar-array and object-array shapes.
 
 Temporal selectors (`1 of them`, `all of rule_*`, `N of ...`) are an RSigma
 extension implemented consistently in this patch's evaluator and SQL backend.

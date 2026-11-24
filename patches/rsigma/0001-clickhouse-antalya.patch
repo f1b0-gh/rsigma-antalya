@@ -2981,13 +2981,14 @@ index 0000000000000000000000000000000000000000..c96125337a2686b7548775e5fb5bfa92
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..5026f129c60d041305454e63572b52e96ce87f4c
+index 0000000000000000000000000000000000000000..cbd312106e6e7a1a64941c7be34b81d67fade5a4
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
-@@ -0,0 +1,438 @@
+@@ -0,0 +1,454 @@
 +//! Read typed leaves from the original document. Raw fragments are structural
 +//! probes only: JSONExtractRaw normalizes numbers and cannot carry value types.
 +mod fieldref;
++mod structured;
 +
 +use super::{ClickHouseBackend, quote_ident, str_literal};
 +use crate::{
@@ -3109,6 +3110,13 @@ index 0000000000000000000000000000000000000000..5026f129c60d041305454e63572b52e9
 +    mut read: impl FnMut(&Location) -> String,
 +    fallback: &str,
 +) -> String {
++    // Avoid a redundant conditional around captured lambda expressions. The
++    // engine can otherwise expand these graphs while resolving nested folds.
++    if let [location] = locations
++        && location.active == "true"
++    {
++        return guarded(locations, read(location));
++    }
 +    let mut arms = Vec::new();
 +    for location in locations {
 +        arms.push(location.active.clone());
@@ -3148,6 +3156,14 @@ index 0000000000000000000000000000000000000000..5026f129c60d041305454e63572b52e9
 +        source_alias: Option<&str>,
 +        read: impl FnOnce(&Self) -> Result<String>,
 +    ) -> Result<String> {
++        self.bind_document_kind(source_alias, false, read)
++    }
++    fn bind_document_kind(
++        &self,
++        source_alias: Option<&str>,
++        structured: bool,
++        read: impl FnOnce(&Self) -> Result<String>,
++    ) -> Result<String> {
 +        let mut bound = self.clone();
 +        bound.json_scope = Some(vec![Location {
 +            document: "__rsigma_original".into(),
@@ -3157,6 +3173,14 @@ index 0000000000000000000000000000000000000000..5026f129c60d041305454e63572b52e9
 +            guards: vec![],
 +        }]);
 +        let expression = read(&bound)?;
++        let expression = if structured {
++            format!(
++                "arrayElement(arrayMap(__rsigma_structured_original -> {expression}, [{}]), 1)",
++                structured::tagged_document()
++            )
++        } else {
++            expression
++        };
 +        Ok(format!(
 +            "arrayElement(arrayMap(__rsigma_original -> {expression}, [{}]), 1)",
 +            self.original_document(source_alias)?
@@ -3285,19 +3309,11 @@ index 0000000000000000000000000000000000000000..5026f129c60d041305454e63572b52e9
 +        // Bind the original document once. Every nested value read uses this
 +        // same document and a path of selected member indices, never raw copies.
 +        if self.json_scope.is_none() {
-+            let mut bound = self.clone();
-+            bound.json_scope = Some(vec![Location {
-+                document: "__rsigma_original".into(),
-+                path: vec![],
-+                active: "true".into(),
-+                present: "true".into(),
-+                guards: vec![],
-+            }]);
-+            let predicate = bound.text_json_array_match(field, quantifier, body, state)?;
-+            return Ok(format!(
-+                "arrayElement(arrayMap(__rsigma_original -> {predicate}, [{}]), 1)",
-+                self.original_document(None)?
-+            ));
++            return self.bind_document_kind(
++                None,
++                structured::needs_structured_document(body),
++                |bound| bound.text_json_array_match(field, quantifier, body, state),
++            );
 +        }
 +        let inputs = self.locations(field, None)?;
 +        let alias = format!("__rsigma_member_{}", self.json_scope_depth);
@@ -3425,11 +3441,12 @@ index 0000000000000000000000000000000000000000..5026f129c60d041305454e63572b52e9
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4c297d28fba7f9fc6c13349ac4fb63f27440004c
+index 0000000000000000000000000000000000000000..0448d96e54eca91f9ccb981869e5e7739c448f26
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,55 @@
 +//! Root or scoped left operand and an event-root right operand.
++use super::Location;
 +use crate::{backends::clickhouse::ClickHouseBackend, error::Result};
 +use rsigma_ir::IrStrOp;
 +
@@ -3441,8 +3458,22 @@ index 0000000000000000000000000000000000000000..4c297d28fba7f9fc6c13349ac4fb63f2
 +        op: IrStrOp,
 +        case_insensitive: bool,
 +    ) -> Result<String> {
++        if self.json_scope.is_none() {
++            return self.bind_document_kind(None, op == IrStrOp::Exact, |bound| {
++                bound.text_field_ref(left, right, op, case_insensitive)
++            });
++        }
++        // All scopes retain this original document binding. Reset only the path
++        // for the right operand; parsing/validating the root once also avoids
++        // repeating whole-document guards at every structural tree node.
 +        let mut root = self.clone();
-+        root.json_scope = None;
++        root.json_scope = Some(vec![Location {
++            document: "__rsigma_original".into(),
++            path: vec![],
++            active: "true".into(),
++            present: "true".into(),
++            guards: vec![],
++        }]);
 +        root.json_scope_depth = 0;
 +        let left_value = self.text_json_value(left, None)?;
 +        let right_value = root.text_json_value(right, None)?;
@@ -3451,8 +3482,175 @@ index 0000000000000000000000000000000000000000..4c297d28fba7f9fc6c13349ac4fb63f2
 +        let a = "__rsigma_ref_left";
 +        let b = "__rsigma_ref_right";
 +        let compare = super::super::field_ref::compare(a, b, op, case_insensitive);
++        if op == IrStrOp::Exact {
++            let is_structured = format!(
++                "JSONType({left_raw}) IN ('Array', 'Object') OR JSONType({right_raw}) IN ('Array', 'Object')"
++            );
++            let structured = self.text_structured_equal(left, &root, right)?;
++            let scalar = format!(
++                "arrayElement(arrayMap(({a}, {b}) -> ifNull({compare}, false), [{left_value}], [{right_value}]), 1)"
++            );
++            return Ok(format!(
++                "ifNull(notEmpty({left_raw}) AND notEmpty({right_raw}) AND if({is_structured}, {structured}, {scalar}), false)"
++            ));
++        }
++
 +        Ok(format!(
 +            "arrayElement(arrayMap(({a}, {b}, __rsigma_ref_raw_left, __rsigma_ref_raw_right) -> if(throwIf(JSONType(__rsigma_ref_raw_left) IN ('Array', 'Object') OR JSONType(__rsigma_ref_raw_right) IN ('Array', 'Object'), 'RSigma: fieldref requires scalar fields') = 0, ifNull(notEmpty(__rsigma_ref_raw_left) AND notEmpty(__rsigma_ref_raw_right) AND ({compare}), false), false), [{left_value}], [{right_value}], [{left_raw}], [{right_raw}]), 1)"
++        ))
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d250c70d535ceb155bd2bf452512a526f7cb9226
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs
+@@ -0,0 +1,148 @@
++//! Preserve scalar types before raw subtree extraction normalizes JSON numbers.
++//! Keys stay unchanged. Value strings and numbers receive disjoint tags; bools
++//! and null retain their JSON types. The compact walk then needs no dynamic
++//! variadic paths or copy of the full walk for every possible scoped location.
++use super::{ClickHouseBackend, choose, str_literal};
++use crate::error::Result;
++use rsigma_ir::{IrDetection, IrMatcher, IrStrOp};
++
++const DEPTH: usize = 10;
++const NODES: usize = 65_536;
++
++pub(super) fn needs_structured_document(detection: &IrDetection) -> bool {
++    let mut pending = vec![detection];
++    while let Some(detection) = pending.pop() {
++        match detection {
++            IrDetection::AllOf(items) => {
++                if items.iter().any(|item| exact_reference(&item.matcher)) {
++                    return true;
++                }
++            }
++            IrDetection::Keywords(matcher) => {
++                if exact_reference(matcher) {
++                    return true;
++                }
++            }
++            IrDetection::AnyOf(items) | IrDetection::And(items) => pending.extend(items),
++            IrDetection::ArrayMatch { body, .. } => pending.push(body),
++            IrDetection::Conditional { named, .. } => pending.extend(named.values()),
++        }
++    }
++    false
++}
++fn exact_reference(matcher: &IrMatcher) -> bool {
++    let mut pending = vec![matcher];
++    while let Some(matcher) = pending.pop() {
++        match matcher {
++            IrMatcher::FieldRef {
++                op: IrStrOp::Exact, ..
++            } => return true,
++            IrMatcher::AnyOf(items) | IrMatcher::AllOf(items) => pending.extend(items),
++            IrMatcher::Not(inner) | IrMatcher::TimestampPart { inner, .. } => pending.push(inner),
++            _ => {}
++        }
++    }
++    false
++}
++
++pub(super) fn tagged_document() -> String {
++    // The input is already validated JSON. A quoted token followed by a colon
++    // is an object key; including its optional whitespace/colon preserves it.
++    // Quoted values receive an 's' prefix without decoding/re-escaping them.
++    let tokens = str_literal(
++        r#""(?:[^"\\]|\\.)*"(?:\s*:)?|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[{}\[\],:]"#,
++    );
++    let value = "JSONExtract(__rsigma_token, 'Float64')";
++    let integer = "JSONExtract(__rsigma_token, 'Int64')";
++    let unsigned = "JSONExtract(__rsigma_token, 'UInt64')";
++    // EventValue promotes unsigned integers above Int64::MAX to Float64.
++    // Float bits retain equality exactly, with signed zero normalized.
++    let number = format!(
++        "if(JSONType(__rsigma_token) = 'Int64' OR (JSONType(__rsigma_token) = 'UInt64' AND {unsigned} <= toUInt64('9223372036854775807')), concat('\"i', toString({integer}), '\"'), concat('\"f', toString(reinterpretAsUInt64(if({value} = 0, toFloat64(0), {value}))), '\"'))"
++    );
++    format!(
++        "arrayStringConcat(arrayMap(__rsigma_token -> multiIf(endsWith(__rsigma_token, ':'), __rsigma_token, startsWith(__rsigma_token, '\"'), concat('\"s', substring(__rsigma_token, 2)), match(__rsigma_token, '^[-0-9]'), {number}, __rsigma_token), extractAll(__rsigma_original, {tokens})))"
++    )
++}
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
++}
++
++impl ClickHouseBackend {
++    fn tagged_json_raw(&self, field: &str) -> Result<String> {
++        let mut locations = self.locations(field, None)?;
++        // Selection and parent guards still refer to the original document.
++        // Raw operand reads enforce those guards outside the structural walk.
++        for location in &mut locations {
++            location.document = "__rsigma_structured_original".into();
++            location.guards.clear();
++        }
++        Ok(choose(
++            &locations,
++            |location| {
++                format!(
++                    "if({}, {}, '')",
++                    location.present,
++                    location.call("JSONExtractRaw", None)
++                )
++            },
++            "''",
++        ))
++    }
++
++    pub(super) fn text_structured_equal(
++        &self,
++        left: &str,
++        root: &Self,
++        right: &str,
++    ) -> Result<String> {
++        let parts = |side| {
++            let raw = format!("__rsigma_pair.{side}");
++            format!(
++                "tuple(JSONType({raw}), arraySort(x -> x.1, JSONExtractKeysAndValuesRaw({raw})), JSONExtractArrayRaw({raw}), JSONExtractString({raw}), {raw})"
++            )
++        };
++        let children =
++            |side| format!("if({side}.1 = 'Object', arrayMap(kv -> kv.2, {side}.2), {side}.3)");
++        let invalid = "length(arrayDistinct(arrayMap(kv -> kv.1, l.2))) != length(l.2) OR length(arrayDistinct(arrayMap(kv -> kv.1, r.2))) != length(r.2) OR greatest(length(l.3), length(r.3)) > 4096";
++        let equal = "l.1 = r.1 AND multiIf(l.1 = 'Object', arrayMap(kv -> kv.1, l.2) = arrayMap(kv -> kv.1, r.2), l.1 = 'Array', length(l.3) = length(r.3), l.1 = 'String', l.4 = r.4, l.5 = r.5)";
++        let node = format!(
++            "arrayElement(arrayMap((l, r) -> tuple(toUInt8({equal}), arrayMap(k -> (ifNull(k.1, ''), ifNull(k.2, '')), arrayZipUnaligned({}, {})), toUInt8({invalid})), [{}], [{}]), 1)",
++            children("l"),
++            children("r"),
++            parts(1),
++            parts(2)
++        );
++        // Mask the frontier before decoding it. Preserve count and invalid flag
++        // so skipped work produces an explicit refusal, never a partial answer.
++        let evaluated = format!(
++            "arrayMap(__rsigma_pair -> {node}, if(__rsigma_walk.4 OR __rsigma_walk.3 + length(__rsigma_walk.1) > {NODES}, [], __rsigma_walk.1))"
++        );
++        let step = bind(
++            "__rsigma_nodes",
++            &evaluated,
++            "(arrayFlatten(arrayMap(n -> n.2, __rsigma_nodes)), toUInt8(__rsigma_walk.2 AND arrayAll(n -> n.1, __rsigma_nodes)), __rsigma_walk.3 + length(__rsigma_walk.1), toUInt8(__rsigma_walk.4 OR arrayExists(n -> n.3, __rsigma_nodes)))",
++        );
++        let seed = "if(JSONType(__rsigma_roots.1) IN ('Array', 'Object') OR JSONType(__rsigma_roots.2) IN ('Array', 'Object'), [__rsigma_roots], [])";
++        let fold = format!(
++            "arrayFold((__rsigma_walk, __rsigma_depth) -> {step}, range(if(empty({seed}), 0, {})), ({seed}, toUInt8(1), toUInt64(0), toUInt8(0)))",
++            DEPTH + 1
++        );
++        let checked = bind(
++            "__rsigma_tree",
++            &fold,
++            &format!(
++                "if(throwIf(notEmpty(__rsigma_tree.1) OR __rsigma_tree.3 > {NODES} OR __rsigma_tree.4, 'RSigma: structured comparison depth, nodes, duplicate keys or array limit') = 0, __rsigma_tree.2, toUInt8(0))"
++            ),
++        );
++        Ok(bind(
++            "__rsigma_roots",
++            &format!(
++                "({}, {})",
++                self.tagged_json_raw(left)?,
++                root.tagged_json_raw(right)?
++            ),
++            &checked,
 +        ))
 +    }
 +}
@@ -6776,10 +6974,10 @@ index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c
                  .into_iter()
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1a7995ecd9d853e671d066e660caaf0b60392281
+index 0000000000000000000000000000000000000000..41c4f0d1054220f6c98940f5c8691323bad8ce29
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2583 @@
+@@ -0,0 +1,2585 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -6829,6 +7027,8 @@ index 0000000000000000000000000000000000000000..1a7995ecd9d853e671d066e660caaf0b
 +mod json_text;
 +#[path = "clickhouse_regressions/sessions.rs"]
 +mod sessions;
++#[path = "clickhouse_regressions/structured.rs"]
++mod structured;
 +
 +fn one_query(yaml: &str, format: &str, options: &[(&str, &str)]) -> TestResult<String> {
 +    let mut queries = convert(yaml, format, options)?;
@@ -9929,7 +10129,7 @@ index 0000000000000000000000000000000000000000..eb876f70fc02dfdd6f78f48c721f8a70
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..35a941bdac0eb3058acce8c3a853707cd7162f3e
+index 0000000000000000000000000000000000000000..9637c98ea62d7cfbcdded03e7b3beeba013e26cb
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
 @@ -0,0 +1,269 @@
@@ -10179,8 +10379,8 @@ index 0000000000000000000000000000000000000000..35a941bdac0eb3058acce8c3a853707c
 +
 +#[test]
 +#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
-+fn scoped_fieldref_refuses_containers_even_after_a_matching_member() -> TestResult<()> {
-+    let yaml = "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      x|fieldref: other\n  condition: sel";
++fn scoped_string_fieldref_refuses_containers_even_after_a_matching_member() -> TestResult<()> {
++    let yaml = "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      x|fieldref|contains: other\n  condition: sel";
 +    let query = one_query(yaml, "default", &[("json_string_field", "data")])?;
 +    for raw in [
 +        r#"{"items":[{"x":"a"},{"x":["a"]}],"other":"a"}"#,
@@ -10516,6 +10716,143 @@ index 0000000000000000000000000000000000000000..ff0ed39fd70a20319c5a2a6565e3733e
 +            "{profile}: {error}"
 +        );
 +    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs b/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec43744c6bd454226c6d0dedc355381ff24832d2
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs
+@@ -0,0 +1,131 @@
++use super::*;
++
++fn query(field: &str) -> TestResult<String> {
++    one_query(
++        &format!(
++            "title: structure\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  sel:\n    {field}|fieldref|cased: W\n  condition: sel\n"
++        ),
++        "default",
++        &[("json_string_field", "data")],
++    )
++}
++fn run(query: &str, document: &str) -> TestResult<String> {
++    execute(&format!(
++        "SET max_execution_time=20; CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++        rsigma_convert::backends::clickhouse::str_literal(document)
++    ))
++}
++fn refused(query: &str, document: &str) -> TestResult<()> {
++    let error = run(query, document)
++        .err()
++        .ok_or(TestError::Missing("structured input refusal"))?;
++    assert!(
++        error
++            .to_string()
++            .contains("Code: 395. DB::Exception: RSigma:"),
++        "{error}"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn structured_guards_preserve_parent_and_descendant_validation() -> TestResult<()> {
++    let root = query("V")?;
++    for value in [
++        r#"{"V":{"a":1,"a":2},"W":{"a":1}}"#,
++        r#"{"V":[{"a":1,"a":2}],"W":[{"a":1}]}"#,
++        r#"{"V":[1],"W":[{"a":1,"a":2}]}"#,
++    ] {
++        refused(&root, value)?;
++    }
++    let nested = query("outer.V")?;
++    refused(&nested, r#"{"outer":[{"V":[1]}],"W":[1]}"#)?;
++    refused(&nested, r#"{"outer":{"V":[1],"V":[2]},"W":[1]}"#)?;
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn structured_depth_and_frontier_overflow_fail_before_unbounded_work() -> TestResult<()> {
++    let query = query("V")?;
++    let nested = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
++    let ten = nested(10);
++    assert_eq!(run(&query, &format!(r#"{{"V":{ten},"W":{ten}}}"#))?, "1\n");
++    let eleven = nested(11);
++    refused(&query, &format!(r#"{{"V":{eleven},"W":{eleven}}}"#))?;
++    let wide = serde_json::json!(vec![0; 4097]);
++    refused(&query, &format!(r#"{{"V":{wide},"W":{wide}}}"#))?;
++    let many = serde_json::json!(vec![vec![0; 4096]; 17]);
++    refused(&query, &format!(r#"{{"V":{many},"W":{many}}}"#))?;
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn structured_raw_tokens_preserve_types_keys_and_escaped_strings() -> TestResult<()> {
++    let query = query("V")?;
++    for (document, expected) in [
++        (r#"{"V":{"z":1.0,"a":"x"},"W":{"a":"x","z":1.0}}"#, "1\n"),
++        (r#"{"V":{"\u0061":1},"W":{"a":1}}"#, "1\n"),
++        (
++            r#"{"V":["1","1.0","null",":","\"a\":1","\\u0061"],"W":["1","1.0","null",":","\"a\":1","\\u0061"]}"#,
++            "1\n",
++        ),
++        (
++            r#"{"V":["i1","f0","n","btrue"],"W":[1,0.0,null,true]}"#,
++            "0\n",
++        ),
++        (
++            r#"{"V":{"a\"\\":"s\\\"\u0061","\u0062":0.0},"W":{"b":-0.0,"a\"\\":"s\\\"a"}}"#,
++            "1\n",
++        ),
++        (r#"{"V":[1e0,100e-2],"W":[1.0,1.0]}"#, "1\n"),
++        (
++            r#"{"V":[18446744073709551615],"W":[1.8446744073709552e19]}"#,
++            "1\n",
++        ),
++        (r#"{"V":[-0.0],"W":[0]}"#, "0\n"),
++    ] {
++        assert_eq!(run(&query, document)?, expected, "{document}");
++    }
++    refused(&query, r#"{"V":{"a":1,"\u0061":2},"W":{"a":1}}"#)?;
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn structured_missing_index_does_not_inspect_an_object_ordinal() -> TestResult<()> {
++    let query = query("items[0].V")?;
++    assert_eq!(
++        run(
++            &query,
++            r#"{"items":{"ordinary":{"V":{"bad":{"x":1,"x":2}}}},"W":0}"#
++        )?,
++        "0\n"
++    );
++    let unrelated = serde_json::json!(vec![0; 4097]);
++    assert_eq!(
++        run(
++            &query,
++            &format!(r#"{{"items":{{"ordinary":{{"V":{unrelated}}}}},"W":0}}"#)
++        )?,
++        "0\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn structured_scope_checks_descendants_after_an_earlier_match() -> TestResult<()> {
++    let query = one_query(
++        "title: scoped structure\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      V|fieldref: W\n  condition: sel\n",
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    refused(
++        &query,
++        r#"{"items":[{"V":{"a":1}},{"V":{"a":1,"a":2}}],"W":{"a":1}}"#,
++    )?;
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_workload.rs b/crates/rsigma-convert/tests/clickhouse_workload.rs

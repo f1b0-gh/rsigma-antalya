@@ -97,8 +97,9 @@ A version 2 contract selects exactly one of these profiles:
   empty values, nullable members and integer precision survive projection.
   Shapes are limited to depth 10, 1024 nodes and 64 properties per object; arrays
   to 4096 members. The encoded payload is limited to 1 MiB. Scoped and positional
-  predicates are qualified against member shapes. Scoped scalar field references
-  resolve their right side at the event root and preserve scalar comparison types;
+  predicates are qualified against member shapes. Exact field references support scalar and structured values, including scoped
+  left operands. They resolve their right side at the event root; nested values
+  retain types, array order and string case, independently of `cased`;
   implicit array traversal is refused. Scalar distinct counts exclude missing
   fields and include explicit null as the string key `null`; the literal string
   `"null"` has the same key, following evaluator semantics. Composite counts
@@ -149,7 +150,7 @@ included in the report. Existing collections with parser diagnostics are refused
 | `column_missing` / `column_type_mismatch` | Physical metadata differs from the field contract |
 | `logsource_mismatch` | The declared source does not satisfy the rule logsource |
 | `presence_lost` / `array_presence_lost` | Flat encoding cannot preserve semantics required here |
-| `fieldref_semantics_unsupported` | Field comparison lacks presence metadata or uses structured operands |
+| `fieldref_semantics_unsupported` | Field comparison lacks presence metadata, or uses unsupported native arrays/container string operations |
 | `backend_error_title_ambiguous` | A converter failure cannot be attributed uniquely among duplicate titles |
 | `scalar_required` | A grouping/value input is an array |
 | `dependency_unresolved` / `dependency_incompatible` | A referenced rule cannot be used |
@@ -159,7 +160,8 @@ included in the report. Existing collections with parser diagnostics are refused
 Native JSON, keyword detections, `clickhouse.*`/`rsigma.*` rule behavior overrides
 and approximate sessions are not qualified. Object scopes require version 2
 JSON-text storage. Cased scalar field references preserve value types; default
-comparisons use evaluator scalar text. Explicit null equals explicit null; missing
+scalar comparisons use evaluator scalar text. Exact JSON-text array/object comparisons
+preserve nested types and case; object key order is irrelevant. Explicit null equals explicit null; missing
 never matches. Field references follow the evaluator's promotion of UInt64 values
 above Int64::MAX to Float64; canonical storage still preserves their UInt64 bits.
 Correlation references use IDs/names; title-keyed field aliases are checked against

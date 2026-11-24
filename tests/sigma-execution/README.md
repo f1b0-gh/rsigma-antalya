@@ -30,7 +30,7 @@ Engine errors, malformed output and timeouts fail the run.
 | Family | Cases exercised |
 | --- | --- |
 | Data contract | Raw-event projection, mapped fields, null/missing/empty, large integer distinct counts and qualified sessions/chains (flat columns, explicit state and nested JSON text); qualified filters |
-| Detection | AND/OR/NOT, 1/all/N of selectors, nested and negated counts, scoped root field references, lists, scalar arrays, missing/null/empty, case, wildcard, regex, numeric and large integer predicates, field references, CIDR, field mapping |
+| Detection | AND/OR/NOT, 1/all/N of selectors, nested and negated counts, scoped root field references, exact JSON-text array/object references, lists, scalar arrays, missing/null/empty, case, wildcard, regex, numeric and large integer predicates, field references, CIDR, field mapping |
 | Aggregation | Event count, distinct value count (including tuples), sum, average, median and percentile; repeated values, numeric strings and invalid values |
 | Thresholds | All six comparison operators, compound bounds and non-matching conditions |
 | Grouping | Independent users, absent keys, global aggregation, aliases and an unfiltered multi-group/multi-bucket result |

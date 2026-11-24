@@ -170,9 +170,22 @@ the converter cannot recover bits already discarded during ingestion. Nested JSO
 arrays require a different profile and are rejected
 by a runtime guard, even if an earlier element matched. The host must validate
 JSON row shapes before dispatch and treat later schema drift as execution failure.
-Array/object `fieldref` is unsupported: declared native arrays fail conversion,
-and JSON arrays/objects trigger a runtime guard. The host must not publish partial
-results from a failed query.
+Native array/object `fieldref` remains unsupported: declared native arrays fail
+conversion and native JSON containers trigger a runtime guard. JSON-text exact
+`fieldref` supports arrays, objects and nested arrays, including scoped and
+positional left operands with a root-referenced right operand. It preserves array
+order, object key sets, nested types and case; object key order is irrelevant.
+Only scalar default comparisons ignore case and compare scalar text. Missing
+operands never match, including each other; explicit null matches explicit null.
+
+Structured comparisons tag original string and numeric tokens before extracting
+subtrees, avoiding numeric normalization while keeping object keys unchanged. Each comparison is limited to
+ten descendant levels and 65,536 paired nodes, with the existing 4096-member array
+and document-size limits. Duplicate keys and capacity excess fail execution. The
+next frontier is checked before its nodes are read; no partial result is accepted
+as a truncated comparison. These ceilings do not guarantee a query fits its
+separate memory/time budget. String operations on containers remain unsupported.
+The host must not publish partial results from a failed query.
 
 ### Regex compatibility
 
