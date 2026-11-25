@@ -77,11 +77,11 @@ converts UInt64 values above Int64's maximum through Float64 as the evaluator do
 
 | Sigma modifier | ClickHouse SQL |
 |----------------|----------------|
-| equality | `text_expr(field) ILIKE 'value'`. Values without letters use equality over the text representation. This preserves string semantics for typed columns, including leading zeroes in a rule value. |
-| `contains`, `startswith`, `endswith` | `text_expr(field) ILIKE '%value%'`, `'value%'`, `'%value'`. `%`, `_` and `\` in the value are escaped so they match literally. |
-| `contains` list | A field's list of plain `contains` values becomes `multiSearchAnyCaseInsensitiveUTF8(text_expr(field), ['a', 'b', ...])`, one call per 255 values. IOC lists stay compact (an `ILIKE` per value can exceed `max_query_size`) and share one text-conversion expression across search chunks. |
-| `cased` | `LIKE` instead of `ILIKE`; a plain `cased` equality is `text_expr(field) = 'value'`. |
-| wildcards `*`, `?` | `%`, `_` in a `LIKE` pattern. |
+| equality | Unicode-lowercased scalar text compared with the lowercased literal; case-free exact values can skip folding. Leading zeroes in a string rule value remain significant on typed columns. |
+| `contains`, `startswith`, `endswith` | `position`, `startsWith` and `endsWith` over Unicode-lowercased text and literal needles. `%`, `_` and backslashes in a plain value stay literal. |
+| `contains` list | `multiSearchAny(lowerUTF8(text_expr(field)), ['a', 'b', ...])` with Rust-lowercased needles, one call per 255 values. Large lists share text conversion and lowercase across chunks. |
+| `cased` | Plain strings skip lowercase; wildcard patterns skip simple case folding. |
+| wildcards `*`, `?` | `LIKE` after explicit `translateUTF8` simple case folding of values and pattern literals. The mapping comes from the evaluator’s Unicode regex tables and is shared across large lists; anchors follow the substring modifier. |
 | `re` | `match(text_expr(field), translated_pattern)`. A parsed translation resolves Unicode classes, case folding and inline flags into explicit code-point ranges and assertions. Unsupported semantics fail conversion with typed errors. |
 | `cidr` | `toIPv4OrNull(text_expr(field)) BETWEEN toIPv4('lo') AND toIPv4('hi')` (or `toIPv6OrNull` / `toIPv6`), with the range computed at conversion time. `isIPAddressInRange` is not used because it throws on a value that is not an address, failing the whole query. |
 | number, `lt`, `lte`, `gt`, `gte` | Integer literals use checked Int64 parsing and an integer comparison, falling back to a Float64 comparison for fractional or exponent values. The comparison branches remain separate to preserve all Int64 bits, including near 2^53. String parsing preserves signed underflow/overflow and rejects non-Rust syntax; invalid strings do not match. Physical Float64/Float32 values retain their bits; float rule literals (including parsed NaN/infinities) use `reinterpretAsFloat64(toUInt64(bits))` to avoid SQL decimal-parser rounding; floating-literal equality follows the evaluator's absolute epsilon tolerance. |
@@ -91,6 +91,15 @@ converts UInt64 values above Int64's maximum through Float64 as the evaluator do
 | `fieldref` | Default comparison uses scalar text and `lowerUTF8`; `contains`, `startswith`, `endswith` use `positionUTF8`, `startsWith`, `endsWith`. JSON-text and qualified native profiles preserve presence and compare typed values for cased exact equality (including null/null). Raw native/native-JSON profiles retain their legacy text comparison; `cased` drops `lowerUTF8`. |
 | `neq`, `not` | `NOT ifNull(expr, false)` |
 | keywords | see [Keywords](#keywords) |
+
+Plain case-insensitive matching and `fieldref` use `lowerUTF8` on the pinned
+Antalya engine. Engine regressions compare every Unicode scalar and the contextual
+sigma classes with Rust's lowercase implementation. This qualification does not
+extend automatically to other engine/toolchain versions. Wildcards use regex case
+folding, which intentionally differs from lowercase (for example, final sigma).
+Wildcard strings do not expand into regex ranges or inherit the `re` pattern-size
+limit. Folding preserves one Unicode scalar per scalar, retaining `?` and newline
+semantics. Only equivalence classes used by the literal pattern are emitted.
 
 A comparison on a missing field is NULL, and `NOT NULL` is still NULL, so a plain `NOT` would drop an event Sigma matches: `selection and not filter` must match when the event lacks the filtered field. `ifNull(expr, false)` makes the negation true for it. `IS NOT TRUE` would do the same, but older ClickHouse releases lack it.
 

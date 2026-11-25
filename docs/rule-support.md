@@ -46,10 +46,11 @@ integer and float literals separate; `all` may match distinct array members.
 JSON-text and declared-native whole-event keywords separately preserve serde JSON
 numeric spelling; raw flat-column and native-JSON keyword parity remains unqualified.
 
-Ordinary case-insensitive string predicates still use engine matching operations.
-Their Unicode behavior can differ from the evaluator's lowercase semantics, for
-example with dotted I and contextual Greek sigma. The exact keyword behavior
-above does not establish parity for those field predicates.
+Plain case-insensitive field predicates preserve Unicode lowercase semantics,
+including contextual Greek sigma and combining marks introduced by dotted I.
+Wildcard patterns use the evaluator's distinct Unicode regex case-fold semantics.
+These guarantees are qualified on the pinned engine. Wildcards retain a compact
+SQL representation; explicit `re` patterns keep their separate translation limits.
 
 Grouping excludes missing, null and container values. Distinct counts exclude
 missing and container values, but include a whole-field null as the key `null`.

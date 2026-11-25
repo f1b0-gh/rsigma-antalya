@@ -39,9 +39,9 @@ The output directory must be new. See [test details](tests/sigma-execution/READM
 
 - Detection predicates, nested events, count/numeric/temporal correlations,
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
-- Latest targeted local validation: **53 keyword case/profile executions passed on Antalya**;
-  **1,090 case/profile checks passed against the Rust reference and conversion**.
-  These are distinct checks, not 1,090 SQL executions. Separate runner tests cover
+- Latest targeted local validation: **90 Unicode case/profile executions passed on Antalya**;
+  **1,180 case/profile checks passed against the Rust reference and conversion**.
+  These are distinct checks, not 1,180 SQL executions. Separate runner tests cover
   HTTP execution and Iceberg snapshots, including 64 projection combinations.
 - Support is still incomplete: raw flat/native JSON keywords, some modifiers and
   chain shapes, incremental state and late arrivals retain restrictions. See the

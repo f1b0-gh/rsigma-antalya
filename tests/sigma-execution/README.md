@@ -66,6 +66,11 @@ whole-field states, exact UInt64/Float64 text, Unicode/cased matching, independe
 array leaves and count correlations. Their logical event excludes undeclared
 physical columns, as in the qualified JSON-text fixtures.
 
+Field-predicate Unicode fixtures cover exact and substring comparisons, wildcard
+case folding, cased controls, lists/negation, scalar arrays, scopes, positions and
+qualified count correlations. Separate converter engine regressions check all
+Unicode scalars against Rust lowercase and case-fold closures in large lists.
+
 ## Semantic contract and limits
 
 The evaluator replays events by timestamp, then decimal textual event ID (so

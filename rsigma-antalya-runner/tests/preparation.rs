@@ -304,13 +304,19 @@ fn preparation_keeps_queries_separate_and_sql_like_literals_intact() -> Result<(
             "49f487da-7466-4025-9ee0-55ac847e418c",
             "fefb414c-fd05-45ab-9008-71fd0530f12a",
         )
-        .replace("E: a", "E: '{rule.title}; SETTINGS log_comment=spoof'");
+        .replace(
+            "E: a",
+            "E|cased: '{rule.title}; SETTINGS log_comment=spoof'",
+        );
     let rules = rsigma_parser::parse_sigma_yaml(&format!("{RULE}\n---\n{second}"))?;
     let drafts = prepare(&rules, backend(), BTreeMap::new())?;
     assert_eq!(drafts.len(), 2);
     assert!(drafts.iter().any(|draft| {
-        // The underscore is separately escaped for LIKE by the renderer.
-        draft.sql().contains("'{rule.title}; SETTINGS log")
+        // Case-sensitive matching retains the original bytes. The placeholder,
+        // semicolon and setting-shaped text remain literal query data.
+        draft
+            .sql()
+            .contains("'{rule.title}; SETTINGS log_comment=spoof'")
     }));
     for draft in drafts {
         assert!(!draft.sql().ends_with(';'));

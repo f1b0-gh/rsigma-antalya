@@ -1,0 +1,155 @@
+{
+  "id": "predicate_unicode_array_contains",
+  "description": "Field matching distinguishes Unicode lowercase from wildcard regex folding",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel: {\"E|contains\": \"σ\"}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": [
+        "unrelated",
+        "Σ"
+      ]
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": [
+        "unrelated",
+        "σ"
+      ]
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": [
+        "unrelated",
+        "ς"
+      ]
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": [
+        "unrelated",
+        "ΟΣ"
+      ]
+    },
+    {
+      "id": 4,
+      "t": 104,
+      "E": [
+        "unrelated",
+        "ΟΣΑ"
+      ]
+    },
+    {
+      "id": 5,
+      "t": 105,
+      "E": [
+        "unrelated",
+        "ΟΣ'"
+      ]
+    },
+    {
+      "id": 6,
+      "t": 106,
+      "E": [
+        "unrelated",
+        "Ο'Σ"
+      ]
+    },
+    {
+      "id": 7,
+      "t": 107,
+      "E": [
+        "unrelated",
+        "ΣΣ"
+      ]
+    },
+    {
+      "id": 8,
+      "t": 108,
+      "E": [
+        "unrelated",
+        "AΣ́"
+      ]
+    },
+    {
+      "id": 9,
+      "t": 109,
+      "E": [
+        "unrelated",
+        "AΣ́A"
+      ]
+    },
+    {
+      "id": 10,
+      "t": 110,
+      "E": [
+        "unrelated",
+        "ος"
+      ]
+    },
+    {
+      "id": 11,
+      "t": 111,
+      "E": [
+        "unrelated",
+        "οσ"
+      ]
+    }
+  ],
+  "schema": {
+    "E": "Array(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 4
+    },
+    {
+      "id": 7
+    },
+    {
+      "id": 9
+    },
+    {
+      "id": 11
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 4
+    },
+    {
+      "id": 7
+    },
+    {
+      "id": 9
+    },
+    {
+      "id": 11
+    }
+  ],
+  "options": {
+    "array_fields": "E"
+  }
+}
