@@ -155,7 +155,7 @@ python3 -m unittest discover -s scripts/clickhouse-corpus -v
 ```
 
 The engine suite defaults to disposable, network-disabled Antalya containers,
-pinned to the same digest as the ClickHouse CI lane, limited to 1 GiB and two
+pinned to the qualified Antalya digest, limited to 1 GiB and two
 CPUs. `RSIGMA_CLICKHOUSE_LOCAL` can supply an alternative local command; it is
 parsed without shell evaluation. A missing engine, timeout or nonzero exit fails
 the suite. Each run retains generated SQL and stdout/stderr in a new owned

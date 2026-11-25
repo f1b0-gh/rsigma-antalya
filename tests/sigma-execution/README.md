@@ -16,7 +16,7 @@ cargo run --locked --manifest-path tests/sigma-execution/Cargo.toml -- \
 `--output` must name a new directory. Without `--engine`, only reference evaluation
 and conversion are checked; that mode does **not** prove SQL execution.
 `--filter ID_SUBSTRING` selects cases for debugging and fails if none match.
-The unfiltered engine run is the CI gate.
+Use the unfiltered engine run for complete local qualification.
 
 The engine command uses the pinned Antalya image from `src/process.rs` with an
 isolated table per case (Memory, or MergeTree for tagged JSON), no network, two CPUs,

@@ -16155,7 +16155,7 @@ index 0000000000000000000000000000000000000000..066a747e12968a5ae86834ab31d05954
 +  condition: {gte: 2}
 diff --git a/crates/rsigma-convert/tests/fixtures/clickhouse-workload/README.md b/crates/rsigma-convert/tests/fixtures/clickhouse-workload/README.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..d602e9b9bd1f7398a99e8a8af7e0014d38202b59
+index 0000000000000000000000000000000000000000..4062eb5a7fcf41948664ed834b88da9046bbbf0b
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/fixtures/clickhouse-workload/README.md
 @@ -0,0 +1,134 @@
@@ -16238,7 +16238,7 @@ index 0000000000000000000000000000000000000000..d602e9b9bd1f7398a99e8a8af7e0014d
 +
 +## Run against the pinned engine
 +
-+Use the same image and command convention as the existing ClickHouse CI lane:
++Use the qualified image and command convention for local ClickHouse checks:
 +
 +```sh
 +export RSIGMA_CLICKHOUSE_LOCAL='docker run -i --rm --memory=1g --cpus=2 --entrypoint clickhouse altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf local --max_threads=1 --max_memory_usage=700000000'
@@ -16277,7 +16277,7 @@ index 0000000000000000000000000000000000000000..d602e9b9bd1f7398a99e8a8af7e0014d
 +  --ignored --test-threads=1 --nocapture
 +```
 +
-+The ClickHouse CI workflow runs both lanes. Engine tests are ignored only by the
++Run both lanes for local qualification. Engine tests are ignored only by the
 +ordinary unit-test invocation; explicitly running them without an engine fails.
 +
 +## Subsequent performance comparisons

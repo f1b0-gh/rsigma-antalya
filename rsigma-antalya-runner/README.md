@@ -212,5 +212,5 @@ scheduler or Detect dependency is introduced.
 
 `tests/rule_support_engine.rs` checks prepared nested queries and completed-session
 publication against the pinned local engine, including truncated-history refusal.
-CI executes it explicitly with `RSIGMA_CLICKHOUSE_LOCAL`; these checks complement
+Run it explicitly with `RSIGMA_CLICKHOUSE_LOCAL`; these checks complement
 the HTTP/LO fixtures above.

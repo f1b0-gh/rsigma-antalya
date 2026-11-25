@@ -1,6 +1,6 @@
 //! Host-neutral WASM instantiation smoke test.
 //!
-//! This crate is compiled to `wasm32-unknown-unknown` and instantiated by CI in
+//! This crate is compiled to `wasm32-unknown-unknown` and instantiated in
 //! a JavaScript-free runtime (Wasmtime). It exercises the real parse, compile,
 //! and evaluate path so a regression that reintroduces a JavaScript import (for
 //! example a `wasm-bindgen` dependency pulled in transitively) fails to
