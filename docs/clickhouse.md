@@ -725,6 +725,23 @@ Malformed values and unsupported attributes are refused. Suppression and reset
 need complete replay history; restarting a scan at an arbitrary recent cutoff
 cannot reproduce their retained state.
 
+`rsigma.max_group_entries: '128'` limits the computational state of that
+correlation group. Sliding and tumbling windows keep the newest entries. Session
+windows keep the first entry as their span anchor and the newest remaining
+entries; a cap of one keeps only the anchor. Temporal correlations apply the cap
+to each referenced rule separately. Zero is clamped to one, matching the Rust
+evaluator. The value must be an unsigned integer string; malformed values are
+typed conversion errors. This per-rule attribute does not set a collection default.
+
+Truncation changes the aggregate and its computational contributions together.
+It is distinct from a displayed-evidence limit: retained evidence is never
+silently shortened to fit an output budget. A non-published child can use this
+policy beneath a `default`/`view` parent. A capped root requires
+`correlation_events`; checkpoint output refuses the policy explicitly.
+The independent 4096-input replay ceiling still applies, including inputs later
+evicted by the policy; increasing the policy cap does not raise that admission
+budget. Unknown runtime attributes remain refused.
+
 SQL replay orders inputs by exact event time, textual event ID, propagation wave
 and dispatch path. It does not claim parity with an arbitrary arrival order.
 The production daemon's public clock remains whole-second; SQL retains up to six

@@ -345,7 +345,8 @@ fn qualify_output(
         }
         if rule.custom_attributes.keys().any(|k| {
             (k.starts_with("clickhouse.") || k.starts_with("rsigma."))
-                && !(events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action"))
+                && !(k == "rsigma.max_group_entries"
+                    || (events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action")))
         }) {
             r.issue("custom_behavior_not_qualified", None);
         }
@@ -399,7 +400,8 @@ fn qualify_output(
         let mut value_reads = BTreeSet::new();
         if corr.custom_attributes.keys().any(|k| {
             (k.starts_with("clickhouse.") || k.starts_with("rsigma."))
-                && !(events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action"))
+                && !(k == "rsigma.max_group_entries"
+                    || (events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action")))
         }) {
             r.issue("custom_behavior_not_qualified", None);
         }

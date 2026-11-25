@@ -243,7 +243,9 @@ Compatibility is not a guarantee of matches, performance, complete Sigma
 conformance, row quality, source authorization or runner preparation limits.
 
 `qualify_events` checks the per-trigger correlation profile, including supported
-`rsigma.suppress` and `rsigma.action` attributes. Unsupported attributes still
+`rsigma.suppress`, `rsigma.action` and `rsigma.max_group_entries` attributes.
+A retained child may also feed a checkpoint root under `qualify`; an active
+retention policy on the root itself requires the event output profile. Unsupported attributes still
 produce an incompatible report. Use the corresponding runner
 `data::prepare_qualified_scan_events` API with a complete retained history origin
 and immutable sources; qualification alone does not establish history completeness.

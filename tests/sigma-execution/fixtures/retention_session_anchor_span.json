@@ -1,0 +1,146 @@
+{
+  "id": "retention_session_anchor_span",
+  "description": "retention session anchor span",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\nname: corr\nrsigma.max_group_entries: '2'\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, window: session, gap: 3s, condition: {gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": "1"
+    },
+    {
+      "id": 1,
+      "t": 103,
+      "E": "a",
+      "User": "alice",
+      "Value": "2"
+    },
+    {
+      "id": 2,
+      "t": 106,
+      "E": "a",
+      "User": "alice",
+      "Value": "3"
+    },
+    {
+      "id": 3,
+      "t": 109,
+      "E": "a",
+      "User": "alice",
+      "Value": "4"
+    },
+    {
+      "id": 4,
+      "t": 110,
+      "E": "a",
+      "User": "alice",
+      "Value": "5"
+    },
+    {
+      "id": 5,
+      "t": 111,
+      "E": "a",
+      "User": "alice",
+      "Value": "6"
+    },
+    {
+      "id": 6,
+      "t": 114,
+      "E": "a",
+      "User": "alice",
+      "Value": "7"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 114,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value",
+  "expected": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 4,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 5,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 6,
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 4,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 5,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 6,
+      "User": "alice",
+      "value": 2
+    }
+  ]
+}

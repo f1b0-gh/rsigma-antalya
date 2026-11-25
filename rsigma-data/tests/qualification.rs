@@ -575,3 +575,35 @@ fn event_profile_qualifies_runtime_controls_and_rejects_unknown_behavior() -> Te
     );
     Ok(())
 }
+
+#[test]
+fn retention_qualification_distinguishes_child_input_from_root_output() -> TestResult {
+    let child = "---\ntitle: child\nname: child\nrsigma.max_group_entries: '2'\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {gte: 1}}\n";
+    let root = "---\ntitle: corr\ncorrelation: {type: event_count, rules: [child], group-by: [User], timespan: 10s, condition: {gte: 1}}\n";
+    let rules = rsigma_parser::parse_sigma_yaml(&format!("{RULE}{child}{root}"))?;
+    assert!(
+        qualify(&contract(true)?, &rules, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    let capped = root.replace("title: corr", "title: corr\nrsigma.max_group_entries: '1'");
+    let rules = rsigma_parser::parse_sigma_yaml(&format!("{RULE}{child}{capped}"))?;
+    assert!(
+        !qualify(&contract(true)?, &rules, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    assert!(
+        rsigma_data::qualify_events(&contract(true)?, &rules, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    let invalid = capped.replace("'1'", "'bad'");
+    let rules = rsigma_parser::parse_sigma_yaml(&format!("{RULE}{child}{invalid}"))?;
+    assert!(
+        !rsigma_data::qualify_events(&contract(true)?, &rules, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    Ok(())
+}

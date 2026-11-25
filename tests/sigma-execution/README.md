@@ -123,3 +123,12 @@ sliding/session windows, nested child metrics and original-event evidence. Fixtu
 expiry, negative bucket and session-gap boundaries. `correlation_events` fixtures
 check every root alert across all eight kinds and three windows, same-event
 dispatch, transient conditions, original evidence and suppression/reset.
+
+`retention_` fixtures exercise computational entry caps for all eight correlation
+kinds in sliding, tumbling and session replay, both at roots and through children.
+Independent expectations cover ordered three-level original projections,
+per-reference temporal retention, session span/gap
+anchors, original-field projection batches, exact contribution IDs, invalid and
+nonfinite inputs, repeated distinct keys, pipeline attributes and suppression/reset.
+A separate checkpoint case verifies that a non-published capped child remains a
+valid input to an uncapped aggregate parent.

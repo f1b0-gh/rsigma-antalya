@@ -50,13 +50,14 @@ checkpoint gaps, durable replay and duplicate alert delivery.
 - Detection predicates, nested events, count/numeric/temporal correlations,
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
 - Local validation: **1,713 SQL executions and 2 expected refusals**, plus
-  **186 microsecond/event-output/runtime profiles**, 36 signed-clock profiles and
+  **420 microsecond/event-output/runtime/retention profiles**, 36 signed-clock profiles and
   21 Unicode/CRLF regex profiles. Real HTTP and Iceberg fixtures verify retained
   sources, alert identities and evidence. The SQL/daemon comparison retains six
   explicit periodic coverage gaps.
 - Support is still incomplete: raw flat/native JSON keywords, other runtime attributes,
   incremental state and arbitrary late arrivals retain restrictions. Per-trigger
-  correlation output supports suppression/reset and microsecond clocks. See the
+  correlation output supports suppression/reset, per-group retention and microsecond
+  clocks. See the
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).
 - No production throughput or pySigma/Elasticsearch performance comparison has
   been established.

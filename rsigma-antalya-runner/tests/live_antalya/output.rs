@@ -345,7 +345,12 @@ async fn qualify_events(
     use rsigma_antalya_runner::CorrelationOutput;
     const ORIGIN: i64 = 1_794_312_000_000_000;
     const ROOT: &str = "fefb414c-fd05-45ab-9008-71fd0530f12a";
-    for kind in ["event_count", "temporal"] {
+    for (kind, cap) in [
+        ("event_count", None),
+        ("temporal", None),
+        ("event_count", Some(1)),
+        ("temporal", Some(1)),
+    ] {
         let temporal = kind == "temporal";
         let (other, refs, threshold) = if temporal {
             (
@@ -359,6 +364,14 @@ async fn qualify_events(
         let yaml = format!(
             "{detection}\n{other}---\ntitle: trace\nid: {ROOT}\ncorrelation: {{type: {kind}, rules: [{refs}], timespan: 1s, group-by: [User], condition: {{gte: {threshold}}}}}\n"
         );
+        let yaml = if let Some(cap) = cap {
+            yaml.replace(
+                "title: trace",
+                &format!("title: trace\nrsigma.max_group_entries: '{cap}'"),
+            )
+        } else {
+            yaml
+        };
         let deployment = Deployment::compile_with_output(
             DeploymentConfig {
                 tenant: "alice".into(),
@@ -423,10 +436,11 @@ async fn qualify_events(
             ));
         }
         rows.sort_by_key(|a| a.1);
-        let expected = if temporal {
-            vec![(2.0, 2), (2.0, 3), (2.0, 4)]
-        } else {
-            vec![(1.0, 1), (2.0, 2)]
+        let expected = match (temporal, cap.is_some()) {
+            (true, true) => vec![(2.0, 2); 3],
+            (true, false) => vec![(2.0, 2), (2.0, 3), (2.0, 4)],
+            (false, true) => vec![(1.0, 1); 2],
+            (false, false) => vec![(1.0, 1), (2.0, 2)],
         };
         assert_eq!(rows, expected, "{kind}");
         assert_eq!(

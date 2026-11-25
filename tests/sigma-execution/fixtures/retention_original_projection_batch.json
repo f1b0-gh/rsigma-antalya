@@ -1,0 +1,39 @@
+{
+  "id": "retention_original_projection_batch",
+  "description": "retention original projection batch",
+  "family": "value_sum",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, window: sliding, condition: {gte: 1}}\n---\ntitle: corr\nname: corr\nrsigma.max_group_entries: '2'\ncorrelation: {type: value_sum, rules: [child], group-by: [User], timespan: 10s, window: sliding, condition: {field: Value, gte: 8}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": "5"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Value": "1"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 101,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value",
+  "expected": [],
+  "expected_eval": []
+}

@@ -96,6 +96,11 @@ one event. The prepared hit profile retains it in event-anchor identity; consume
 must not deduplicate on event ID alone. Suppression and reset apply during replay,
 before filtering to the emit interval. See the [backend contract](../docs/clickhouse.md#per-trigger-correlation-output).
 
+Per-rule `rsigma.max_group_entries` is applied before thresholds and runtime
+controls. Frozen event scans replay the retained history before filtering output,
+so adjacent publication intervals preserve session anchors and exact contributions
+after truncation. The policy is retained in the deployment's original rule bundle.
+
 For structured publication, use `Deployment::compile_with_output` with
 `CorrelationOutput::Events`. The mode is part of the deployment revision and is
 retained in bundle version 3; existing aggregate bundles keep versions 1/2.

@@ -73,3 +73,30 @@ fn frozen_event_scans_replay_reset_and_emit_only_the_requested_interval() -> Res
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn frozen_event_scans_preserve_retained_anchor_and_exact_contributions() -> Result<(), TestError> {
+    let yaml = RULE.replace(
+        "title: session",
+        "title: session\nrsigma.max_group_entries: '2'",
+    );
+    let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
+    let setup = "CREATE DATABASE fixture;CREATE TABLE fixture.events(tenant String,id String,ts DateTime64(6,'UTC'),E String) ENGINE=Memory; INSERT INTO fixture.events VALUES ('a','0',fromUnixTimestamp64Micro(12000001),'a'),('a','1',fromUnixTimestamp64Micro(14000002),'a'),('a','2',fromUnixTimestamp64Micro(15000003),'a'),('a','3',fromUnixTimestamp64Micro(16000004),'a'),('a','4',fromUnixTimestamp64Micro(18000005),'a');";
+    for (from, to, expected) in [
+        (10_000_000, 16_000_000, "1\t2\t0,1\n2\t2\t0,2\n"),
+        (16_000_000, 20_000_000, "3\t2\t0,3\n4\t2\t0,4\n"),
+    ] {
+        let window = ScanWindow::with_session_history(from, to, 10_000_000, 0)?;
+        let draft = rsigma_antalya_runner::source::prepare_scan_events(&rules, &source()?, window)?
+            .pop()
+            .ok_or(TestError::Missing("event query"))?;
+        let sql = format!(
+            "{setup}{}SELECT correlation_event_id,correlation_value,arrayStringConcat(arrayMap(e -> e.2,__rsigma_contributions),',') FROM ({}) ORDER BY correlation_timestamp;",
+            settings(&draft)?,
+            bound(&draft, window)
+        );
+        assert_eq!(execute(&sql)?, expected);
+    }
+    Ok(())
+}
