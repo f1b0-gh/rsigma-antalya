@@ -5,6 +5,7 @@ use crate::source::ecspect::{MAX_SQL, ProjectionError};
 use rsigma_data::{Contract, ScalarType, Shape};
 use serde_json::Value;
 mod object;
+mod tuple;
 
 fn bind(name: &str, value: &str, body: &str) -> String {
     format!("arrayElement(arrayMap({name} -> {body},[{value}]),1)")
@@ -93,6 +94,12 @@ fn type_guards(
             &format!("arrayElement({value},1)"),
             out,
         )?;
+    } else if shape.kind == ScalarType::Tuple {
+        out.extend(tuple::types(layout, value)?);
+        for (index, child) in shape.elements.iter().enumerate() {
+            let (layout, value) = tuple::element(layout, value, index)?;
+            type_guards(layout, child, &value, out)?;
+        }
     } else if shape.kind == ScalarType::Object {
         out.extend(object::types(layout, value)?);
         for (key, child) in &shape.properties {
@@ -117,6 +124,7 @@ fn physical_empty(layout: &Value, value: &str, depth: usize) -> Result<String, P
     }
     match kind(layout)? {
         "list" | "map" => Ok(format!("empty({value})")),
+        "tuple" => tuple::empty(layout, value, depth),
         "object" | "mixed_object" => {
             let properties = layout
                 .get("properties")
@@ -209,7 +217,11 @@ impl Compiler {
                 "arrayElement(splitByChar('/',substring(__rsigma_marker,length({path_value})+2)),1)"
             );
             invalid.push(format!("{state}=2 AND (arrayExists(__rsigma_child -> tupleElement(__rsigma_child,2),{children}) OR arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{prefix}) AND NOT has({indices},{component}),{markers}))"));
-            let item_cost = if member.kind == ScalarType::Array || member.array {
+            let item_cost = if matches!(
+                member.kind,
+                ScalarType::Array | ScalarType::Tuple | ScalarType::Union
+            ) || member.array
+            {
                 "tupleElement(__rsigma_child,3)"
             } else {
                 "if(tupleElement(__rsigma_child,1)='{\"t\":1}',tupleElement(__rsigma_child,3),toUInt64(tupleElement(__rsigma_child,3)-least(tupleElement(__rsigma_child,3),toUInt64(128))))"
@@ -221,6 +233,47 @@ impl Compiler {
                 Some(nodes),
                 format!(
                     "toUInt64(144)+arraySum(arrayMap(__rsigma_child -> {item_cost},{children}))"
+                ),
+            )
+        } else if shape.kind == ScalarType::Tuple {
+            let mut nodes = Vec::new();
+            let mut bad = tuple::guards(layout, &value, shape.elements.len())?;
+            for (index, child) in shape.elements.iter().enumerate() {
+                let (layout, value) = tuple::element(layout, &value, index)?;
+                nodes.push(self.node(
+                    layout,
+                    child,
+                    &value,
+                    &format!("concat({prefix},{})", str_literal(&index.to_string())),
+                    "false",
+                    "true",
+                )?);
+            }
+            let indices = list(
+                &(0..shape.elements.len())
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>(),
+            );
+            let component = format!(
+                "arrayElement(splitByChar('/',substring(__rsigma_marker,length({path_value})+2)),1)"
+            );
+            bad.push(format!("arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{prefix}) AND NOT has({indices},{component}),{markers})"));
+            bad.push(format!(
+                "arrayExists(__rsigma_child -> tupleElement(__rsigma_child,2),{children})"
+            ));
+            invalid.push(format!("{state}=2 AND ({})", joined(&bad, " OR ", "false")));
+            let nodes = if nodes.is_empty() {
+                "CAST([] AS Array(Tuple(String,UInt8,UInt64)))".into()
+            } else {
+                format!("[{}]", nodes.join(","))
+            };
+            (
+                format!(
+                    "concat('{{\"t\":7,\"a\":[',arrayStringConcat(arrayMap(__rsigma_child -> tupleElement(__rsigma_child,1),{children}),','),']}}')"
+                ),
+                Some(nodes),
+                format!(
+                    "toUInt64(144)+arraySum(arrayMap(__rsigma_child -> tupleElement(__rsigma_child,3),{children}))"
                 ),
             )
         } else if shape.kind == ScalarType::Object {

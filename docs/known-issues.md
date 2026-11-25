@@ -27,9 +27,11 @@ Signed clocks are covered by evaluator restart/eviction tests and
 the `signed_clock` SQL matrix, including epoch-crossing windows and chained
 contribution evidence. SQL microsecond clocks and per-trigger output also have
 explicit boundary/dispatch tests; the production daemon remains whole-second.
-General late-event parity remains unqualified: tumbling/session arrival policies
-and replay corrections need separate contracts and tests. These finite
-witnesses do not settle them. Do not rewrite timestamps or drop duplicate
+General arrival-order parity remains unqualified. The separate
+[event-time replay profile](execution-contract.md#scheduled-event-time-replay)
+qualifies finite frozen inventories, cross-interval session history and explicit
+late-snapshot corrections. It does not equate them with daemon arrival-order
+state or an unbounded incremental stream. Do not rewrite timestamps or drop duplicate
 evidence to make outputs match.
 
 ## PIPELINE-COVERAGE-001: gaps between periodic evaluation windows
@@ -48,9 +50,12 @@ fixture. Inspect each periodic correlation case's `coverage.json` and
 and ordinal 0 for late delivery. The report must distinguish matched semantic
 expectations from `all_data_processed=false`.
 
-Before claiming continuous coverage, choose an event-time watermark and lateness
-policy, make the scheduled intervals cover the accepted inventory, and reconcile
-per-occurrence receipts. A wider query alone does not settle duplicate alert
+The separately declared [scheduled replay qualification](execution-contract.md#scheduled-event-time-replay)
+covers frozen accepted inventories with an explicit lateness policy, consecutive
+emit intervals and per-occurrence receipts, including retries and correction
+backfills. This does not close the six literal schedule witnesses. Before claiming
+continuous production coverage, the host must enforce the admitted lateness and
+source-history policy and reconcile its durable per-occurrence receipts. A wider query alone does not settle duplicate alert
 publication or unbounded late arrivals. Preserve gap identities until replay has
 verified the missing stage under a declared evaluation contract.
 

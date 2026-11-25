@@ -117,6 +117,42 @@ daemon contribution pair `10,11`, with unchanged independent SQL expectations.
 Its output agreement does not turn late delivery into an ordered profile or
 supply the expired occurrence's missing SQL coverage receipt.
 
+## Scheduled event-time replay
+
+The runner's separate replay profile uses `Schedule::with_event_history` (or an
+`Events` deployment), a complete fixed history origin and frozen sources.
+`due(committed, observed_at)` emits consecutive half-open intervals only up to
+`observed_at - allowed_lateness`. Restore the committed cursor, original deployment
+and frozen source descriptor before retrying. Iterating a plan does not commit it.
+
+The finite Antalya qualification uses five-second intervals and four seconds of
+allowed lateness. Count and ordered rules run with sliding, tumbling and session
+windows over nominal, out-of-order and exactly retransmitted inventories. The
+inventories are frozen before scheduling: this qualifies event-time replay, not
+a real-time ingest buffer or arrival-order daemon parity. A verified physical
+inventory plus completion of the rule query establishes input coverage within
+its emit interval, including negative matches. Matching alert lists alone do not.
+Cross-interval cases require earlier contributions. A continuous seven-event
+timeline over twelve seconds verifies greedy session boundaries with a
+five-second hard span cap: the two completed three-event groups retain their
+original anchors and contributions across emit intervals.
+
+The fixture persists output acceptance before the cursor, restores deployment,
+source and journal from disk, and repeats the query without duplicating occurrence
+IDs. Beyond-lateness data requires an explicit new-source backfill over every
+potentially affected committed interval. The forward cursor stays unchanged.
+Reconciliation can add, amend or retract an occurrence; the exercised `count == 2`
+case retracts the old trigger and adds an earlier one after a third event arrives.
+Original attempts and evidence remain retained. The on-disk controller is a test
+fixture; production transactional acceptance and publication still belong to LO/the
+host. It does not establish arbitrary crash recovery or distributed exactly-once
+publication, and full replay remains subject to the declared history/state budgets.
+
+The six literal periodic coverage gaps remain valid under their original schedule.
+This separately declared profile does not rewrite their expected outcomes. Run
+its [qualification command](../rsigma-antalya-runner/README.md#scheduled-replay-qualification)
+to verify the scheduling, source and output APIs together.
+
 ## What an acknowledgement establishes
 
 | Observation | Established | Not established by that observation alone |

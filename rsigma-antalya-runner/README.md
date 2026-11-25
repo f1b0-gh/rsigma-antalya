@@ -90,6 +90,27 @@ they are never silently converted to JSON null. Consumers of aggregate `value`
 must accept this explicit number-or-special-string representation. SQL session
 thresholds suppress NaN results, while infinite results can satisfy a threshold.
 
+## Scheduled replay qualification
+
+This finite test combines scheduled event replay, verified frozen inventories,
+source/deployment restoration and an on-disk fixture controller. It checks
+late-snapshot corrections, retries and cross-interval evidence for sliding,
+tumbling and session windows. It requires the disposable Antalya fixture; no
+Iceberg service is needed for this filter. Choose a new evidence directory:
+
+```sh
+mkdir -p local/scheduled-replay
+RSIGMA_SCHEDULE_EVIDENCE="$PWD/local/scheduled-replay/run-001" \
+  python3 ../antalya-rs/scripts/fixture.py \
+  cargo test --manifest-path rsigma-antalya-runner/Cargo.toml --locked \
+    --test projected_iceberg scheduled_event_replay_ -- --ignored --nocapture
+```
+
+Create the evidence directory's parent first. The test records physical
+inventories, query completion proofs, original contributions and journal
+transitions. It does not provide a production journal or ingestion buffer.
+See the [event-time replay contract](../docs/execution-contract.md#scheduled-event-time-replay).
+
 ## Per-trigger correlation alerts
 
 Use `source::prepare_scan_events` or `data::prepare_qualified_scan_events` to
@@ -233,8 +254,15 @@ distinct from null entries. Duplicate/invalid keys, declared/extras collisions
 and contradictory presence markers are rejected.
 
 The selected descriptor subtree may use objects, dictionaries, mixed objects,
-homogeneous lists and scalar nodes. Variants, positional tuples, shared tree fragments and logical
-scalar/list unions remain unsupported. Complete validation of unrelated paths
+homogeneous lists, positional tuples and scalar nodes. Tuple descriptors retain
+fixed slots and an optional homogeneous tail; the canonical contract selects an
+exact logical length. Unused slots must remain empty, and missing/null positions
+are checked against the sidecars. SDK-generated tuple Parquet files qualify
+payloads, positional detection rules, counts and source restoration. The same
+fixture passes two Iceberg snapshots with hot/cold overlap: an appended occurrence
+from a new producer increments the count once. Run the Iceberg fixture with
+`RSIGMA_ICEBERG_ECSPECT_TUPLES=1` and test filter `qualified_tuples_survive_`.
+Variants, shared tree fragments and logical scalar/list unions remain unsupported. Complete validation of unrelated paths
 still belongs to the host SDK publication gate.
 The existing limits of 16 path components, 64 columns and 128 KiB of projection
 SQL still apply. Source preflight ignores formatting whitespace between type

@@ -32,6 +32,8 @@ mod ecspect_nested;
 mod ecspect_nested_fixture;
 #[path = "rule_support_engine/ecspect_recursive.rs"]
 mod ecspect_recursive;
+#[path = "rule_support_engine/ecspect_tuples.rs"]
+mod ecspect_tuples;
 #[path = "rule_support_engine/mapping.rs"]
 mod mapping;
 #[path = "rule_support_engine/native_recursive.rs"]

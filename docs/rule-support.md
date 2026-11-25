@@ -43,8 +43,13 @@ indexed null markers for array elements. Version 3 tagged projections also
 reconstruct declared objects and lists of objects, keeping typed numbers and
 nested presence through source overlap and restoration. Dictionary and mixed-object
 keys can be selected by the contract, including paths through dynamic keys;
-missing keys and null entries remain distinct. Variants, positional tuples,
-shared tree fragments and broader typed normalization remain separate restrictions.
+missing keys and null entries remain distinct. Positional tuple descriptors also
+support fixed slots, short values and homogeneous tails under a fixed-length
+canonical tuple contract, including nested lists and null positions. The retained
+SDK tuple fixture covers Parquet payload equality, rules, counts, source
+restoration, corrupt input and budget/type guards, plus two Iceberg snapshots
+with hot/cold overlap and an independent appended occurrence. Variants, shared tree fragments and broader typed normalization
+remain separate restrictions.
 
 Version 2 JSON text requires a physical nonnullable `String` payload. Recursive
 contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,
@@ -200,6 +205,10 @@ contributions. It does not increase the independent replay admission budget. Def
 aggregates. `rsigma.timestamp_field` also applies across the collection, including
 chains and qualified frozen scans: extraction precedes correlation time filtering,
 with explicit skip, captured evaluation time or recorded processing time fallback.
+A separate [scheduled replay profile](execution-contract.md#scheduled-event-time-replay)
+qualifies count/ordered rules over frozen out-of-order inventories for sliding,
+tumbling and session windows, with restored retries and explicit late-snapshot
+corrections. This does not imply arrival-order daemon parity.
 Logical clocks use evaluator-compatible whole seconds; physical clocks retain
 microseconds. `rsigma.include_event` is accepted as evaluator detection-result
 metadata: it does not change SQL row projection (`fields`) or enable correlation

@@ -30,8 +30,12 @@ mod ecspect_native;
 mod ecspect_nested;
 #[path = "projected_iceberg/ecspect_states.rs"]
 mod ecspect_states;
+#[path = "projected_iceberg/ecspect_tuples.rs"]
+mod ecspect_tuples;
 #[path = "projected_iceberg/native_json.rs"]
 mod native_json;
+#[path = "projected_iceberg/scheduled.rs"]
+mod scheduled;
 
 #[path = "support/ecspect_arrays.rs"]
 mod ecspect_arrays_fixture;
@@ -42,8 +46,15 @@ mod ecspect_native_fixture;
 #[path = "support/ecspect_nested.rs"]
 mod ecspect_nested_fixture;
 
+#[path = "support/ecspect_tuples.rs"]
+mod ecspect_tuples_fixture;
+
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[error(transparent)]
+    TupleOracle(#[from] ecspect_tuples_fixture::Error),
+    #[error(transparent)]
+    Journal(#[from] scheduled::JournalError),
     #[error(transparent)]
     NativeOracle(#[from] ecspect_native_fixture::Error),
     #[error(transparent)]
