@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 import unittest
 from normalization import digest, verify_receipt
+from test_normalization_v3 import artifacts
 from runtime import CampaignError, command
 from run import canonical_daemon, canonical_sql
 from scenarios import SCENARIOS
@@ -13,12 +14,7 @@ class BoundaryTests(unittest.TestCase):
     def test_receipt_binds_both_objects_and_contract(self):
         with tempfile.TemporaryDirectory(prefix='pipeline-contract-') as temporary:
             root = Path(temporary)
-            source, output = root/'input', root/'events'
-            source.write_bytes(b'public XML')
-            output.write_bytes(b'normalized')
-            receipt = {'contract':'normalizr.event/2', 'mapping':'windows-zeek/2',
-                       'input_sha256':digest(source), 'output_sha256':digest(output),
-                       'records':4, 'accepted':4, 'rejected':0, 'unsupported':0}
+            source, output, receipt, _ = artifacts(root)
             verify_receipt(receipt, source, output)
             for key, value in [('contract','normalizr.event/1'), ('mapping','windows-zeek/1'),
                                ('records',3), ('accepted',3), ('input_sha256','0'*64),

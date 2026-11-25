@@ -91,12 +91,19 @@ before publishing, and keep local backups of work in progress.
 
 ## Evaluator state compatibility
 
-The patched evaluator exports correlation snapshot schema version 3. Child IDs
-and names resolve to one identity, and independent child groups propagate
-separately. Earlier snapshots may contain missing or duplicated child occurrences
-and noncanonical temporal keys. Versions 1, 2 and unversioned snapshots are
-rejected on import. Rebuild evaluator state by replaying retained events; do not
-relabel an old snapshot. Multi-field `value_count` keys retain UTF-8 byte-length
-prefixes, so embedded separators cannot merge distinct tuples.
-Single-field scalar rendering is unchanged, including null/string-null equivalence.
-This evaluator snapshot version is separate from runner source-plan versions.
+The patched evaluator exports correlation snapshot schema version 6. It retains
+the monotone evaluation clock, computational contributions and original event
+evidence. Source, input-decoder, effective rule, routing and field-access semantics
+are bound to the state. Strict import validates the complete snapshot before
+mutation; duplicate wire keys and conflicting identities are refused.
+
+Older or unversioned snapshots are rejected. Rebuild state by replaying retained
+events; do not relabel an old snapshot. Compatible live reload can retain
+independent unchanged state and reports affected resets with typed causes. It
+does not make incompatible persisted snapshots interchangeable.
+
+Child IDs and names resolve to one identity, and independent child groups
+propagate separately. Multi-field `value_count` keys retain UTF-8 byte-length
+prefixes, so embedded separators cannot merge distinct tuples. Single-field
+scalar rendering is unchanged, including null/string-null equivalence.
+Evaluator snapshot versions are separate from runner source-plan versions.

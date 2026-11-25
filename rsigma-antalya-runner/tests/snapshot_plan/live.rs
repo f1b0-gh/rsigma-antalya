@@ -8,7 +8,7 @@ mod fault;
 #[derive(Debug, thiserror::Error)]
 enum LiveError {
     #[error(transparent)]
-    Fixture(#[from] Error),
+    Fixture(#[from] Box<Error>),
     #[error(transparent)]
     Retention(#[from] RetentionError),
     #[error(transparent)]
@@ -27,6 +27,11 @@ enum LiveError {
     Fault(#[from] fault::FaultError),
     #[error(transparent)]
     Task(#[from] tokio::task::JoinError),
+}
+impl From<Error> for LiveError {
+    fn from(error: Error) -> Self {
+        Self::Fixture(Box::new(error))
+    }
 }
 fn catalogs(url: &str, token: &str) -> Result<Catalogs, LiveError> {
     Ok(Catalogs::new(vec![CatalogTarget::new(

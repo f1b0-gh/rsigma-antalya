@@ -1,6 +1,6 @@
 """Three small independently specified scenarios and delivery variants.
 
-Only public XML observations feed the normalizer. Expectations never feed engines.
+Public XML observations are explicitly adapted to Windows JSON before normalization. Expectations never feed engines.
 Event clocks are controlled derivatives, not original capture timestamps.
 """
 from dataclasses import dataclass
@@ -11,8 +11,8 @@ name: access
 logsource: {category: test}
 detection:
   selected:
-    code: '10'
-    target|re: '^C:/Windows/System32/lsass\.exe$'
+    event.code: '10'
+    ecspect.target.sysmon_process_access.target_executable|re: '^C:/Windows/System32/lsass\.exe$'
   condition: selected
 """
 CREATE = """title: Process creation
@@ -20,7 +20,7 @@ id: 641fc1f8-5a3a-4449-bc5c-169d363dc002
 name: create
 logsource: {category: test}
 detection:
-  selected: {code: '1'}
+  selected: {event.code: '1'}
   condition: selected
 """
 COUNT = """title: Transient access count
@@ -28,7 +28,7 @@ id: 641fc1f8-5a3a-4449-bc5c-169d363dc003
 correlation:
   type: event_count
   rules: [access]
-  group-by: [host]
+  group-by: [host.name]
   timespan: 5s
   condition: {eq: 2}
 """
@@ -37,7 +37,7 @@ id: 641fc1f8-5a3a-4449-bc5c-169d363dc004
 correlation:
   type: temporal_ordered
   rules: [create, access]
-  group-by: [host]
+  group-by: [host.name]
   timespan: 5s
   condition: {gte: 2}
 """

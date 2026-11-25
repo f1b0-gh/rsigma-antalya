@@ -1,0 +1,95 @@
+{
+  "id": "chained_qualified_original_original_tumbling_value_count_flat",
+  "description": "Qualified original-contribution projection: Original contribution fields remain paired within each event and independent from child summary fields",
+  "family": "value_count",
+  "schema": {
+    "physical_E": "String",
+    "physical_User": "String",
+    "physical_A": "String",
+    "physical_B": "String"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 102,
+  "select": "physical_User AS User, value_count AS value",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 10s, window: tumbling, condition: {gte: 1}}\n---\ntitle: root\nname: root\ncorrelation: {type: value_count, rules: [child], group-by: [User], timespan: 10s, window: tumbling, condition: {field: [A,B], gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "match",
+      "User": "alice",
+      "A": "a",
+      "B": "x"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "match",
+      "User": "alice",
+      "A": "b",
+      "B": "y"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "match",
+      "User": "alice",
+      "A": "a",
+      "B": "y"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "data_contract": {
+    "version": 1,
+    "dataset": "test",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "E"
+        ],
+        "type": "string",
+        "column": "physical_E"
+      },
+      "User": {
+        "path": [
+          "User"
+        ],
+        "type": "string",
+        "column": "physical_User"
+      },
+      "A": {
+        "path": [
+          "A"
+        ],
+        "type": "string",
+        "column": "physical_A"
+      },
+      "B": {
+        "path": [
+          "B"
+        ],
+        "type": "string",
+        "column": "physical_B"
+      }
+    }
+  }
+}

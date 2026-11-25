@@ -4,25 +4,30 @@ These entries describe current qualification limits and reproducible failures.
 A successful narrower test does not close an issue. Execution reports and logs
 remain in ignored local evidence; the commands below reproduce the cases.
 
-## RSIGMA-WINDOW-001: out-of-order correlation expiry
+## RSIGMA-WINDOW-001: late-event qualification boundary
 
 **Component:** the pinned upstream daemon's sliding correlation state.
 
-The daemon appends matching timestamps in arrival order and evicts only from
-the front, using the incoming matching hit's timestamp. SQL filters all rows
-against an explicit inclusive trailing interval. An older timestamp behind a
-newer queue-front timestamp can remain in daemon state.
+Sliding expiry uses a monotone watermark: the maximum timestamp admitted to
+correlation evaluation or supplied by explicit eviction. Decoder/filter/routing
+drops and errors do not enter that clock domain. It removes expired entries from every position while
+preserving arrival order and original evidence timestamps. Expired late input
+does not update correlation state. Snapshot schema 6 retains the watermark,
+including when the retained correlation state is empty.
 
 Reproduction: the `late-outside-window` case in
 `tests/pipeline-comparison/window_cases.py`, with a five-second `event_count == 2`
 rule. Deliver matching events at event times `10, 0, 11`; evaluate SQL at
-`10, 10, 11`. The declared boundary expectations are daemon alert `(10,0)` and
-SQL alert `(10,11)`. The boundary campaign must retain both traces and their
-contribution identities. It does not treat this divergence as equivalence.
+`10, 10, 11`. Both the daemon and SQL must select `(10,11)` with the original
+contribution identities. The same campaign checks the inclusive cutoff and
+historical snapshot restore. The expired occurrence at time 0 remains missing
+SQL evaluation coverage; agreeing alert outputs do not establish completeness.
 
-Before enabling general late-event parity, define a common clock/watermark and
-ordering policy, then change and qualify expiry. Do not silently rewrite event
-timestamps or drop duplicate evidence to make the outputs match.
+General late-event parity remains unqualified: signed/fractional daemon clocks,
+tumbling/session late policies, chained emission clocks and replay corrections
+need separate contracts and tests. The finite whole-second sliding witness does
+not settle them. Do not rewrite timestamps or drop duplicate evidence to make
+outputs match.
 
 ## PIPELINE-COVERAGE-001: gaps between periodic evaluation windows
 

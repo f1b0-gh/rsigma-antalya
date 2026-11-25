@@ -1,0 +1,76 @@
+{
+  "id": "chained_evidence_temporal_root_temporal_ordered_tumbling",
+  "description": "Complete original-event evidence through a temporal_ordered root with tumbling windows; repeated child occurrences do not duplicate source identities",
+  "family": "temporal",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  window: tumbling\n  timespan: 10s\n  condition: {gte: 2}\n---\ntitle: corr\ncorrelation:\n  type: temporal_ordered\n  rules: [child,b]\n  group-by: [User]\n  window: tumbling\n  timespan: 10s\n  condition: {gte: 2}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "b",
+      "User": "alice",
+      "Value": 1
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 102,
+  "select": "User, distinct_rules AS value, arrayMap(e -> [e.detection,e.event_id,toString(e.timestamp)], __rsigma_contributions) AS evidence",
+  "filter": "User='alice'",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2,
+      "evidence": [
+        [
+          "a",
+          "0",
+          "100000000"
+        ],
+        [
+          "a",
+          "1",
+          "101000000"
+        ],
+        [
+          "b",
+          "2",
+          "102000000"
+        ]
+      ]
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "options": {
+    "correlation_evidence_limit": "3"
+  }
+}

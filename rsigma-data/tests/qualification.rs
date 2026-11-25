@@ -459,3 +459,91 @@ fn chained_groups_use_emitted_fields_without_requiring_physical_columns() -> Tes
     );
     Ok(())
 }
+
+#[test]
+fn child_metrics_qualify_without_physical_metric_columns() -> TestResult {
+    for metric in ["event_count", "sigma_metric"] {
+        let source = format!(
+            "{RULE}---\ntitle: child\nname: child\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n---\ntitle: parent\ncorrelation: {{type: value_sum, rules: [child], group-by: [User], timespan: 10s, condition: {{field: {metric}, gte: 1}}}}\n"
+        );
+        let qualified = qualify(
+            &contract(false)?,
+            &rsigma_parser::parse_sigma_yaml(&source)?,
+            &schema(),
+            backend(),
+        )?;
+        assert!(
+            qualified.report().is_compatible(),
+            "{metric}: {:?}",
+            qualified.report()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn original_child_group_fields_require_physical_qualification() -> TestResult {
+    let source = format!(
+        "{RULE}---\ntitle: child\nname: child\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n---\ntitle: parent\ncorrelation: {{type: event_count, rules: [child], group-by: [Host], timespan: 10s, condition: {{gte: 1}}}}\n"
+    );
+    let qualified = qualify(
+        &contract(false)?,
+        &rsigma_parser::parse_sigma_yaml(&source)?,
+        &schema(),
+        backend(),
+    )?;
+    assert!(
+        !qualified.report().is_compatible(),
+        "an original Host read cannot bypass source qualification"
+    );
+    assert!(serde_json::to_string(qualified.report())?.contains("field_unmapped"));
+    Ok(())
+}
+
+#[test]
+fn mapping_a_physical_metric_name_preserves_child_summary_semantics() -> TestResult {
+    let contract = Contract::from_json(&serde_json::to_vec(&json!({
+        "version":1,"dataset":"test","logsource":{"category":"test"},
+        "fields":{
+            "E":{"path":["e"],"column":"physical_e","type":"string"},
+            "User":{"path":["user"],"column":"user","type":"string"},
+            "event_count":{"path":["count"],"column":"stored_count","type":"string"}
+        }
+    }))?)?;
+    let columns = BTreeMap::from([
+        ("physical_e".into(), "String".into()),
+        ("user".into(), "String".into()),
+        ("stored_count".into(), "String".into()),
+        ("timestamp".into(), "DateTime64(6,'UTC')".into()),
+        ("id".into(), "String".into()),
+    ]);
+    for (groups, expected) in [("User", 3.0), ("User,event_count", 200.0)] {
+        let source = format!(
+            "{RULE}---\ntitle: child\nname: child\ncorrelation: {{type: event_count, rules: [a], group-by: [{groups}], timespan: 10s, condition: {{gte: 1}}}}\n---\ntitle: parent\ncorrelation: {{type: value_sum, rules: [child], group-by: [User], timespan: 10s, condition: {{field: event_count, gte: 1}}}}\n"
+        );
+        let qualified = qualify(
+            &contract,
+            &rsigma_parser::parse_sigma_yaml(&source)?,
+            &columns,
+            backend(),
+        )?;
+        let (mapped, _) = qualified
+            .into_executable()
+            .map_err(|report| TestError::Qualification(Box::new(report)))?;
+        let mut engine =
+            rsigma_eval::CorrelationEngine::new(rsigma_eval::CorrelationConfig::default());
+        engine.add_collection(&mapped)?;
+        let event = rsigma_eval::JsonEvent::owned(
+            json!({"physical_e":"attack","user":"alice","stored_count":"100"}),
+        );
+        engine.process_event_at(&event, 100);
+        let values = engine
+            .process_event_at(&event, 101)
+            .iter()
+            .filter(|hit| hit.header.rule_title == "parent")
+            .filter_map(|hit| hit.as_correlation().map(|body| body.aggregated_value))
+            .collect::<Vec<_>>();
+        assert_eq!(values, [expected], "child groups {groups}");
+    }
+    Ok(())
+}

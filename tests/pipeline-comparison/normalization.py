@@ -5,7 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
-from contract import project
+from contract import canonical_json, project
 from runtime import CampaignError, command, json_response
 from failures import (CorruptionFailure, FailureContext, IdentityFailure, Operation,
                       PipelineFailure, ProtocolFailure, SchemaFailure, UnsupportedFailure, from_exception)
@@ -27,10 +27,30 @@ def verify_receipt(receipt, source, output, require_all_accepted=True):
     context = FailureContext('normalization_receipt', object_ref=str(source))
     if not isinstance(receipt, dict):
         raise ProtocolFailure('receipt must be an object', context=context)
-    if (receipt.get('contract'), receipt.get('mapping')) != ('normalizr.event/2', 'windows-zeek/2'):
-        raise UnsupportedFailure('normalization requires the version 2 path contract', context=context)
-    if receipt.get('input_sha256') != digest(source) or receipt.get('output_sha256') != digest(output):
-        raise CorruptionFailure('normalization receipt digest mismatch', context=context)
+    if ((receipt.get('contract'), receipt.get('mapping'), receipt.get('schema_id')) !=
+            ('normalizr.event/3', 'windows-zeek/3', 'normalizr.windows-zeek/3')
+            or receipt.get('output_format') != 'jsonl' or receipt.get('format') != 'windows_json'):
+        raise UnsupportedFailure('normalization requires the v3 nested JSON contract', context=context)
+    for key in ('id', 'schema_sha256', 'implementation_sha256'):
+        value = receipt.get(key)
+        if not isinstance(value, str) or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):
+            raise IdentityFailure('invalid normalization identity digest', context=context)
+    if receipt.get('source') != 'file:' + str(Path(source).resolve()):
+        raise IdentityFailure('normalization receipt identifies another source', context=context)
+    if (type(receipt.get('input_bytes')) is not int
+            or receipt['input_bytes'] != Path(source).stat().st_size):
+        raise CorruptionFailure('normalization input size mismatch', context=context)
+    for key, path in [('input_sha256', source), ('output_sha256', output),
+                      ('outcomes_sha256', Path(output).parent / 'outcomes.ndjson'),
+                      ('layout_sha256', Path(output).parent / 'layout.json')]:
+        if receipt.get(key) != digest(path):
+            raise CorruptionFailure('normalization receipt digest mismatch', context=context)
+    layout = json_response(bounded_bytes(Path(output).parent / 'layout.json'), context)
+    if (not isinstance(layout, dict) or layout.get('format') != 'normalizr-artifact-layout/1'
+            or layout.get('schema_id') != receipt['schema_id']
+            or layout.get('schema_sha256') != receipt['schema_sha256']
+            or layout.get('encoding') != 'jsonl'):
+        raise CorruptionFailure('normalization layout disagrees with receipt', context=context)
     counts = [receipt.get(k) for k in ('records', 'accepted', 'rejected', 'unsupported')]
     if any(type(value) is not int or value < 0 for value in counts) or counts[0] != 4 or sum(counts[1:]) != 4:
         raise ProtocolFailure('normalization receipt counts do not balance', context=context)
@@ -38,6 +58,82 @@ def verify_receipt(receipt, source, output, require_all_accepted=True):
         if counts[2]:
             raise SchemaFailure('selected observations include rejected input', context=context)
         raise UnsupportedFailure('the four selected observations must all be accepted', context=context)
+
+
+def bounded_bytes(path):
+    with Path(path).open('rb') as source:
+        data = source.read(8 * 1024 * 1024 + 1)
+    if len(data) > 8 * 1024 * 1024:
+        raise ProtocolFailure('artifact exceeds finite fixture bound', context=FailureContext('normalization_artifact'))
+    return data
+
+
+def read_artifacts(directory, receipt):
+    context = FailureContext('normalization_artifact', object_ref=str(directory))
+    directory = Path(directory)
+    records = [json_response(line, context) for line in bounded_bytes(directory / 'outcomes.ndjson').splitlines()]
+    payloads = [json_response(line, context) for line in bounded_bytes(directory / 'events.ndjson').splitlines()]
+    if len(records) != receipt['records']:
+        raise CorruptionFailure('outcome count disagrees with receipt', context=context)
+    accepted = []
+    for ordinal, record in enumerate(records):
+        if (not isinstance(record, dict) or type(record.get('ordinal')) is not int
+                or record['ordinal'] != ordinal or record.get('occurrence') != f"{receipt['id']}:{ordinal}"):
+            raise IdentityFailure('normalization occurrence order mismatch', context=context)
+        if record.get('status') == 'accepted':
+            accepted.append(record.get('fields'))
+    if canonical_json(payloads) != canonical_json(accepted):
+        raise CorruptionFailure('accepted payloads disagree with ordered outcomes', context=context)
+    rows, counts = project(records)
+    if counts != {key: receipt[key] for key in ('accepted', 'rejected', 'unsupported')}:
+        raise CorruptionFailure('normalized outcomes disagree with receipt counts', context=context)
+    return rows, records, counts
+
+
+def fixture_windows_json(event):
+    """Explicit adapter for the pinned XML excerpt, not an EVTX decoder claim."""
+    context = FailureContext('fixture_adapter')
+    def name(node):
+        if not node.tag.startswith('{' + NAMESPACE + '}'):
+            raise SchemaFailure('unexpected fixture XML namespace', context=context)
+        return node.tag.split('}', 1)[1]
+    def leaf(node):
+        if len(node):
+            raise SchemaFailure('unexpected nested fixture leaf', context=context)
+        text = node.text or ''
+        if node.attrib:
+            value = {'#attributes': dict(node.attrib)}
+            if text or name(node) == 'Data':
+                value['#text'] = text
+            return value
+        return text
+    if name(event) != 'Event':
+        raise SchemaFailure('expected fixture Event', context=context)
+    sections = {}
+    for section in event:
+        section_name = name(section)
+        if section_name in sections or section_name not in ('System', 'EventData'):
+            raise SchemaFailure('duplicate or unsupported fixture section', context=context)
+        if section_name == 'System':
+            nodes = {}
+            for node in section:
+                key = name(node)
+                if key in nodes:
+                    raise SchemaFailure('duplicate fixture System field', context=context)
+                nodes[key] = leaf(node)
+            sections[section_name] = nodes
+        else:
+            if any(name(node) != 'Data' for node in section):
+                raise SchemaFailure('unsupported fixture EventData child', context=context)
+            sections[section_name] = {'Data': [leaf(node) for node in section]}
+    try:
+        record_id = int(sections['System']['EventRecordID'])
+        stamp = sections['System']['TimeCreated']['#attributes']['SystemTime']
+    except (KeyError, TypeError, ValueError) as error:
+        raise SchemaFailure('fixture transport metadata is missing', context=context, cause=error) from error
+    if not 0 <= record_id <= 2**64 - 1:
+        raise SchemaFailure('fixture record ID outside unsigned range', context=context)
+    return {'_evtx': {'record_id': record_id, 'timestamp': stamp, 'data': {'Event': sections}}}
 
 
 def normalize(binary, scenario, directory, base, offsets=OFFSETS, audit=None):
@@ -64,41 +160,46 @@ def _normalize(binary, scenario, directory, base, offsets, audit):
         raise CorruptionFailure('public fixture digest mismatch', context=context)
     templates = list(ET.parse(source).getroot())
     ET.register_namespace('', NAMESPACE)
-    events, derivation = [], []
+    events, records_json, derivation = [], [], []
     for index, source_index in enumerate(scenario.source_indices):
         event = copy.deepcopy(templates[source_index])
         clock = event.find(f'{{{NAMESPACE}}}System/{{{NAMESPACE}}}TimeCreated')
         original = clock.attrib['SystemTime']
         clock.attrib['SystemTime'] = datetime.fromtimestamp(base+offsets[index], timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         events.append(ET.tostring(event, encoding='unicode'))
+        records_json.append(fixture_windows_json(event))
         derivation.append({'label': f'e{index}', 'template': source_index,
                            'original_timestamp': original, 'timestamp': base+offsets[index]})
     derived = directory / 'derived.xml'
     derived.write_text('<Events>\n'+'\n'.join(events)+'\n</Events>\n')
     (directory / 'derivation.json').write_text(json.dumps(derivation, indent=2)+'\n')
+    adapted = directory / 'derived.windows.jsonl'
+    adapted.write_text(''.join(json.dumps(record, ensure_ascii=False) + '\n' for record in records_json))
+    (directory / 'adapter.json').write_text(json.dumps({
+        'schema': 'pipeline-public-xml-adapter/1', 'source_sha256': digest(derived),
+        'output_sha256': digest(adapted), 'records': len(records_json),
+        'transport_metadata': 'fixture record ID from EventRecordID; header timestamp from derived SystemTime',
+        'scope': 'pinned public XML excerpt only; no binary EVTX decoder qualification'}, indent=2) + '\n')
     if audit is not None:
-        audit.source(derived)
+        audit.source(adapted)
         context = audit.begin('normalization', None, 'n0')
     try:
         output_dir = directory / 'normalized'
-        stdout = command([binary, 'normalize', '--input', derived, '--output', output_dir,
-                          '--format', 'windows-xml'], directory / 'normalize', context=context)
+        stdout = command([binary, 'normalize', '--input', adapted, '--output', output_dir,
+                          '--format', 'windows-json', '--output-format', 'jsonl'], directory / 'normalize', context=context)
         receipt = json_response(stdout, context)
         identity = receipt.get('id', '') if isinstance(receipt, dict) else ''
         if not isinstance(identity, str) or len(identity) != 64 or any(c not in '0123456789abcdef' for c in identity):
             raise IdentityFailure('invalid normalization object identity', context=context)
         obj = output_dir / identity
         command([binary, 'verify', '--object', obj], directory / 'verify', context=context)
-        verify_receipt(receipt, derived, obj / 'events.ndjson', require_all_accepted=False)
+        verify_receipt(receipt, adapted, obj / 'events.ndjson', require_all_accepted=False)
         if json_response((obj / 'receipt.json').read_text(), context) != receipt:
             raise CorruptionFailure('stored and emitted receipts disagree', context=context)
-        records = [json_response(line, context) for line in (obj / 'events.ndjson').read_text().splitlines()]
-        rows, counts = project(records)
-        if counts != {key: receipt[key] for key in ('accepted', 'rejected', 'unsupported')}:
-            raise CorruptionFailure('normalized rows disagree with receipt counts', context=context)
+        rows, records, counts = read_artifacts(obj, receipt)
         if audit is not None:
             audit.normalized(rows, records=records)
-        verify_receipt(receipt, derived, obj / 'events.ndjson')
+        verify_receipt(receipt, adapted, obj / 'events.ndjson')
         (directory / 'projection.ndjson').write_text(''.join(json.dumps(row)+'\n' for row in rows))
         return rows
     except BaseException as error:

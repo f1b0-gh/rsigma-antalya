@@ -64,11 +64,19 @@ Every generated query requires `precise_float_parsing = 1` for evaluator-compati
 numeric string parsing, including subnormal values. Supplying a disabling value
 returns `ConfigurationError::ImpreciseFloatParsing`; explicit `1` and `true` are
 normalized to `1`. Settings also remain on materialized-view SELECTs when later
-inserts use a different session setting. Transport integrations can call
-`ClickHouseBackend::take_query_settings` to move settings out of generated SQL;
-they must forward all returned settings on every execution. The [Antalya runner](../rsigma-antalya-runner/README.md)
-does this through `antalya-rs`, accounts for the mandatory setting in its
-limits and rejects conflicting host settings before authorization.
+inserts use a different session setting. Transport integrations use
+`ClickHouseBackend::take_query_settings` for detection-only collections and
+`take_correlation_query_settings` when correlations are present. They must
+forward all returned settings on every execution. The [Antalya runner](../rsigma-antalya-runner/README.md)
+does this through `antalya-rs` and accounts for effective settings in its limits.
+
+Correlations default to `optimize_group_by_function_keys = 0` and
+`optimize_and_compare_chain = 0`. These avoid two costly analyzer rewrites on
+nested expression graphs in the qualified Antalya engine. They do not increase
+time or memory limits. Explicit backend options override these planning defaults;
+the runner also accepts host overrides of implicit defaults. Conflicting explicit
+backend/host settings and overrides of required numeric semantics remain refused
+before authorization. Detection-only query defaults are unchanged.
 
 ## Modifier mapping
 
@@ -597,12 +605,13 @@ one recorded hit into hits under both aliases.
 
 The collection converter replays intermediate event counts, temporal/ordered-temporal
 conditions, distinct counts and numeric aggregates (sum, average, median and
-percentile), then feeds their
-occurrences into a final `event_count`, `temporal` or `temporal_ordered` rule.
-Intermediate event counts and temporal rules may combine detections and child
-correlations from different propagation depths. Numeric/distinct intermediates require detection inputs:
-the upstream evaluator does not forward numeric aggregate payloads into parents.
-A final rule may combine several children and detections.
+percentile), then feeds their occurrences into any of the eight correlation
+kinds. Intermediate and final rules may combine detections and child correlations
+from different propagation depths. Child occurrences expose their logical group
+fields, typed numeric metric and retained original-event fields. The default
+metric names are the child's correlation type and `sigma_metric`; field-mapping
+pipelines retain their explicit aliases. A group field takes precedence when
+its name collides with a metric name.
 For example, a failed-login count can precede a successful-login detection in an
 ordered temporal rule. Declare every dependency in the converted collection;
 dependencies are resolved independently of document order. Within one event,
@@ -613,8 +622,13 @@ Intermediate rules are evaluated after each input hit in timestamp and textual
 event-ID order. Each satisfied condition emits one occurrence at the triggering
 hit's timestamp, carrying that hit's ID. Multiple matched detections contribute
 separately to the intermediate aggregate; each fired child is propagated at most
-once per emitted group, physical event and propagation wave. The parent counts these occurrences,
-not the child's original events or final aggregate. Sliding, tumbling and exact
+once per emitted group, physical event and propagation wave. Event-count and
+temporal parents consume one occurrence per projected parent group. Numeric and
+distinct parents read the selected child metric, group value or original field.
+When original fields are needed, fields in one composite input come from the
+same original event; different events never supply separate tuple components.
+Missing or container values retain the ordinary scalar exclusion semantics.
+Sliding, tumbling and exact
 session windows are supported at each level. As with ordinary SQL correlations,
 the final query returns window aggregates; it does not return every transient
 root alert from streaming replay. Root tumbling/session results may include
@@ -624,10 +638,10 @@ This bounded profile requires:
 
 - A fixed `as_of_unix_micros` and `event_id_field`, with complete preceding input
   history. Detection queries discard future rows before replay validation.
-- Each parent group field must be available in the child's emitted logical group
-  after resolving aliases. Fields may be reordered, renamed or omitted; separate
-  child groups that merge into one parent still contribute separately. Missing
-  group values exclude that child occurrence. Detection field mappings remain supported.
+- Parent group fields resolve through child groups, metric aliases and original
+  event fields. Fields may be reordered or renamed; separate child groups that
+  merge into one parent still contribute separately. Missing group values exclude
+  that projection. Detection field mappings remain supported.
 - Unique detection/event pairs, nonempty event IDs of at most 1024 bytes, and
   nonnegative whole-second event times. One event ID must have one timestamp
   within a group. Duplicate copies and subsecond times fail execution.
@@ -636,9 +650,18 @@ This bounded profile requires:
   nodes per root. Overflow raises an error instead of truncating data. Host query
   time and memory budgets still govern the number of groups and total query work.
 
-Cycles, ambiguous identities, numeric parents of correlations, custom `rsigma.*`/`clickhouse.*`
+With `correlation_evidence_limit`, roots return canonical original detection
+contributions, including through nested numeric/distinct and temporal children.
+Repeated paths through a shared child do not duplicate one original contribution.
+Conflicting event clocks, identities or projected payloads fail the scan, as does
+an exceeded evidence limit. Computational contributions are independent of
+the daemon's displayed-event mode and display cap. Preserving original fields
+and bodies has a memory cost; these correctness checks establish no capacity
+or throughput guarantee.
+
+Cycles, ambiguous identities, custom `rsigma.*`/`clickhouse.*`
 behavior anywhere in the collection (including unreferenced rules), approximate
-sessions, correlation-window overrides, contribution evidence and per-event output
+sessions, correlation-window overrides and per-event output
 formats are rejected. References resolve against declared IDs or names, never
 titles; distinct declarations remain distinct even when they share an unused ID.
 Child IDs and names resolve to the same identity. Repeating either spelling

@@ -376,6 +376,7 @@ pub fn qualify(
         let index = collection.rules.len() + offset;
         let r = &mut report.rules[index];
         let mut deps = BTreeSet::new();
+        let mut value_reads = BTreeSet::new();
         if corr
             .custom_attributes
             .keys()
@@ -396,45 +397,59 @@ pub fn qualify(
             };
             let dep = indices[0];
             deps.insert(dep);
-            let Some(base) = collection.rules.get(dep) else {
-                // Child groups are emitted logical fields, not source columns.
-                // The backend resolves their aliases and excludes occurrences
-                // missing a required parent field. Qualify each child's physical
-                // inputs separately and propagate its diagnostics below.
+            let child = collection
+                .correlations
+                .get(dep.saturating_sub(collection.rules.len()))
+                .filter(|_| dep >= collection.rules.len());
+            let emitted = |name: &str| {
+                child.is_some_and(|child| {
+                    child.group_by.iter().any(|group| group == name)
+                        || child.emits_metric_field(name)
+                })
+            };
+            if let CorrelationCondition::Threshold {
+                field: Some(fields),
+                ..
+            } = &corr.condition
+            {
+                value_reads.extend(fields.iter().filter(|name| !emitted(name)).cloned());
+            }
+            let identities = if let Some(base) = collection.rules.get(dep) {
+                base.id
+                    .iter()
+                    .chain(base.name.iter())
+                    .chain(std::iter::once(&base.title))
+                    .collect::<Vec<_>>()
+            } else if let Some(child) = child {
+                child.id.iter().chain(child.name.iter()).collect::<Vec<_>>()
+            } else {
+                r.issue("dependency_unresolved", None);
                 continue;
             };
             for group in &corr.group_by {
                 let alias = corr.aliases.iter().find(|a| &a.alias == group);
                 let actual = alias
-                    .and_then(|a| {
-                        base.id
-                            .iter()
-                            .chain(base.name.iter())
-                            .chain(std::iter::once(&base.title))
-                            .find_map(|id| a.mapping.get(id))
-                    })
+                    .and_then(|a| identities.iter().find_map(|id| a.mapping.get(*id)))
                     .unwrap_or(group);
-                field(contract, columns, actual, Use::Group, r);
+                // Emitted summaries need no physical column. Other child fields
+                // are original-event reads and must pass the source contract.
+                if !emitted(actual) {
+                    field(contract, columns, actual, Use::Group, r);
+                }
             }
         }
-        if let CorrelationCondition::Threshold {
-            field: Some(fields),
-            ..
-        } = &corr.condition
-        {
-            for name in fields {
-                field(
-                    contract,
-                    columns,
-                    name,
-                    if corr.correlation_type == CorrelationType::ValueCount {
-                        Use::Distinct
-                    } else {
-                        Use::Value
-                    },
-                    r,
-                );
-            }
+        for name in &value_reads {
+            field(
+                contract,
+                columns,
+                name,
+                if corr.correlation_type == CorrelationType::ValueCount {
+                    Use::Distinct
+                } else {
+                    Use::Value
+                },
+                r,
+            );
         }
         dependencies.push((index, deps));
     }

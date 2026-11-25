@@ -1,5 +1,6 @@
 """Strict projection and comparison for the finite pipeline test profile."""
 from collections import Counter
+import copy
 from datetime import datetime, timezone
 import json
 import hashlib
@@ -7,9 +8,11 @@ import re
 from failures import FailureCode, FailureContext, RecoveryAction, SchemaFailure
 
 
-FIELDS = {"event.code": "code", "host.name": "host", "process.executable": "image",
-          "target.process.executable": "target", "process.parent.executable": "parent",
-          "file.path": "file", "user.name": "user"}
+CONTRACT_VERSION = 'rsigma-comparison/2'
+
+FIELDS = ("event.code", "host.name", "process.executable",
+          "ecspect.target.sysmon_process_access.target_executable",
+          "process.parent.executable", "file.path", "user.name")
 
 
 class ContractError(SchemaFailure):
@@ -29,8 +32,21 @@ class IdentityContractError(ContractError):
 
 
 
+def validate_nested(value):
+    """Refuse v2 aliases and ambiguous absence; native schema checks run upstream."""
+    if isinstance(value, dict):
+        if not value:
+            raise ContractError("empty objects are outside the v3 payload contract")
+        for key, child in value.items():
+            if not isinstance(key, str) or not key or "." in key:
+                raise ContractError("flat or invalid key in nested payload")
+            validate_nested(child)
+    elif type(value) not in (str, int):
+        raise ContractError("value outside the v3 scalar payload contract")
+
+
 def project(events):
-    """Project only normalized fields; source labels/raw never enter detection."""
+    """Retain the actual nested payload, with explicit transport identity/time."""
     counts = {"accepted": 0, "rejected": 0, "unsupported": 0}
     identities = set()
     projected = []
@@ -63,15 +79,27 @@ def project(events):
             raise ContractError("invalid event time") from error
         if seconds < 0:
             raise ContractError("negative event time outside test profile")
-        row = {"event_id": identity, "timestamp": seconds}
-        for source, target in FIELDS.items():
-            if source in fields:
-                value = fields[source]
+        validate_nested(fields)
+        if "event_id" in fields or "timestamp" in fields:
+            raise ContractError("normalized payload collides with transport fields")
+        if event.get("issues", []) or event.get("schema_diagnostics", []):
+            raise ContractError("accepted outcome contains diagnostics")
+        selected = {}
+        for path in FIELDS:
+            value = fields
+            for part in path.split("."):
+                if not isinstance(value, dict) or part not in value:
+                    value = None
+                    break
+                value = value[part]
+            if value is not None:
                 if not isinstance(value, str):
-                    raise ContractError(f"expected textual normalized field: {source}")
-                row[target] = value
-        if not row.get("code") or not row.get("host"):
+                    raise ContractError(f"expected textual normalized field: {path}")
+                selected[path] = value
+        if not selected.get("event.code") or not selected.get("host.name"):
             raise ContractError("test profile requires code and host")
+        row = copy.deepcopy(fields)
+        row.update(event_id=identity, timestamp=seconds)
         projected.append(row)
     return projected, counts
 
@@ -104,7 +132,7 @@ def execution_contract(rules_sha256, kind='correlation'):
     if kind not in ('correlation', 'detection'):
         raise ContractError('unknown comparison kind')
     contract = {
-        'schema': 'rsigma-comparison/1',
+        'schema': CONTRACT_VERSION,
         'rules_sha256': rules_sha256,
         'identity': {'event': 'normalization_object_id:ordinal',
                      'scope': 'occurrence within one committed source object',
@@ -113,10 +141,12 @@ def execution_contract(rules_sha256, kind='correlation'):
         'window': {
             'scope': 'correlation', 'unit': 'unix_seconds', 'duration_seconds': 5,
             'sql': {'clock': 'explicit_as_of', 'bounds': 'closed_closed'},
-            'daemon': {'clock': 'incoming_matching_event_timestamp', 'lower_bound': 'inclusive',
-                       'eviction': 'arrival_queue_front_only', 'watermark': None,
+            'daemon': {'clock': 'monotone_input_watermark', 'lower_bound': 'inclusive',
+                       'eviction': 'all_positions_preserving_arrival_order',
+                       'watermark': 'maximum timestamped input or explicit eviction time',
+                       'upper_bound': 'inclusive', 'late_outside_window': 'no correlation update',
                        'restore': 'snapshot without wall_clock_expiry'},
-            'parity_precondition': 'necessary only: ordered event time; aligned matching-event clock; no retransmissions',
+            'parity_precondition': 'necessary only: ordered event time; aligned evaluation watermark; no retransmissions',
         },
         'replay': {'daemon': 'preserve exact retransmissions',
                    'sql': 'DISTINCT exact event_id,timestamp,data tuple',

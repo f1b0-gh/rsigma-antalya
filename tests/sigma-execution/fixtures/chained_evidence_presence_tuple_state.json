@@ -1,0 +1,124 @@
+{
+  "id": "chained_evidence_presence_tuple_state",
+  "description": "Missing tuple fields are excluded, while an explicit null is a present distinct value",
+  "family": "value_count",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "A": "Nullable(String)",
+    "B": "Nullable(String)",
+    "A_state": "UInt8",
+    "B_state": "UInt8"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 103,
+  "select": "User, value_count AS value, arrayMap(e -> [e.detection,e.event_id,toString(e.timestamp)], __rsigma_contributions) AS evidence",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 10s, window: sliding, condition: {gte: 1}}\n---\ntitle: root\nname: root\ncorrelation: {type: value_count, rules: [child], group-by: [User], timespan: 10s, window: sliding, condition: {field: [A,B], gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "match",
+      "User": "alice",
+      "A": "a"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "match",
+      "User": "alice",
+      "B": "y"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "match",
+      "User": "alice",
+      "A": "a",
+      "B": "y"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "match",
+      "User": "alice",
+      "A": null,
+      "B": "y"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2,
+      "evidence": [
+        [
+          "source",
+          "2",
+          "102000000"
+        ],
+        [
+          "source",
+          "3",
+          "103000000"
+        ]
+      ]
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "options": {
+    "correlation_evidence_limit": "2"
+  },
+  "data_contract": {
+    "version": 2,
+    "dataset": "test",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "E"
+        ],
+        "type": "string",
+        "column": "E"
+      },
+      "User": {
+        "path": [
+          "User"
+        ],
+        "type": "string",
+        "column": "User"
+      },
+      "A": {
+        "path": [
+          "A"
+        ],
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "state_column": "A_state",
+        "column": "A"
+      },
+      "B": {
+        "path": [
+          "B"
+        ],
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "state_column": "B_state",
+        "column": "B"
+      }
+    }
+  }
+}

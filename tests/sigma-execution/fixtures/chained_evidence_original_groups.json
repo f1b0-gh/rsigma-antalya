@@ -1,5 +1,5 @@
 {
-  "description": "Preserve logical groups and occurrence multiplicity through correlation chains",
+  "description": "A parent groups each child occurrence by original contributing Host values: [x] then [x,y] yields x twice and y once",
   "family": "event_count",
   "schema": {
     "E": "String",
@@ -14,7 +14,7 @@
   "evaluation": "last",
   "target": "root",
   "as_of": 101,
-  "select": "Host, event_count AS value",
+  "select": "Host, event_count AS value, arrayMap(e -> [e.detection,e.event_id,toString(e.timestamp)], __rsigma_contributions) AS evidence",
   "filter": "1",
   "events": [
     {
@@ -32,8 +32,43 @@
       "Host": "y"
     }
   ],
-  "id": "chained_groups_missing",
+  "id": "chained_evidence_original_groups",
   "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: child\nname: child\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  timespan: 10s\n  condition: {gte: 1}\n---\ntitle: root\nname: root\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [Host]\n  timespan: 10s\n  condition: {gte: 1}\n",
-  "expected": [],
-  "expected_eval": []
+  "expected": [
+    {
+      "Host": "x",
+      "value": 2,
+      "evidence": [
+        [
+          "a",
+          "0",
+          "100000000"
+        ]
+      ]
+    },
+    {
+      "Host": "y",
+      "value": 1,
+      "evidence": [
+        [
+          "a",
+          "1",
+          "101000000"
+        ]
+      ]
+    }
+  ],
+  "expected_eval": [
+    {
+      "Host": "x",
+      "value": 2
+    },
+    {
+      "Host": "y",
+      "value": 1
+    }
+  ],
+  "options": {
+    "correlation_evidence_limit": "1"
+  }
 }

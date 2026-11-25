@@ -69,7 +69,11 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
     };
     // The harness adds a projection around each query. Required engine settings
     // must apply to that outer statement, as they do in runner transport.
-    let query_settings = backend.take_query_settings()?;
+    let query_settings = if collection.correlations.is_empty() {
+        backend.take_query_settings()?
+    } else {
+        backend.take_correlation_query_settings()?
+    };
     let result =
         rsigma_convert::convert_collection(&backend, &collection, &pipelines, &case.format)?;
     if let Some(reason) = &case.rejection {

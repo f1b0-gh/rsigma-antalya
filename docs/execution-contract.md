@@ -1,6 +1,6 @@
 # Execution and recovery contract
 
-The comparative fixtures declare `rsigma-comparison/1` in each case report.
+The comparative fixtures declare `rsigma-comparison/2` in each case report.
 The contract is executable in `tests/pipeline-comparison/contract.py`; changing
 its semantics requires a version change. It describes the tested interfaces,
 not a production orchestrator or universal equivalence between the engines.
@@ -28,6 +28,19 @@ NDJSON, transformed JSON artifacts, rsigma results and published alerts. Its
 fixture transformations do not execute debinarizr or Normalizr. The daemon/SQL
 comparison remains a separate fixture; this S3 experiment does not yet qualify
 the SQL path's bucket handoffs or a production completeness coordinator.
+
+## Normalized artifact boundary
+
+The fixture consumes `normalizr.event/3` / `windows-zeek/3` JSONL artifacts.
+Accepted nested payloads and ordered outcomes are separate files, bound with the
+layout and source bytes by the receipt. The actual normalizer verifier and the
+controller both check them before any event is delivered. Complete payloads enter
+the engines with explicit reserved transport identity/time; no legacy flat aliases
+are manufactured. Dotted rule fields access the nested canonical paths.
+
+This is a direct runner/daemon qualification. Detectr has a prepared-task library
+adapter alongside its planning CLI; this fixture does not qualify execution through
+that consumer or S3 handoffs. See the [runner consumer contract](runner-consumer.md).
 
 ## Event identity and replay
 
@@ -66,24 +79,30 @@ An SQL evaluation instant must not rewind or precede a delivered event.
 
 | Property | HTTP daemon | SQL snapshot |
 | --- | --- | --- |
-| Evaluation clock | Timestamp of an incoming matching hit for that correlation/group | Explicit `as_of` |
-| Lower boundary | Retains timestamps equal to matching-hit time minus duration | Inclusive `as_of − duration` |
-| Upper boundary | No independent upper-bound filter over retained arrival state | Inclusive `as_of` |
-| Expiry implementation | Removes expired entries from the front of an arrival-ordered queue | Filters every candidate row by the declared interval |
-| Restore | Imports saved correlation state without wall-clock expiry | Re-evaluates stored rows at the explicit instant |
+| Evaluation clock | Monotone maximum of admitted timestamped inputs and explicit eviction times | Explicit `as_of` |
+| Lower boundary | Inclusive watermark minus duration | Inclusive `as_of − duration` |
+| Upper boundary | Inclusive watermark; inputs cannot rewind it | Inclusive `as_of` |
+| Expiry implementation | Removes expired entries at all positions, preserving survivor arrival order | Filters every candidate row by the declared interval |
+| Restore | Restores clock and correlation state without wall-clock expiry | Re-evaluates stored rows at the explicit instant |
+
+Every timestamped input admitted to correlation evaluation advances the daemon
+watermark, even if it matches no rule. Decoder/filter/routing drops and errors
+do not advance it. Unknown schemas admitted by `OnUnknown::Evaluate` still
+participate in correlation evaluation and its clock policy.
+A sliding correlation skips updates for inputs older than its lower bound;
+ordinary detections still run. Child occurrences and suppression use evaluation
+time, while original evidence preserves physical timestamps. The watermark
+survives empty windows, reset and compatible reload. Inactive groups are maintained
+lazily until touched or explicitly/capacity evicted. This policy covers sliding
+windows; general late-event behavior for other modes remains separately qualified.
 
 For ordered arrivals with SQL `as_of` equal to the incoming timestamp and no
 retransmissions, the fixtures can compare the same trailing interval and input
 multiplicity. An exact retry permanently disables snapshot-parity eligibility
-for that run because the two declared replay policies differ. The report
-separates clock eligibility from occurrence multiplicity. These are necessary
-profile conditions, not proof that arbitrary rules are equivalent. For out-of-order arrivals,
-this precondition is absent: the daemon can retain a newer event while
-processing an older matching hit, and an older entry behind a newer queue-front entry
-can survive expiry. This is an observed implementation boundary to qualify,
-not a common event-time watermark. An unrelated event does not advance that
-correlation group’s eviction clock. Clock and multiplicity eligibility are
-necessary admission conditions, not proof of arbitrary state parity.
+for that run because the two declared replay policies differ. The report separates
+clock eligibility from occurrence multiplicity. These are necessary profile
+conditions, not proof that arbitrary rules are equivalent. A manually advanced SQL
+checkpoint can also differ from the daemon watermark when no input advances it.
 
 `DeliveryLedger(profile="ordered")` refuses event-time reversal.
 `profile="exploratory"` accepts it, records lateness and permanently marks that
@@ -93,9 +112,10 @@ Production policy must select ordering, buffering/watermarks, rejection or
 correction semantics before generalizing those comparisons.
 
 The boundary campaign includes exact cutoff, delayed input outside the window,
-and historical snapshot restore. It requires literal divergent results where
-the implementations differ. A successful boundary test can therefore document
-a limitation rather than certify parity.
+and historical snapshot restore. The `10,0,11` witness requires the corrected
+daemon contribution pair `10,11`, with unchanged independent SQL expectations.
+Its output agreement does not turn late delivery into an ordered profile or
+supply the expired occurrence's missing SQL coverage receipt.
 
 ## What an acknowledgement establishes
 

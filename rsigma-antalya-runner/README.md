@@ -9,6 +9,8 @@ Detect is not a dependency; any future Detect binding remains separate and
 experimental. Callers own publication, retention, receiver policy and result
 acceptance. The adapter has no private durable scheduler, journal or PostgreSQL
 backend. Its LO/GNAP bindings preserve task and authorization ownership.
+See the [consumer contract](../docs/runner-consumer.md) for prepared recovery
+receipts, complete decoding, zero-match completion and partial job failures.
 
 ## Setup
 
@@ -96,7 +98,9 @@ payloads may use `JSON` in hot storage and `String` in Iceberg. Each source is
 validated and decoded to the same logical event before deduplication; conflicting
 values under one event ID fail execution. Selected columns must still have compatible output types;
 original physical schemas remain bound and checked. Required backend settings
-are kept in `PreparedSelect::settings` and forwarded by the runner.
+and correlation planning defaults are kept in `PreparedSelect::settings` and
+forwarded by the runner. Explicit host options can override implicit planning
+defaults; conflicting explicit backend/host options remain errors.
 
 The native Iceberg fixture exercises detection and count correlation on an original
 snapshot and an appended snapshot, both alone and with an overlapping hot source.

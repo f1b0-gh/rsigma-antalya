@@ -18,6 +18,111 @@ enum TestError {
 
 const RULE: &str = "title: detection\nid: 49f487da-7466-4025-9ee0-55ac847e418c\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}";
 
+const CORRELATION_RULES: &str = "title: source\nname: source\nid: 49f487da-7466-4025-9ee0-55ac847e418c\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: correlation\nid: 49f487da-7466-4025-9ee0-55ac847e418d\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1m, condition: {gte: 2}}";
+
+#[test]
+fn correlation_planning_defaults_are_retained_before_authorization() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(CORRELATION_RULES)?;
+    let prepared = prepare(&rules, backend(), BTreeMap::new())?;
+    let correlation = prepared
+        .iter()
+        .find(|query| query.rule_id() == "49f487da-7466-4025-9ee0-55ac847e418d")
+        .ok_or(TestError::Missing)?;
+    assert_eq!(
+        correlation
+            .settings()
+            .get("optimize_group_by_function_keys")
+            .map(String::as_str),
+        Some("0")
+    );
+    assert_eq!(
+        correlation
+            .settings()
+            .get("optimize_and_compare_chain")
+            .map(String::as_str),
+        Some("0")
+    );
+    assert!(!correlation.sql().contains(" SETTINGS "));
+    assert!(matches!(
+        prepare_with_limits(
+            &rules,
+            backend(),
+            BTreeMap::new(),
+            PreparationLimits {
+                max_settings: 2,
+                ..Default::default()
+            }
+        ),
+        Err(Error::Limit(Resource::Settings))
+    ));
+    Ok(())
+}
+
+#[test]
+fn correlation_planning_host_overrides_only_implicit_defaults() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(CORRELATION_RULES)?;
+    for name in [
+        "optimize_group_by_function_keys",
+        "optimize_and_compare_chain",
+    ] {
+        let host = BTreeMap::from([(name.into(), "1".into())]);
+        let prepared = prepare(&rules, backend(), host.clone())?;
+        assert!(!prepared.is_empty());
+        assert!(
+            prepared
+                .iter()
+                .all(|query| query.settings().get(name).map(String::as_str) == Some("1"))
+        );
+
+        let mut explicit = backend();
+        explicit.settings.push((name.into(), "0".into()));
+        assert!(matches!(
+            prepare(&rules, explicit, host),
+            Err(Error::SettingConflict)
+        ));
+
+        let mut explicit = backend();
+        explicit.settings.push((name.into(), "1".into()));
+        let prepared = prepare(&rules, explicit, BTreeMap::new())?;
+        assert!(
+            prepared
+                .iter()
+                .all(|query| query.settings().get(name).map(String::as_str) == Some("1"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn correlation_planning_defaults_are_included_in_setting_byte_limits() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(CORRELATION_RULES)?;
+    let bytes = "precise_float_parsing".len()
+        + 1
+        + "optimize_group_by_function_keys".len()
+        + 1
+        + "optimize_and_compare_chain".len()
+        + 1;
+    let limits = PreparationLimits {
+        max_settings: 3,
+        max_setting_bytes: bytes,
+        ..Default::default()
+    };
+    assert!(prepare_with_limits(&rules, backend(), BTreeMap::new(), limits).is_ok());
+    assert!(matches!(
+        prepare_with_limits(
+            &rules,
+            backend(),
+            BTreeMap::new(),
+            PreparationLimits {
+                max_setting_bytes: bytes - 1,
+                ..limits
+            }
+        ),
+        Err(Error::Limit(Resource::SettingBytes))
+    ));
+    Ok(())
+}
+
 #[test]
 fn converted_select_has_frozen_settings_and_fresh_attempt_identity() -> Result<(), TestError> {
     let rules = rsigma_parser::parse_sigma_yaml(RULE)?;

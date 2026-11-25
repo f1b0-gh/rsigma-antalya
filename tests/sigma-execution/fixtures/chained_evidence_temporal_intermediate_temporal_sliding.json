@@ -1,0 +1,72 @@
+{
+  "description": "Complete original-event evidence through a temporal intermediate with sliding windows; repeated child occurrences do not duplicate source identities",
+  "family": "event_count",
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 102,
+  "select": "User, event_count AS value, arrayMap(e -> [e.detection,e.event_id,toString(e.timestamp)], __rsigma_contributions) AS evidence",
+  "filter": "1",
+  "id": "chained_evidence_temporal_intermediate_temporal_sliding",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: b}, condition: s}\n---\ntitle: middle\nname: middle\ncorrelation: {type: temporal, window: sliding, rules: [a, b], group-by: [User], timespan: 10s, condition: 'a and b'}\n---\ntitle: root\nname: root\nid: 33333333-3333-4333-8333-333333333333\ncorrelation: {type: event_count, rules: [middle], group-by: [User], timespan: 10s, condition: {gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "b",
+      "User": "alice"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "alice"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2,
+      "evidence": [
+        [
+          "a",
+          "0",
+          "100000000"
+        ],
+        [
+          "a",
+          "2",
+          "102000000"
+        ],
+        [
+          "b",
+          "1",
+          "101000000"
+        ]
+      ]
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "options": {
+    "correlation_evidence_limit": "3"
+  }
+}

@@ -21,7 +21,7 @@ pub mod source;
 mod statement;
 
 use antalya_rs::{AuthorizationContext, AuthorizedRequest, Endpoint, Format, Parameter, Query};
-use rsigma_convert::backends::clickhouse::ClickHouseBackend;
+use rsigma_convert::backends::clickhouse::{CORRELATION_PLANNING_DEFAULTS, ClickHouseBackend};
 use rsigma_parser::SigmaCollection;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -362,9 +362,17 @@ pub fn prepare_with_limits(
         Resource::Settings,
     )?;
     check_limit(host_settings.len(), limits.max_settings, Resource::Settings)?;
-    // Bound caller-owned settings before the converter adds its required
-    // numeric setting, then account for the effective settings as well.
-    let backend_settings = backend.take_query_settings()?;
+    // Retain which planning values were explicit: host options may override
+    // implicit defaults, but two disagreeing explicit declarations still fail.
+    let explicit_planning_settings = CORRELATION_PLANNING_DEFAULTS
+        .map(|(name, _)| (name, backend.settings.iter().any(|(key, _)| key == name)));
+    // Bound caller-owned settings before adding semantic/planning defaults,
+    // then account for all effective settings as well.
+    let backend_settings = if collection.correlations.is_empty() {
+        backend.take_query_settings()?
+    } else {
+        backend.take_correlation_query_settings()?
+    };
     check_limit(
         backend_settings.len(),
         limits.max_settings,
@@ -392,7 +400,13 @@ pub fn prepare_with_limits(
                 slot.insert(value);
             }
             Entry::Occupied(slot) if slot.get() != &value => {
-                return Err(Error::SettingConflict);
+                let implicit_planning_default = !collection.correlations.is_empty()
+                    && explicit_planning_settings
+                        .iter()
+                        .any(|(name, explicit)| *name == slot.key().as_str() && !*explicit);
+                if !implicit_planning_default {
+                    return Err(Error::SettingConflict);
+                }
             }
             Entry::Occupied(_) => {}
         }

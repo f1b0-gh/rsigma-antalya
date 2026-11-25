@@ -195,7 +195,170 @@ async fn qualified_native_sdk_survives_snapshots_restore_and_hot_overlap() -> Re
                     );
                 }
             }
+            qualify_chained_originals(
+                &mut runner,
+                &client,
+                &endpoint,
+                &contract,
+                &restored,
+                restored_window,
+                appended,
+            )
+            .await?;
         }
     }
+    Ok(())
+}
+
+/// Re-read the same immutable snapshots through restored projection bindings.
+/// Distinct original PIDs stay exact; projected Action groups retain each child
+/// occurrence once, even when the hot table overlaps the cold snapshot.
+async fn qualify_chained_originals(
+    runner: &mut Runner,
+    client: &AntalyaClient,
+    endpoint: &Endpoint,
+    contract: &rsigma_data::Contract,
+    source: &SourceManifest,
+    window: ScanWindow,
+    appended: bool,
+) -> Result<(), Error> {
+    const ROOT: &str = "20000002-2222-4222-8222-222222222222";
+    for (kind, group, field) in [
+        ("event_count", "group-by: [Action],", ""),
+        ("value_count", "", "field: Pid,"),
+        ("value_sum", "", "field: event_count,"),
+    ] {
+        let yaml = format!(
+            "title: all
+name: all
+logsource: {{category: test}}
+detection: {{s: {{'Action|exists': true}}, condition: s}}
+---
+title: child
+name: child
+correlation: {{type: event_count, rules: [all], window: tumbling, timespan: 10s, condition: {{gte: 1}}}}
+---
+title: root
+id: {ROOT}
+correlation: {{type: {kind}, rules: [child], {group} window: tumbling, timespan: 10s, condition: {{{field} gte: 1}}}}
+"
+        );
+        let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
+        let prepared =
+            rsigma_antalya_runner::data::prepare_qualified_scan(contract, &rules, source, window)?;
+        let mut queries = prepared
+            .queries
+            .into_iter()
+            .filter(|query| query.rule_id() == ROOT);
+        let query = queries.next().ok_or(Error::Fixture)?;
+        assert!(queries.next().is_none());
+        eprintln!(
+            "checking native chain {kind}, appended={appended} ({} SQL bytes)",
+            query.sql().len()
+        );
+        let (result, _) =
+            execute_verified(runner, client, query.authorize(endpoint.clone(), grant())?).await?;
+        let mut actual = Vec::new();
+        for batch in result.batches() {
+            let groups = batch
+                .column_by_name("Action")
+                .and_then(|column| column.as_any().downcast_ref::<StringArray>());
+            let column = batch.column_by_name(kind).ok_or(Error::Fixture)?;
+            let values: Vec<f64> = if kind == "value_sum" {
+                column
+                    .as_any()
+                    .downcast_ref::<arrow_array::Float64Array>()
+                    .ok_or(Error::Fixture)?
+                    .iter()
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(Error::Fixture)?
+            } else {
+                column
+                    .as_any()
+                    .downcast_ref::<arrow_array::UInt64Array>()
+                    .ok_or(Error::Fixture)?
+                    .iter()
+                    .map(|value| value.map(|value| value as f64))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(Error::Fixture)?
+            };
+            for (index, value) in values.into_iter().enumerate() {
+                let group = if kind == "event_count" {
+                    groups.ok_or(Error::Fixture)?.value(index).to_owned()
+                } else {
+                    String::new()
+                };
+                verify_chain_evidence(batch, index, &group, appended)?;
+                actual.push((group, value));
+            }
+        }
+        actual.sort_by(|a, b| a.0.cmp(&b.0));
+        let expected = match kind {
+            "event_count" => vec![
+                ("a".into(), if appended { 5.0 } else { 4.0 }),
+                ("b".into(), if appended { 3.0 } else { 2.0 }),
+            ],
+            "value_count" => vec![(String::new(), 3.0)],
+            _ => vec![(String::new(), if appended { 15.0 } else { 10.0 })],
+        };
+        assert_eq!(actual, expected, "{kind}, appended={appended}");
+        drop(result);
+        assert_eq!(runner.buffered_bytes(), 0);
+    }
+    Ok(())
+}
+
+fn verify_chain_evidence(
+    batch: &arrow_array::RecordBatch,
+    row: usize,
+    group: &str,
+    appended: bool,
+) -> Result<(), Error> {
+    let values = batch
+        .column_by_name("__rsigma_contributions")
+        .and_then(|column| column.as_any().downcast_ref::<arrow_array::ListArray>())
+        .ok_or(Error::Fixture)?
+        .value(row);
+    let entries = values
+        .as_any()
+        .downcast_ref::<arrow_array::StructArray>()
+        .ok_or(Error::Fixture)?;
+    let names = entries
+        .column_by_name("detection")
+        .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+        .ok_or(Error::Fixture)?;
+    let ids = entries
+        .column_by_name("event_id")
+        .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+        .ok_or(Error::Fixture)?;
+    let times = entries
+        .column_by_name("timestamp")
+        .and_then(|column| column.as_any().downcast_ref::<arrow_array::Int64Array>())
+        .ok_or(Error::Fixture)?;
+    let actual = names
+        .iter()
+        .zip(ids.iter())
+        .zip(times.iter())
+        .map(|((name, id), timestamp)| Some((name?.to_owned(), id?.to_owned(), timestamp?)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Error::Fixture)?;
+    let expected = (0_u8..if appended { 5 } else { 4 })
+        .filter(|id| match group {
+            "a" => [0, 1, 4].contains(id),
+            "b" => [2, 3].contains(id),
+            _ => true,
+        })
+        .map(|id| {
+            (
+                "all".to_owned(),
+                format!("70:{:02X}", b'0' + id),
+                i64::from(id + 1) * 1_000_000,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual, expected,
+        "original evidence for {group:?}, appended={appended}"
+    );
     Ok(())
 }
