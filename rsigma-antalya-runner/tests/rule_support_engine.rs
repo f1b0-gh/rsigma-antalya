@@ -28,6 +28,8 @@ mod ecspect_native;
 mod ecspect_nested;
 #[path = "support/ecspect_nested.rs"]
 mod ecspect_nested_fixture;
+#[path = "rule_support_engine/ecspect_recursive.rs"]
+mod ecspect_recursive;
 #[path = "rule_support_engine/mapping.rs"]
 mod mapping;
 #[path = "rule_support_engine/tagged.rs"]

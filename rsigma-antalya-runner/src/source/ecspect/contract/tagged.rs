@@ -9,15 +9,22 @@ mod object;
 fn bind(name: &str, value: &str, body: &str) -> String {
     format!("arrayElement(arrayMap({name} -> {body},[{value}]),1)")
 }
-fn member(shape: &Shape) -> Shape {
-    Shape {
+fn member(shape: &Shape) -> Result<Shape, ProjectionError> {
+    if shape.kind == ScalarType::Array {
+        return shape
+            .items
+            .as_deref()
+            .cloned()
+            .ok_or(ProjectionError::Field);
+    }
+    Ok(Shape {
         array: false,
         scalar_or_array: false,
         optional: false,
         nullable: shape.element_nullable,
         element_nullable: false,
         ..shape.clone()
-    }
+    })
 }
 fn pointer_part(key: &str) -> String {
     key.replace('~', "~0").replace('/', "~1")
@@ -75,14 +82,14 @@ fn type_guards(
     if shape.scalar_or_array {
         return Err(ProjectionError::Field);
     }
-    if shape.array {
+    if shape.array || shape.kind == ScalarType::Array {
         if kind(layout)? != "list" {
             return Err(ProjectionError::Field);
         }
         out.push(format!("NOT startsWith(toTypeName({value}),'Array(')"));
         type_guards(
             layout.get("items").ok_or(ProjectionError::Field)?,
-            &member(shape),
+            &member(shape)?,
             &format!("arrayElement({value},1)"),
             out,
         )?;
@@ -137,8 +144,11 @@ struct Compiler {
     next: usize,
 }
 impl Compiler {
-    // Return (JSON text, invalid row). Children are bound once in each SQL
-    // expression so nested arrays do not expand the generated plan exponentially.
+    // Return (JSON text, invalid row, canonical projection charge). Bind each
+    // child once so recursive arrays do not expand the plan exponentially.
+    // Charges mirror rsigma_data::shape plus measurement of selected values:
+    // 128 per cell/value, 16 per source node, and UTF-8 key/string bytes.
+    // Original SDK admission must still bound unselected source content.
     fn node(
         &mut self,
         layout: &Value,
@@ -176,14 +186,15 @@ impl Compiler {
         if !shape.nullable {
             invalid.push(format!("{state}=1"));
         }
-        let (payload, child_binding) = if shape.array {
+        let (payload, child_binding, cost) = if shape.array || shape.kind == ScalarType::Array {
             invalid.push(format!("{state}=2 AND length({value})>4096"));
             let item = layout.get("items").ok_or(ProjectionError::Field)?;
             let raw_item = format!("__rsigma_item{id}");
             let index = format!("__rsigma_index{id}");
+            let member = member(shape)?;
             let child = self.node(
                 item,
-                &member(shape),
+                &member,
                 &raw_item,
                 &format!("concat({prefix},toString({index}-1))"),
                 "false",
@@ -198,16 +209,25 @@ impl Compiler {
                 "arrayElement(splitByChar('/',substring(__rsigma_marker,length({path_value})+2)),1)"
             );
             invalid.push(format!("{state}=2 AND (arrayExists(__rsigma_child -> tupleElement(__rsigma_child,2),{children}) OR arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{prefix}) AND NOT has({indices},{component}),{markers}))"));
+            let item_cost = if member.kind == ScalarType::Array || member.array {
+                "tupleElement(__rsigma_child,3)"
+            } else {
+                "if(tupleElement(__rsigma_child,1)='{\"t\":1}',tupleElement(__rsigma_child,3),toUInt64(tupleElement(__rsigma_child,3)-least(tupleElement(__rsigma_child,3),toUInt64(128))))"
+            };
             (
                 format!(
                     "concat('{{\"t\":7,\"a\":[',arrayStringConcat(arrayMap(__rsigma_child -> tupleElement(__rsigma_child,1),{children}),','),']}}')"
                 ),
                 Some(nodes),
+                format!(
+                    "toUInt64(144)+arraySum(arrayMap(__rsigma_child -> {item_cost},{children}))"
+                ),
             )
         } else if shape.kind == ScalarType::Object {
             let mut nodes = Vec::new();
             let mut json = Vec::new();
             let mut bad = Vec::new();
+            let mut costs = Vec::new();
             for (index, (key, child)) in shape.properties.iter().enumerate() {
                 let property = object::property(layout, &value, key)?;
                 nodes.push(self.node(
@@ -221,12 +241,21 @@ impl Compiler {
                 let node = format!("tupleElement({children},{})", index + 1);
                 json.push((key.clone(), format!("tupleElement({node},1)")));
                 bad.push(format!("tupleElement({node},2)"));
+                costs.push(format!("tupleElement({node},3)+toUInt64({})*if(tupleElement({node},1)='{{\"t\":0}}',1,2)",key.len()));
             }
             bad.extend(object::guards(layout, &value, &path_value)?);
             invalid.push(format!("{state}=2 AND ({})", joined(&bad, " OR ", "false")));
             (
                 format!("concat('{{\"t\":6,\"o\":',{},'}}')", object_json(json)),
                 Some(format!("tuple({})", nodes.join(","))),
+                format!(
+                    "toUInt64(272)+({})",
+                    if costs.is_empty() {
+                        "0".into()
+                    } else {
+                        costs.join("+")
+                    }
+                ),
             )
         } else {
             invalid.push(format!("{state}=2 AND (isNull({value}) OR {descendant})"));
@@ -264,11 +293,16 @@ impl Compiler {
             (
                 format!("concat('{{\"t\":{tag},\"{key}\":',{encoded},'}}')"),
                 None,
+                if shape.kind == ScalarType::String {
+                    format!("toUInt64(272)+length(ifNull({value},''))")
+                } else {
+                    "toUInt64(272)".into()
+                },
             )
         };
         let json = format!("multiIf({state}=0,'{{\"t\":0}}',{state}=1,'{{\"t\":1}}',{payload})");
         let mut body = format!(
-            "tuple({json},toUInt8({}))",
+            "tuple({json},toUInt8({}),multiIf({state}=0,toUInt64(128),{state}=1,toUInt64(144),{cost}))",
             joined(&invalid, " OR ", "false")
         );
         if let Some(binding) = child_binding {
@@ -286,7 +320,7 @@ impl Compiler {
             result
         } else {
             format!(
-                "if({physical_present},{result},tuple('{{\"t\":0}}',toUInt8({})))",
+                "if({physical_present},{result},tuple('{{\"t\":0}}',toUInt8({}),toUInt64(128)))",
                 !shape.optional
             )
         };
@@ -410,6 +444,10 @@ pub(super) fn payload(layout: &Value, contract: &Contract) -> Result<String, Pro
         object_json(json)
     );
     checks.push("length(__rsigma_encoded_payload)>1048576".into());
+    let costs = (1..=nodes.len())
+        .map(|index| format!("tupleElement(tupleElement(__rsigma_tagged,{index}),3)"))
+        .collect::<Vec<_>>();
+    checks.push(format!("arraySum([{}])>4194304", costs.join(",")));
     let input = format!("tuple({})", nodes.join(","));
     let output = bind(
         "__rsigma_encoded_payload",

@@ -55,9 +55,12 @@ JSON profiles also accept `type: number` and `scalar_or_array: true`, preserving
 numeric categories and per-event cardinality. Explicit `type: array` / `items`
 shapes preserve nested arrays and their null states. Sigma 3 supports chained
 signed indices and indexed prefixes before a quantified scope. Flat storage
-remains fixed-typed; recursive array contracts are not yet accepted by the
-retained `ecspect.parquet.v1` sidecar adapter. Native SDK/Iceberg recursive-array
-fixtures remain unqualified.
+remains fixed-typed. The retained `ecspect.parquet.v1` sidecar adapter also
+accepts recursive array contracts: controlled physical-row tests cover payloads,
+detections, correlations, restoration, nested markers, physical types and
+per-array/cumulative projection budgets. This projection budget covers selected
+canonical values; original SDK admission remains required for the whole document.
+Native SDK/Iceberg recursive-array fixtures remain unqualified.
 Implicit paths preserve encounter order, duplicates and terminal array nesting:
 zero hits mean missing, one hit retains its value, several hits form an array.
 Within a member scope, lookup returns the first hit, matching the evaluator.
