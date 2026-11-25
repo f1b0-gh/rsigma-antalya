@@ -36,13 +36,13 @@ No ratio is computed from unsupported or semantically different output.
 
 | Case | RSigma | pySigma CH | pySigma ES\|QL | pySigma Lucene |
 |---|---:|---:|---:|---:|
-| contains | 0.054 | 0.835 | 1.155 | 0.889 |
-| prefix | 0.034 | 0.867 | 0.776 | 1.146 |
-| suffix | 0.034 | 0.710 | 1.138 | 1.001 |
-| numeric | 0.046 | 0.770 | 0.752 | 0.721 |
-| explicit_null | 0.032 | 0.670 | 1.114 | 0.823 |
-| empty_string | 0.045 | 1.048 | 1.267 | 0.928 |
-| negation | 0.041 | 0.622 | 0.980 | 0.807 |
+| contains | 0.050 | 1.348 | 1.588 | 1.750 |
+| prefix | 0.069 | 1.450 | 1.609 | 1.650 |
+| suffix | 0.056 | 1.394 | 1.494 | 1.378 |
+| numeric | 0.080 | 1.456 | 1.752 | 1.833 |
+| explicit_null | 0.039 | 0.765 | 1.035 | 1.458 |
+| empty_string | 0.050 | 1.091 | 1.589 | 1.496 |
+| negation | 0.067 | 1.262 | 1.131 | 1.368 |
 
 ## Actual query execution
 
@@ -52,35 +52,53 @@ returns correlation buckets. A dash means excluded before timing.
 
 | Case | RSigma → Antalya | pySigma → Antalya | ES\|QL | Lucene |
 |---|---:|---:|---:|---:|
-| array_member | 66.69 / 69.03 | — | — | 4.69 / 5.44 |
-| cased | 77.81 / 83.31 | — | — | — |
-| contains | 92.37 / 94.77 | 89.65 / 104.93 | 30.80 / 39.76 | 9.59 / 12.27 |
-| count | 236.57 / 249.20 | — | 87.66 / 203.33 | — |
-| distinct | 302.29 / 327.17 | — | 82.31 / 91.95 | — |
-| empty_string | 39.97 / 42.27 | 36.07 / 48.52 | 18.13 / 28.70 | 4.95 / 6.36 |
-| equal | 78.18 / 85.89 | — | 16.17 / 18.32 | 5.69 / 6.61 |
-| explicit_null | 8.83 / 13.83 | 8.50 / 9.83 | 11.08 / 14.66 | 5.04 / 7.30 |
-| negation | 56.76 / 66.01 | 38.96 / 58.06 | 15.06 / 16.91 | 4.76 / 6.10 |
-| numeric | 4217.05 / 6045.45 | 13.81 / 14.28 | 15.78 / 42.32 | 4.88 / 5.81 |
-| prefix | 75.20 / 84.74 | 118.18 / 144.59 | 25.83 / 35.17 | 8.56 / 23.92 |
-| regex | 81.60 / 117.28 | 61.38 / 80.01 | — | — |
-| suffix | 98.51 / 118.86 | 86.19 / 127.56 | 26.49 / 30.23 | 9.40 / 14.25 |
-| uppercase_literal | 57.10 / 60.43 | — | 13.45 / 15.99 | 5.32 / 12.74 |
+| array_member | 118.48 / 134.27 | — | — | 6.01 / 6.51 |
+| cased | 71.00 / 83.06 | — | — | — |
+| contains | 90.65 / 103.07 | 91.35 / 107.13 | 24.72 / 50.14 | 8.09 / 22.28 |
+| count | 354.36 / 420.67 | — | 103.49 / 452.79 | — |
+| distinct | 531.14 / 584.48 | — | 91.62 / 97.44 | — |
+| empty_string | 58.30 / 61.54 | 55.38 / 62.03 | 25.19 / 39.88 | 6.15 / 9.07 |
+| equal | 67.76 / 78.05 | — | 18.10 / 30.53 | 6.42 / 8.53 |
+| explicit_null | 15.43 / 17.60 | 14.84 / 15.87 | 17.48 / 22.77 | 5.82 / 8.64 |
+| negation | 87.21 / 104.92 | 59.00 / 62.73 | 23.14 / 26.30 | 7.13 / 8.13 |
+| numeric | 234.91 / 261.85 | 33.85 / 37.22 | 25.08 / 40.98 | 8.36 / 14.74 |
+| prefix | 78.05 / 89.01 | 118.13 / 129.96 | 20.66 / 35.13 | 7.77 / 25.27 |
+| regex | 74.24 / 93.84 | 91.19 / 94.61 | — | — |
+| suffix | 74.97 / 86.82 | 56.13 / 86.25 | 20.84 / 40.44 | 10.29 / 13.42 |
+| uppercase_literal | 89.35 / 94.24 | — | 21.17 / 26.32 | 8.22 / 11.61 |
 
 Substring case across sizes, median wall milliseconds:
 
 | Rows | RSigma → Antalya | pySigma → Antalya | ES\|QL | Lucene |
 |---:|---:|---:|---:|---:|
-| 10,000 | 21.34 | 11.28 | 39.20 | 16.65 |
-| 100,000 | 27.91 | 17.85 | 28.66 | 14.42 |
-| 1,000,000 | 92.37 | 89.65 | 30.80 | 9.59 |
+| 10,000 | 35.33 | 22.46 | 62.97 | 35.49 |
+| 100,000 | 34.98 | 25.16 | 31.41 | 10.06 |
+| 1,000,000 | 90.65 | 91.35 | 24.72 | 8.09 |
+
+## Native numeric predicates
+
+Physical Int8–Int64, UInt8–UInt64 and Float32/Float64 columns now bypass
+text parsing and Dynamic boxing. Integers retain exact comparisons; Nullable
+and LowCardinality wrappers keep their existing semantics. String and JSON
+coercion still use the general path. Real engine-plan regressions verify that
+the parser and Dynamic actions disappear with short-circuiting disabled.
+
+Paired numeric comparison on the same one-million-row table and service:
+baseline SQL generated at commit `fff9590c64aa`, current SQL, and pySigma SQL.
+Each returns exactly 375,000 matches. Two warmups and seven samples use rotating
+route order; this isolates the SQL change from differences between engine instances.
+
+| Numeric SQL | Median ms | p95 ms |
+|---|---:|---:|
+| Before optimization | 6764.39 | 7388.99 |
+| Current RSigma | 224.49 | 271.81 |
+| pySigma ClickHouse | 32.73 | 40.12 |
+
+The ratio of paired median wall times is **30.1×** for this fixture.
+The paired timings are a separate series from the general table above. They
+do not establish a universal speedup, particularly for String/JSON inputs.
 
 ## Interpretation
-
-The numeric comparison is a clear optimization target: its RSigma query takes
-about 4.22 seconds versus 13.81 milliseconds for pySigma on the same Antalya
-fixture. This is an observed query cost, not a profiled root cause or a reason
-to weaken exact numeric semantics.
 
 Conversion and execution are different costs. The tables compare the same
 admitted logical cases, but the generated SQL and physical access paths differ.
@@ -90,7 +108,7 @@ Both services have two CPU quotas and 1,536 MiB memory; Antalya queries use at m
 two threads and 1 GiB, while Elasticsearch has a 768 MiB heap.
 Query/result caches are disabled; OS/page caches remain warm. Queries run
 sequentially on a shared AMD Ryzen 5 PRO 4650U host (12 logical CPUs, about
-14.8 GiB RAM), without CPU pinning; the starting one-minute load was 10.87.
+14.8 GiB RAM), without CPU pinning; the starting one-minute load was 20.55.
 The repeated eight-pattern dataset is highly compressible; selected distinct values number at most two per
 group. Seven samples do not establish a stable tail-latency distribution.
 

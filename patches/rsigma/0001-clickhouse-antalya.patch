@@ -8092,10 +8092,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..27cd5f892497a9c4b3150419059707c8d231056b
+index 0000000000000000000000000000000000000000..c8af60d2a14b45d9e63ee38f8510d1fa793a5894
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2277 @@
+@@ -0,0 +1,2282 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -9398,7 +9398,12 @@ index 0000000000000000000000000000000000000000..27cd5f892497a9c4b3150419059707c8
 +            let source_float = scalar::float_value(value_expr);
 +            let parsed = numeric::parse_float("__rsigma_numeric_text");
 +            let integer = numeric::parse_integer("__rsigma_numeric_text");
-+            Ok(format!("arrayElement(arrayMap((__rsigma_numeric_text, __rsigma_numeric_float) -> arrayElement(arrayMap((__rsigma_numeric_integer, __rsigma_numeric_value) -> {condition}, [if(isNull(__rsigma_numeric_float), {integer}, CAST(NULL, 'Nullable(Int128)'))], [coalesce(__rsigma_numeric_float, {parsed})]), 1), [{raw}], [{source_float}]), 1)"))
++            let fallback = format!("arrayElement(arrayMap((__rsigma_numeric_text, __rsigma_numeric_float) -> arrayElement(arrayMap((__rsigma_numeric_integer, __rsigma_numeric_value) -> {condition}, [if(isNull(__rsigma_numeric_float), {integer}, CAST(NULL, 'Nullable(Int128)'))], [coalesce(__rsigma_numeric_float, {parsed})]), 1), [{raw}], [{source_float}]), 1)");
++            Ok(if dynamic {
++                fallback
++            } else {
++                numeric::native_dispatch(value_expr, condition, &fallback)
++            })
 +        })
 +    }
 +
@@ -10375,10 +10380,10 @@ index 0000000000000000000000000000000000000000..27cd5f892497a9c4b3150419059707c8
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/numeric.rs b/crates/rsigma-convert/src/backends/clickhouse/numeric.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b6d42b36388dd3187eb62059742f9b96b52dd2a6
+index 0000000000000000000000000000000000000000..458a262d5c459f70ab4d08ad98c42044635f2d6a
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/numeric.rs
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,160 @@
 +//! Rust-compatible decimal parsing for numeric predicates and state, including signed
 +//! underflow and overflow. Invalid syntax remains SQL NULL, distinct from NaN.
 +
@@ -10517,6 +10522,27 @@ index 0000000000000000000000000000000000000000..b6d42b36388dd3187eb62059742f9b96
 +    } else {
 +        format!("__rsigma_numeric_value {op} {literal}")
 +    }
++}
++
++/// Native column types are constant, so the analyzer can discard text parsing
++/// before execution, including when conditional short-circuiting is disabled.
++/// Casting inactive lanes to Nullable(Nothing) keeps all physical source types
++/// valid without boxing native values in Dynamic or parsing their text.
++pub(super) fn native_dispatch(value: &str, condition: &str, fallback: &str) -> String {
++    let ty = format!(
++        "replaceAll(replaceAll(replaceAll(toTypeName({value}), 'LowCardinality(', ''), 'Nullable(', ''), ')', '')"
++    );
++    let integers = "'Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'";
++    let integer =
++        format!("accurateCastOrNull({value}, if({ty} IN ({integers}), 'Int128', 'Nothing'))");
++    let float = format!(
++        "coalesce(accurateCastOrNull({value}, if({ty} IN ('Float32','Float64'), 'Float64', 'Nothing')), toFloat64(__rsigma_numeric_integer))"
++    );
++    let result = bind("__rsigma_numeric_value", &float, condition.to_owned());
++    let result = bind("__rsigma_numeric_integer", &integer, result);
++    // One outer IF is intentional: the pinned analyzer eliminates its constant
++    // false arm, whereas multiIf/nested dispatch can retain parser actions.
++    format!("if({ty} IN ({integers},'Float32','Float64'), {result}, {fallback})")
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/re2.rs b/crates/rsigma-convert/src/backends/clickhouse/re2.rs
 new file mode 100644
@@ -14045,10 +14071,10 @@ index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c
                  .into_iter()
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..98f0f1dcc893fb844566935fedb4e1b17692c7c3
+index 0000000000000000000000000000000000000000..db95cba316d03b0840071a0fffef8a326080feab
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2739 @@
+@@ -0,0 +1,2741 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -14106,6 +14132,8 @@ index 0000000000000000000000000000000000000000..98f0f1dcc893fb844566935fedb4e1b1
 +mod json_text;
 +#[path = "clickhouse_regressions/keywords.rs"]
 +mod keywords;
++#[path = "clickhouse_regressions/numeric_native.rs"]
++mod numeric_native;
 +#[path = "clickhouse_regressions/ordinary_numeric.rs"]
 +mod ordinary_numeric;
 +#[path = "clickhouse_regressions/unsigned.rs"]
@@ -20216,6 +20244,223 @@ index 0000000000000000000000000000000000000000..2a9682162eb1a678ad8e44d0bbbb3052
 +    }
 +    Ok(())
 +}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs b/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1e8f15c862362826994404d135227771bd0c013
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs
+@@ -0,0 +1,211 @@
++use super::*;
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_numeric_plans_skip_text_parsing() -> TestResult<()> {
++    let yaml = "title: native numeric\nlogsource: {category: test}\ndetection:\n  s: {Value|gte: 4}\n  condition: s\n";
++    let query = one_query(yaml, "default", &[])?;
++    for ty in [
++        "Int64",
++        "UInt64",
++        "Float64",
++        "Nullable(Int64)",
++        "LowCardinality(Nullable(UInt64))",
++    ] {
++        let plan = execute(&format!(
++            "SET allow_suspicious_low_cardinality_types=1; SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(Value {ty}) ENGINE=Memory; EXPLAIN actions=1 SELECT count() FROM ({query});"
++        ))?;
++        assert!(
++            !plan.lines().any(|line| line.contains("FUNCTION ")
++                && (line.contains("__rsigma_parse_")
++                    || line.contains("__rsigma_int_text")
++                    || line.contains("FUNCTION toString(")
++                    || line.contains("Dynamic"))),
++            "native {ty} still evaluates textual parsing or Dynamic dispatch: {plan}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_numeric_widths_nulls_and_arrays_preserve_exact_results() -> TestResult<()> {
++    use rsigma_eval::{Engine, JsonEvent};
++    use serde_json::{Value, json};
++    let signed = vec![
++        json!(i64::MIN),
++        json!(-9007199254740993i64),
++        json!(-1),
++        json!(0),
++        json!(9007199254740992i64),
++        json!(9007199254740993i64),
++        json!(i64::MAX),
++        Value::Null,
++    ];
++    let unsigned = vec![
++        json!(0u64),
++        json!(1u64),
++        json!(9007199254740992u64),
++        json!(9007199254740993u64),
++        json!(9223372036854775807u64),
++        json!(9223372036854775808u64),
++        json!(u64::MAX),
++        Value::Null,
++    ];
++    let floats = vec![
++        json!(-0.0),
++        json!(1e-16),
++        json!(4.0),
++        json!(4.5),
++        json!(9007199254740992.0),
++        json!(18446744073709551616.0),
++        Value::Null,
++    ];
++    let mut cases = vec![
++        ("Nullable(Int64)".to_owned(), signed.clone(), false),
++        ("Nullable(UInt64)".to_owned(), unsigned.clone(), false),
++        (
++            "LowCardinality(Nullable(UInt64))".to_owned(),
++            unsigned.clone(),
++            false,
++        ),
++        ("Nullable(Float64)".to_owned(), floats, false),
++        (
++            "Array(Nullable(Int64))".to_owned(),
++            signed.iter().map(|v| json!([null, v])).collect(),
++            true,
++        ),
++        (
++            "Array(Nullable(UInt64))".to_owned(),
++            unsigned.iter().map(|v| json!([null, v])).collect(),
++            true,
++        ),
++        (
++            "String".to_owned(),
++            vec![
++                json!("18446744073709551615"),
++                json!("+0004"),
++                json!("1e999"),
++                json!("-1e-999"),
++                json!("NaN"),
++                json!(" 4"),
++                json!(""),
++            ],
++            false,
++        ),
++        ("Bool".to_owned(), vec![json!(false), json!(true)], false),
++    ];
++    for ty in [
++        "Int8", "Int16", "Int32", "UInt8", "UInt16", "UInt32", "Float32",
++    ] {
++        cases.push((
++            format!("LowCardinality(Nullable({ty}))"),
++            vec![
++                json!(0),
++                json!(1),
++                json!(3),
++                json!(4),
++                json!(5),
++                Value::Null,
++            ],
++            false,
++        ));
++    }
++    for (ty, values, array) in cases {
++        let rows = values
++            .iter()
++            .enumerate()
++            .map(|(id, v)| format!("({id},{})", sql_value(v)))
++            .collect::<Vec<_>>()
++            .join(",");
++        let mut sql = format!(
++            "SET allow_suspicious_low_cardinality_types=1; SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(id UInt64,Value {ty}) ENGINE=Memory; INSERT INTO security_events VALUES {rows};"
++        );
++        let mut expected = String::new();
++        for (index, selection) in [
++            "Value|gte: 4",
++            "Value: 9007199254740993",
++            "Value: 18446744073709551615",
++            "Value|lt: 0",
++            "Value|gt: 9223372036854775807",
++            "Value|lte: 18446744073709551615",
++            "Value: 9007199254740992.0",
++            "Value: 0.0",
++            "Value: [-1,18446744073709551615]",
++            "Value|all: [0,4]",
++        ]
++        .iter()
++        .enumerate()
++        {
++            let yaml = format!(
++                "title: native\nlogsource: {{category: test}}\ndetection:\n  s: {{{selection}}}\n  condition: s\n"
++            );
++            let mut engine = Engine::new();
++            engine.add_collection(&parse_sigma_yaml(&yaml)?)?;
++            for (id, value) in values.iter().enumerate() {
++                if !engine
++                    .evaluate(&JsonEvent::borrow(&json!({"Value":value})))
++                    .is_empty()
++                {
++                    expected.push_str(&format!("{index}\t{id}\n"));
++                }
++            }
++            let query = one_query(
++                &yaml,
++                "default",
++                if array {
++                    &[("array_fields", "Value")]
++                } else {
++                    &[]
++                },
++            )?;
++            sql.push_str(&format!(
++                "SELECT {index},id FROM ({query}) ORDER BY id FORMAT TSV;"
++            ));
++        }
++        assert_eq!(execute(&sql)?, expected, "{ty}");
++    }
++    Ok(())
++}
++
++fn sql_value(value: &serde_json::Value) -> String {
++    match value {
++        serde_json::Value::String(v) => rsigma_convert::backends::clickhouse::str_literal(v),
++        serde_json::Value::Array(v) => format!(
++            "[{}]",
++            v.iter().map(sql_value).collect::<Vec<_>>().join(",")
++        ),
++        serde_json::Value::Null => "NULL".to_owned(),
++        other => other.to_string(),
++    }
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_numeric_float_special_values_survive_direct_casts() -> TestResult<()> {
++    let mut sql = "SET precise_float_parsing=1; SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(id UInt8,Value Nullable(Float64)) ENGINE=Memory; INSERT INTO security_events VALUES (0,toFloat64('-inf')),(1,toFloat64('-0')),(2,0),(3,toFloat64('1e-300')),(4,1),(5,toFloat64('inf')),(6,toFloat64('nan')),(7,NULL);".to_owned();
++    let mut expected = String::new();
++    for (index, (selection, ids)) in [
++        ("Value|gte: 0", &[1, 2, 3, 4, 5][..]),
++        ("Value: 0.0", &[1, 2, 3][..]),
++        ("Value: 0", &[1, 2][..]),
++        ("Value|gt: 18446744073709551615", &[5][..]),
++        ("Value|lt: -9223372036854775808", &[0][..]),
++    ]
++    .iter()
++    .enumerate()
++    {
++        let yaml = format!(
++            "title: special\nlogsource: {{category: test}}\ndetection:\n  s: {{{selection}}}\n  condition: s\n"
++        );
++        let query = one_query(&yaml, "default", &[])?;
++        sql.push_str(&format!(
++            "SELECT {index},id FROM ({query}) ORDER BY id FORMAT TSV;"
++        ));
++        for id in *ids {
++            expected.push_str(&format!("{index}\t{id}\n"));
++        }
++    }
++    assert_eq!(execute(&sql)?, expected);
++    Ok(())
++}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs b/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..c70d7003c879dd0d2387ecd5840cdbc5ebb8c4b0
@@ -24676,11 +24921,11 @@ index 0000000000000000000000000000000000000000..17f4a60f3cad93a30017073af1181b54
 +    condition: keywords
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/large_integers.sql b/crates/rsigma-convert/tests/golden/clickhouse/large_integers.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..8d28c0a8b037c6faae7efb7f2af28fa439fa90ec
+index 0000000000000000000000000000000000000000..473ededb5cf93b73772e01ebd4896e3b0ba86da6
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/golden/clickhouse/large_integers.sql
 @@ -0,0 +1 @@
-+SELECT * FROM security_events WHERE arrayElement(arrayMap((__rsigma_numeric_text, __rsigma_numeric_float) -> arrayElement(arrayMap((__rsigma_numeric_integer, __rsigma_numeric_value) -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer = 9007199254740993, __rsigma_numeric_value = 9007199254740993), [if(isNull(__rsigma_numeric_float), arrayElement(arrayMap(__rsigma_int_text -> arrayElement(arrayMap(__rsigma_int_digits -> arrayElement(arrayMap(__rsigma_int_valid -> if(__rsigma_int_valid,accurateCastOrNull(if(__rsigma_int_valid,__rsigma_int_text,'0'),'Int128'),CAST(NULL,'Nullable(Int128)')), [match(__rsigma_int_text,'^[+-]?[0-9]+$') AND if(startsWith(__rsigma_int_text,'-'),length(__rsigma_int_digits)<19 OR (length(__rsigma_int_digits)=19 AND __rsigma_int_digits<='9223372036854775808'),length(__rsigma_int_digits)<20 OR (length(__rsigma_int_digits)=20 AND __rsigma_int_digits<='18446744073709551615'))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_int_text,'^[+-]',''),'^0+','')]), 1), [ifNull(__rsigma_numeric_text,'')]), 1), CAST(NULL, 'Nullable(Int128)'))], [coalesce(__rsigma_numeric_float, arrayElement(arrayMap(__rsigma_parse_raw -> arrayElement(arrayMap(__rsigma_parse_native -> arrayElement(arrayMap(__rsigma_parse_decimal -> arrayElement(arrayMap(__rsigma_parse_parts -> arrayElement(arrayMap(__rsigma_parse_mantissa -> arrayElement(arrayMap(__rsigma_parse_exponent_digits -> arrayElement(arrayMap(__rsigma_parse_exponent -> arrayElement(arrayMap(__rsigma_parse_digits -> arrayElement(arrayMap(__rsigma_parse_order -> arrayElement(arrayMap(__rsigma_parse_json -> if(__rsigma_parse_decimal OR (match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')), ifNull(__rsigma_parse_native, if(throwIf(isNull(__rsigma_parse_native) AND ((match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')) OR (__rsigma_parse_decimal AND notEmpty(__rsigma_parse_digits) AND __rsigma_parse_order >= -323 AND NOT (__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')) AND NOT isValidJSON(__rsigma_parse_json))), 'RSigma: numeric parser cannot preserve this decimal value') = 0, if(empty(__rsigma_parse_digits), if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), if((__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')), if(startsWith(__rsigma_parse_raw, '-'), toFloat64('-inf'), toFloat64('inf')), if(__rsigma_parse_order < -323, if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), JSONExtractFloat(__rsigma_parse_json)))), toFloat64(0))), CAST(NULL, 'Nullable(Float64)')), [concat(if(startsWith(__rsigma_parse_raw, '-'), '-', ''), substring(__rsigma_parse_digits, 1, 1), '.', if(length(__rsigma_parse_digits) > 1, substring(__rsigma_parse_digits, 2), '0'), 'e', toString(__rsigma_parse_order - 1))]), 1), [toInt128(length(__rsigma_parse_digits)) + __rsigma_parse_exponent - (if(position(__rsigma_parse_mantissa, '.') = 0, toInt128(0), toInt128(length(__rsigma_parse_mantissa)) - toInt128(position(__rsigma_parse_mantissa, '.'))))]), 1), [replaceRegexpOne(replaceAll(__rsigma_parse_mantissa, '.', ''), '^0+', '')]), 1), [if(startsWith(__rsigma_parse_parts[2], '-'), toInt128(-1), toInt128(1)) * least(toInt128(length(__rsigma_parse_raw)) + 1000, if(length(__rsigma_parse_exponent_digits) > 38, toInt128(length(__rsigma_parse_raw)) + 1000, toInt128OrZero(__rsigma_parse_exponent_digits)))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_parse_parts[2], '^[+-]', ''), '^0+', '')]), 1), [replaceRegexpOne(__rsigma_parse_parts[1], '^[+-]', '')]), 1), [splitByChar('e', replaceAll(__rsigma_parse_raw, 'E', 'e'))]), 1), [match(__rsigma_parse_raw, '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')]), 1), [toFloat64OrNull(__rsigma_parse_raw)]), 1), [ifNull(__rsigma_numeric_text, '')]), 1))]), 1), [toString(pid)], [arrayElement(arrayMap(__rsigma_numeric_value -> coalesce(dynamicElement(__rsigma_numeric_value, 'Float64'), toFloat64(dynamicElement(__rsigma_numeric_value, 'Float32'))), [CAST(CAST(pid, if(startsWith(toTypeName(pid), 'LowCardinality('), substring(toTypeName(pid), 16, greatest(0, toInt64(length(toTypeName(pid))) - 16)), toTypeName(pid))), 'Dynamic')]), 1)]), 1) AND arrayElement(arrayMap((__rsigma_numeric_text, __rsigma_numeric_float) -> arrayElement(arrayMap((__rsigma_numeric_integer, __rsigma_numeric_value) -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer > 9007199254740993, __rsigma_numeric_value > 9007199254740993), [if(isNull(__rsigma_numeric_float), arrayElement(arrayMap(__rsigma_int_text -> arrayElement(arrayMap(__rsigma_int_digits -> arrayElement(arrayMap(__rsigma_int_valid -> if(__rsigma_int_valid,accurateCastOrNull(if(__rsigma_int_valid,__rsigma_int_text,'0'),'Int128'),CAST(NULL,'Nullable(Int128)')), [match(__rsigma_int_text,'^[+-]?[0-9]+$') AND if(startsWith(__rsigma_int_text,'-'),length(__rsigma_int_digits)<19 OR (length(__rsigma_int_digits)=19 AND __rsigma_int_digits<='9223372036854775808'),length(__rsigma_int_digits)<20 OR (length(__rsigma_int_digits)=20 AND __rsigma_int_digits<='18446744073709551615'))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_int_text,'^[+-]',''),'^0+','')]), 1), [ifNull(__rsigma_numeric_text,'')]), 1), CAST(NULL, 'Nullable(Int128)'))], [coalesce(__rsigma_numeric_float, arrayElement(arrayMap(__rsigma_parse_raw -> arrayElement(arrayMap(__rsigma_parse_native -> arrayElement(arrayMap(__rsigma_parse_decimal -> arrayElement(arrayMap(__rsigma_parse_parts -> arrayElement(arrayMap(__rsigma_parse_mantissa -> arrayElement(arrayMap(__rsigma_parse_exponent_digits -> arrayElement(arrayMap(__rsigma_parse_exponent -> arrayElement(arrayMap(__rsigma_parse_digits -> arrayElement(arrayMap(__rsigma_parse_order -> arrayElement(arrayMap(__rsigma_parse_json -> if(__rsigma_parse_decimal OR (match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')), ifNull(__rsigma_parse_native, if(throwIf(isNull(__rsigma_parse_native) AND ((match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')) OR (__rsigma_parse_decimal AND notEmpty(__rsigma_parse_digits) AND __rsigma_parse_order >= -323 AND NOT (__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')) AND NOT isValidJSON(__rsigma_parse_json))), 'RSigma: numeric parser cannot preserve this decimal value') = 0, if(empty(__rsigma_parse_digits), if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), if((__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')), if(startsWith(__rsigma_parse_raw, '-'), toFloat64('-inf'), toFloat64('inf')), if(__rsigma_parse_order < -323, if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), JSONExtractFloat(__rsigma_parse_json)))), toFloat64(0))), CAST(NULL, 'Nullable(Float64)')), [concat(if(startsWith(__rsigma_parse_raw, '-'), '-', ''), substring(__rsigma_parse_digits, 1, 1), '.', if(length(__rsigma_parse_digits) > 1, substring(__rsigma_parse_digits, 2), '0'), 'e', toString(__rsigma_parse_order - 1))]), 1), [toInt128(length(__rsigma_parse_digits)) + __rsigma_parse_exponent - (if(position(__rsigma_parse_mantissa, '.') = 0, toInt128(0), toInt128(length(__rsigma_parse_mantissa)) - toInt128(position(__rsigma_parse_mantissa, '.'))))]), 1), [replaceRegexpOne(replaceAll(__rsigma_parse_mantissa, '.', ''), '^0+', '')]), 1), [if(startsWith(__rsigma_parse_parts[2], '-'), toInt128(-1), toInt128(1)) * least(toInt128(length(__rsigma_parse_raw)) + 1000, if(length(__rsigma_parse_exponent_digits) > 38, toInt128(length(__rsigma_parse_raw)) + 1000, toInt128OrZero(__rsigma_parse_exponent_digits)))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_parse_parts[2], '^[+-]', ''), '^0+', '')]), 1), [replaceRegexpOne(__rsigma_parse_parts[1], '^[+-]', '')]), 1), [splitByChar('e', replaceAll(__rsigma_parse_raw, 'E', 'e'))]), 1), [match(__rsigma_parse_raw, '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')]), 1), [toFloat64OrNull(__rsigma_parse_raw)]), 1), [ifNull(__rsigma_numeric_text, '')]), 1))]), 1), [toString(session_id)], [arrayElement(arrayMap(__rsigma_numeric_value -> coalesce(dynamicElement(__rsigma_numeric_value, 'Float64'), toFloat64(dynamicElement(__rsigma_numeric_value, 'Float32'))), [CAST(CAST(session_id, if(startsWith(toTypeName(session_id), 'LowCardinality('), substring(toTypeName(session_id), 16, greatest(0, toInt64(length(toTypeName(session_id))) - 16)), toTypeName(session_id))), 'Dynamic')]), 1)]), 1) AND arrayExists(v -> v ILIKE '%9007199254740993%', [* APPLY toString]) SETTINGS precise_float_parsing = 1
++SELECT * FROM security_events WHERE if(replaceAll(replaceAll(replaceAll(toTypeName(pid), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64','Float32','Float64'), arrayElement(arrayMap(__rsigma_numeric_integer -> arrayElement(arrayMap(__rsigma_numeric_value -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer = 9007199254740993, __rsigma_numeric_value = 9007199254740993), [coalesce(accurateCastOrNull(pid, if(replaceAll(replaceAll(replaceAll(toTypeName(pid), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32','Float64'), 'Float64', 'Nothing')), toFloat64(__rsigma_numeric_integer))]), 1), [accurateCastOrNull(pid, if(replaceAll(replaceAll(replaceAll(toTypeName(pid), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'), 'Int128', 'Nothing'))]), 1), arrayElement(arrayMap((__rsigma_numeric_text, __rsigma_numeric_float) -> arrayElement(arrayMap((__rsigma_numeric_integer, __rsigma_numeric_value) -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer = 9007199254740993, __rsigma_numeric_value = 9007199254740993), [if(isNull(__rsigma_numeric_float), arrayElement(arrayMap(__rsigma_int_text -> arrayElement(arrayMap(__rsigma_int_digits -> arrayElement(arrayMap(__rsigma_int_valid -> if(__rsigma_int_valid,accurateCastOrNull(if(__rsigma_int_valid,__rsigma_int_text,'0'),'Int128'),CAST(NULL,'Nullable(Int128)')), [match(__rsigma_int_text,'^[+-]?[0-9]+$') AND if(startsWith(__rsigma_int_text,'-'),length(__rsigma_int_digits)<19 OR (length(__rsigma_int_digits)=19 AND __rsigma_int_digits<='9223372036854775808'),length(__rsigma_int_digits)<20 OR (length(__rsigma_int_digits)=20 AND __rsigma_int_digits<='18446744073709551615'))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_int_text,'^[+-]',''),'^0+','')]), 1), [ifNull(__rsigma_numeric_text,'')]), 1), CAST(NULL, 'Nullable(Int128)'))], [coalesce(__rsigma_numeric_float, arrayElement(arrayMap(__rsigma_parse_raw -> arrayElement(arrayMap(__rsigma_parse_native -> arrayElement(arrayMap(__rsigma_parse_decimal -> arrayElement(arrayMap(__rsigma_parse_parts -> arrayElement(arrayMap(__rsigma_parse_mantissa -> arrayElement(arrayMap(__rsigma_parse_exponent_digits -> arrayElement(arrayMap(__rsigma_parse_exponent -> arrayElement(arrayMap(__rsigma_parse_digits -> arrayElement(arrayMap(__rsigma_parse_order -> arrayElement(arrayMap(__rsigma_parse_json -> if(__rsigma_parse_decimal OR (match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')), ifNull(__rsigma_parse_native, if(throwIf(isNull(__rsigma_parse_native) AND ((match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')) OR (__rsigma_parse_decimal AND notEmpty(__rsigma_parse_digits) AND __rsigma_parse_order >= -323 AND NOT (__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')) AND NOT isValidJSON(__rsigma_parse_json))), 'RSigma: numeric parser cannot preserve this decimal value') = 0, if(empty(__rsigma_parse_digits), if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), if((__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')), if(startsWith(__rsigma_parse_raw, '-'), toFloat64('-inf'), toFloat64('inf')), if(__rsigma_parse_order < -323, if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), JSONExtractFloat(__rsigma_parse_json)))), toFloat64(0))), CAST(NULL, 'Nullable(Float64)')), [concat(if(startsWith(__rsigma_parse_raw, '-'), '-', ''), substring(__rsigma_parse_digits, 1, 1), '.', if(length(__rsigma_parse_digits) > 1, substring(__rsigma_parse_digits, 2), '0'), 'e', toString(__rsigma_parse_order - 1))]), 1), [toInt128(length(__rsigma_parse_digits)) + __rsigma_parse_exponent - (if(position(__rsigma_parse_mantissa, '.') = 0, toInt128(0), toInt128(length(__rsigma_parse_mantissa)) - toInt128(position(__rsigma_parse_mantissa, '.'))))]), 1), [replaceRegexpOne(replaceAll(__rsigma_parse_mantissa, '.', ''), '^0+', '')]), 1), [if(startsWith(__rsigma_parse_parts[2], '-'), toInt128(-1), toInt128(1)) * least(toInt128(length(__rsigma_parse_raw)) + 1000, if(length(__rsigma_parse_exponent_digits) > 38, toInt128(length(__rsigma_parse_raw)) + 1000, toInt128OrZero(__rsigma_parse_exponent_digits)))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_parse_parts[2], '^[+-]', ''), '^0+', '')]), 1), [replaceRegexpOne(__rsigma_parse_parts[1], '^[+-]', '')]), 1), [splitByChar('e', replaceAll(__rsigma_parse_raw, 'E', 'e'))]), 1), [match(__rsigma_parse_raw, '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')]), 1), [toFloat64OrNull(__rsigma_parse_raw)]), 1), [ifNull(__rsigma_numeric_text, '')]), 1))]), 1), [toString(pid)], [arrayElement(arrayMap(__rsigma_numeric_value -> coalesce(dynamicElement(__rsigma_numeric_value, 'Float64'), toFloat64(dynamicElement(__rsigma_numeric_value, 'Float32'))), [CAST(CAST(pid, if(startsWith(toTypeName(pid), 'LowCardinality('), substring(toTypeName(pid), 16, greatest(0, toInt64(length(toTypeName(pid))) - 16)), toTypeName(pid))), 'Dynamic')]), 1)]), 1)) AND if(replaceAll(replaceAll(replaceAll(toTypeName(session_id), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64','Float32','Float64'), arrayElement(arrayMap(__rsigma_numeric_integer -> arrayElement(arrayMap(__rsigma_numeric_value -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer > 9007199254740993, __rsigma_numeric_value > 9007199254740993), [coalesce(accurateCastOrNull(session_id, if(replaceAll(replaceAll(replaceAll(toTypeName(session_id), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32','Float64'), 'Float64', 'Nothing')), toFloat64(__rsigma_numeric_integer))]), 1), [accurateCastOrNull(session_id, if(replaceAll(replaceAll(replaceAll(toTypeName(session_id), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'), 'Int128', 'Nothing'))]), 1), arrayElement(arrayMap((__rsigma_numeric_text, __rsigma_numeric_float) -> arrayElement(arrayMap((__rsigma_numeric_integer, __rsigma_numeric_value) -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer > 9007199254740993, __rsigma_numeric_value > 9007199254740993), [if(isNull(__rsigma_numeric_float), arrayElement(arrayMap(__rsigma_int_text -> arrayElement(arrayMap(__rsigma_int_digits -> arrayElement(arrayMap(__rsigma_int_valid -> if(__rsigma_int_valid,accurateCastOrNull(if(__rsigma_int_valid,__rsigma_int_text,'0'),'Int128'),CAST(NULL,'Nullable(Int128)')), [match(__rsigma_int_text,'^[+-]?[0-9]+$') AND if(startsWith(__rsigma_int_text,'-'),length(__rsigma_int_digits)<19 OR (length(__rsigma_int_digits)=19 AND __rsigma_int_digits<='9223372036854775808'),length(__rsigma_int_digits)<20 OR (length(__rsigma_int_digits)=20 AND __rsigma_int_digits<='18446744073709551615'))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_int_text,'^[+-]',''),'^0+','')]), 1), [ifNull(__rsigma_numeric_text,'')]), 1), CAST(NULL, 'Nullable(Int128)'))], [coalesce(__rsigma_numeric_float, arrayElement(arrayMap(__rsigma_parse_raw -> arrayElement(arrayMap(__rsigma_parse_native -> arrayElement(arrayMap(__rsigma_parse_decimal -> arrayElement(arrayMap(__rsigma_parse_parts -> arrayElement(arrayMap(__rsigma_parse_mantissa -> arrayElement(arrayMap(__rsigma_parse_exponent_digits -> arrayElement(arrayMap(__rsigma_parse_exponent -> arrayElement(arrayMap(__rsigma_parse_digits -> arrayElement(arrayMap(__rsigma_parse_order -> arrayElement(arrayMap(__rsigma_parse_json -> if(__rsigma_parse_decimal OR (match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')), ifNull(__rsigma_parse_native, if(throwIf(isNull(__rsigma_parse_native) AND ((match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')) OR (__rsigma_parse_decimal AND notEmpty(__rsigma_parse_digits) AND __rsigma_parse_order >= -323 AND NOT (__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')) AND NOT isValidJSON(__rsigma_parse_json))), 'RSigma: numeric parser cannot preserve this decimal value') = 0, if(empty(__rsigma_parse_digits), if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), if((__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')), if(startsWith(__rsigma_parse_raw, '-'), toFloat64('-inf'), toFloat64('inf')), if(__rsigma_parse_order < -323, if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), JSONExtractFloat(__rsigma_parse_json)))), toFloat64(0))), CAST(NULL, 'Nullable(Float64)')), [concat(if(startsWith(__rsigma_parse_raw, '-'), '-', ''), substring(__rsigma_parse_digits, 1, 1), '.', if(length(__rsigma_parse_digits) > 1, substring(__rsigma_parse_digits, 2), '0'), 'e', toString(__rsigma_parse_order - 1))]), 1), [toInt128(length(__rsigma_parse_digits)) + __rsigma_parse_exponent - (if(position(__rsigma_parse_mantissa, '.') = 0, toInt128(0), toInt128(length(__rsigma_parse_mantissa)) - toInt128(position(__rsigma_parse_mantissa, '.'))))]), 1), [replaceRegexpOne(replaceAll(__rsigma_parse_mantissa, '.', ''), '^0+', '')]), 1), [if(startsWith(__rsigma_parse_parts[2], '-'), toInt128(-1), toInt128(1)) * least(toInt128(length(__rsigma_parse_raw)) + 1000, if(length(__rsigma_parse_exponent_digits) > 38, toInt128(length(__rsigma_parse_raw)) + 1000, toInt128OrZero(__rsigma_parse_exponent_digits)))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_parse_parts[2], '^[+-]', ''), '^0+', '')]), 1), [replaceRegexpOne(__rsigma_parse_parts[1], '^[+-]', '')]), 1), [splitByChar('e', replaceAll(__rsigma_parse_raw, 'E', 'e'))]), 1), [match(__rsigma_parse_raw, '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')]), 1), [toFloat64OrNull(__rsigma_parse_raw)]), 1), [ifNull(__rsigma_numeric_text, '')]), 1))]), 1), [toString(session_id)], [arrayElement(arrayMap(__rsigma_numeric_value -> coalesce(dynamicElement(__rsigma_numeric_value, 'Float64'), toFloat64(dynamicElement(__rsigma_numeric_value, 'Float32'))), [CAST(CAST(session_id, if(startsWith(toTypeName(session_id), 'LowCardinality('), substring(toTypeName(session_id), 16, greatest(0, toInt64(length(toTypeName(session_id))) - 16)), toTypeName(session_id))), 'Dynamic')]), 1)]), 1)) AND arrayExists(v -> v ILIKE '%9007199254740993%', [* APPLY toString]) SETTINGS precise_float_parsing = 1
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/large_integers.yml b/crates/rsigma-convert/tests/golden/clickhouse/large_integers.yml
 new file mode 100644
 index 0000000000000000000000000000000000000000..2234412b53ba1d0dd22150c4ed185bc79cc7160b

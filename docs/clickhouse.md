@@ -127,6 +127,14 @@ cover large integer boundaries, subnormal values, Nullable and LowCardinality
 wrappers, and explicit JSON path types. Separate Float64/Float32 bit-pattern
 field-reference checks exercise the text conversion against Rust's formatting.
 
+Native Int8–Int64, UInt8–UInt64 and Float32/Float64 predicates select a direct
+typed path using the physical column type, including Nullable and LowCardinality
+wrappers. The query analyzer discards text parsers and Dynamic boxing from this
+path. Integers widen to Int128 without rounding; float comparisons keep their
+original bits and literal-specific semantics. Strings, Dynamic/JSON values and
+other physical types retain the general coercion path. See the
+[measured comparison](performance.md).
+
 Numeric strings use the evaluator's integer-first parsing. Decimal underflow is
 signed zero and overflow is signed infinity; NaN satisfies no numeric comparison.
 For a floating rule literal, equality uses absolute `f64::EPSILON`, so infinity
