@@ -85,10 +85,43 @@ services never count as passing empty comparisons. Graceful restart uses the
 same SQLite state file. This campaign does not claim arbitrary crash recovery;
 see the separate [Promise recovery experiment](../../experimental/promise-recovery/README.md).
 
-Delivery is accelerated and event clocks are offset into the near future to
-avoid wall-clock expiry during restore. This isolates the listed semantic
+Delivery is accelerated and event clocks are offset into the near future.
+Snapshot restore itself does not expire state by wall clock; the boundary
+campaign separately qualifies historical restore. This isolates the listed semantic
 cases; it does not reproduce a production polling interval or establish
 throughput, event-to-alert latency, CPU/RSS/I/O capacity, or retention behavior.
 No binary EVTX adapter, NATS, OTLP, rule tuning, enrichment, or hot-reload tests
 are included. Keep reports needed for review and remove disposable working
 objects after qualification.
+
+## Explicit execution profile and window boundaries
+
+Each case in report version `pipeline-comparison/3` includes the rule hash and
+versioned `rsigma-comparison/1` contract. A delivery ledger rejects conflicting
+payloads for one occurrence ID before either path and records exact retries,
+lateness and eligibility for ordered-window comparison. See the
+[execution contract](../../docs/execution-contract.md) for identity scope,
+closed window boundaries, late arrivals and separate acknowledgement meanings.
+
+Run the additional three boundary cases with the same disposable fixture and
+binary arguments, replacing `run.py` with `window_cases.py` and choosing a new
+output directory. These cover the exact cutoff, late input outside the window,
+and historical snapshot restore. The late-input case requires the declared
+divergent outputs; a pass documents a daemon arrival-order limitation rather
+than implying general snapshot parity.
+
+## Processing completeness and retained errors
+
+Every case retains `coverage.json` and `replay.json`, keyed by immutable source
+hash and ordinal, alongside the normalizer's occurrence IDs. Stage receipts
+distinguish verified processing, known failures, rejected or unsupported input,
+and uncertain effects. Error records retain typed codes, causal chains, stage,
+attempt and recovery action. Unknown failures stop qualification; missing
+acknowledgements require effect verification before redelivery.
+
+Semantic expectations can pass while scheduled periodic correlation windows
+leave an input unevaluated. The campaign checks those gaps explicitly and reports
+`qualified_with_coverage_gaps`, with `all_data_processed=false`; it does not call
+the chain complete. See [completeness and verified replay selection](../../docs/completeness.md)
+and the [open issues](../../docs/known-issues.md). These local audit files qualify
+the finite fixture; production durable receipts remain a separate integration.

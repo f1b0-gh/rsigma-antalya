@@ -1,0 +1,108 @@
+# Execution and recovery contract
+
+The comparative fixtures declare `rsigma-comparison/1` in each case report.
+The contract is executable in `tests/pipeline-comparison/contract.py`; changing
+its semantics requires a version change. It describes the tested interfaces,
+not a production orchestrator or universal equivalence between the engines.
+
+## Event identity and replay
+
+An event ID is the committed normalization object ID followed by its ordinal.
+It identifies an occurrence within that object. It is not a global semantic
+identity: exporting the same source event into another object may produce a new
+ID. Production sources must choose and retain their occurrence identity across
+transport attempts. Attempt IDs, arrival times and worker identities must not
+replace it.
+
+The controller binds each ID to the SHA-256 of its canonical projected JSON
+(sorted keys, compact UTF-8 encoding, no nonfinite numbers). An identical retry
+is recorded as `exact_retransmission`. Reusing an ID with different content is
+refused before either engine receives it; rejected input does not mutate the
+ledger. This finite in-memory ledger is a test admission check, not a durable
+production deduplication service.
+
+The two declared replay policies deliberately differ:
+
+| Path | Exact retransmission | Conflicting payload for the same ID |
+| --- | --- | --- |
+| HTTP daemon | Evaluated again; can increase a correlation count | Refused by the controller |
+| SQL source | Raw delivery retained; the source view removes the identical `(event_id,timestamp,data)` tuple | Refused by the controller |
+
+Result comparison preserves duplicate multiplicity. A policy difference is
+reported rather than erased by normalizing alert counts after execution.
+
+## Time, windows and late arrivals
+
+The finite profile uses nonnegative integer Unix seconds. Correlation scenarios
+use a five-second window; standalone detection queries have no time filter and
+read all stored delivered occurrences. Their manifest declares this unwindowed
+scope and never claims snapshot parity with one incoming daemon event. Subsecond events are refused. Event time is preserved from the derived
+observation; delivery time and SQL evaluation time are recorded separately.
+An SQL evaluation instant must not rewind or precede a delivered event.
+
+| Property | HTTP daemon | SQL snapshot |
+| --- | --- | --- |
+| Evaluation clock | Timestamp of an incoming matching hit for that correlation/group | Explicit `as_of` |
+| Lower boundary | Retains timestamps equal to matching-hit time minus duration | Inclusive `as_of − duration` |
+| Upper boundary | No independent upper-bound filter over retained arrival state | Inclusive `as_of` |
+| Expiry implementation | Removes expired entries from the front of an arrival-ordered queue | Filters every candidate row by the declared interval |
+| Restore | Imports saved correlation state without wall-clock expiry | Re-evaluates stored rows at the explicit instant |
+
+For ordered arrivals with SQL `as_of` equal to the incoming timestamp and no
+retransmissions, the fixtures can compare the same trailing interval and input
+multiplicity. An exact retry permanently disables snapshot-parity eligibility
+for that run because the two declared replay policies differ. The report
+separates clock eligibility from occurrence multiplicity. These are necessary
+profile conditions, not proof that arbitrary rules are equivalent. For out-of-order arrivals,
+this precondition is absent: the daemon can retain a newer event while
+processing an older matching hit, and an older entry behind a newer queue-front entry
+can survive expiry. This is an observed implementation boundary to qualify,
+not a common event-time watermark. An unrelated event does not advance that
+correlation group’s eviction clock. Clock and multiplicity eligibility are
+necessary admission conditions, not proof of arbitrary state parity.
+
+`DeliveryLedger(profile="ordered")` refuses event-time reversal.
+`profile="exploratory"` accepts it, records lateness and permanently marks that
+run as ineligible for general snapshot-parity claims. The comparative campaign
+uses the exploratory profile with independent expectations for each path.
+Production policy must select ordering, buffering/watermarks, rejection or
+correction semantics before generalizing those comparisons.
+
+The boundary campaign includes exact cutoff, delayed input outside the window,
+and historical snapshot restore. It requires literal divergent results where
+the implementations differ. A successful boundary test can therefore document
+a limitation rather than certify parity.
+
+## What an acknowledgement establishes
+
+| Observation | Established | Not established by that observation alone |
+| --- | --- | --- |
+| HTTP `accepted` | Event entered the input queue | Evaluation, saved detector state, alert publication |
+| Processed counter | Evaluation completed | Saved state or delivered output |
+| SQLite snapshot containing the event | Detector state at that checkpoint | Later evaluated events or external alert acknowledgement |
+| Successful graceful shutdown | Process exited cleanly after its shutdown path | Durable output or snapshot without readback/restore verification |
+| Completion-verified SQL result | Query completed and result is admitted | Alert publication or downstream receipt |
+| Verified S3 object | Matching effect bytes are retrievable | Durable task completion |
+| Resolved orchestration task | Completion record exists | Matching external effect still exists |
+
+A retry decision must examine orchestration state and the retained effect
+separately. Pending task plus no object is unexecuted or unconfirmed, not proof
+of lost committed work. Pending task plus a matching object permits completion
+without repeating the effect. Resolved task plus a missing or mismatched object
+is inconsistent and must fail closed.
+
+The [S3 recovery experiment](../experimental/promise-recovery/README.md) binds
+work identity, effect identity and completion receipts separately. The replay
+attempt is excluded from stable effect keys. Real conditional writes and full
+content verification demonstrate recognition of an existing effect; durable
+orchestration alone does not make detector state durable or suppress duplicate
+publications to other sinks.
+
+## Qualification limits
+
+The profile does not define a production distributed watermark, concurrent
+worker fencing, cursor discovery, retention/compaction, atomic commits spanning
+services, or exactly-once bus delivery. Those require their own contract and
+failure cases. The fixtures expose their clock and acknowledgement assumptions
+so operational comparisons can reject an incompatible profile instead of
+silently interpreting different behaviours as equivalent.
