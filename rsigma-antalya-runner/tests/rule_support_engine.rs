@@ -10,6 +10,8 @@ use std::{
     io::Write,
     process::{Command, Stdio},
 };
+#[path = "rule_support_engine/mapping.rs"]
+mod mapping;
 #[path = "rule_support_engine/tagged.rs"]
 mod tagged;
 #[derive(Debug, thiserror::Error)]

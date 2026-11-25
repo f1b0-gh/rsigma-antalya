@@ -45,7 +45,8 @@ pub fn prepare_qualified(
 /// Qualify against the source's actual normalized schema, then retain the same
 /// immutable source/snapshot binding as ordinary scans. JSON payloads must be
 /// required String or tagged JSON in every input, according to the contract;
-/// projected payloads require a separate adapter.
+/// ECSpect-derived payloads require a separate adapter. Literal per-source
+/// column mappings are applied before these checks.
 pub fn prepare_qualified_scan(
     contract: &Contract,
     collection: &SigmaCollection,

@@ -5,6 +5,16 @@ use serde_json::{Value, json};
 #[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
 fn mixed_carriers_deduplicate_canonical_events_before_detection_and_correlation()
 -> Result<(), TestError> {
+    mixed_carriers(false)
+}
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn mapped_json_and_text_carriers_keep_contract_and_frozen_deduplication() -> Result<(), TestError> {
+    mixed_carriers(true)
+}
+
+fn mixed_carriers(mapped: bool) -> Result<(), TestError> {
     let contract = rsigma_data::Contract::from_json(include_bytes!(
         "../../../rsigma-data/examples/native-contract.json"
     ))?;
@@ -12,24 +22,39 @@ fn mixed_carriers_deduplicate_canonical_events_before_detection_and_correlation(
         .into_iter()
         .enumerate()
         .map(|(index, text)| {
-            SourceSpec::new(
+            let prefix = if mapped {
+                if text { "cold_" } else { "hot_" }
+            } else {
+                ""
+            };
+            let source = SourceSpec::new(
                 "fixture".into(),
                 if text { "cold" } else { "hot" }.into(),
                 SourceVersion::SealedHot {
                     table_uuid: uuid::Uuid::from_u128(index as u128 + 1),
                 },
                 vec![
-                    ("id".into(), "String".into()),
-                    ("ts".into(), "DateTime64(6,'UTC')".into()),
-                    ("tenant".into(), "String".into()),
+                    (format!("{prefix}id"), "String".into()),
+                    (format!("{prefix}ts"), "DateTime64(6,'UTC')".into()),
+                    (format!("{prefix}tenant"), "String".into()),
                     (
-                        "payload".into(),
+                        format!("{prefix}payload"),
                         if text { "String" } else { "JSON" }.into(),
                     ),
                 ],
-            )
+            )?;
+            if mapped {
+                source.with_column_mapping(
+                    ["id", "ts", "tenant", "payload"]
+                        .into_iter()
+                        .map(|name| (name.into(), format!("{prefix}{name}")))
+                        .collect(),
+                )
+            } else {
+                Ok(source)
+            }
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, rsigma_antalya_runner::source::SourceError>>()?;
     let source = SourceManifest::new(
         "native".into(),
         "a".into(),
@@ -44,6 +69,22 @@ fn mixed_carriers_deduplicate_canonical_events_before_detection_and_correlation(
     let prepared =
         rsigma_antalya_runner::data::prepare_qualified_scan(&contract, &rules, &source, window)?;
     assert_eq!(prepared.queries.len(), 2);
+    let (restored, restored_window) = SourceManifest::restore(
+        prepared.queries[0]
+            .source_manifest()
+            .ok_or(TestError::Missing("manifest"))?,
+    )?;
+    let replay = rsigma_antalya_runner::data::prepare_qualified_scan(
+        &contract,
+        &rules,
+        &restored,
+        restored_window,
+    )?;
+    assert_eq!(replay.queries[0].sql(), prepared.queries[0].sql());
+    assert_eq!(
+        replay.queries[0].source_id(),
+        prepared.queries[0].source_id()
+    );
     let event = contract.project_json(
         include_bytes!("../../../rsigma-data/examples/native-events.jsonl")
             .split(|b| *b == b'\n')
@@ -68,13 +109,27 @@ fn mixed_carriers_deduplicate_canonical_events_before_detection_and_correlation(
     extra["id"] = json!("2");
     extra["ts"] = json!(2_000_000);
     let setup = |cold: &[Value]| -> Result<String, TestError> {
-        let mut sql = String::from(
-            "CREATE DATABASE fixture; CREATE TABLE fixture.hot(id String,ts DateTime64(6,'UTC'),tenant String,payload JSON) ENGINE=MergeTree ORDER BY id; CREATE TABLE fixture.cold(id String,ts DateTime64(6,'UTC'),tenant String,payload String) ENGINE=MergeTree ORDER BY id; INSERT INTO fixture.hot FORMAT JSONEachRow\n",
-        );
-        sql.push_str(&serde_json::to_string(&matching)?);
+        let mut sql = String::from(if mapped {
+            "CREATE DATABASE fixture; CREATE TABLE fixture.hot(hot_id String,hot_ts DateTime64(6,'UTC'),hot_tenant String,hot_payload JSON) ENGINE=MergeTree ORDER BY hot_id; CREATE TABLE fixture.cold(cold_id String,cold_ts DateTime64(6,'UTC'),cold_tenant String,cold_payload String) ENGINE=MergeTree ORDER BY cold_id; INSERT INTO fixture.hot FORMAT JSONEachRow\n"
+        } else {
+            "CREATE DATABASE fixture; CREATE TABLE fixture.hot(id String,ts DateTime64(6,'UTC'),tenant String,payload JSON) ENGINE=MergeTree ORDER BY id; CREATE TABLE fixture.cold(id String,ts DateTime64(6,'UTC'),tenant String,payload String) ENGINE=MergeTree ORDER BY id; INSERT INTO fixture.hot FORMAT JSONEachRow\n"
+        });
+        let physical = |row: &Value, prefix: &str| -> Result<Value, TestError> {
+            if !mapped {
+                return Ok(row.clone());
+            }
+            let object = row.as_object().ok_or(TestError::Missing("physical row"))?;
+            Ok(Value::Object(
+                object
+                    .iter()
+                    .map(|(name, value)| (format!("{prefix}{name}"), value.clone()))
+                    .collect(),
+            ))
+        };
+        sql.push_str(&serde_json::to_string(&physical(&matching, "hot_")?)?);
         sql.push_str("\n\nINSERT INTO fixture.cold FORMAT JSONEachRow\n");
         for row in cold {
-            sql.push_str(&serde_json::to_string(row)?);
+            sql.push_str(&serde_json::to_string(&physical(row, "cold_")?)?);
             sql.push('\n');
         }
         sql.push('\n');

@@ -23,6 +23,7 @@ use std::{
 
 pub mod ecspect;
 pub mod hot;
+mod mapping;
 mod restore;
 
 #[derive(thiserror::Error)]
@@ -294,6 +295,8 @@ pub struct SourceSpec {
     #[serde(skip)]
     logical: BTreeMap<String, LogicalType>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    column_mapping: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     projection: Option<ecspect::ProjectionBinding>,
     #[serde(skip)]
     compiled: Option<Arc<ecspect::Projection>>,
@@ -345,6 +348,7 @@ impl SourceSpec {
             version,
             columns: native,
             logical,
+            column_mapping: None,
             projection: None,
             compiled: None,
         })
@@ -387,6 +391,7 @@ impl SourceSpec {
             table,
             version,
             logical,
+            column_mapping: None,
             columns: columns.into_iter().collect(),
             projection: Some(projection),
             compiled: None,
@@ -419,7 +424,9 @@ impl SourceManifest {
             window: ScanWindow,
         }
         let manifest = serde_json::to_value(Manifest {
-            version: if window.session_history.is_some() {
+            version: if source.sources.iter().any(|s| s.column_mapping.is_some()) {
+                6
+            } else if window.session_history.is_some() {
                 5
             } else if source.sources.iter().any(|s| s.projection.is_some()) {
                 4
@@ -481,16 +488,15 @@ impl SourceManifest {
         for source in &sources {
             if let Some(binding) = &source.projection
                 && (binding.dataset != dataset
-                    || tenant_field != "tenant"
-                    || event_id != "event_id"
-                    || timestamp != "ts")
+                    || source.input_name(&tenant_field) != Some("tenant")
+                    || source.input_name(&event_id) != Some("event_id")
+                    || source.input_name(&timestamp) != Some("ts"))
             {
                 return Err(SourceError::Schema);
             }
             if source.projection.is_none()
                 && source
-                    .columns
-                    .get(&timestamp)
+                    .query_type(&timestamp)
                     .is_some_and(|ty| ty.contains("Nullable("))
             {
                 return Err(SourceError::Schema);
@@ -615,8 +621,7 @@ impl SourceManifest {
             for source in &self.sources {
                 if source.projection.is_some()
                     || source
-                        .columns
-                        .get(column)
+                        .query_type(column)
                         .is_none_or(|ty| !payload.accepts(ty))
                 {
                     return Err(SourceError::ColumnType);
@@ -624,14 +629,13 @@ impl SourceManifest {
             }
         }
         let columns = if payload.is_none() {
-            if self
-                .sources
-                .iter()
-                .any(|s| s.projection.is_some() || s.columns != first.columns)
-            {
-                return Err(SourceError::Schema);
+            let columns = first.query_columns()?;
+            for source in &self.sources {
+                if source.projection.is_some() || source.query_columns()? != columns {
+                    return Err(SourceError::Schema);
+                }
             }
-            first.columns.clone()
+            columns
         } else {
             first
                 .logical
@@ -692,6 +696,7 @@ impl SourceManifest {
                     quote_ident(&source.table)?
                 ),
             };
+            let relation = source.mapped_relation(relation)?;
             let projected = schema
                 .iter()
                 .map(|(name, ty)| {
@@ -706,7 +711,7 @@ impl SourceManifest {
                     let column = quote_ident(name)?;
                     if let Some(decoder) = &backend.tagged_json
                         && payload == Some(name.as_str()) {
-                        let physical = source.columns.get(name).ok_or(SourceError::Schema)?;
+                        let physical = source.query_type(name).ok_or(SourceError::Schema)?;
                         let storage = TaggedJsonStorage::from_physical_type(physical)
                             .map_err(rsigma_convert::ConvertError::from)?;
                         return Ok(format!("{} AS {column}", decoder.decode_column(name, storage)?));

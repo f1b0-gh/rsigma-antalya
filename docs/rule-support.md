@@ -23,6 +23,13 @@ are rejected; an empty list is an intentional wildcard, not a malformed target.
 
 ## Data and source boundaries
 
+Explicit source column mappings allow hot and Iceberg inputs to use different
+physical names while presenting the same typed contract. Original metadata and
+mappings are retained together; restored scans reproduce the selection. Mapping
+performs no implicit casts and preserves ECSpect publication identity. Qualified
+ECSpect nested/presence reconstruction and broader typed normalization remain
+separate restrictions.
+
 Version 2 JSON text requires a physical nonnullable `String` payload. Recursive
 contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,
 4096 members per array and a 1 MiB payload. Projection has a cumulative 4 MiB
@@ -70,8 +77,9 @@ detection as evidence and a possible state-reset trigger.
 
 Qualified scans support retained hot tables and explicit Iceberg snapshots.
 They require authoritative metadata, stable event identity and source retention.
-JSON payload columns must be String in every physical source; qualified flat
-sources require matching physical schemas. ECSpect-projected sources need a
+JSON-text payloads require String carriers; tagged payloads accept JSON or String.
+Qualified flat sources require matching output types after declared column
+mappings. ECSpect-projected sources need a
 separate adapter for the data-contract scan gate. No source check can restore
 information already lost by ingestion.
 
@@ -98,7 +106,8 @@ visit left-array members, recursively for JSON-text arrays. They compare scalar
 text against a scalar right operand; objects, null and a right-hand container
 do not match. JSON-text array string operations enforce the same depth, node and
 array budgets without accepting an earlier match as a partial result. Native
-JSON field-reference containers retain their separate unsupported status.
+JSON field-reference containers require the tagged adapter; natural JSON alone
+does not establish the required type and presence fidelity.
 The raw JSON-text converter also compares arrays directly nested within arrays;
 qualified contracts retain their declared scalar-array and object-array shapes.
 

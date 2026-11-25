@@ -4,6 +4,9 @@ use rsigma_antalya_runner::source::{
 };
 use rsigma_parser::parse_sigma_yaml;
 
+#[path = "sources/mapping.rs"]
+mod mapping;
+
 #[path = "sources/projection.rs"]
 mod projection;
 

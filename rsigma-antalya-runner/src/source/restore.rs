@@ -39,6 +39,8 @@ struct Physical<'a> {
     #[serde(borrow)]
     columns: BTreeMap<&'a str, &'a str>,
     #[serde(default, borrow)]
+    column_mapping: Option<BTreeMap<&'a str, &'a str>>,
+    #[serde(default, borrow)]
     projection: Option<ProjectionBinding<&'a str>>,
 }
 #[derive(Deserialize)]
@@ -55,7 +57,8 @@ struct Window {
 
 impl SourceManifest {
     /// Restore a persisted manifest and its window, including swarm/lease records
-    /// and detached v4 ECSpect selections. Bind original projections before SQL.
+    /// literal column mappings and detached ECSpect selections. Bind original
+    /// projections before SQL.
     /// The caller owns the
     /// already-parsed JSON buffer (the host must bound reads before parsing). Collection
     /// counts are checked before deserializing; strings are borrowed until their
@@ -77,6 +80,12 @@ impl SourceManifest {
             if columns.is_empty() || columns.len() > 64 {
                 return Err(SourceError::Limit);
             }
+            if let Some(mapping) = source.get("column_mapping") {
+                let mapping = mapping.as_object().ok_or(SourceError::Manifest)?;
+                if mapping.is_empty() || mapping.len() > 64 {
+                    return Err(SourceError::Limit);
+                }
+            }
             if let Some(projection) = source.get("projection") {
                 let columns = projection
                     .get("columns")
@@ -89,7 +98,17 @@ impl SourceManifest {
         }
         let saved = Saved::deserialize(value)?;
         let projected = saved.source.sources.iter().any(|s| s.projection.is_some());
-        if (saved.version != 5 && projected != (saved.version == 4))
+        let mapped = saved
+            .source
+            .sources
+            .iter()
+            .any(|s| s.column_mapping.is_some());
+        if saved.version == 6 {
+            if !mapped {
+                return Err(SourceError::Manifest);
+            }
+        } else if mapped
+            || (saved.version != 5 && projected != (saved.version == 4))
             || ((saved.version == 5) != saved.window.session_history.is_some())
         {
             return Err(SourceError::Manifest);
@@ -105,7 +124,7 @@ impl SourceManifest {
         match (saved.version, saved.source.swarm, saved.source.lease) {
             (1, None, None) if !has_swarm && !has_lease => {}
             (2, Some(cluster), None) if !has_lease => swarm_name(cluster)?,
-            (3, swarm, Some(_)) | (4, swarm, _) | (5, swarm, _) => {
+            (3, swarm, Some(_)) | (4, swarm, _) | (5, swarm, _) | (6, swarm, _) => {
                 if let Some(lease) = saved.source.lease {
                     if lease.len() != 64
                         || !lease
@@ -151,21 +170,56 @@ impl SourceManifest {
             let mut columns = Vec::with_capacity(s.columns.len());
             for (name, ty) in s.columns {
                 identifier(name)?;
-                if ty.len() > if s.projection.is_some() { 8192 } else { 256 } {
+                if ty.len()
+                    > if s.projection.is_some() || s.column_mapping.is_some() {
+                        8192
+                    } else {
+                        256
+                    }
+                {
                     return Err(SourceError::Limit);
                 }
                 columns.push((name.to_owned(), ty.to_owned()));
             }
-            sources.push(match s.projection {
-                Some(projection) => SourceSpec::detached(
+            let mapping = s
+                .column_mapping
+                .map(|mapping| -> Result<BTreeMap<String, String>, SourceError> {
+                    for (name, physical) in &mapping {
+                        identifier(name)?;
+                        identifier(physical)?;
+                    }
+                    Ok(mapping
+                        .into_iter()
+                        .map(|(name, physical)| (name.to_owned(), physical.to_owned()))
+                        .collect())
+                })
+                .transpose()?;
+            let source = match (s.projection, mapping) {
+                (Some(projection), mapping) => {
+                    let source = SourceSpec::detached(
+                        s.database.into(),
+                        s.table.into(),
+                        s.version,
+                        columns,
+                        projection.into_owned(),
+                    )?;
+                    match mapping {
+                        Some(mapping) => source.with_column_mapping(mapping)?,
+                        None => source,
+                    }
+                }
+                (None, Some(mapping)) => SourceSpec::mapped(
                     s.database.into(),
                     s.table.into(),
                     s.version,
                     columns,
-                    projection.into_owned(),
+                    mapping,
                 )?,
-                None => SourceSpec::new(s.database.into(), s.table.into(), s.version, columns)?,
-            });
+                (None, None) => {
+                    SourceSpec::new(s.database.into(), s.table.into(), s.version, columns)?
+                }
+            };
+            sources.push(source);
         }
         let mut source = Self::new(
             m.dataset.to_owned(),

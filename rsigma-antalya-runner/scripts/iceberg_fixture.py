@@ -50,7 +50,17 @@ def native_fixture(query, ice, observe):
     initial = observe('namespaces/logs/tables/native')
     query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/native-append.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT '3' AS event_id,fromUnixTimestamp64Micro(4000000) AS ts,tenant,toJSONString(payload) AS payload FROM rsigma_ice_fixture.native_raw AS raw WHERE raw.event_id='0' SETTINGS output_format_json_quote_64bit_integers=0")
     ice('s3://warehouse/staging/native-append.parquet', table='logs.native')
-    return {'initial': initial, 'current': observe('namespaces/logs/tables/native'), 'hot_uuid': hot_uuid}
+    result = {'initial': initial, 'current': observe('namespaces/logs/tables/native'), 'hot_uuid': hot_uuid}
+    if os.environ.get('RSIGMA_ICEBERG_MAPPING') == '1':
+        query("CREATE TABLE rsigma_ice_fixture.native_mapped_hot ENGINE=MergeTree ORDER BY hot_id AS SELECT event_id AS hot_id,ts AS hot_ts,tenant AS hot_tenant,payload AS hot_payload FROM rsigma_ice_fixture.native_hot")
+        mapped_uuid = query("SELECT toString(uuid) FROM system.tables WHERE database='rsigma_ice_fixture' AND name='native_mapped_hot'")
+        query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/native-mapped.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT event_id AS cold_id,ts AS cold_ts,tenant AS cold_tenant,toJSONString(payload) AS cold_payload FROM rsigma_ice_fixture.native_raw SETTINGS output_format_json_quote_64bit_integers=0")
+        ice('s3://warehouse/staging/native-mapped.parquet', create=True, table='logs.native_mapped')
+        mapped_initial = observe('namespaces/logs/tables/native_mapped')
+        query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/native-mapped-append.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT '3' AS cold_id,fromUnixTimestamp64Micro(4000000) AS cold_ts,tenant AS cold_tenant,toJSONString(payload) AS cold_payload FROM rsigma_ice_fixture.native_raw AS raw WHERE raw.event_id='0' SETTINGS output_format_json_quote_64bit_integers=0")
+        ice('s3://warehouse/staging/native-mapped-append.parquet', table='logs.native_mapped')
+        result['mapped'] = {'initial': mapped_initial, 'current': observe('namespaces/logs/tables/native_mapped'), 'hot_uuid': mapped_uuid}
+    return result
 
 
 def main():
@@ -156,7 +166,7 @@ INSERT INTO rsigma_ice_fixture.cold_input VALUES
         query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/append.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT '00000000-0000-0000-0000-000000000004' AS event_id,toDateTime64('2026-11-10 12:00:00.700000',6,'UTC') AS ts,'dmz' AS host_group,'a' AS E,toInt64(4) AS n,CAST([], 'Array(String)') AS arr UNION ALL SELECT toString(event_id),ts,toString(host_group),E,n,arr FROM rsigma_ice_fixture.hot WHERE n=2")
         ice('s3://warehouse/staging/append.parquet')
         current = observe('namespaces/logs/tables/events_cold')
-        native = native_fixture(query, ice, observe) if os.environ.get('RSIGMA_ICEBERG_NATIVE') == '1' else None
+        native = native_fixture(query, ice, observe) if any(os.environ.get(name) == '1' for name in ('RSIGMA_ICEBERG_NATIVE', 'RSIGMA_ICEBERG_MAPPING')) else None
         ecspect = None
         if os.environ.get('RSIGMA_ICEBERG_ECSPECT') == '1':
             # Register exact SDK Parquet bytes, preserving its nested layout.

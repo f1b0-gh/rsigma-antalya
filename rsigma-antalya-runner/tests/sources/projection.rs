@@ -236,3 +236,64 @@ fn native_multiline_metadata_is_retained_verbatim() -> Result<(), TestError> {
     );
     Ok(())
 }
+
+#[test]
+fn mapped_projection_retains_detached_binding_and_original_publication_identity()
+-> Result<(), TestError> {
+    use std::collections::BTreeMap;
+    let selected = selection(&["user", "name"])?;
+    let mapping = BTreeMap::from([
+        ("account".into(), "tenant".into()),
+        ("occurrence".into(), "event_id".into()),
+        ("clock".into(), "ts".into()),
+        ("E".into(), "E".into()),
+    ]);
+    let make = |mapping| -> Result<SourceSpec, SourceError> {
+        SourceSpec::projected(
+            "ice".into(),
+            "events".into(),
+            SourceVersion::Iceberg {
+                table_uuid: uuid::Uuid::from_u128(2),
+                snapshot_id: 123,
+            },
+            raw_columns(),
+            Arc::clone(&selected),
+            "evidence:selection/1".into(),
+        )?
+        .with_column_mapping(mapping)
+    };
+    let manifest = |source| {
+        SourceManifest::new(
+            "identity.events".into(),
+            "team".into(),
+            "account".into(),
+            "occurrence".into(),
+            "clock".into(),
+            vec![source],
+        )
+    };
+    let rules = parse_sigma_yaml(DETECTION)?;
+    let source = manifest(make(mapping.clone())?)?;
+    let original = prepare_scan(&rules, &source, ScanWindow::new(0, 100, 0)?)?
+        .pop()
+        .ok_or(TestError::Missing)?;
+    let saved = original.source_manifest().ok_or(TestError::Missing)?;
+    assert_eq!(saved["version"], 6);
+    let (mut restored, window) = SourceManifest::restore(saved)?;
+    assert!(matches!(
+        prepare_scan(&rules, &restored, window),
+        Err(SourceError::ProjectionRequired)
+    ));
+    restored.bind_projection("evidence:selection/1", Arc::clone(&selected))?;
+    let replay = prepare_scan(&rules, &restored, window)?
+        .pop()
+        .ok_or(TestError::Missing)?;
+    assert_eq!(replay.sql(), original.sql());
+    assert_eq!(replay.source_id(), original.source_id());
+    for identity in ["account", "occurrence", "clock"] {
+        let mut wrong = mapping.clone();
+        wrong.insert(identity.into(), "E".into());
+        assert!(matches!(manifest(make(wrong)?), Err(SourceError::Schema)));
+    }
+    Ok(())
+}

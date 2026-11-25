@@ -81,19 +81,27 @@ async fn table_columns(
     snapshot: i64,
     table: &str,
 ) -> Result<Vec<(String, String)>, Error> {
-    let request = AuthorizedRequest::new(
-        Query::new(
-            format!(
-                "DESCRIBE TABLE rsigma_ice.{}",
-                rsigma_convert::backends::clickhouse::quote_ident(table)?
-            ),
-            Uuid::new_v4().to_string(),
-        )?
-        .iceberg_snapshot(snapshot)?,
-        endpoint.clone(),
-        Format::ArrowStream,
-        grant(),
+    table_columns_at(client, endpoint, "rsigma_ice", table, Some(snapshot)).await
+}
+async fn table_columns_at(
+    client: &AntalyaClient,
+    endpoint: &Endpoint,
+    database: &str,
+    table: &str,
+    snapshot: Option<i64>,
+) -> Result<Vec<(String, String)>, Error> {
+    let mut query = Query::new(
+        format!(
+            "DESCRIBE TABLE {}.{}",
+            rsigma_convert::backends::clickhouse::quote_literal_ident(database)?,
+            rsigma_convert::backends::clickhouse::quote_literal_ident(table)?
+        ),
+        Uuid::new_v4().to_string(),
     )?;
+    if let Some(snapshot) = snapshot {
+        query = query.iceberg_snapshot(snapshot)?;
+    }
+    let request = AuthorizedRequest::new(query, endpoint.clone(), Format::ArrowStream, grant())?;
     let mut read = client.fetch_authorized_arrow(request).await?;
     let mut columns = Vec::new();
     while let Some(batch) = read.next_batch().await? {

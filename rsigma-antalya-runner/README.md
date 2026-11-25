@@ -91,13 +91,31 @@ Use `data::prepare_qualified_scan` to carry a qualified JSON-text, flat-state or
 version 3 tagged JSON profile into a retained hot/Iceberg source scan. Tagged
 payloads may use `JSON` in hot storage and `String` in Iceberg. Each source is
 validated and decoded to the same logical event before deduplication; conflicting
-values under one event ID fail execution. Identity, tenant, time and unrelated
-columns must still have compatible physical schemas. Required backend settings
+values under one event ID fail execution. Selected columns must still have compatible output types;
+original physical schemas remain bound and checked. Required backend settings
 are kept in `PreparedSelect::settings` and forwarded by the runner.
 
 The native Iceberg fixture exercises detection and count correlation on an original
 snapshot and an appended snapshot, both alone and with an overlapping hot source.
 See the [tagged ingestion and export instructions](../rsigma-data/README.md#version-3-tagged-native-json).
+
+Use `SourceSpec::mapped(database, table, version, columns, mapping)` when sources
+use different physical names. The mapping's keys are canonical output names and
+its values are literal input column names, including the event ID, timestamp and
+tenant. Map state columns together with their values. Selection changes names
+and the visible field set; it performs no type conversion or identity synthesis.
+Unselected complex columns are allowed, and their original metadata remains
+bound for preflight. Qualification checks the selected output types.
+
+`with_column_mapping(mapping)` also renames outputs of an existing ECSpect
+projection; its original composite event identity, tenant and timestamp must be
+retained. Restored ECSpect sources still require the original projection binding.
+Source manifest version 6 retains explicit mappings, including swarm, lease and
+session-history settings. Sources without mappings keep their existing formats.
+
+Set `RSIGMA_ICEBERG_MAPPING=1` alongside the fixture flags above to include the
+live test with distinct hot/cold column names and restored mappings. The mapping
+API does not remove the remaining ECSpect nested-shape or presence restrictions.
 
 ## Scheduled sessions and filters
 
@@ -114,7 +132,7 @@ evidence without extending the bounds. Empty epochs have NULL anchors and are
 not published because they have no finite closure. Only closures in the scheduled
 half-open interval are published, after allowed lateness. Identity uses the
 session start and grouping keys; the emission time is closure. Retained source
-manifest version 5 and deployment bundle version 2 bind the history origin.
+manifest versions 5/6 and deployment bundle version 2 bind the history origin.
 Retained hot-copy plans use version 3 and snapshot-retention plans version 2
 when a session origin is present. Non-session bundles retain their existing format. Restart and explicit backfill
 reuse the same interval/source contract. Late events outside the allowed-lateness
