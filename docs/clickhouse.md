@@ -250,7 +250,9 @@ not substitute ASCII or consume neighboring characters. Captures, alternatives,
 nullable loops and repeated assertions retain Boolean match semantics. Compatible
 expressions, including ordinary ASCII boundaries, keep the native RE2 path.
 Look-around and backreferences remain rejected by the shared Rust syntax parser,
-including during evaluator compilation.
+including during evaluator compilation. They are outside the metacharacters
+defined by the [Sigma regex modifier specification](https://sigmahq.io/sigma-specification/specification/sigma-appendix-modifiers.html);
+this is not a claim of arbitrary PCRE compatibility.
 
 The assertion program permits at most 4096 states, 16384 graph edges and guarded
 routes, and 65536 epsilon-closure processing/traversal steps during compilation.

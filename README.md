@@ -58,7 +58,9 @@ checkpoint gaps, durable replay and duplicate alert delivery.
   correlation output supports suppression/reset, per-group retention, original-event
   display and microsecond clocks. See the
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).
-- No production throughput or pySigma/Elasticsearch performance comparison has
-  been established.
+- A [pinned pySigma/Elasticsearch comparison](docs/performance.md) separates
+  conversion from actual query execution, with exact result admission and
+  synthetic workloads up to one million events. This does not establish
+  production throughput.
 
 MIT — [LICENSE](LICENSE). Regular code updates; no packaged releases.

@@ -288,8 +288,9 @@ The executable matrix compares independent expected results with the pinned Rust
 evaluator and actual Antalya SQL. Engine guard tests check explicit refusals;
 runner fixtures separately test transport, authorization and retained sources.
 Passing these tests does not establish production throughput or arbitrary
-late-arrival semantics. Performance comparison with pySigma/Elasticsearch is a
-separate benchmark; no relative performance claim is made here.
+late-arrival semantics. The [pinned pySigma/Elasticsearch comparison](performance.md)
+measures conversion separately from actual query execution on admitted synthetic
+workloads; unsupported and mismatching routes are excluded from timing comparisons.
 
 ## What SQL cannot recover
 
