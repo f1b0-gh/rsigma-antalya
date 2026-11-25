@@ -4407,10 +4407,10 @@ index 0000000000000000000000000000000000000000..3bb38c03654d5e0b71922044a091194d
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_display.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_display.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d697916b5c8b8ec78f99182cfb18cfb1f5fc9edf
+index 0000000000000000000000000000000000000000..9f94e0d47f1c6a09536f933dfe2edaa8e5ccabb0
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_display.rs
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,148 @@
 +//! Display policy and original JSON admission, independent of computational state.
 +use super::{ClickHouseBackend, CorrelationError};
 +use crate::error::Result;
@@ -4529,7 +4529,7 @@ index 0000000000000000000000000000000000000000..d697916b5c8b8ec78f99182cfb18cfb1
 +        &format!("if(startsWith(__display_id,'\"n'),{raw},'0')"),
 +        &format!(
 +            "if({integer},__display_number,{})",
-+            json_float("__display_number")
++            super::super::json_text::number::render_float("__display_number")
 +        ),
 +    );
 +    let value = format!(
@@ -4539,58 +4539,6 @@ index 0000000000000000000000000000000000000000..d697916b5c8b8ec78f99182cfb18cfb1
 +        "__display_document",
 +        &super::super::json_text::path::encode(body),
 +        &bind("__display_id", &selected, &value),
-+    )
-+}
-+
-+/// serde_json's finite Float64 representation: shortest significand, scientific
-+/// notation outside [-5,15], explicit fractional zero for integral floats.
-+fn json_float(raw: &str) -> String {
-+    let sign = "if(startsWith(__display_float,'-'),'-','')";
-+    let digits = "replaceAll(replaceAll(__display_parts[1],'-',''),'.','')";
-+    let leading = "length(__display_digits) - length(replaceRegexpOne(__display_digits,'^0+',''))";
-+    let unsigned = "replaceAll(__display_parts[1],'-','')";
-+    let point =
-+        format!("if(position({unsigned},'.') = 0,length({unsigned}),position({unsigned},'.') - 1)");
-+    let exponent =
-+        format!("toInt32({point}) + toInt32OrZero(__display_parts[2]) - toInt32({leading}) - 1");
-+    let significant = "replaceRegexpOne(replaceRegexpOne(__display_digits,'^0+',''),'0+$','')";
-+    let scientific = format!(
-+        "concat({sign},substring(__display_sig,1,1),if(length(__display_sig)>1,concat('.',substring(__display_sig,2)),''),'e',if(__display_exponent>=0,'+',''),toString(__display_exponent))"
-+    );
-+    let trailing =
-+        "toUInt32(least(309,greatest(0,__display_exponent+1-toInt32(length(__display_sig)))))";
-+    let integral = format!("concat(__display_sig,repeat('0',{trailing}),'.0')");
-+    let fractional = "concat(substring(__display_sig,1,greatest(1,__display_exponent+1)),'.',substring(__display_sig,greatest(1,__display_exponent+2)))";
-+    let below = "concat('0.',repeat('0',toUInt32(least(324,greatest(0,-__display_exponent-1)))),__display_sig)";
-+    let fixed = format!(
-+        "concat({sign},if(__display_exponent<0,{below},if(length(__display_sig)<=__display_exponent+1,{integral},{fractional})))"
-+    );
-+    let rendered = format!(
-+        "if(empty(__display_sig),concat({sign},'0.0'),if(__display_exponent < -5 OR __display_exponent >= 16,{scientific},{fixed}))"
-+    );
-+    let rendered = bind(
-+        "__display_sig",
-+        significant,
-+        &bind("__display_exponent", &exponent, &rendered),
-+    );
-+    let rendered = bind("__display_digits", digits, &rendered);
-+    let rendered = bind(
-+        "__display_parts",
-+        "splitByChar('e',__display_float)",
-+        &rendered,
-+    );
-+    let rendered = bind(
-+        "__display_float",
-+        "toString(ifNull(__display_value,toFloat64(0)))",
-+        &rendered,
-+    );
-+    let checked = format!(
-+        "if(throwIf(isNull(__display_value) OR NOT isFinite(__display_value),'RSigma: display ID is outside finite JSON numbers') = 0,{rendered},'')"
-+    );
-+    bind(
-+        "__display_value",
-+        &super::super::numeric::parse_float(raw),
-+        &checked,
 +    )
 +}
 +
@@ -5724,13 +5672,15 @@ index 0000000000000000000000000000000000000000..d553c229bf460c2f7c8345952ee45103
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e72fe239adb196d6e5ba5822ddbdf12c4f3da554
+index 0000000000000000000000000000000000000000..dd16dc0b7d59feb4e9c538bb642ce52f502a8992
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
-@@ -0,0 +1,467 @@
-+//! Read typed leaves without numeric normalization. Direct reads use the original
-+//! document; traversed fragments protect numeric lexemes with reversible tags.
+@@ -0,0 +1,460 @@
++//! Read typed leaves from the logical JSON document. Native-incompatible numbers
++//! follow serde admission; traversed fragments protect lexemes with reversible tags.
++mod document;
 +mod fieldref;
++pub(super) mod number;
 +pub(super) mod path;
 +mod structured;
 +
@@ -5915,16 +5865,7 @@ index 0000000000000000000000000000000000000000..e72fe239adb196d6e5ba5822ddbdf12c
 +            Some(alias) => format!("{}.{}", quote_ident(alias)?, self.source_ident(column)?),
 +            None => self.source_ident(column)?,
 +        };
-+        // The engine parses the integer token -0 as Int64(0), whereas serde
-+        // retains its negative floating-point sign. Refuse that spelling rather
-+        // than silently change rule results. Mask JSON strings before scanning.
-+        let strings = str_literal(r#""(?:[^"\\]|\\.)*""#);
-+        let negative_zero = str_literal(r"(?:^|[\[,:])\s*-0\s*(?:[,}\]]|$)");
-+        let negative_zero =
-+            format!(r#"match(replaceRegexpAll(__rsigma_doc, {strings}, '""'), {negative_zero})"#);
-+        Ok(format!(
-+            "arrayElement(arrayMap(__rsigma_doc -> if(throwIf({negative_zero} OR length(__rsigma_doc) > 1048576 OR NOT isValidJSON(__rsigma_doc) OR JSONType(__rsigma_doc) != 'Object' OR length(JSONExtractKeys(__rsigma_doc)) != length(arrayDistinct(JSONExtractKeys(__rsigma_doc))), 'RSigma: invalid JSON text document, duplicate keys or integer negative zero') = 0, __rsigma_doc, ''), [{column}]), 1)"
-+        ))
++        Ok(document::logical(&column))
 +    }
 +    fn bind_document(
 +        &self,
@@ -6038,7 +5979,7 @@ index 0000000000000000000000000000000000000000..e72fe239adb196d6e5ba5822ddbdf12c
 +        let value = self.text_json_value(field, source_alias)?;
 +        let text = super::scalar::text("__rsigma_count_value", true);
 +        Ok(format!(
-+            "arrayElement(arrayMap((__rsigma_count_raw, __rsigma_count_value) -> if(empty(__rsigma_count_raw), NULL, if(JSONType(__rsigma_count_raw) = 'Null', 'null', {text})), [{raw}], [{value}]), 1)"
++            "arrayElement(arrayMap((__rsigma_count_raw, __rsigma_count_value) -> if(empty(__rsigma_count_raw), NULL, if(__rsigma_count_raw = 'null', 'null', {text})), [{raw}], [{value}]), 1)"
 +        ))
 +    }
 +    pub(super) fn text_json_values(&self, field: &str) -> Result<String> {
@@ -6195,6 +6136,63 @@ index 0000000000000000000000000000000000000000..e72fe239adb196d6e5ba5822ddbdf12c
 +    }
 +    Ok(ops)
 +}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/document.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/document.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b16d19e09973adbcfce2575b44f38949ed5ed40
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/document.rs
+@@ -0,0 +1,51 @@
++//! Normalize JSON documents only when native number admission differs from serde.
++//! The source column remains unchanged for display and evidence.
++use super::{number, path::bind, str_literal};
++
++pub(super) fn logical(column: &str) -> String {
++    // A fallback character preserves malformed input rather than dropping it.
++    // Quoted keys and numeric keys include their colon; numeric keys stay invalid.
++    let tokens = str_literal(
++        r#""(?:[^"\\]|\\.)*"(?:\s*:)?|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:\s*:)?|[ \t\r\n]+|[\s\S]"#,
++    );
++    let numeric = str_literal(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z");
++    let token = "__rsigma_json_token";
++    let promote = format!(
++        "match({token},{numeric}) AND NOT ({})",
++        number::native_integer(token)
++    );
++    // Eager conditional evaluation must not parse arbitrary keys/strings.
++    let promoted = number::render_float(&format!("if({promote},{token},'0')"));
++    let normalized = format!(
++        "if(__rsigma_json_fallback,arrayStringConcat(arrayMap({token} -> if({promote},{promoted},{token}),__rsigma_json_tokens)),__rsigma_json_document)"
++    );
++    let doc = "__rsigma_logical_document";
++    // Quoting value tokens validates syntax independently of numeric range.
++    // Without this witness, e.g. 1e1e2 could be normalized into valid 10.0e2.
++    let grammar = format!(
++        "arrayStringConcat(arrayMap({token} -> if(match({token},{numeric}),'\"\"',{token}),__rsigma_json_tokens))"
++    );
++    let guard = format!(
++        "(__rsigma_json_fallback AND (arrayStringConcat(__rsigma_json_tokens) != __rsigma_json_document OR NOT isValidJSON({grammar}))) OR NOT isValidJSON({doc}) OR JSONType({doc}) != 'Object' OR length(JSONExtractKeys({doc})) != length(arrayDistinct(JSONExtractKeys({doc})))"
++    );
++    let checked = format!(
++        "if(throwIf({guard},'RSigma: invalid JSON text document or duplicate keys') = 0,{doc},'')"
++    );
++    let result = bind(doc, &normalized, &checked);
++    let result = bind(
++        "__rsigma_json_tokens",
++        &format!("extractAll(if(__rsigma_json_fallback,__rsigma_json_document,''),{tokens})"),
++        &result,
++    );
++    let strings = str_literal(r#""(?:[^"\\]|\\.)*""#);
++    let negative_zero = str_literal(r"(?:^|[\[,:])\s*-0\s*(?:[,}\]]|$)");
++    let fallback = format!(
++        "NOT isValidJSON(__rsigma_json_document) OR match(replaceRegexpAll(__rsigma_json_document,{strings},'\"\"'),{negative_zero})"
++    );
++    let result = bind("__rsigma_json_fallback", &fallback, &result);
++    // Bound bytes before tokenization, including eagerly evaluated alternatives.
++    let bounded = format!(
++        "if(throwIf(toTypeName({column}) != 'String' OR length(ifNull({column},'')) > 1048576,'RSigma: JSON text requires bounded String storage') = 0,substring(ifNull({column},''),1,1048576),'')"
++    );
++    bind("__rsigma_json_document", &bounded, &result)
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..11465b4b3382405c7a77a1bc351b06d49eeec0da
@@ -6259,6 +6257,75 @@ index 0000000000000000000000000000000000000000..11465b4b3382405c7a77a1bc351b06d4
 +            "arrayElement(arrayMap(({a}, {b}, __rsigma_ref_raw_left, __rsigma_ref_raw_right) -> ifNull(notEmpty(__rsigma_ref_raw_left) AND notEmpty(__rsigma_ref_raw_right) AND if(JSONType(__rsigma_ref_raw_left) = 'Array', {array}, {compare}), false), [{left_value}], [{right_value}], [{left_raw}], [{right_raw}]), 1)"
 +        ))
 +    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/number.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/number.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bdcce41967c70de4684cb550bf3c21c876fa1718
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/number.rs
+@@ -0,0 +1,63 @@
++//! JSON numeric representation shared by logical-document admission and display IDs.
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]),1)")
++}
++/// Whether the token retains integer identity in serde_json's signed/unsigned range.
++pub(super) fn native_integer(value: &str) -> String {
++    format!(
++        "match({value},'^-?(0|[1-9][0-9]*)$') AND {value} != '-0' AND if(startsWith({value},'-'),length({value}) < 20 OR (length({value}) = 20 AND substring({value},2) <= '9223372036854775808'),length({value}) < 20 OR (length({value}) = 20 AND {value} <= '18446744073709551615'))"
++    )
++}
++
++/// serde_json's finite Float64 representation: shortest significand, scientific
++/// notation outside [-5,15], explicit fractional zero for integral floats.
++pub(in super::super) fn render_float(raw: &str) -> String {
++    let sign = "if(startsWith(__rsigma_json_float,'-'),'-','')";
++    let digits = "replaceAll(replaceAll(__rsigma_json_parts[1],'-',''),'.','')";
++    let leading =
++        "length(__rsigma_json_digits) - length(replaceRegexpOne(__rsigma_json_digits,'^0+',''))";
++    let unsigned = "replaceAll(__rsigma_json_parts[1],'-','')";
++    let point =
++        format!("if(position({unsigned},'.') = 0,length({unsigned}),position({unsigned},'.') - 1)");
++    let exponent = format!(
++        "toInt32({point}) + toInt32OrZero(__rsigma_json_parts[2]) - toInt32({leading}) - 1"
++    );
++    let significant = "replaceRegexpOne(replaceRegexpOne(__rsigma_json_digits,'^0+',''),'0+$','')";
++    let scientific = format!(
++        "concat({sign},substring(__rsigma_json_sig,1,1),if(length(__rsigma_json_sig)>1,concat('.',substring(__rsigma_json_sig,2)),''),'e',if(__rsigma_json_exponent>=0,'+',''),toString(__rsigma_json_exponent))"
++    );
++    let trailing = "toUInt32(least(309,greatest(0,__rsigma_json_exponent+1-toInt32(length(__rsigma_json_sig)))))";
++    let integral = format!("concat(__rsigma_json_sig,repeat('0',{trailing}),'.0')");
++    let fractional = "concat(substring(__rsigma_json_sig,1,greatest(1,__rsigma_json_exponent+1)),'.',substring(__rsigma_json_sig,greatest(1,__rsigma_json_exponent+2)))";
++    let below = "concat('0.',repeat('0',toUInt32(least(324,greatest(0,-__rsigma_json_exponent-1)))),__rsigma_json_sig)";
++    let fixed = format!(
++        "concat({sign},if(__rsigma_json_exponent<0,{below},if(length(__rsigma_json_sig)<=__rsigma_json_exponent+1,{integral},{fractional})))"
++    );
++    let rendered = format!(
++        "if(empty(__rsigma_json_sig),concat({sign},'0.0'),if(__rsigma_json_exponent < -5 OR __rsigma_json_exponent >= 16,{scientific},{fixed}))"
++    );
++    let rendered = bind(
++        "__rsigma_json_sig",
++        significant,
++        &bind("__rsigma_json_exponent", &exponent, &rendered),
++    );
++    let rendered = bind("__rsigma_json_digits", digits, &rendered);
++    let rendered = bind(
++        "__rsigma_json_parts",
++        "splitByChar('e',__rsigma_json_float)",
++        &rendered,
++    );
++    let rendered = bind(
++        "__rsigma_json_float",
++        "toString(ifNull(__rsigma_json_value,toFloat64(0)))",
++        &rendered,
++    );
++    let checked = format!(
++        "if(throwIf(isNull(__rsigma_json_value) OR NOT isFinite(__rsigma_json_value),'RSigma: value is outside finite JSON numbers') = 0,{rendered},'')"
++    );
++    bind(
++        "__rsigma_json_value",
++        &super::super::numeric::parse_float(raw),
++        &checked,
++    )
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/path.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/path.rs
 new file mode 100644
@@ -16833,10 +16900,10 @@ index 0000000000000000000000000000000000000000..2af5c73dc471d01ca507550e10952648
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..da7799f6ef0890c00262e7f9b4f050faace739d6
+index 0000000000000000000000000000000000000000..526e9c6e3a736b18cb93f1a5ef4b1376ef5845c3
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,382 @@
 +use super::*;
 +fn rule(field: &str) -> String {
 +    format!(
@@ -17061,22 +17128,14 @@ index 0000000000000000000000000000000000000000..da7799f6ef0890c00262e7f9b4f050fa
 +
 +#[test]
 +#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
-+fn json_text_integer_negative_zero_is_explicitly_refused() -> TestResult<()> {
++fn json_text_integer_negative_zero_preserves_float_identity() -> TestResult<()> {
 +    let query = one_query(&rule("x"), "default", &[("json_string_field", "data")])?;
 +    for raw in [r#"{"x":"a","n":-0}"#, r#"{"x":"a","n":[-0]}"#] {
 +        let sql = format!(
 +            "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
 +            rsigma_convert::backends::clickhouse::str_literal(raw)
 +        );
-+        let error = execute(&sql)
-+            .err()
-+            .ok_or(TestError::Missing("integer negative zero refusal"))?;
-+        assert!(
-+            error
-+                .to_string()
-+                .contains("Code: 395. DB::Exception: RSigma:"),
-+            "{error}"
-+        );
++        assert_eq!(execute(&sql)?, "1\n");
 +    }
 +    let raw = r#"{"x":"a","n":-0.0,"s":"\"n\":-0","z":"\\"}"#;
 +    let sql = format!(
@@ -17107,6 +17166,123 @@ index 0000000000000000000000000000000000000000..da7799f6ef0890c00262e7f9b4f050fa
 +            rsigma_convert::backends::clickhouse::str_literal(raw)
 +        );
 +        assert_eq!(execute(&sql)?, expected, "{raw}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_numeric_admission_matches_serde_and_evaluator() -> TestResult<()> {
++    let numbers = [
++        "18446744073709551616",
++        "-9223372036854775809",
++        "18446744073709551615",
++        "9223372036854775808",
++        "-9223372036854775808",
++        "9007199254740993",
++        "-0",
++        "0",
++        "-0.0",
++        "0.0",
++        "1.0",
++        "1e15",
++        "1e16",
++        "1e-6",
++        "-1e-999",
++        "5e-324",
++        "1.7976931348623157e308",
++        "179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
++    ];
++    let raw: Vec<_> = numbers.iter().map(|n| format!(r#"{{"x":"a","n":{n},"other":{n},"nested":{{"n":{n}}},"items":[{{"n":{n}}}],"values":[{n},"a"]}}"#)).collect();
++    let events: Vec<serde_json::Value> = raw
++        .iter()
++        .map(|body| serde_json::from_str(body))
++        .collect::<Result<_, _>>()?;
++    let mut setup = "CREATE TABLE security_events(id UInt32,data String) ENGINE=Memory;".to_owned();
++    for (id, body) in raw.iter().enumerate() {
++        setup.push_str(&format!(
++            "INSERT INTO security_events VALUES ({id},{});",
++            rsigma_convert::backends::clickhouse::str_literal(body)
++        ));
++    }
++    let selections = [
++        "{x: a}",
++        "{n: 0}",
++        "{n|gte: 1.0e19}",
++        "{n|lt: 0}",
++        "{n|fieldref: other}",
++        "{n|contains: '0'}",
++        "{nested.n|fieldref: other}",
++        "{values: a}",
++        "{'items[any]': {n|fieldref: other}}",
++        "{'items[all]': {n|gte: 0}}",
++        "['18446744']",
++        "['-0.0']",
++    ];
++    let mut sql = setup;
++    let mut expected = String::new();
++    for (index, selection) in selections.iter().enumerate() {
++        let yaml = format!(
++            "title: numeric document\nsigma-version: 3\nlogsource: {{category: test}}\ndetection: {{sel: {selection}, condition: sel}}\n"
++        );
++        let query = one_query(&yaml, "default", &[("json_string_field", "data")])?;
++        sql.push_str(&format!("SELECT {index},id FROM ({query}) ORDER BY id;"));
++        for id in evaluator_matches(&yaml, &events)? {
++            expected.push_str(&format!("{index}\t{id}\n"));
++        }
++    }
++    assert_eq!(execute(&sql)?, expected);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_numeric_admission_does_not_repair_invalid_json() -> TestResult<()> {
++    let query = one_query(&rule("x"), "default", &[("json_string_field", "data")])?;
++    for body in [
++        r#"{1:2,"x":"a"}"#,
++        r#"{"nested":{1:2},"x":"a"}"#,
++        r#"{"n":1e1e2,"x":"a"}"#,
++        r#"{"n":1e-1e2,"x":"a"}"#,
++        r#"{"n":1.0e2e3,"x":"a"}"#,
++        r#"{"n":1e1-2,"x":"a"}"#,
++        r#"{"n":01,"x":"a"}"#,
++        r#"{"n":1e309,"x":"a"}"#,
++        r#"{"n":NaN,"x":"a"}"#,
++        r#"{"n":18446744073709551616,"s":"\x61","x":"a"}"#,
++        "{\"n\":18446744073709551616,\"x\"\u{000b}:\"a\"}",
++        r#"{"n":18446744073709551616,"s":"\ud800","x":"a"}"#,
++        r#"{"n":18446744073709551616,"x":"a"} trailing"#,
++    ] {
++        assert!(
++            serde_json::from_str::<serde_json::Value>(body).is_err(),
++            "oracle accepted invalid case {body}"
++        );
++        let result = execute(&format!(
++            "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++            rsigma_convert::backends::clickhouse::str_literal(body)
++        ));
++        assert!(
++            matches!(result, Err(TestError::Engine { .. })),
++            "accepted {body}: {result:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_numeric_admission_bounds_whitespace_work() -> TestResult<()> {
++    let query = one_query(&rule("x"), "default", &[("json_string_field", "data")])?;
++    let spaces = " ".repeat(1_048_540);
++    for number in ["-0", "0"] {
++        let body = format!(r#"{{"x":"a","n":{spaces}{number}}}"#);
++        assert!(body.len() <= 1_048_576);
++        let result = execute(&format!(
++            "SET max_memory_usage=536870912; CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++            rsigma_convert::backends::clickhouse::str_literal(&body)
++        ))?;
++        assert_eq!(result, "1\n", "{number}");
 +    }
 +    Ok(())
 +}
@@ -18520,10 +18696,10 @@ index 0000000000000000000000000000000000000000..491ef29920fce6b5d3e2e3cefc6665c6
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs b/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6c93add589773b00688263c39360018b58493df4
+index 0000000000000000000000000000000000000000..ce343d55666665f6ea3aa5142d9d4a2591065b2e
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,213 @@
 +use super::*;
 +
 +fn query(field: &str) -> TestResult<String> {
@@ -18542,7 +18718,9 @@ index 0000000000000000000000000000000000000000..6c93add589773b00688263c39360018b
 +    ))
 +}
 +fn refused(query: &str, document: &str) -> TestResult<()> {
-+    let error = run(query, document)
++    let result = run(query, document);
++    assert!(result.is_err(), "accepted {document}: {result:?}");
++    let error = result
 +        .err()
 +        .ok_or(TestError::Missing("structured input refusal"))?;
 +    assert!(
@@ -18566,7 +18744,13 @@ index 0000000000000000000000000000000000000000..6c93add589773b00688263c39360018b
 +        refused(&root, value)?;
 +    }
 +    let nested = query("outer.V")?;
-+    refused(&nested, r#"{"outer":[{"V":[1]}],"W":[1]}"#)?;
++    let traversed = r#"{"outer":[{"V":[1]}],"W":[1]}"#;
++    let yaml = "title: traversal\nlogsource: {category: test}\ndetection: {s: {'outer.V|fieldref|cased': W}, condition: s}";
++    assert_eq!(
++        evaluator_matches(yaml, &[serde_json::from_str(traversed)?])?,
++        vec![0]
++    );
++    assert_eq!(run(&nested, traversed)?, "1\n");
 +    refused(&nested, r#"{"outer":{"V":[1],"V":[2]},"W":[1]}"#)?;
 +    Ok(())
 +}
@@ -18716,7 +18900,13 @@ index 0000000000000000000000000000000000000000..6c93add589773b00688263c39360018b
 +        "0\n"
 +    );
 +    let nested = query_for("outer.V")?;
-+    refused(&nested, r#"{"outer":[{"V":["match"]}],"W":"match"}"#)?;
++    let traversed = r#"{"outer":[{"V":["match"]}],"W":"match"}"#;
++    let yaml = "title: traversal\nlogsource: {category: test}\ndetection: {s: {'outer.V|fieldref|contains': W}, condition: s}";
++    assert_eq!(
++        evaluator_matches(yaml, &[serde_json::from_str(traversed)?])?,
++        vec![0]
++    );
++    assert_eq!(run(&nested, traversed)?, "1\n");
 +    refused(
 +        &nested,
 +        r#"{"outer":{"V":["match"],"V":["other"]},"W":"match"}"#,

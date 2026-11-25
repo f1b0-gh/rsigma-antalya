@@ -380,11 +380,13 @@ that read the payload. A keyword-only rule using a physical `keyword_field`
 does not inspect the payload.
 Hosts must validate ingestion and enforce query-wide time, memory and row budgets;
 these checks do not establish a global ingestion quarantine. Null and missing
-remain distinct. Integer tokens must fit Int64 or UInt64: the pinned engine
-rejects a document containing a larger integer token, even in an unrelated
-field. The integer spelling `-0` is also refused because the engine loses its
-sign; use the floating-point spelling `-0.0`. Floating-point values use Float64; arbitrary-precision numbers are not
-provided.
+remain distinct. Integer tokens outside Int64/UInt64 are admitted through the
+same finite Float64 conversion as the RSigma JSON reader. The integer spelling
+`-0` retains its floating-point negative-zero identity. Documents requiring
+these conversions use a normalized internal representation for predicates;
+full correlation display retains the original source bytes. Invalid JSON and
+nonfinite numeric overflow are still refused. Floating-point values use
+Float64; arbitrary-precision numbers are not provided.
 
 The profile requires `short_circuit_function_evaluation = 'disable'` so a
 successful predicate cannot hide a later path guard. Generated queries include

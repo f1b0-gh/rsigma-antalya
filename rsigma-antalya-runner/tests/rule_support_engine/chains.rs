@@ -100,3 +100,105 @@ fn frozen_event_scans_preserve_retained_anchor_and_exact_contributions() -> Resu
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn qualified_numeric_json_replay_preserves_values_and_original_display() -> Result<(), TestError> {
+    let contract = rsigma_data::Contract::from_json(br#"{"version":2,"dataset":"numbers","json_string_column":"data","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"type":"string"},"N":{"path":["N"],"type":"number"}}}"#)?;
+    let source = SourceManifest::new(
+        "numbers".into(),
+        "a".into(),
+        "tenant".into(),
+        "id".into(),
+        "ts".into(),
+        vec![SourceSpec::new(
+            "fixture".into(),
+            "events".into(),
+            SourceVersion::SealedHot {
+                table_uuid: uuid::Uuid::from_u128(1),
+            },
+            vec![
+                ("tenant".into(), "String".into()),
+                ("id".into(), "String".into()),
+                ("ts".into(), "DateTime64(6,'UTC')".into()),
+                ("data".into(), "String".into()),
+            ],
+        )?],
+    )?;
+    // Keep the lexical form: serializing serde_json::Value would erase the input boundary.
+    let bodies = [
+        r#"{"E":"a","N":18446744073709551616,"id":18446744073709551616}"#,
+        r#"{"E":"a","N":18446744073709551615,"id":18446744073709551615}"#,
+    ];
+    let values = bodies
+        .iter()
+        .map(|body| {
+            let value: serde_json::Value = serde_json::from_str(body)?;
+            value["N"]
+                .as_f64()
+                .ok_or(TestError::Missing("numeric oracle"))
+        })
+        .collect::<Result<Vec<_>, TestError>>()?;
+    assert_eq!(values[0].to_bits(), values[1].to_bits());
+    let setup = format!(
+        "CREATE DATABASE fixture; CREATE TABLE fixture.events(tenant String,id String,ts DateTime64(6,'UTC'),data String) ENGINE=Memory; INSERT INTO fixture.events VALUES ('a','first',fromUnixTimestamp64Micro(1000000),{}),('a','second',fromUnixTimestamp64Micro(2000000),{});",
+        str_literal(bodies[0]),
+        str_literal(bodies[1])
+    );
+    let window = ScanWindow::with_session_history(0, 3_000_000, 10_000_000, -10_000_000)?;
+    for (kind, expected) in [
+        ("event_count", 2.0_f64),
+        ("value_count", 1.0),
+        ("value_sum", values.iter().sum()),
+        ("value_avg", values[0]),
+        ("value_median", values[0]),
+        ("value_percentile", values[0]),
+    ] {
+        for mode in ["full", "refs"] {
+            let field = if kind == "event_count" {
+                ""
+            } else {
+                "field: N, "
+            };
+            let yaml = format!(
+                "title: input\nname: input\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {{category: test}}\ndetection: {{s: {{E: a}}, condition: s}}\n---\ntitle: count\nid: 22222222-2222-4222-8222-222222222222\nrsigma.correlation_event_mode: {mode}\ncorrelation: {{type: {kind}, rules: [input], timespan: 10s, condition: {{{field}gte: 0}}}}\n"
+            );
+            let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
+            let prepared = rsigma_antalya_runner::data::prepare_qualified_scan_events(
+                &contract, &rules, &source, window,
+            )?;
+            assert!(prepared.report.is_compatible(), "{kind}/{mode}");
+            let draft = prepared
+                .queries
+                .iter()
+                .find(|q| q.rule_id() == "22222222-2222-4222-8222-222222222222")
+                .ok_or(TestError::Missing("correlation query"))?;
+            let display = if mode == "full" {
+                "correlation_events"
+            } else {
+                "arrayMap(e -> e.id,correlation_event_refs)"
+            };
+            let output = execute(&format!(
+                "{setup}{}SELECT reinterpretAsUInt64(toFloat64(correlation_value)) AS bits,{display} AS display FROM ({}) ORDER BY correlation_timestamp DESC LIMIT 1 FORMAT JSONEachRow;",
+                settings(draft)?,
+                bound(draft, window)
+            ))?;
+            let row: serde_json::Value = serde_json::from_str(output.trim())?;
+            assert_eq!(
+                row["bits"],
+                serde_json::json!(expected.to_bits()),
+                "{kind}/{mode}"
+            );
+            if mode == "full" {
+                assert_eq!(row["display"], serde_json::json!(bodies), "{kind}/{mode}");
+            } else {
+                assert_eq!(
+                    row["display"],
+                    serde_json::json!(["1.8446744073709552e+19", "18446744073709551615"]),
+                    "{kind}/{mode}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
