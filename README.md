@@ -35,6 +35,9 @@ cargo run --locked --manifest-path tests/sigma-execution/Cargo.toml -- \
 
 The output directory must be new. See [test details](tests/sigma-execution/README.md).
 
+For a real streaming-versus-SQL interface campaign, see the
+[pipeline comparison](tests/pipeline-comparison/README.md).
+
 ## Results and limits
 
 - Detection predicates, nested events, count/numeric/temporal correlations,
