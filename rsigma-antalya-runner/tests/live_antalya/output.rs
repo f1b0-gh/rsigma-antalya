@@ -14,7 +14,7 @@ pub(super) async fn qualify(
     database: &str,
     admin: &AntalyaClient,
 ) -> TestResult {
-    assert_eq!(admin.execute_command(query(format!("CREATE TABLE {database}.output_events ENGINE=MergeTree ORDER BY event_id AS SELECT *, toFloat64(2.5) AS n, toFloat64('inf') AS n_inf, toFloat64('-inf') AS n_neg, '-1e-999' AS n_tiny FROM {database}.events"))?).await?.outcome, Outcome::Succeeded);
+    assert_eq!(admin.execute_command(query(format!("CREATE TABLE {database}.output_events ENGINE=MergeTree ORDER BY event_id AS SELECT *, toFloat64(2.5) AS n, toFloat64('inf') AS n_inf, toFloat64('-inf') AS n_neg, '-1e-999' AS n_tiny, toJSONString(map('event_id', event_id, 'User', User, 'E', E)) AS original FROM {database}.events"))?).await?.outcome, Outcome::Succeeded);
     let columns = metadata(reader, endpoint, database, "output_events").await?;
     let input = query("SELECT toString(uuid) AS identity FROM system.tables WHERE database={db:String} AND name='output_events'".into())?
         .parameter("db", Parameter::String(database.into()))?;
@@ -345,11 +345,15 @@ async fn qualify_events(
     use rsigma_antalya_runner::CorrelationOutput;
     const ORIGIN: i64 = 1_794_312_000_000_000;
     const ROOT: &str = "fefb414c-fd05-45ab-9008-71fd0530f12a";
-    for (kind, cap) in [
-        ("event_count", None),
-        ("temporal", None),
-        ("event_count", Some(1)),
-        ("temporal", Some(1)),
+    for (kind, cap, mode) in [
+        ("event_count", None, "none"),
+        ("temporal", None, "none"),
+        ("event_count", Some(1), "none"),
+        ("temporal", Some(1), "none"),
+        ("event_count", Some(1), "full"),
+        ("event_count", Some(1), "refs"),
+        ("temporal", Some(1), "full"),
+        ("temporal", Some(1), "refs"),
     ] {
         let temporal = kind == "temporal";
         let (other, refs, threshold) = if temporal {
@@ -372,6 +376,7 @@ async fn qualify_events(
         } else {
             yaml
         };
+        let yaml = yaml.replace("title: trace", &format!("title: trace\nrsigma.correlation_event_mode: {mode}\nrsigma.max_correlation_events: '2'"));
         let deployment = Deployment::compile_with_output(
             DeploymentConfig {
                 tenant: "alice".into(),
@@ -395,9 +400,12 @@ async fn qualify_events(
             .due(ORIGIN, ORIGIN + 1_000_000)?
             .next()
             .ok_or(TestError::Fixture)??;
-        let approved = deployment
-            .prepare(source, interval)?
-            .authorize(endpoint.clone(), grant())?;
+        let prepared = if mode == "none" {
+            deployment.prepare(source, interval)?
+        } else {
+            deployment.prepare_with_originals(source, interval, "original")?
+        };
+        let approved = prepared.authorize(endpoint.clone(), grant())?;
         let run = MatchRun::new(&deployment, &approved, "event-output-fixture", None)?;
         let id = runner.admit(approved)?;
         let receipt = runner.prepare(id).await?;
@@ -426,6 +434,29 @@ async fn qualify_events(
                 },
             )?;
             let envelope = serde_json::to_value(draft.attach(reference)?)?;
+            if mode == "none" {
+                assert!(envelope.get("display").is_none());
+            } else {
+                assert_eq!(envelope["display"]["mode"], mode);
+                let events = envelope["display"]["events"]
+                    .as_array()
+                    .ok_or(TestError::Fixture)?;
+                assert!(!events.is_empty() && events.len() <= 2);
+                for event in events {
+                    if mode == "full" {
+                        assert_eq!(event["E"], "a");
+                        assert_eq!(event["User"], "alice");
+                        assert!(event["event_id"].is_string());
+                    } else {
+                        assert!(event["id"].is_string());
+                        assert!(event["timestamp_micros"].is_i64());
+                    }
+                }
+                // Temporal dispatch duplicates and display history survive the independent cap.
+                if temporal || rows.len() == 1 {
+                    assert_eq!(events.len(), 2);
+                }
+            }
             assert!(envelope["aggregate"].get("first_seen_micros").is_none());
             assert!(envelope["aggregate"].get("last_seen_micros").is_none());
             rows.push((

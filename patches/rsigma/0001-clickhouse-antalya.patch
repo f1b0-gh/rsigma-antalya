@@ -2207,10 +2207,10 @@ index 5148846dc4116833aab86989d55b07590eaa2a4a..c2a74328a08237b1a2aee8331657ffb8
      ///
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7251a07c184c77cb5783152cca33f92182e19137
+index 0000000000000000000000000000000000000000..0c05a49bde8ed2951fda55f612793acb7f65aa2c
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1574 @@
+@@ -0,0 +1,1601 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -2239,17 +2239,27 @@ index 0000000000000000000000000000000000000000..7251a07c184c77cb5783152cca33f921
 +use crate::error::{ConvertError, Result};
 +
 +mod chain;
++mod chain_display;
++pub use chain_display::{CorrelationDisplayPolicy, Mode as CorrelationDisplayMode};
 +mod chain_payload;
 +mod chain_replay;
 +mod chain_retention;
 +mod chain_runtime;
 +mod chain_temporal;
 +
++pub(super) fn validate_display_dependency(rule: &CorrelationRule) -> Result<()> {
++    chain_runtime::Runtime::parse(&rule.custom_attributes).map(|_| ())
++}
++
 +/// Invalid inputs to a ClickHouse correlation. Callers can distinguish absent
 +/// dependencies from malformed internal state without parsing error messages.
 +#[derive(Debug, thiserror::Error)]
 +#[non_exhaustive]
 +pub enum CorrelationError {
++    #[error("invalid correlation display mode: {value}")]
++    DisplayMode { value: String },
++    #[error("correlation display requires an original JSON-text event column")]
++    DisplayOriginal,
 +    #[error("invalid unsigned integer for {attribute}")]
 +    RuntimeCount {
 +        attribute: &'static str,
@@ -2444,7 +2454,13 @@ index 0000000000000000000000000000000000000000..7251a07c184c77cb5783152cca33f921
 +                "correlation_events requires collection conversion",
 +            ));
 +        }
-+        if (rule.custom_attributes.contains_key("rsigma.suppress")
++        if (rule
++            .custom_attributes
++            .contains_key("rsigma.correlation_event_mode")
++            || rule
++                .custom_attributes
++                .contains_key("rsigma.max_correlation_events")
++            || rule.custom_attributes.contains_key("rsigma.suppress")
 +            || rule.custom_attributes.contains_key("rsigma.action")
 +            || rule
 +                .custom_attributes
@@ -2892,7 +2908,7 @@ index 0000000000000000000000000000000000000000..7251a07c184c77cb5783152cca33f921
 +    /// Explicit semantic columns give every UNION arm the same order and types.
 +    /// Invalid group keys are excluded just as GroupKey::extract does in eval.
 +    fn normalized_events(&self, rule: &CorrelationRule, state: &PipelineState) -> Result<String> {
-+        self.normalized_events_with_originals(rule, state, &[], false)
++        self.normalized_events_with_originals(rule, state, &[], false, false)
 +    }
 +
 +    fn normalized_events_with_originals(
@@ -2901,6 +2917,7 @@ index 0000000000000000000000000000000000000000..7251a07c184c77cb5783152cca33f921
 +        state: &PipelineState,
 +        originals: &[(String, bool)],
 +        evidence: bool,
++        display: bool,
 +    ) -> Result<String> {
 +        let fields = self.value_fields(rule)?;
 +        let mut sql = String::new();
@@ -2961,7 +2978,7 @@ index 0000000000000000000000000000000000000000..7251a07c184c77cb5783152cca33f921
 +                None => "CAST(NULL AS Nullable(String))".into(),
 +            };
 +            columns.push(format!("{identity} AS __rsigma_event_id"));
-+            if !originals.is_empty() {
++            if !originals.is_empty() || display {
 +                let values = originals
 +                    .iter()
 +                    .map(|(field, distinct)| {
@@ -2970,7 +2987,17 @@ index 0000000000000000000000000000000000000000..7251a07c184c77cb5783152cca33f921
 +                    })
 +                    .collect::<Result<Vec<_>>>()?
 +                    .join(", ");
-+                columns.push(format!("[(assumeNotNull(__rsigma_event_id),toUnixTimestamp64Micro(__rsigma_timestamp),tuple({values}))] AS __chain_origins"));
++                let values = if values.is_empty() {
++                    "CAST(NULL AS Nullable(String))".to_owned()
++                } else {
++                    values
++                };
++                let body = if display {
++                    format!(",{}", chain_display::original(self)?)
++                } else {
++                    String::new()
++                };
++                columns.push(format!("[(assumeNotNull(__rsigma_event_id),toUnixTimestamp64Micro(__rsigma_timestamp),tuple({values}){body})] AS __chain_origins"));
 +            }
 +            if evidence {
 +                // A detection referenced by its ID in one branch and name in
@@ -3787,10 +3814,10 @@ index 0000000000000000000000000000000000000000..7251a07c184c77cb5783152cca33f921
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..5ea10310316e2b3657e7bf71a788da66dfa92073
+index 0000000000000000000000000000000000000000..3bb38c03654d5e0b71922044a091194dd16151bd
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,587 @@
 +//! Bounded, deterministic count-alert replay for correlation dependencies.
 +//! Final root aggregates still use the ordinary ClickHouse window strategies.
 +use std::collections::{HashMap, HashSet};
@@ -3831,7 +3858,9 @@ index 0000000000000000000000000000000000000000..5ea10310316e2b3657e7bf71a788da66
 +                apply_pipelines_to_correlation(sources.pipelines, correlation)?;
 +            }
 +            let controls = |attributes: &HashMap<String, yaml_serde::Value>| {
-+                attributes.contains_key("rsigma.suppress")
++                attributes.contains_key("rsigma.correlation_event_mode")
++                    || attributes.contains_key("rsigma.max_correlation_events")
++                    || attributes.contains_key("rsigma.suppress")
 +                    || attributes.contains_key("rsigma.action")
 +                    || attributes.contains_key("rsigma.max_group_entries")
 +            };
@@ -3897,6 +3926,21 @@ index 0000000000000000000000000000000000000000..5ea10310316e2b3657e7bf71a788da66
 +                "root runtime controls require correlation_events output",
 +            ));
 +        }
++        if super::chain_runtime::Runtime::parse(&normalized.custom_attributes)?.display
++            != super::chain_display::Mode::None
++        {
++            for field in &normalized.group_by {
++                if matches!(
++                    field.as_str(),
++                    "correlation_events" | "correlation_event_refs"
++                ) {
++                    return Err(CorrelationError::ConflictingGroupLabel {
++                        field: field.clone(),
++                    }
++                    .into());
++                }
++            }
++        }
 +        let rule = &normalized;
 +        validate_rule(rule)?;
 +        let mut builder = Builder {
@@ -3920,7 +3964,7 @@ index 0000000000000000000000000000000000000000..5ea10310316e2b3657e7bf71a788da66
 +                &group_columns(rule),
 +                &temporal_references,
 +                &builder.payload,
-+                super::chain_replay::Output::Events,
++                super::chain_replay::Output::Events { chained },
 +            )?;
 +            let ctes = if builder.ctes.is_empty() {
 +                String::new()
@@ -4213,6 +4257,7 @@ index 0000000000000000000000000000000000000000..5ea10310316e2b3657e7bf71a788da66
 +                    &state,
 +                    &self.payload.fields,
 +                    self.payload.evidence,
++                    self.payload.display,
 +                )?;
 +                // Intermediate replay validates its complete input stream:
 +                // capacity, time/ID validity, detection occurrence uniqueness and
@@ -4360,12 +4405,218 @@ index 0000000000000000000000000000000000000000..5ea10310316e2b3657e7bf71a788da66
 +        group_by_clause(groups)
 +    )
 +}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_display.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_display.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d697916b5c8b8ec78f99182cfb18cfb1f5fc9edf
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_display.rs
+@@ -0,0 +1,200 @@
++//! Display policy and original JSON admission, independent of computational state.
++use super::{ClickHouseBackend, CorrelationError};
++use crate::error::Result;
++
++/// Original-event display selected independently from computational evidence.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Mode {
++    #[default]
++    None,
++    Full,
++    Refs,
++}
++impl Mode {
++    pub fn parse(value: &str) -> Result<Self> {
++        match value.to_ascii_lowercase().as_str() {
++            "none" | "off" | "false" => Ok(Self::None),
++            "full" | "true" => Ok(Self::Full),
++            "refs" | "references" => Ok(Self::Refs),
++            _ => Err(CorrelationError::DisplayMode {
++                value: value.into(),
++            }
++            .into()),
++        }
++    }
++}
++/// Effective local display policy; collection metadata does not supply defaults.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct CorrelationDisplayPolicy {
++    pub mode: Mode,
++    pub max_events: usize,
++}
++impl CorrelationDisplayPolicy {
++    /// Parse and validate the rule's runtime controls using the SQL compiler.
++    pub fn from_rule(rule: &rsigma_parser::CorrelationRule) -> Result<Self> {
++        let runtime = super::chain_runtime::Runtime::parse(&rule.custom_attributes)?;
++        Ok(Self {
++            mode: runtime.display,
++            max_events: runtime.max_events.unwrap_or(10),
++        })
++    }
++}
++impl Default for CorrelationDisplayPolicy {
++    fn default() -> Self {
++        Self {
++            mode: Mode::None,
++            max_events: 10,
++        }
++    }
++}
++pub(super) fn original(backend: &ClickHouseBackend) -> Result<String> {
++    let field = backend
++        .correlation_event_field
++        .as_ref()
++        .or_else(|| {
++            if backend.tagged_json.is_none() {
++                backend.json_string_field.as_ref()
++            } else {
++                None
++            }
++        })
++        .ok_or(CorrelationError::DisplayOriginal)?;
++    if backend.tagged_json.is_some() && backend.json_string_field.as_ref() == Some(field) {
++        return Err(CorrelationError::DisplayOriginal.into());
++    }
++    let column = format!("__rsigma_source.{}", super::super::quote_ident(field)?);
++    let encoded = super::super::json_text::path::encode("__display_body");
++    let tokens = super::super::str_literal(&format!(
++        "{}|[ \\t\\r\\n]+",
++        super::super::json_text::path::TOKENS
++    ));
++    // The lexer consumes a quoted member name together with its colon. A
++    // remaining colon would let numeric tagging turn a malformed key into text.
++    let grammar = format!(
++        "has(extractAll(__display_body,{}), ':')",
++        super::super::str_literal(super::super::json_text::path::TOKENS)
++    );
++    // Bound the input before allocating token arrays, including eager branches.
++    let admitted = format!(
++        "if(throwIf(toTypeName({column}) != 'String' OR length(ifNull({column},'')) > 1048576, 'RSigma: original event requires bounded String storage') = 0, substring(ifNull({column},''),1,1048576), '')"
++    );
++    Ok(format!(
++        "arrayElement(arrayMap(__display_body -> arrayElement(arrayMap(__display_document -> if(throwIf({grammar} OR arrayStringConcat(extractAll(__display_body,{tokens})) != __display_body OR NOT isValidJSON(__display_document) OR JSONType(__display_document) != 'Object' OR length(JSONExtractKeys(__display_document)) != length(arrayDistinct(JSONExtractKeys(__display_document))), 'RSigma: display requires bounded unambiguous original object JSON') = 0, __display_body, ''), [{encoded}]),1), [{admitted}]),1)"
++    ))
++}
++
++pub(super) fn columns(mode: Mode, position: usize) -> String {
++    match mode {
++        Mode::None => String::new(),
++        Mode::Full => format!(",arrayMap(o -> o.4,__chain_alert.{position}) AS correlation_events"),
++        Mode::Refs => {
++            let id = reference_id("o.4");
++            format!(
++                ",CAST(arrayMap(o -> (o.2,{id}),__chain_alert.{position}) AS Array(Tuple(timestamp Int64,id Nullable(String)))) AS correlation_event_refs"
++            )
++        }
++    }
++}
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]),1)")
++}
++
++fn reference_id(body: &str) -> String {
++    let mut selected = "''".to_owned();
++    for key in ["event.id", "EventRecordID", "event_id", "_id", "id"] {
++        let key = super::super::str_literal(key);
++        selected = format!(
++            "if(JSONHas(__display_document,{key}),JSONExtractRaw(__display_document,{key}),{selected})"
++        );
++    }
++    // Numbers are reversibly tagged before JSON extraction: native extraction
++    // normalizes floats and rejects integers larger than UInt64.
++    let raw = "substring(JSONExtractString(__display_id),2)";
++    let integer = "match(__display_number,'^-?(0|[1-9][0-9]*)$') AND __display_number != '-0' AND if(startsWith(__display_number,'-'),length(__display_number) < 20 OR (length(__display_number) = 20 AND substring(__display_number,2) <= '9223372036854775808'),length(__display_number) < 20 OR (length(__display_number) = 20 AND __display_number <= '18446744073709551615'))";
++    let numeric = bind(
++        "__display_number",
++        &format!("if(startsWith(__display_id,'\"n'),{raw},'0')"),
++        &format!(
++            "if({integer},__display_number,{})",
++            json_float("__display_number")
++        ),
++    );
++    let value = format!(
++        "multiIf(startsWith(__display_id,'\"s'),{raw},startsWith(__display_id,'\"n'),{numeric},CAST(NULL AS Nullable(String)))"
++    );
++    bind(
++        "__display_document",
++        &super::super::json_text::path::encode(body),
++        &bind("__display_id", &selected, &value),
++    )
++}
++
++/// serde_json's finite Float64 representation: shortest significand, scientific
++/// notation outside [-5,15], explicit fractional zero for integral floats.
++fn json_float(raw: &str) -> String {
++    let sign = "if(startsWith(__display_float,'-'),'-','')";
++    let digits = "replaceAll(replaceAll(__display_parts[1],'-',''),'.','')";
++    let leading = "length(__display_digits) - length(replaceRegexpOne(__display_digits,'^0+',''))";
++    let unsigned = "replaceAll(__display_parts[1],'-','')";
++    let point =
++        format!("if(position({unsigned},'.') = 0,length({unsigned}),position({unsigned},'.') - 1)");
++    let exponent =
++        format!("toInt32({point}) + toInt32OrZero(__display_parts[2]) - toInt32({leading}) - 1");
++    let significant = "replaceRegexpOne(replaceRegexpOne(__display_digits,'^0+',''),'0+$','')";
++    let scientific = format!(
++        "concat({sign},substring(__display_sig,1,1),if(length(__display_sig)>1,concat('.',substring(__display_sig,2)),''),'e',if(__display_exponent>=0,'+',''),toString(__display_exponent))"
++    );
++    let trailing =
++        "toUInt32(least(309,greatest(0,__display_exponent+1-toInt32(length(__display_sig)))))";
++    let integral = format!("concat(__display_sig,repeat('0',{trailing}),'.0')");
++    let fractional = "concat(substring(__display_sig,1,greatest(1,__display_exponent+1)),'.',substring(__display_sig,greatest(1,__display_exponent+2)))";
++    let below = "concat('0.',repeat('0',toUInt32(least(324,greatest(0,-__display_exponent-1)))),__display_sig)";
++    let fixed = format!(
++        "concat({sign},if(__display_exponent<0,{below},if(length(__display_sig)<=__display_exponent+1,{integral},{fractional})))"
++    );
++    let rendered = format!(
++        "if(empty(__display_sig),concat({sign},'0.0'),if(__display_exponent < -5 OR __display_exponent >= 16,{scientific},{fixed}))"
++    );
++    let rendered = bind(
++        "__display_sig",
++        significant,
++        &bind("__display_exponent", &exponent, &rendered),
++    );
++    let rendered = bind("__display_digits", digits, &rendered);
++    let rendered = bind(
++        "__display_parts",
++        "splitByChar('e',__display_float)",
++        &rendered,
++    );
++    let rendered = bind(
++        "__display_float",
++        "toString(ifNull(__display_value,toFloat64(0)))",
++        &rendered,
++    );
++    let checked = format!(
++        "if(throwIf(isNull(__display_value) OR NOT isFinite(__display_value),'RSigma: display ID is outside finite JSON numbers') = 0,{rendered},'')"
++    );
++    bind(
++        "__display_value",
++        &super::super::numeric::parse_float(raw),
++        &checked,
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn display_review_tagged_carrier_cannot_claim_original_bytes() {
++        let mut backend = ClickHouseBackend::new();
++        backend.tagged_json = Some(crate::backends::clickhouse::TaggedJsonSchema {
++            contract_id: "test".into(),
++            fields: Default::default(),
++        });
++        backend.json_string_field = Some("payload".into());
++        backend.correlation_event_field = Some("payload".into());
++        assert!(original(&backend).is_err());
++        backend.correlation_event_field = Some("original".into());
++        assert!(original(&backend).is_ok());
++    }
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f53b4ef6f7e45d614ca2c443efb4c47f8dc20228
+index 0000000000000000000000000000000000000000..faff614dbe8afe806de05a76150e3c2de21f84a4
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,123 @@
 +//! Original fields and detection evidence carried through correlation occurrences.
 +use std::collections::HashSet;
 +
@@ -4378,6 +4629,7 @@ index 0000000000000000000000000000000000000000..f53b4ef6f7e45d614ca2c443efb4c47f
 +pub(super) struct Layout {
 +    pub fields: Vec<(String, bool)>,
 +    pub evidence: bool,
++    pub display: bool,
 +}
 +
 +pub(super) fn metric(field: &str, child: &CorrelationRule) -> bool {
@@ -4412,6 +4664,8 @@ index 0000000000000000000000000000000000000000..f53b4ef6f7e45d614ca2c443efb4c47f
 +    ) -> Result<Self> {
 +        let mut layout = Self {
 +            evidence: backend.correlation_evidence_limit.is_some(),
++            display: super::chain_runtime::Runtime::parse(&root.custom_attributes)?.display
++                != super::chain_display::Mode::None,
 +            ..Self::default()
 +        };
 +        let mut pending = vec![root];
@@ -4455,7 +4709,7 @@ index 0000000000000000000000000000000000000000..f53b4ef6f7e45d614ca2c443efb4c47f
 +    }
 +
 +    pub fn enabled(&self) -> bool {
-+        !self.fields.is_empty()
++        !self.fields.is_empty() || self.display
 +    }
 +
 +    pub fn field(&self, name: &str, distinct: bool) -> Option<String> {
@@ -4467,8 +4721,9 @@ index 0000000000000000000000000000000000000000..f53b4ef6f7e45d614ca2c443efb4c47f
 +
 +    pub fn event_type(&self) -> String {
 +        format!(
-+            "Tuple(String,Int64,Tuple({}))",
-+            vec!["Nullable(String)"; self.fields.len()].join(",")
++            "Tuple(String,Int64,Tuple({}){})",
++            vec!["Nullable(String)"; self.fields.len().max(1)].join(","),
++            if self.display { ",String" } else { "" }
 +        )
 +    }
 +
@@ -4487,10 +4742,10 @@ index 0000000000000000000000000000000000000000..f53b4ef6f7e45d614ca2c443efb4c47f
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0f10d5128b3136d3c8d373ffb14464b524188e62
+index 0000000000000000000000000000000000000000..badcf4da2491b14bedce56fa7dbead16a90d97bd
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,454 @@
 +//! Replay intermediate count/distinct/numeric state before emitting child occurrences.
 +use super::chain_payload::Layout;
 +use super::{
@@ -4503,7 +4758,7 @@ index 0000000000000000000000000000000000000000..0f10d5128b3136d3c8d373ffb14464b5
 +#[derive(Clone, Copy)]
 +pub(super) enum Output {
 +    Child(usize),
-+    Events,
++    Events { chained: bool },
 +}
 +
 +pub(super) fn replay(
@@ -4517,7 +4772,7 @@ index 0000000000000000000000000000000000000000..0f10d5128b3136d3c8d373ffb14464b5
 +) -> Result<String> {
 +    let node = match output {
 +        Output::Child(node) => node,
-+        Output::Events => 0,
++        Output::Events { .. } => 0,
 +    };
 +    let prefix = if groups.is_empty() {
 +        String::new()
@@ -4525,6 +4780,17 @@ index 0000000000000000000000000000000000000000..0f10d5128b3136d3c8d373ffb14464b5
 +        format!("{}, ", groups.join(", "))
 +    };
 +    let runtime = super::chain_runtime::Runtime::parse(&rule.custom_attributes)?;
++    let display = matches!(output, Output::Events { .. })
++        && runtime.display != super::chain_display::Mode::None;
++    let direct_display = display && matches!(output, Output::Events { chained: false });
++    let display_empty = payload.empty();
++    let cap = runtime.max_events.unwrap_or(10);
++    let display_slice = |events: &str| {
++        format!(
++            "arraySlice({events}, -toInt64(least(toUInt64('{cap}'),toUInt64('9223372036854775807'))))"
++        )
++    };
++
 +    let fields = backend.value_fields(rule)?;
 +    let count = rule.correlation_type == CorrelationType::EventCount;
 +    let distinct = rule.correlation_type == CorrelationType::ValueCount;
@@ -4685,6 +4951,18 @@ index 0000000000000000000000000000000000000000..0f10d5128b3136d3c8d373ffb14464b5
 +            )
 +        }
 +    };
++    let display_queue = if direct_display {
++        let retained_display = if rule.window == WindowMode::Sliding {
++            format!("arrayFilter(o -> toInt128(o.2) >= toInt128(e.1) - {window}, a.4)")
++        } else {
++            format!("if(NOT empty(a.1) AND empty({retained}), {display_empty}, a.4)")
++        };
++        display_slice(&format!(
++            "arrayPushBack({retained_display},arrayElement(e.10,1))"
++        ))
++    } else {
++        String::new()
++    };
 +    let origins = if payload.enabled() { ",e.10" } else { "" };
 +    let evidence_entry = if payload.evidence {
 +        if payload.enabled() { ",e.14" } else { ",e.10" }
@@ -4729,13 +5007,25 @@ index 0000000000000000000000000000000000000000..0f10d5128b3136d3c8d373ffb14464b5
 +    } else {
 +        String::new()
 +    };
-+    let route = if payload.enabled() {
++    let route = if !payload.fields.is_empty() {
 +        "arrayPushBack(e.9,accurateCast(e.12,'UInt32'))"
 +    } else {
 +        "e.9"
 +    };
++    let displayed = if direct_display {
++        ",shown".to_owned()
++    } else if display {
++        format!(
++            ",{}",
++            display_slice(
++                "arraySort(o -> (o.2,o.1), arrayDistinct(arrayFlatten(arrayMap(t -> t.4,q))))"
++            )
++        )
++    } else {
++        String::new()
++    };
 +    let emitted = format!(
-+        "arrayPushBack(a.2,(e.1,e.2,{value},toUInt32(e.3 + 1),arrayPushBack({route},toUInt32({node})){origins}{evidence}))"
++        "arrayPushBack(a.2,(e.1,e.2,{value},toUInt32(e.3 + 1),arrayPushBack({route},toUInt32({node})){origins}{evidence}{displayed}))"
 +    );
 +    let emitted = if payload.enabled() {
 +        format!("if(e.13 = 1, {emitted}, a.2)")
@@ -4755,9 +5045,14 @@ index 0000000000000000000000000000000000000000..0f10d5128b3136d3c8d373ffb14464b5
 +    } else {
 +        emitted
 +    };
++    let display_type = if display {
++        format!(",Array({})", payload.event_type())
++    } else {
++        String::new()
++    };
 +    let alert_type = if payload.enabled() {
 +        format!(
-+            "Tuple(Int64,String,Float64,UInt32,Array(UInt32),Array({}){evidence_type})",
++            "Tuple(Int64,String,Float64,UInt32,Array(UInt32),Array({}){evidence_type}{display_type})",
 +            payload.event_type()
 +        )
 +    } else {
@@ -4770,7 +5065,7 @@ index 0000000000000000000000000000000000000000..0f10d5128b3136d3c8d373ffb14464b5
 +    } else {
 +        numeric_threshold(&rule.condition)?.replace("__rsigma_result", "__chain_alert.3")
 +    };
-+    let fold = if runtime.active() {
++    let fold = if runtime.active() || direct_display {
 +        let admitted = if let Some(seconds) = runtime.suppress {
 +            let micros = i128::from(seconds) * 1_000_000;
 +            format!(
@@ -4787,15 +5082,35 @@ index 0000000000000000000000000000000000000000..0f10d5128b3136d3c8d373ffb14464b5
 +        } else {
 +            "q".into()
 +        };
++        let display_state = if direct_display {
++            if runtime.reset == Some(true) {
++                format!(",if(length(next) > length(a.2), {display_empty}, shown)")
++            } else {
++                ",shown".to_owned()
++            }
++        } else {
++            String::new()
++        };
++        let step = format!(
++            "arrayElement(arrayMap(q -> arrayElement(arrayMap(next -> ({retained}, next, if(length(next) > length(a.2), CAST(e.1 AS Nullable(Int64)), a.3){display_state}), [{next}]),1), [{queue}]),1)"
++        );
++        let (step, initial_display) = if direct_display {
++            (
++                format!("arrayElement(arrayMap(shown -> {step}, [{display_queue}]),1)"),
++                format!(",{display_empty}"),
++            )
++        } else {
++            (step, String::new())
++        };
 +        format!(
-+            "arrayFold((a,e) -> arrayElement(arrayMap(q -> arrayElement(arrayMap(next -> ({retained}, next, if(length(next) > length(a.2), CAST(e.1 AS Nullable(Int64)), a.3)), [{next}]),1), [{queue}]),1), __chain_entries, ({empty},CAST([] AS Array({alert_type})),CAST(NULL AS Nullable(Int64))))"
++            "arrayFold((a,e) -> {step}, __chain_entries, ({empty},CAST([] AS Array({alert_type})),CAST(NULL AS Nullable(Int64)){initial_display}))"
 +        )
 +    } else {
 +        format!(
 +            "arrayFold((a,e) -> arrayElement(arrayMap(q -> (q, {emitted}), [{queue}]),1), __chain_entries, ({empty},CAST([] AS Array({alert_type}))))"
 +        )
 +    };
-+    if matches!(output, Output::Events) {
++    if matches!(output, Output::Events { .. }) {
 +        let labels = rule
 +            .group_by
 +            .iter()
@@ -4823,10 +5138,18 @@ index 0000000000000000000000000000000000000000..0f10d5128b3136d3c8d373ffb14464b5
 +        } else {
 +            String::new()
 +        };
++        let displayed = if display {
++            super::chain_display::columns(
++                runtime.display,
++                6 + usize::from(payload.enabled()) + usize::from(payload.evidence),
++            )
++        } else {
++            String::new()
++        };
 +        // A root alert is observable at every dispatch. Only child propagation
 +        // below deduplicates a physical event/group/wave.
 +        return Ok(format!(
-+            "SELECT {labels}fromUnixTimestamp64Micro(__chain_alert.1) AS correlation_timestamp, __chain_alert.2 AS correlation_event_id, __chain_alert.3 AS correlation_value, __chain_alert.4 AS correlation_wave, __chain_alert.5 AS correlation_order, toJSONString(tuple(__chain_alert.4,__chain_alert.5)) AS correlation_dispatch{evidence} FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having})"
++            "SELECT {labels}fromUnixTimestamp64Micro(__chain_alert.1) AS correlation_timestamp, __chain_alert.2 AS correlation_event_id, __chain_alert.3 AS correlation_value, __chain_alert.4 AS correlation_wave, __chain_alert.5 AS correlation_order, toJSONString(tuple(__chain_alert.4,__chain_alert.5)) AS correlation_dispatch{evidence}{displayed} FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having})"
 +        ));
 +    }
 +    // Propagate once per emitted group, physical input and wave. Preserve the
@@ -4922,10 +5245,10 @@ index 0000000000000000000000000000000000000000..812281415209df5f455af13ad7fbbc09
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3e3f53d440a742449d7d96a83d7e4ae979332c01
+index 0000000000000000000000000000000000000000..278e40b8da00784b624bdadc418b05c3471f0070
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,128 @@
 +//! Effective runtime controls for deterministic bounded replay.
 +use super::chain::unsupported;
 +use crate::backend::CorrelationSources;
@@ -4938,6 +5261,8 @@ index 0000000000000000000000000000000000000000..3e3f53d440a742449d7d96a83d7e4ae9
 +    pub suppress: Option<u64>,
 +    pub reset: Option<bool>,
 +    pub max_group_entries: Option<usize>,
++    pub display: super::chain_display::Mode,
++    pub max_events: Option<usize>,
 +}
 +impl Runtime {
 +    pub fn parse(attributes: &HashMap<String, yaml_serde::Value>) -> Result<Self> {
@@ -4967,6 +5292,15 @@ index 0000000000000000000000000000000000000000..3e3f53d440a742449d7d96a83d7e4ae9
 +                        _ => return Err(unsupported("rsigma.action requires alert or reset")),
 +                    })
 +                }
++                "rsigma.correlation_event_mode" if local => {
++                    runtime.display =
++                        super::chain_display::Mode::parse(value.as_str().ok_or_else(|| {
++                            unsupported("rsigma.correlation_event_mode requires a string")
++                        })?)?;
++                }
++                "rsigma.max_correlation_events" if local => {
++                    runtime.max_events = Some(value.as_str().ok_or_else(|| unsupported("rsigma.max_correlation_events requires an unsigned integer string"))?.parse::<usize>().map_err(|source| super::CorrelationError::RuntimeCount { attribute: "rsigma.max_correlation_events", source })?.max(1));
++                }
 +                "rsigma.max_group_entries" if local => {
 +                    let value = value.as_str().ok_or_else(|| {
 +                        unsupported("rsigma.max_group_entries requires an unsigned integer string")
@@ -4982,7 +5316,9 @@ index 0000000000000000000000000000000000000000..3e3f53d440a742449d7d96a83d7e4ae9
 +                    );
 +                }
 +                // Local computational limits never configure global defaults.
-+                "rsigma.max_group_entries" => {}
++                "rsigma.max_group_entries"
++                | "rsigma.correlation_event_mode"
++                | "rsigma.max_correlation_events" => {}
 +                key if key.starts_with("rsigma.") || key.starts_with("clickhouse.") => {
 +                    return Err(unsupported(
 +                        "unsupported custom runtime attribute in replay",
@@ -5033,7 +5369,9 @@ index 0000000000000000000000000000000000000000..3e3f53d440a742449d7d96a83d7e4ae9
 +    }
 +    /// Unlike suppress/action, computational caps never become global defaults.
 +    pub fn requires_replay(self) -> bool {
-+        self.active() || self.max_group_entries.is_some()
++        self.active()
++            || self.max_group_entries.is_some()
++            || self.display != super::chain_display::Mode::None
 +    }
 +    pub fn active(self) -> bool {
 +        self.reset == Some(true) || self.suppress.is_some_and(|seconds| seconds > 0)
@@ -6764,10 +7102,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0c5439863440f0d4b919e0a27fec44ad12fe022d
+index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc9d136f5c
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2153 @@
+@@ -0,0 +1,2184 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -6803,7 +7141,7 @@ index 0000000000000000000000000000000000000000..0c5439863440f0d4b919e0a27fec44ad
 +
 +mod correlation;
 +mod field_ref;
-+pub use correlation::CorrelationError;
++pub use correlation::{CorrelationDisplayMode, CorrelationDisplayPolicy, CorrelationError};
 +mod re2;
 +mod wildcard;
 +pub use re2::RegexTranslationError;
@@ -7313,6 +7651,8 @@ index 0000000000000000000000000000000000000000..0c5439863440f0d4b919e0a27fec44ad
 +    /// Emit complete bounded contribution tuples alongside aggregate results.
 +    /// Missing/duplicate identities or an exceeded bound fail the query.
 +    pub correlation_evidence_limit: Option<u32>,
++    /// Physical String column retaining the original JSON object for display.
++    pub correlation_event_field: Option<String>,
 +    /// If set, events live in this native `JSON` column and fields are its
 +    /// subpaths.
 +    pub json_field: Option<String>,
@@ -7368,6 +7708,22 @@ index 0000000000000000000000000000000000000000..0c5439863440f0d4b919e0a27fec44ad
 +        }
 +        let columns: Vec<_> = columns.into_iter().collect();
 +        self.validate_keyword_schema(&columns)?;
++        if let Some(field) = &self.correlation_event_field {
++            let ty = columns
++                .iter()
++                .find(|(name, _)| *name == field)
++                .map(|(_, ty)| *ty)
++                .ok_or_else(|| ArrayProfileError::MissingField {
++                    field: field.clone(),
++                })?;
++            if ty != "String" {
++                return Err(ArrayProfileError::UnsupportedType {
++                    field: field.clone(),
++                    actual: ty.into(),
++                });
++            }
++        }
++
 +        for state in self.state_fields.values() {
 +            let ty = columns
 +                .iter()
@@ -7478,6 +7834,7 @@ index 0000000000000000000000000000000000000000..0c5439863440f0d4b919e0a27fec44ad
 +            timestamp_field: DEFAULT_TIMESTAMP_FIELD.to_string(),
 +            event_id_field: None,
 +            correlation_evidence_limit: None,
++            correlation_event_field: None,
 +            json_field: None,
 +            json_string_field: None,
 +            tagged_json: None,
@@ -7532,6 +7889,9 @@ index 0000000000000000000000000000000000000000..0c5439863440f0d4b919e0a27fec44ad
 +        }
 +        if let Some(value) = options.get("event_id_field") {
 +            backend.event_id_field = Some(value.clone());
++        }
++        if let Some(v) = options.get("correlation_event_field") {
++            backend.correlation_event_field = Some(v.clone());
 +        }
 +        if let Some(v) = options.get("json_field") {
 +            backend.json_field = Some(v.clone()).filter(|s| !s.is_empty());
@@ -8896,6 +9256,15 @@ index 0000000000000000000000000000000000000000..0c5439863440f0d4b919e0a27fec44ad
 +        warnings: &mut Vec<String>,
 +        sources: &crate::backend::CorrelationSources<'_>,
 +    ) -> Result<()> {
++        correlation::validate_display_dependency(rule)?;
++        let mut dependency = rule.clone();
++        dependency
++            .custom_attributes
++            .remove("rsigma.correlation_event_mode");
++        dependency
++            .custom_attributes
++            .remove("rsigma.max_correlation_events");
++        let rule = &dependency;
 +        // A local computational cap requires replay only for this dependency.
 +        // Preserve ordinary format validation for every other rule.
 +        let format = if rule
@@ -15134,10 +15503,10 @@ index 0000000000000000000000000000000000000000..e725259dea18dd10f89b2a77ac0c5489
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..bf1c3d1781c572a5e584979834199ee261b712a2
+index 0000000000000000000000000000000000000000..926674cf99eb05ec3cfd77f565587f53d00ec4b1
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
-@@ -0,0 +1,575 @@
+@@ -0,0 +1,778 @@
 +use super::*;
 +
 +fn yaml() -> &'static str {
@@ -15710,6 +16079,209 @@ index 0000000000000000000000000000000000000000..bf1c3d1781c572a5e584979834199ee2
 +            );
 +        }
 +        assert_eq!(output.errors.len(), 2, "{output:?}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn display_reference_ids_preserve_first_present_scalar_and_numeric_rendering() -> TestResult<()> {
++    let yaml = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: corr\nrsigma.correlation_event_mode: refs\nrsigma.max_correlation_events: '1'\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n";
++    let query = one_query(
++        yaml,
++        "correlation_events",
++        &[
++            ("event_id_field", "id"),
++            ("correlation_event_field", "data"),
++            ("as_of_unix_micros", "1000000"),
++        ],
++    )?;
++    let cases = [
++        (r#""id":null,"_id":"fallback""#, None),
++        (r#""id":{},"_id":"fallback""#, None),
++        (r#""_id":5"#, Some("5")),
++        (r#""id":"""#, Some("")),
++        (r#""id":1.0"#, Some("1.0")),
++        (r#""id":1e-7"#, Some("1e-7")),
++        (r#""id":1e20"#, Some("1e+20")),
++        (r#""id":-0.0"#, Some("-0.0")),
++        (r#""id":18446744073709551615"#, Some("18446744073709551615")),
++        (
++            r#""id":18446744073709551616"#,
++            Some("1.8446744073709552e+19"),
++        ),
++        (r#""event.id":"dotted""#, Some("dotted")),
++        (r#""event":{"id":"nested"}"#, None),
++    ];
++    for (fields, expected) in cases {
++        let body = format!(r#"{{"E":"a",{fields}}}"#);
++        let output = execute(&format!(
++            "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),data String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('physical',fromUnixTimestamp64Micro(1000000),{},'a'); SELECT correlation_event_refs[1].id AS id FROM ({query}) FORMAT JSONEachRow;",
++            rsigma_convert::backends::clickhouse::str_literal(&body)
++        ))?;
++        assert_eq!(
++            serde_json::from_str::<serde_json::Value>(output.trim())?,
++            serde_json::json!({"id":expected}),
++            "{body}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn display_policy_is_local_typed_and_child_output_is_discarded() -> TestResult<()> {
++    use rsigma_convert::{
++        ConvertError,
++        backends::clickhouse::{
++            CorrelationDisplayMode, CorrelationDisplayPolicy, CorrelationError,
++        },
++    };
++    for (mode, expected) in [
++        ("none", CorrelationDisplayMode::None),
++        ("OFF", CorrelationDisplayMode::None),
++        ("false", CorrelationDisplayMode::None),
++        ("FULL", CorrelationDisplayMode::Full),
++        ("true", CorrelationDisplayMode::Full),
++        ("Refs", CorrelationDisplayMode::Refs),
++        ("references", CorrelationDisplayMode::Refs),
++    ] {
++        let source = yaml().replace("name: child", &format!("name: child\nrsigma.correlation_event_mode: '{mode}'\nrsigma.max_correlation_events: '0'"));
++        let collection = parse_sigma_yaml(&source)?;
++        let child = collection
++            .correlations
++            .first()
++            .ok_or(TestError::Missing("child"))?;
++        assert_eq!(CorrelationDisplayPolicy::from_rule(child)?.mode, expected);
++        assert_eq!(CorrelationDisplayPolicy::from_rule(child)?.max_events, 1);
++        // Parent never publishes the child's display. Physical columns require no raw body.
++        for format in ["default", "view", "correlation_events"] {
++            let result = convert_collection(&backend(), &collection, &[], format)?;
++            assert!(
++                result.queries.iter().any(|q| q.rule_title == "corr"),
++                "{result:?}"
++            );
++        }
++    }
++    for bad in ["-1", "nope", "18446744073709551616"] {
++        let source = yaml().replace(
++            "title: corr",
++            &format!("title: corr\nrsigma.max_correlation_events: '{bad}'"),
++        );
++        let result = convert_collection(
++            &backend(),
++            &parse_sigma_yaml(&source)?,
++            &[],
++            "correlation_events",
++        )?;
++        assert!(result.errors.iter().any(|(_, e)| matches!(
++            e,
++            ConvertError::ClickHouseCorrelation(CorrelationError::RuntimeCount {
++                attribute: "rsigma.max_correlation_events",
++                ..
++            })
++        )));
++    }
++    for attr in [
++        "rsigma.correlation_event_mode: unknown",
++        "rsigma.correlation_event_mode: true",
++        "rsigma.max_correlation_events: 2",
++    ] {
++        let source = yaml().replace("title: corr", &format!("title: corr\n{attr}"));
++        let result = convert_collection(
++            &backend(),
++            &parse_sigma_yaml(&source)?,
++            &[],
++            "correlation_events",
++        )?;
++        assert!(result.errors.iter().any(|(title, _)| title == "corr"));
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn display_review_preserves_dispatch_and_refuses_invalid_originals() -> TestResult<()> {
++    let root = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: corr\nrsigma.correlation_event_mode: MODE\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n";
++    let options = [
++        ("event_id_field", "id"),
++        ("correlation_event_field", "data"),
++        ("as_of_unix_micros", "1000000"),
++    ];
++    for chained in [false, true] {
++        let yaml = if chained {
++            root.replace("---\ntitle: corr", "---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n---\ntitle: corr").replacen("title: corr\nrsigma.correlation_event_mode: MODE\ncorrelation: {type: event_count, rules: [a]", "title: corr\nrsigma.correlation_event_mode: MODE\ncorrelation: {type: event_count, rules: [child]", 1)
++        } else {
++            root.into()
++        };
++        let mut previous = None;
++        for mode in ["none", "full", "refs"] {
++            let query = one_query(&yaml.replace("MODE", mode), "correlation_events", &options)?;
++            let actual = execute(&format!(
++                "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),data String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('physical',fromUnixTimestamp64Micro(1000000),'{{\"id\":\"original\"}}','a'); SELECT correlation_event_id,correlation_value,correlation_wave,correlation_order,correlation_dispatch FROM ({query}) FORMAT JSONEachRow;"
++            ))?;
++            if let Some(previous) = &previous {
++                assert_eq!(&actual, previous, "{mode}; chained={chained}");
++            }
++            previous = Some(actual);
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn display_review_refuses_malformed_original_keys_and_nullable_carriers() -> TestResult<()> {
++    let yaml = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: corr\nrsigma.correlation_event_mode: refs\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n";
++    let query = one_query(
++        yaml,
++        "correlation_events",
++        &[
++            ("event_id_field", "id"),
++            ("correlation_event_field", "data"),
++            ("as_of_unix_micros", "1000000"),
++        ],
++    )?;
++    for (body, ty) in [
++        (r#"{1:2,"id":"ok"}"#, "String"),
++        (r#"{"x":{1:2},"id":"ok"}"#, "String"),
++        (r#"{"id":"ok"}"#, "Nullable(String)"),
++    ] {
++        let result = execute(&format!(
++            "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),data {ty},E String) ENGINE=Memory; INSERT INTO security_events VALUES ('physical',fromUnixTimestamp64Micro(1000000),{},'a'); SELECT correlation_event_refs FROM ({query}) FORMAT JSONEachRow;",
++            rsigma_convert::backends::clickhouse::str_literal(body)
++        ));
++        assert!(
++            matches!(result, Err(TestError::Engine { .. })),
++            "accepted {body} as {ty}: {result:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn display_review_root_output_aliases_are_reserved_only_when_active() -> TestResult<()> {
++    for name in ["correlation_events", "correlation_event_refs"] {
++        for mode in ["none", "full", "refs"] {
++            let source = yaml()
++                .replace(
++                    "title: corr",
++                    &format!("title: corr\nrsigma.correlation_event_mode: {mode}"),
++                )
++                .replace("group-by: [User]", &format!("group-by: [{name}]"));
++            let mut backend = backend();
++            backend.correlation_event_field = Some("original".into());
++            let result = convert_collection(
++                &backend,
++                &parse_sigma_yaml(&source)?,
++                &[],
++                "correlation_events",
++            )?;
++            assert_eq!(
++                result.queries.iter().any(|q| q.rule_title == "corr"),
++                mode == "none",
++                "{mode} {name}: {result:?}"
++            );
++        }
 +    }
 +    Ok(())
 +}

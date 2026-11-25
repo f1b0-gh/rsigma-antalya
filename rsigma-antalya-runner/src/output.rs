@@ -11,6 +11,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{collections::TryReserveError, fmt, sync::Arc};
 mod contributions;
+mod display;
+pub use display::{CorrelationDisplay, DisplayReference};
 pub mod lo;
 mod stream;
 pub use contributions::{ContributionDigest, ContributionManifest};
@@ -31,10 +33,14 @@ pub enum OutputError {
     Evidence,
     #[error("correlation output has invalid aggregate bounds")]
     Aggregate,
-    #[error("contribution manifest encoding failed")]
+    #[error("output JSON encoding failed")]
     Encoding(#[from] serde_json::Error),
     #[error("contribution manifest write failed")]
     Write(#[source] std::io::Error),
+    #[error("correlation display policy is invalid")]
+    DisplayPolicy(#[source] rsigma_convert::ConvertError),
+    #[error("correlation display output has an invalid schema or value")]
+    Display,
     #[error("output context is invalid or differs from the approved deployment")]
     Context,
     #[error("output intent differs from the original retained context")]
@@ -87,6 +93,7 @@ pub struct MatchRun {
     contracts: Option<ContractBinding>,
     profile: crate::alerts::HitProfile,
     metric: Option<rsigma_parser::CorrelationType>,
+    display: rsigma_convert::backends::clickhouse::CorrelationDisplayPolicy,
     output: crate::CorrelationOutput,
     query_id: String,
     authorization_receipt: String,
@@ -136,6 +143,12 @@ impl MatchRun {
             contracts,
             profile: approved.hit_profile().ok_or(OutputError::Context)?.clone(),
             metric: deployment.correlation_type(),
+            display: deployment
+                .correlation_rule()
+                .map(rsigma_convert::backends::clickhouse::CorrelationDisplayPolicy::from_rule)
+                .transpose()
+                .map_err(OutputError::DisplayPolicy)?
+                .unwrap_or_default(),
             output: deployment.correlation_output(),
             query_id: copy(approved.query_id())?,
             authorization_receipt: copy(approved.receipt_id())?,

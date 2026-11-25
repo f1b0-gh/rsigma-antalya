@@ -42,6 +42,9 @@ impl MatchRun {
                 }
             }
         }
+        if let Some(schema) = result.schema() {
+            super::display::validate(schema, self.display.mode)?;
+        }
         Ok(OccurrenceCursor {
             run: self,
             result,
@@ -96,6 +99,7 @@ impl<'a> OccurrenceCursor<'a> {
             .metric
             .map(|_| Contributions::read(record.batch, record.row))
             .transpose()?;
+        let display = super::display::read(record.batch, record.row, self.run.display)?;
         self.matches = self.matches.checked_add(1).ok_or(OutputError::Limit)?;
         Ok(Some(OccurrenceDraft {
             run: self.run,
@@ -103,6 +107,7 @@ impl<'a> OccurrenceCursor<'a> {
             id,
             aggregate,
             contributions,
+            display,
         }))
     }
     /// Summary of successful query completion and complete decoding, including
@@ -136,8 +141,13 @@ pub struct OccurrenceDraft<'a> {
     id: OccurrenceId,
     aggregate: Option<Aggregate>,
     contributions: Option<Contributions<'a>>,
+    display: Option<CorrelationDisplay<'a>>,
 }
 impl<'a> OccurrenceDraft<'a> {
+    /// Display originals or references, separately from complete evidence.
+    pub fn display(&self) -> Option<&CorrelationDisplay<'a>> {
+        self.display.as_ref()
+    }
     pub fn id(&self) -> OccurrenceId {
         self.id
     }
@@ -195,6 +205,7 @@ impl<'a> OccurrenceDraft<'a> {
             event_time_micros: self.hit.event_time_micros,
             identity: self.hit.identity,
             aggregate: self.aggregate,
+            display: self.display,
             evidence,
         })
     }
@@ -264,6 +275,8 @@ pub struct MatchEnvelope<'a> {
     identity: HitIdentity,
     aggregate: Option<Aggregate>,
     evidence: EvidenceRef<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display: Option<CorrelationDisplay<'a>>,
 }
 #[derive(Serialize)]
 pub struct OutputCompletion<'a> {

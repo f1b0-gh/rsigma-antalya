@@ -258,6 +258,17 @@ fn qualify_output(
     {
         global("state_column_type_mismatch");
     }
+    if let Some(column) = &backend.correlation_event_field
+        && columns.get(column).map(String::as_str) != Some("String")
+    {
+        global("original_event_column_type_mismatch");
+    }
+    if backend.tagged_json.is_some()
+        && backend.correlation_event_field.is_some()
+        && backend.correlation_event_field == backend.json_string_field
+    {
+        global("original_event_aliases_tagged_payload");
+    }
     if backend.allow_approximate_session {
         global("execution_profile_unsupported");
     }
@@ -345,8 +356,12 @@ fn qualify_output(
         }
         if rule.custom_attributes.keys().any(|k| {
             (k.starts_with("clickhouse.") || k.starts_with("rsigma."))
-                && !(k == "rsigma.max_group_entries"
-                    || (events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action")))
+                && !(matches!(
+                    k.as_str(),
+                    "rsigma.max_group_entries"
+                        | "rsigma.correlation_event_mode"
+                        | "rsigma.max_correlation_events"
+                ) || (events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action")))
         }) {
             r.issue("custom_behavior_not_qualified", None);
         }
@@ -400,8 +415,12 @@ fn qualify_output(
         let mut value_reads = BTreeSet::new();
         if corr.custom_attributes.keys().any(|k| {
             (k.starts_with("clickhouse.") || k.starts_with("rsigma."))
-                && !(k == "rsigma.max_group_entries"
-                    || (events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action")))
+                && !(matches!(
+                    k.as_str(),
+                    "rsigma.max_group_entries"
+                        | "rsigma.correlation_event_mode"
+                        | "rsigma.max_correlation_events"
+                ) || (events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action")))
         }) {
             r.issue("custom_behavior_not_qualified", None);
         }

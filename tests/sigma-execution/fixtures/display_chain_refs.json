@@ -1,0 +1,125 @@
+{
+  "id": "display_chain_refs",
+  "description": "Display is separate from computational retention and child display mode",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: child\nname: child\nrsigma.correlation_event_mode: none\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n---\ntitle: corr\nname: corr\nrsigma.correlation_event_mode: refs\nrsigma.max_correlation_events: '2'\nrsigma.max_group_entries: '1'\ncorrelation: {type: event_count, rules: [child], timespan: 10s, condition: {gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "Value": "1"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "Value": "bad"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "Value": "3"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 102,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, correlation_value AS value, NULL AS events, arrayMap(r -> tuple(r.timestamp,r.id),correlation_event_refs) AS refs",
+  "expected": [
+    {
+      "id": 0,
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          100000000,
+          "0"
+        ]
+      ]
+    },
+    {
+      "id": 1,
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          100000000,
+          "0"
+        ],
+        [
+          101000000,
+          "1"
+        ]
+      ]
+    },
+    {
+      "id": 2,
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          101000000,
+          "1"
+        ],
+        [
+          102000000,
+          "2"
+        ]
+      ]
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0,
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          100000000,
+          "0"
+        ]
+      ]
+    },
+    {
+      "id": 1,
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          100000000,
+          "0"
+        ],
+        [
+          101000000,
+          "1"
+        ]
+      ]
+    },
+    {
+      "id": 2,
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          101000000,
+          "1"
+        ],
+        [
+          102000000,
+          "2"
+        ]
+      ]
+    }
+  ],
+  "display": true
+}

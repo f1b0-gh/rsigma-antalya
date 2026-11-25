@@ -675,7 +675,7 @@ This bounded profile requires:
 With `correlation_evidence_limit`, roots return canonical original detection
 contributions, including through nested numeric/distinct and temporal children.
 Repeated paths through a shared child do not duplicate one original contribution.
-Conflicting event clocks, identities or projected payloads fail the scan, as does
+Within each replay group, conflicting event clocks, identities or projected payloads fail the scan, as does
 an exceeded evidence limit. Computational contributions are independent of
 the daemon's displayed-event mode and display cap. Preserving original fields
 and bodies has a memory cost; these correctness checks establish no capacity
@@ -741,6 +741,42 @@ policy beneath a `default`/`view` parent. A capped root requires
 The independent 4096-input replay ceiling still applies, including inputs later
 evicted by the policy; increasing the policy cap does not raise that admission
 budget. Unknown runtime attributes remain refused.
+
+`rsigma.correlation_event_mode` selects `none` (default; aliases `off`/`false`),
+`full` (`true`) or `refs` (`references`), case-insensitively.
+`rsigma.max_correlation_events: '10'` sets its independent last-N display cap
+(default 10, zero becomes one). Both settings belong to the individual rule.
+Active root display requires `correlation_events`. Discarded child display never
+changes parent computation or requires original bodies for an otherwise disabled root.
+Direct display retains matching dispatches, including duplicate dispatches and
+inputs excluded from numeric computation. Chained display uses deduplicated
+computational originals in canonical replay order. Window resets and emitted
+reset actions clear direct display; suppression continues accumulating it.
+
+Full output adds `correlation_events` as JSON-text bodies; refs adds
+`correlation_event_refs` as `(timestamp Int64, id Nullable(String))` tuples, with
+microsecond timestamps. References use the first present top-level field among
+`id`, `_id`, `event_id`, `EventRecordID`, `event.id`; null/container/boolean values
+produce no ID and stop fallback. Empty strings remain valid logical IDs.
+Standalone callers must supply globally unique physical event IDs: replay checks
+are bounded per group and do not detect conflicting bodies in disjoint groups.
+Frozen runner scans additionally validate identities across their entire source.
+Active display reserves both display output names against root grouping aliases.
+
+Both modes require authoritative original JSON text: a non-tagged
+`json_string_field`, or `correlation_event_field` naming a declared exact `String`
+column alongside physical/native JSON fields. Originals are bounded to 1 MiB
+per event. Lossy projections cannot reconstruct missing original bodies.
+
+The runner's `Deployment::prepare_with_originals(source, interval, column)` binds
+that column through source metadata and the query fingerprint. `OccurrenceDraft::display()`
+and the optional match-envelope `display` field expose original objects or
+references separately from complete contribution evidence. Decoding checks the
+selected mode, Arrow schema, object JSON and local cap, with a 64 MiB display
+budget and a one-million-entry ceiling; oversized results fail explicitly.
+Full JSON bodies borrow verified result storage without reserializing their numbers.
+Qualified scans use `prepare_qualified_scan_events_with_originals` for a separate
+original column. A tagged carrier cannot also be selected as its original body.
 
 SQL replay orders inputs by exact event time, textual event ID, propagation wave
 and dispatch path. It does not claim parity with an arbitrary arrival order.

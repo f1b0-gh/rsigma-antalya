@@ -149,6 +149,34 @@ pub fn verify_reference(case: &Case) -> Result<Vec<Value>> {
                     if case.evaluation == "trace" {
                         row.insert("id".into(), event["id"].clone());
                     }
+                    if case.display {
+                        row.insert(
+                            "events".into(),
+                            match &c.events {
+                                Some(events) => {
+                                    json!(events.iter().map(Value::to_string).collect::<Vec<_>>())
+                                }
+                                None => Value::Null,
+                            },
+                        );
+                        row.insert(
+                            "refs".into(),
+                            match &c.event_refs {
+                                Some(events) => Value::Array(
+                                    events
+                                        .iter()
+                                        .map(|event| {
+                                            Ok(json!([
+                                                case.time_unit.sql_micros(event.timestamp)?,
+                                                event.id
+                                            ]))
+                                        })
+                                        .collect::<Result<Vec<_>>>()?,
+                                ),
+                                None => Value::Null,
+                            },
+                        );
+                    }
                     actual.push(Value::Object(row));
                 }
             }

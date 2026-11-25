@@ -607,3 +607,40 @@ fn retention_qualification_distinguishes_child_input_from_root_output() -> TestR
     );
     Ok(())
 }
+
+#[test]
+fn display_qualification_requires_bound_original_text_and_event_output() -> TestResult {
+    let raw = format!(
+        "{RULE}---\ntitle: root\nrsigma.correlation_event_mode: full\nrsigma.max_correlation_events: '2'\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}\n"
+    );
+    let rules = rsigma_parser::parse_sigma_yaml(&raw)?;
+    let mut columns = schema();
+    columns.insert("original".into(), "String".into());
+    let mut b = backend();
+    b.correlation_event_field = Some("original".into());
+    let qualified = rsigma_data::qualify_events(&contract(false)?, &rules, &columns, b.clone())?;
+    assert!(
+        qualified.report().is_compatible(),
+        "{:?}",
+        qualified.report()
+    );
+    assert!(
+        !qualify(&contract(false)?, &rules, &columns, b.clone())?
+            .report()
+            .is_compatible()
+    );
+    for bad in [None, Some("JSON"), Some("Nullable(String)")] {
+        let mut columns = columns.clone();
+        if let Some(ty) = bad {
+            columns.insert("original".into(), ty.into());
+        } else {
+            columns.remove("original");
+        }
+        assert!(
+            !rsigma_data::qualify_events(&contract(false)?, &rules, &columns, b.clone())?
+                .report()
+                .is_compatible()
+        );
+    }
+    Ok(())
+}

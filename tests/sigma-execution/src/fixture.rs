@@ -40,6 +40,8 @@ pub struct Case {
     pub rejection: Option<Rejection>,
     #[serde(default)]
     pub data_contract: Option<Value>,
+    #[serde(default)]
+    pub display: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]

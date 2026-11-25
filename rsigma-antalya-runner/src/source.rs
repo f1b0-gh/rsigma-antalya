@@ -615,6 +615,17 @@ impl SourceManifest {
         }
         Ok(())
     }
+    pub(crate) fn validate_original_column(&self, column: &str) -> Result<(), SourceError> {
+        identifier(column)?;
+        if self
+            .sources
+            .iter()
+            .any(|s| s.query_type(column) != Some("String"))
+        {
+            return Err(SourceError::ColumnType);
+        }
+        Ok(())
+    }
     pub(crate) fn contract_backend(
         &self,
         payload: Option<ContractPayload<'_>>,
@@ -786,11 +797,13 @@ impl SourceManifest {
                     let required = name == &self.event_id
                         || name == &self.timestamp
                         || name == &self.tenant_field
-                        || payload == Some(name.as_str());
+                        || payload == Some(name.as_str())
+                        || backend.correlation_event_field.as_deref() == Some(name.as_str());
                     let state = backend.state_fields.values().any(|s| s.column == *name);
                     let expected = backend.keyword_fields.as_ref()
                         .and_then(|fields| fields.get(name)).map(String::as_str)
-                        .or_else(|| state.then_some("UInt8"));
+                        .or_else(|| state.then_some("UInt8"))
+                        .or_else(|| (backend.correlation_event_field.as_deref() == Some(name.as_str())).then_some("String"));
                     let column = quote_ident(name)?;
                     if backend.tagged_json.is_some()
                         && payload == Some(name.as_str()) {
@@ -918,6 +931,9 @@ pub(crate) fn prepare_scan_backend_with_output(
     mut backend: ClickHouseBackend,
     output: crate::CorrelationOutput,
 ) -> Result<Vec<PreparedSelect>, SourceError> {
+    if let Some(column) = &backend.correlation_event_field {
+        source.validate_original_column(column)?;
+    }
     let events = output == crate::CorrelationOutput::Events;
     if events && !collection.correlations.is_empty() && window.session_history.is_none() {
         return Err(SourceError::InsufficientHistory);

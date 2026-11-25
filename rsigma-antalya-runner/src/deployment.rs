@@ -259,12 +259,14 @@ impl Deployment {
     pub fn rule_bundle_digest(&self) -> [u8; 32] {
         Sha256::digest(self.yaml.as_bytes()).into()
     }
-    pub(crate) fn correlation_type(&self) -> Option<rsigma_parser::CorrelationType> {
+    pub(crate) fn correlation_rule(&self) -> Option<&rsigma_parser::CorrelationRule> {
         self.rules
             .correlations
             .iter()
             .find(|rule| rule.id.as_deref() == Some(self.rule_id()))
-            .map(|rule| rule.correlation_type)
+    }
+    pub(crate) fn correlation_type(&self) -> Option<rsigma_parser::CorrelationType> {
+        self.correlation_rule().map(|rule| rule.correlation_type)
     }
     pub fn schedule(&self) -> Schedule {
         self.schedule
@@ -347,6 +349,32 @@ impl Deployment {
             return Err(DeploymentError::Mismatch);
         }
         Ok(())
+    }
+    /// Prepare display events using an authoritative original JSON-text column.
+    /// The source must declare exact non-null String storage in every tier.
+    /// Column selection is bound by the prepared query fingerprint.
+    pub fn prepare_with_originals(
+        &self,
+        source: &SourceManifest,
+        interval: ScheduledInterval,
+        original_event_column: &str,
+    ) -> Result<PreparedSelect, DeploymentError> {
+        self.validate_window(interval.window())?;
+        let mut backend = rsigma_convert::backends::clickhouse::ClickHouseBackend::new();
+        backend.correlation_event_field = Some(original_event_column.into());
+        let queries = crate::source::prepare_scan_backend_with_output(
+            &self.rules,
+            source,
+            interval.window(),
+            backend,
+            self.output,
+        )?;
+        self.bind(
+            queries
+                .into_iter()
+                .find(|draft| draft.rule_id() == self.config.rule_id)
+                .ok_or(DeploymentError::Rule)?,
+        )
     }
     pub fn prepare(
         &self,

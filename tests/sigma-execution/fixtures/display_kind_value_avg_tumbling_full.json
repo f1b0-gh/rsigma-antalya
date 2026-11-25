@@ -1,0 +1,132 @@
+{
+  "id": "display_kind_value_avg_tumbling_full",
+  "description": "All correlation kinds retain an independent direct display buffer",
+  "family": "value_avg",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\nname: corr\nrsigma.correlation_event_mode: full\nrsigma.max_correlation_events: '2'\nrsigma.max_group_entries: '2'\ncorrelation: {type: value_avg, rules: [a], group-by: [User], timespan: 10s, window: tumbling, condition: {field: Value, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": "1"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Value": "2"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "alice",
+      "Value": "8"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "a",
+      "User": "alice",
+      "Value": "4"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 103,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value, correlation_events AS events, NULL AS refs",
+  "expected": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1,
+      "events": [
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"1\",\"id\":0,\"t\":100}"
+      ],
+      "refs": null
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1.5,
+      "events": [
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"1\",\"id\":0,\"t\":100}",
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"2\",\"id\":1,\"t\":101}"
+      ],
+      "refs": null
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 5,
+      "events": [
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"2\",\"id\":1,\"t\":101}",
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"8\",\"id\":2,\"t\":102}"
+      ],
+      "refs": null
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 6,
+      "events": [
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"8\",\"id\":2,\"t\":102}",
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"4\",\"id\":3,\"t\":103}"
+      ],
+      "refs": null
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1,
+      "events": [
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"1\",\"id\":0,\"t\":100}"
+      ],
+      "refs": null
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1.5,
+      "events": [
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"1\",\"id\":0,\"t\":100}",
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"2\",\"id\":1,\"t\":101}"
+      ],
+      "refs": null
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 5,
+      "events": [
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"2\",\"id\":1,\"t\":101}",
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"8\",\"id\":2,\"t\":102}"
+      ],
+      "refs": null
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 6,
+      "events": [
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"8\",\"id\":2,\"t\":102}",
+        "{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"4\",\"id\":3,\"t\":103}"
+      ],
+      "refs": null
+    }
+  ],
+  "display": true
+}

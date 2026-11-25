@@ -168,7 +168,8 @@ shared branches. Qualified frozen scans can execute these chains over retained
 hot sources and Iceberg snapshots under the same history and resource bounds.
 
 `correlation_events` emits every transient root alert, with distinct dispatch
-identities and optional original evidence. It supports suppression/reset, per-rule computational retention and
+identities and optional original evidence. It supports independent full/reference
+display, suppression/reset, per-rule computational retention and
 consistent window overrides across nodes. Retention preserves session anchors,
 applies separately to each temporal reference, and keeps matching original
 contributions. It does not increase the independent replay admission budget. Default/view SQL returns checkpoint
