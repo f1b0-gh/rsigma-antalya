@@ -103,7 +103,7 @@ impl<'a> Checker<'a, '_> {
                         continue;
                     };
                     let field_ref = item.field.modifiers.contains(&Modifier::FieldRef);
-                    if shape.kind == ScalarType::Object
+                    if shape.scalar_kind() == ScalarType::Object
                         && !field_ref
                         && !item.field.modifiers.contains(&Modifier::Exists)
                         && !item.values.iter().all(|v| matches!(v, SigmaValue::Null))

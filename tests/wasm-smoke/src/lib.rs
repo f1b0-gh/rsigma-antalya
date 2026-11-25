@@ -75,5 +75,22 @@ fn selftest() -> Result<(), SelfTestError> {
     if count != 1 {
         return Err(SelfTestError::MatchCount { actual: count });
     }
+    let recursive = parse_sigma_yaml(
+        "title: Recursive indices\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  selection:\n    Matrix[0][-1]: 7\n  condition: selection\n",
+    ).map_err(SelfTestError::Parse)?;
+    let mut nested = Engine::new();
+    nested
+        .add_collection(&recursive)
+        .map_err(SelfTestError::Evaluate)?;
+    let count = [
+        serde_json::json!({"Matrix":[[1,7]]}),
+        serde_json::json!({"Matrix":[[7,1]]}),
+    ]
+    .iter()
+    .map(|event| nested.evaluate(&JsonEvent::borrow(event)).len())
+    .sum();
+    if count != 1 {
+        return Err(SelfTestError::MatchCount { actual: count });
+    }
     Ok(())
 }

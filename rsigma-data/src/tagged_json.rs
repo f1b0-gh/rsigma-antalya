@@ -12,6 +12,7 @@ pub(crate) fn schema(
     use rsigma_convert::backends::clickhouse::{TaggedJsonField, TaggedJsonKind, TaggedJsonSchema};
     fn field(shape: View<'_>) -> TaggedJsonField {
         TaggedJsonField {
+            items: shape.items.map(|item| Box::new(field(item.into()))),
             kind: match shape.kind {
                 ScalarType::String => TaggedJsonKind::String,
                 ScalarType::Bool => TaggedJsonKind::Bool,
@@ -20,6 +21,7 @@ pub(crate) fn schema(
                 ScalarType::Float64 => TaggedJsonKind::Float64,
                 ScalarType::Number => TaggedJsonKind::Number,
                 ScalarType::Object => TaggedJsonKind::Object,
+                ScalarType::Array => TaggedJsonKind::Array,
             },
             array: shape.array,
             scalar_or_array: shape.scalar_or_array,

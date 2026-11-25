@@ -52,7 +52,12 @@ contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,
 structural/output budget, including declared-but-absent nested cells. Oversized
 integer tokens, duplicate JSON keys and implicit scalar coercions are rejected.
 JSON profiles also accept `type: number` and `scalar_or_array: true`, preserving
-numeric categories and per-event cardinality. Flat storage remains fixed-typed.
+numeric categories and per-event cardinality. Explicit `type: array` / `items`
+shapes preserve nested arrays and their null states. Sigma 3 supports chained
+signed indices and indexed prefixes before a quantified scope. Flat storage
+remains fixed-typed; recursive array contracts are not yet accepted by the
+retained `ecspect.parquet.v1` sidecar adapter. Native SDK/Iceberg recursive-array
+fixtures remain unqualified.
 Implicit paths preserve encounter order, duplicates and terminal array nesting:
 zero hits mean missing, one hit retains its value, several hits form an array.
 Within a member scope, lookup returns the first hit, matching the evaluator.

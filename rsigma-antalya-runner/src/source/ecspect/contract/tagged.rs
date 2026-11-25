@@ -257,7 +257,9 @@ impl Compiler {
                         format!("toString(reinterpretAsUInt64(ifNull({value},toFloat64(0))))"),
                     )
                 }
-                ScalarType::Object | ScalarType::Number => return Err(ProjectionError::Field),
+                ScalarType::Object | ScalarType::Number | ScalarType::Array => {
+                    return Err(ProjectionError::Field);
+                }
             };
             (
                 format!("concat('{{\"t\":{tag},\"{key}\":',{encoded},'}}')"),
@@ -372,6 +374,7 @@ pub(super) fn payload(layout: &Value, contract: &Contract) -> Result<String, Pro
             nullable: field.nullable,
             element_nullable: field.element_nullable,
             properties: field.properties.clone(),
+            items: field.items.clone(),
         };
         type_guards(descriptor, &shape, &value, &mut checks)?;
         let missing = format!(

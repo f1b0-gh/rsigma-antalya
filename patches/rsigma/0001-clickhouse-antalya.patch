@@ -11409,10 +11409,10 @@ index 0000000000000000000000000000000000000000..fd63bb2a7dc9130efb68ca13ec3226f1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fb87c861965907fe14d45790431701764f09e925
+index 0000000000000000000000000000000000000000..8dd0e9043de722e46f311e2843eecaea3078ec6a
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
-@@ -0,0 +1,453 @@
+@@ -0,0 +1,478 @@
 +//! Decode the explicit native JSON envelope in SQL. Its numeric leaves are
 +//! integer words (Float64 uses IEEE bits), so native JSON serialization cannot
 +//! erase decimal types or negative zero before the logical document is rebuilt.
@@ -11454,6 +11454,7 @@ index 0000000000000000000000000000000000000000..fb87c861965907fe14d4579043170176
 +    Float64,
 +    Number,
 +    Object,
++    Array,
 +    Bool,
 +}
 +
@@ -11474,6 +11475,8 @@ index 0000000000000000000000000000000000000000..fb87c861965907fe14d4579043170176
 +    pub element_nullable: bool,
 +    #[serde(default, deserialize_with = "unique_fields")]
 +    pub properties: BTreeMap<String, TaggedJsonField>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub items: Option<Box<TaggedJsonField>>,
 +}
 +
 +#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11565,6 +11568,29 @@ index 0000000000000000000000000000000000000000..fb87c861965907fe14d4579043170176
 +        {
 +            return Err(TaggedJsonError::Schema);
 +        }
++        fn field(value: &TaggedJsonField, depth: usize, nodes: &mut usize) -> Result<()> {
++            *nodes = nodes.saturating_add(1);
++            if depth > 10 || *nodes > 1024 {
++                return Err(TaggedJsonError::Limit);
++            }
++            if (!value.array && !value.scalar_or_array && value.element_nullable)
++                || (value.array && value.scalar_or_array)
++                || (value.kind != TaggedJsonKind::Object && !value.properties.is_empty())
++                || ((value.kind == TaggedJsonKind::Array) != value.items.is_some())
++                || (value.kind == TaggedJsonKind::Array
++                    && (value.array || value.scalar_or_array || value.element_nullable))
++                || value.items.as_ref().is_some_and(|item| item.optional)
++            {
++                return Err(TaggedJsonError::Schema);
++            }
++            if let Some(items) = &value.items {
++                field(items, depth + 1, nodes)?;
++            }
++            if !value.properties.is_empty() {
++                fields(&value.properties, depth + 1, nodes)?;
++            }
++            Ok(())
++        }
 +        fn fields(
 +            entries: &BTreeMap<String, TaggedJsonField>,
 +            depth: usize,
@@ -11573,23 +11599,11 @@ index 0000000000000000000000000000000000000000..fb87c861965907fe14d4579043170176
 +            if depth > 10 || entries.len() > 64 {
 +                return Err(TaggedJsonError::Limit);
 +            }
-+            for (name, field) in entries {
-+                *nodes += 1;
-+                if *nodes > 1024 {
-+                    return Err(TaggedJsonError::Limit);
-+                }
-+                if name.is_empty()
-+                    || name.len() > 128
-+                    || name.chars().any(char::is_control)
-+                    || (!field.array && !field.scalar_or_array && field.element_nullable)
-+                    || (field.array && field.scalar_or_array)
-+                    || (field.kind != TaggedJsonKind::Object && !field.properties.is_empty())
-+                {
++            for (name, value) in entries {
++                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
 +                    return Err(TaggedJsonError::Schema);
 +                }
-+                if !field.properties.is_empty() {
-+                    fields(&field.properties, depth + 1, nodes)?;
-+                }
++                field(value, depth, nodes)?;
 +            }
 +            Ok(())
 +        }
@@ -11774,7 +11788,7 @@ index 0000000000000000000000000000000000000000..fb87c861965907fe14d4579043170176
 +        let node = format!("{cell}.1");
 +        let enabled = format!("{cell}.2");
 +        let tag = format!("JSONExtractUInt({node}, 't')");
-+        let kind_tag = if field.array {
++        let kind_tag = if field.array || field.kind == TaggedJsonKind::Array {
 +            7
 +        } else {
 +            match field.kind {
@@ -11784,7 +11798,9 @@ index 0000000000000000000000000000000000000000..fb87c861965907fe14d4579043170176
 +                TaggedJsonKind::Float64 => 5,
 +                TaggedJsonKind::Object => 6,
 +                TaggedJsonKind::Bool => 8,
-+                TaggedJsonKind::Number => return Err(TaggedJsonError::Schema),
++                TaggedJsonKind::Number | TaggedJsonKind::Array => {
++                    return Err(TaggedJsonError::Schema);
++                }
 +            }
 +        };
 +        let mut allowed = vec![format!("'{kind_tag}'")];
@@ -11795,14 +11811,23 @@ index 0000000000000000000000000000000000000000..fb87c861965907fe14d4579043170176
 +            allowed.push("'1'".into());
 +        }
 +        let present = format!("({enabled} AND {tag} = {kind_tag})");
-+        let (body, invalid) = if field.array {
++        let (body, invalid) = if field.array || field.kind == TaggedJsonKind::Array {
 +            let items = format!("JSONExtractArrayRaw({node}, 'a')");
 +            let member_name = format!("__rsigma_native_member_{index}");
-+            let mut member = field.clone();
-+            member.array = false;
-+            member.optional = false;
-+            member.nullable = field.element_nullable;
-+            member.element_nullable = false;
++            let member = if field.kind == TaggedJsonKind::Array {
++                field
++                    .items
++                    .as_deref()
++                    .ok_or(TaggedJsonError::Schema)?
++                    .clone()
++            } else {
++                let mut member = field.clone();
++                member.array = false;
++                member.optional = false;
++                member.nullable = field.element_nullable;
++                member.element_nullable = false;
++                member
++            };
 +            // Inactive parents have no visited members. Keeping their activity
 +            // outside the member lambda also avoids capturing the entire chain
 +            // of ancestor lambdas when arrays are deeply nested.
@@ -11868,10 +11893,10 @@ index 0000000000000000000000000000000000000000..fb87c861965907fe14d4579043170176
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..5188c02fdc938fa6cad2b24374ba1003638224b1
+index 0000000000000000000000000000000000000000..56a72af7c078742741e21626c2d78b6ce85ba6ae
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,437 @@
 +//! Project original JSON tokens into the typed envelope entirely in SQL.
 +use super::super::{json_text::path, numeric};
 +use super::{
@@ -11949,7 +11974,10 @@ index 0000000000000000000000000000000000000000..5188c02fdc938fa6cad2b24374ba1003
 +        if mode == JsonProjectionMode::Flat
 +            && self.fields.values().any(|f| {
 +                f.scalar_or_array
-+                    || matches!(f.kind, TaggedJsonKind::Object | TaggedJsonKind::Number)
++                    || matches!(
++                        f.kind,
++                        TaggedJsonKind::Object | TaggedJsonKind::Number | TaggedJsonKind::Array
++                    )
 +            })
 +        {
 +            return Err(TaggedJsonError::Schema.into());
@@ -12124,16 +12152,37 @@ index 0000000000000000000000000000000000000000..5188c02fdc938fa6cad2b24374ba1003
 +        } else {
 +            present.clone()
 +        };
-+        let scalar = self.scalar(&node, shape, &scalar_active)?;
-+        let values = if shape.array || shape.scalar_or_array {
-+            let mut member = shape.clone();
-+            member.array = false;
-+            member.scalar_or_array = false;
-+            member.optional = false;
-+            member.nullable = shape.element_nullable;
-+            member.element_nullable = false;
++        let explicit_array = shape.kind == TaggedJsonKind::Array;
++        let scalar = if explicit_array {
++            "('',toUInt64(0))".into()
++        } else {
++            self.scalar(&node, shape, &scalar_active)?
++        };
++        let values = if explicit_array || shape.array || shape.scalar_or_array {
++            let member = if explicit_array {
++                shape
++                    .items
++                    .as_deref()
++                    .ok_or(TaggedJsonError::Schema)?
++                    .clone()
++            } else {
++                let mut member = shape.clone();
++                member.array = false;
++                member.scalar_or_array = false;
++                member.optional = false;
++                member.nullable = shape.element_nullable;
++                member.element_nullable = false;
++                member
++            };
 +            let item = format!("__rsigma_encode_item_{index}");
-+            // Array members pay project_value rather than project_cell + value.
++            // Recursive members enter project_cell; scalar/object members
++            // enter project_value and omit one 128-byte cell charge.
++            let cost =
++                if member.kind == TaggedJsonKind::Array || member.array || member.scalar_or_array {
++                    "i.2"
++                } else {
++                    "if(i.1='{\"t\":1}',i.2,toUInt64(i.2-least(i.2,toUInt64(128))))"
++                };
 +            let child = self.node(
 +                &item,
 +                &member,
@@ -12144,7 +12193,7 @@ index 0000000000000000000000000000000000000000..5188c02fdc938fa6cad2b24374ba1003
 +                &format!("__rsigma_encode_items_{index}"),
 +                &items,
 +                &format!(
-+                    "(concat('{{\"a\":[',arrayStringConcat(arrayMap(i -> i.1,__rsigma_encode_items_{index}),','),'],\"t\":7}}'),toUInt64(128)+arraySum(arrayMap(i -> if(i.1='{{\"t\":1}}',i.2,toUInt64(i.2-least(i.2,toUInt64(128)))),__rsigma_encode_items_{index})))"
++                    "(concat('{{\"a\":[',arrayStringConcat(arrayMap(i -> i.1,__rsigma_encode_items_{index}),','),'],\"t\":7}}'),toUInt64(128)+arraySum(arrayMap(i -> {cost},__rsigma_encode_items_{index})))"
 +                ),
 +            );
 +            let check = format!(
@@ -12154,7 +12203,7 @@ index 0000000000000000000000000000000000000000..5188c02fdc938fa6cad2b24374ba1003
 +                } else {
 +                    "false".into()
 +                },
-+                if shape.array {
++                if explicit_array || shape.array {
 +                    format!(" OR JSONType({node})!='Array'")
 +                } else {
 +                    String::new()
@@ -12217,7 +12266,11 @@ index 0000000000000000000000000000000000000000..5188c02fdc938fa6cad2b24374ba1003
 +                    "if(throwIf({active} AND JSONType({node})!='Object','RSigma: canonical object type mismatch')=0,{object},('',toUInt64(0)))"
 +                ));
 +            }
-+            kind => {
++            TaggedJsonKind::Array => return Err(TaggedJsonError::Schema),
++            kind @ (TaggedJsonKind::Int64
++            | TaggedJsonKind::UInt64
++            | TaggedJsonKind::Float64
++            | TaggedJsonKind::Number) => {
 +                let token = "__rsigma_encode_number";
 +                let is_signed = signed(token);
 +                let is_unsigned = unsigned(token);
@@ -37215,6 +37268,21 @@ index b2478d1208cc5fdec3008b997b032d21441ffae0..803eea2fcbd1fbb9359b55091866c203
 +fn condition_is_explicit(is_default: &bool) -> bool {
 +    !is_default
 +}
+diff --git a/crates/rsigma-parser/src/fmt/range.rs b/crates/rsigma-parser/src/fmt/range.rs
+index 9e20ae5a9cfacf05c51c141729bc6f3be0fe6ed8..938e09e47cfcb9879e1abb2e90b63d2eafe642d1 100644
+--- a/crates/rsigma-parser/src/fmt/range.rs
++++ b/crates/rsigma-parser/src/fmt/range.rs
+@@ -458,9 +458,7 @@ mod tests {
+         spliced.push_str(&source[edit.end..]);
+         assert_eq!(
+             spliced,
+-            format!(
+-                "\u{FEFF}title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    condition: selection\n"
+-            )
++            "\u{FEFF}title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    condition: selection\n"
+         );
+     }
+ 
 diff --git a/crates/rsigma-parser/src/parser/correlation.rs b/crates/rsigma-parser/src/parser/correlation.rs
 index db4a8d050816bb6e31e942e0d878e735500ff814..f985c46418377e23c40cc8970d3b401b4d9dbb4a 100644
 --- a/crates/rsigma-parser/src/parser/correlation.rs
@@ -37234,6 +37302,73 @@ index db4a8d050816bb6e31e942e0d878e735500ff814..f985c46418377e23c40cc8970d3b401b
          aliases,
          generate,
          custom_attributes,
+diff --git a/crates/rsigma-parser/src/parser/detection.rs b/crates/rsigma-parser/src/parser/detection.rs
+index 44cfd1b9a1a340521458031e42a4842de2c15652..31c8929dab025ca99255c556018506c57dada126 100644
+--- a/crates/rsigma-parser/src/parser/detection.rs
++++ b/crates/rsigma-parser/src/parser/detection.rs
+@@ -298,12 +298,12 @@ fn build_item(field: FieldSpec, value: &Value) -> Result<DetectionItem> {
+ // converters. Keys with no `any`/`all` selector parse exactly as before.
+ 
+ /// A parsed field-path segment: a name plus an optional array selector. At most
+-/// one of `index` / `quantifier` is set (a segment carries one `[...]`).
++/// one of `index` / `quantifier` is set; `name` may include positional prefixes.
+ struct PathSegment {
+     name: String,
+     /// Positional `[N]` index, possibly negative (`[-1]` is the last element).
+-    /// Stays in the literal field path.
+-    index: Option<i64>,
++    /// Validated as i64 but retains source spelling for exact-key precedence.
++    index: Option<String>,
+     /// `[any]`/`[all]` quantifier (a desugaring point for object-scope blocks).
+     quantifier: Option<ArrayQuantifier>,
+ }
+@@ -313,7 +313,7 @@ impl PathSegment {
+     /// positional `[N]` marker (but not the `any`/`all` quantifier, which is
+     /// consumed when a block is opened).
+     fn path_str(&self) -> String {
+-        match self.index {
++        match &self.index {
+             Some(i) => format!("{}[{i}]", self.name),
+             None => self.name.clone(),
+         }
+@@ -559,9 +559,25 @@ fn parse_field_path(field_part: &str) -> Result<Vec<PathSegment>> {
+         if let Some(open) = first_unescaped(raw, b'[')
+             && ends_with_unescaped(raw, b']')
+         {
+-            let name = &raw[..open];
+-            let token = &raw[open + 1..raw.len() - 1];
+-            if name.is_empty() {
++            // Positional prefixes stay in the field path. The final group
++            // may select another index or open a quantified member scope.
++            let mut selector = open;
++            let mut remaining = &raw[open..];
++            while let Some(rest) = remaining.strip_prefix('[') {
++                let Some(close) = rest.find(']') else { break };
++                let tail = &rest[close + 1..];
++                if tail.is_empty()
++                    || !tail.starts_with('[')
++                    || rest[..close].parse::<i64>().is_err()
++                {
++                    break;
++                }
++                selector += close + 2;
++                remaining = tail;
++            }
++            let name = &raw[..selector];
++            let token = &raw[selector + 1..raw.len() - 1];
++            if open == 0 {
+                 return Err(SigmaParserError::InvalidFieldSpec(format!(
+                     "array selector without a field name in '{field_part}'"
+                 )));
+@@ -572,7 +588,7 @@ fn parse_field_path(field_part: &str) -> Result<Vec<PathSegment>> {
+                 "all_or_empty" => (None, Some(ArrayQuantifier::AllOrEmpty)),
+                 "none" => (None, Some(ArrayQuantifier::None)),
+                 _ => match token.parse::<i64>() {
+-                    Ok(n) => (Some(n), None),
++                    Ok(_) => (Some(token.to_owned()), None),
+                     Err(_) => {
+                         return Err(SigmaParserError::InvalidFieldSpec(format!(
+                             "unknown array selector '[{token}]' in field '{field_part}'; \
 diff --git a/crates/rsigma-parser/src/parser/filter.rs b/crates/rsigma-parser/src/parser/filter.rs
 index 061e6839bf7c481d5d4871076c9e81d438efc8a5..262b4c8e960f28c30ade3e62fa82e1bf8ddcfbcf 100644
 --- a/crates/rsigma-parser/src/parser/filter.rs
@@ -37362,6 +37497,67 @@ index 0000000000000000000000000000000000000000..a39eeaa5dea1352d61f759fb458e16b1
 +        ))?;
 +        assert!(c.diagnostics.is_empty());
 +        assert_eq!(c.filters.len(), 1);
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-parser/tests/recursive_indices.rs b/crates/rsigma-parser/tests/recursive_indices.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..73a21beeac91d3914f0b6e033b5e28e679603c4d
+--- /dev/null
++++ b/crates/rsigma-parser/tests/recursive_indices.rs
+@@ -0,0 +1,55 @@
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_parser::{SigmaParserError, parse_sigma_yaml};
++
++#[test]
++fn chained_indices_and_indexed_quantifier_prefixes_parse() -> Result<(), SigmaParserError> {
++    for key in ["A[0][-1]", "A[-9223372036854775808][0].x", "A[0][any].x"] {
++        let collection = parse_sigma_yaml(&format!(
++            "title: recursive\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  s:\n    '{key}': 7\n  condition: s\n"
++        ))?;
++        assert!(
++            collection.diagnostics.is_empty(),
++            "{key}: {:?}",
++            collection.diagnostics
++        );
++        assert_eq!(collection.rules.len(), 1);
++    }
++    for key in [
++        "[0][1]",
++        "A[bad][0]",
++        "A[0][bad]",
++        "A[9223372036854775808][0]",
++        "A[any][0]",
++    ] {
++        let collection = parse_sigma_yaml(&format!(
++            "title: recursive\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  s:\n    '{key}': 7\n  condition: s\n"
++        ))?;
++        assert!(
++            !collection.diagnostics.is_empty(),
++            "invalid selector accepted: {key}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn indexed_mapping_blocks_preserve_literal_index_spelling() -> Result<(), SigmaParserError> {
++    for prefix in ["A[00][01]", "A[+0][-01]", "A[01]"] {
++        let parse = |selection: &str| {
++            parse_sigma_yaml(&format!(
++                "title: recursive\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  s:\n    {selection}\n  condition: s\n"
++            ))
++        };
++        let scalar = parse(&format!("'{prefix}.x': 7"))?;
++        let block = parse(&format!("'{prefix}': {{x: 7}}"))?;
++        assert!(scalar.diagnostics.is_empty());
++        assert!(block.diagnostics.is_empty());
++        assert_eq!(scalar.rules.len(), 1);
++        assert_eq!(block.rules.len(), 1);
++        assert_eq!(
++            scalar.rules.first().map(|rule| &rule.detection),
++            block.rules.first().map(|rule| &rule.detection)
++        );
 +    }
 +    Ok(())
 +}

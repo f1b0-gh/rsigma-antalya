@@ -21,6 +21,8 @@ pub struct Shape {
     pub element_nullable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub properties: BTreeMap<String, Shape>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Box<Shape>>,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct View<'a> {
@@ -33,6 +35,7 @@ pub(crate) struct View<'a> {
     pub nullable: bool,
     pub element_nullable: bool,
     pub properties: &'a BTreeMap<String, Shape>,
+    pub items: Option<&'a Shape>,
 }
 impl<'a> From<&'a Field> for View<'a> {
     fn from(f: &'a Field) -> Self {
@@ -45,6 +48,7 @@ impl<'a> From<&'a Field> for View<'a> {
             nullable: f.nullable,
             element_nullable: f.element_nullable,
             properties: &f.properties,
+            items: f.items.as_deref(),
         }
     }
 }
@@ -59,20 +63,52 @@ impl<'a> From<&'a Shape> for View<'a> {
             nullable: f.nullable,
             element_nullable: f.element_nullable,
             properties: &f.properties,
+            items: f.items.as_deref(),
         }
     }
 }
 impl View<'_> {
+    pub(crate) fn is_array(&self) -> bool {
+        self.array || self.kind == ScalarType::Array
+    }
+
+    pub(crate) fn scalar_kind(mut self) -> ScalarType {
+        while self.kind == ScalarType::Array {
+            let Some(items) = self.items else { break };
+            self = items.into();
+        }
+        self.kind
+    }
+
     pub(crate) fn member(mut self) -> Self {
         if self.collected {
             // With one hit, a terminal array supplies its elements; with several
             // hits, each terminal array itself is a member of the collected value.
             self.collected = false;
-            self.scalar_or_array |= self.array;
+            if self.kind == ScalarType::Array
+                && let Some(items) = self.items
+            {
+                let mut member: Self = items.into();
+                // One terminal hit supplies an item, several hits supply the
+                // whole terminal array. Retain both possible scope shapes.
+                member.scalar_or_array = true;
+                member.nullable |= self.nullable;
+                return member;
+            }
+            self.scalar_or_array |= self.is_array();
             self.array = false;
             self.nullable |= self.element_nullable;
             self.optional = false;
             return self;
+        }
+        if self.kind == ScalarType::Array
+            && let Some(items) = self.items
+        {
+            let mut member: Self = items.into();
+            // An internal collected-path union may include one extra array
+            // layer. Successive scopes must retain that alternative.
+            member.scalar_or_array |= self.scalar_or_array;
+            return member;
         }
         if self.array || self.scalar_or_array {
             self.nullable = self.element_nullable;
@@ -94,6 +130,16 @@ pub(crate) fn validate(shape: View<'_>, depth: usize, nodes: &mut usize) -> Resu
         || (shape.kind != ScalarType::Object && !shape.properties.is_empty())
     {
         return Err(Error::Contract);
+    }
+    if (shape.kind == ScalarType::Array) != shape.items.is_some()
+        || (shape.kind == ScalarType::Array
+            && (shape.array || shape.scalar_or_array || shape.element_nullable))
+        || shape.items.is_some_and(|item| item.optional)
+    {
+        return Err(Error::Contract);
+    }
+    if let Some(items) = shape.items {
+        validate(items.into(), depth + 1, nodes)?;
     }
     for (name, child) in shape.properties {
         if !crate::contract::identifier(name) {
@@ -117,18 +163,25 @@ pub(crate) fn project_cell(
         None if shape.optional => Ok(Cell::Missing),
         Some(Value::Null) if shape.nullable => Ok(Cell::Null),
         None | Some(Value::Null) => Err(bad()),
-        Some(v) if shape.array || (shape.scalar_or_array && v.is_array()) => {
+        Some(v) if shape.is_array() || (shape.scalar_or_array && v.is_array()) => {
             let items = v.as_array().ok_or_else(bad)?;
             if items.len() > 4096 {
                 return Err(Error::Limit);
             }
             let mut values = Vec::with_capacity(items.len());
+            let member = shape.member();
             for item in items {
-                if item.is_null() && shape.element_nullable {
+                if item.is_null() && member.nullable {
                     charge(budget, 128)?;
                     values.push(None);
+                } else if member.is_array() || member.scalar_or_array {
+                    match project_cell(Some(item), member, field, budget)? {
+                        Cell::Value(value) => values.push(Some(value)),
+                        Cell::Null => values.push(None),
+                        Cell::Missing => return Err(bad()),
+                    }
                 } else {
-                    values.push(Some(project_value(item, shape.member(), field, budget)?));
+                    values.push(Some(project_value(item, member, field, budget)?));
                 }
             }
             Ok(Cell::Value(TypedValue::Array(values)))
@@ -210,7 +263,7 @@ pub(crate) fn lookup<'a>(
 ) -> Option<View<'a>> {
     let get = |name: &str| -> Option<View<'a>> {
         match scope {
-            Some(v) if !v.array && v.kind == ScalarType::Object => {
+            Some(v) if !v.is_array() && v.kind == ScalarType::Object => {
                 v.properties.get(name).map(Into::into)
             }
             Some(_) => None,
@@ -230,7 +283,12 @@ pub(crate) fn lookup<'a>(
                     let next = if first && scope.is_none() {
                         get(&key)
                     } else {
-                        let parent = current?;
+                        let mut parent: View<'a> = current?;
+                        while parent.kind == ScalarType::Array {
+                            collected = true;
+                            absent |= parent.optional || parent.nullable;
+                            parent = parent.items.map(Into::into)?;
+                        }
                         if parent.kind != ScalarType::Object {
                             return None;
                         }
@@ -242,7 +300,7 @@ pub(crate) fn lookup<'a>(
                 }
                 Op::Index => {
                     let array = current?;
-                    if !array.array && !array.scalar_or_array {
+                    if !array.is_array() && !array.scalar_or_array {
                         return None;
                     }
                     current = Some(array.member());

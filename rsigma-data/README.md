@@ -97,7 +97,7 @@ A version 2 contract selects exactly one of these profiles:
 - `json_string_column`: a required physical `String` column holding canonical
   JSON with logical Sigma keys. Root `column` names must equal logical names
   (omitting them uses the logical name); `path` maps raw input. Fields may declare
-  `type: object`, recursive `properties`, and scalar/object arrays. Missing/null/
+  `type: object`, recursive `properties`, and recursive arrays with `items`. Missing/null/
   empty values, nullable members and integer precision survive projection.
   Shapes are limited to depth 10, 1024 nodes and 64 properties per object; arrays
   to 4096 members. The encoded payload is limited to 1 MiB. Scoped and positional
@@ -134,6 +134,23 @@ exclusive with `array: true`. `nullable` still controls the whole field;
 `element_nullable` controls array members independently. These options work in
 nested properties too. Flat column profiles reject them. Existing contracts
 retain their identities and strict fixed-type/fixed-cardinality behavior.
+
+Use `type: array` with an `items` shape for nested arrays, for example:
+
+```json
+{"type":"array","items":{"type":"array","nullable":true,"items":{"type":"int64","nullable":true}}}
+```
+
+This accepts `[[], null, [1, null]]`. Each `items.nullable` controls that level's
+null elements. Explicit arrays cannot combine `items` with `array`,
+`scalar_or_array` or `element_nullable`; array items cannot be optional.
+The same depth, node, member and payload budgets apply at every level. Sigma 3
+paths accept successive signed indices (`Matrix[0][-1]`) and an indexed prefix
+before a quantifier (`Records[0][any].x`). A quantifier must end its path
+segment: forms such as `Records[any][0]` remain parser errors. SQL ingestion
+projection supports these shapes too. Flat storage and the
+retained `ecspect.parquet.v1` sidecar adapter do not yet accept this recursive
+array shape. Native SDK/Iceberg fixtures for recursive arrays remain unqualified.
 
 ## Version 3 tagged native JSON
 
