@@ -138,9 +138,15 @@ files. It removes its container, network, and credential files on exit. S3
 data, server logs, worker receipts, and the report remain in the supplied work
 directory for inspection. No ambient AWS credentials or account are used.
 
-The first stage uses a deterministic two-event fixture as its output; it is
-not a normalization performance test. A child fixture worker performs actual
-S3 PUT, HEAD, and GET operations. Only after checking the retained bytes and
+The chain uses four distinct buckets: `recovery-sources` → `recovery-artifacts`
+→ `recovery-detections` → `recovery-publications`. Each stage reads the previous
+bucket and commits its output to the next. Local payload files remain independent
+expectations and diagnostic evidence; they are not the chained workers' inputs.
+
+The first worker reads a deterministic two-event NDJSON source object and
+converts it into a JSON array. This fixture does not invoke debinarizr or
+Normalizr. A child fixture worker performs actual S3 PUT, HEAD, and GET
+operations. Only after checking the retained bytes and
 SHA-256 metadata does it announce that the effect is committed. The parent
 kills it with SIGKILL at that point, before any `promise.settle` request. The
 Promise is verified pending both before and after restarting its server.
@@ -171,8 +177,9 @@ that a resolved stage is recognized without creating another output object.
 
 The detector stage reads its two events from the retained S3 artifact and
 feeds the actual rsigma HTTP input. The harness verifies the resulting
-correlation rule, group, and aggregate. That exact alert becomes the next
-worker's S3 publication payload. The publication cases repeat the crash
+correlation rule, group, and aggregate, then commits the detector's NDJSON output
+to the detections bucket. The publication worker reads that S3 object, verifies
+its input hash and extracts its single alert. The publication cases repeat the crash
 between S3 acceptance and Promise acknowledgement, comparing fresh attempt
 keys with a stable idempotent alert key. The sink in this experiment is S3;
 it does not represent acknowledgement semantics of NATS or another bus.
@@ -223,11 +230,20 @@ tests that separate boundary.
 
 Input and output hashes are exercised with different encodings: the first
 stage binds source NDJSON and produces a JSON array; publication binds the
-detector's NDJSON output and publishes one canonical alert object. The fixture
-worker is given the expected output and binding by the harness. It validates
-those records but does not implement a general transformation executor.
+detector's NDJSON output and publishes one canonical alert object. The chained
+worker receives an `s3-stage-plan/1` and a binding. The work's plan digest binds
+the input bucket/key, output bucket and transformation; the work's input digest
+is checked against GET bytes before transformation. The expected output digest
+is checked before publication. Unknown transformations, substituted locations,
+changed input bytes and malformed JSON are refused. The four output-refusal
+cases below still use directly supplied payloads to isolate output validation.
 
-Four additional live RustFS cases exercise refusals:
+Detector processing and its output commit run in the parent fixture; they are
+not an independently leased Promise task. The experiment does not yet implement
+durable error buckets or test SQL execution between S3 buckets. Failure records
+and retained source/output objects remain available in the run evidence.
+
+Six additional live RustFS cases exercise refusals:
 
 - A conditional PUT encounters an existing key with conflicting bytes. The
   actual 412 is recorded; the original object remains unchanged and the
@@ -241,6 +257,11 @@ Four additional live RustFS cases exercise refusals:
 - A successfully resolved task's object is deliberately deleted. After a
   Promise server restart, recovery reports the missing effect and refuses to
   republish; the Promise remains resolved and the object remains absent.
+- Changed source bytes fail the input digest check before any output is written.
+  The source remains retained and the task remains pending.
+- Malformed source JSON fails decoding with its original cause and S3 reference.
+  The source remains retained, the output bucket receives no effect for that
+  task, and the task remains pending for correction and replay.
 
 ## Structured failures and incomplete runs
 

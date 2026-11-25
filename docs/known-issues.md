@@ -54,8 +54,20 @@ fixture; the executable hash is recorded in each report.
 The combined S3 recovery campaign can finish its worker/refusal steps and then
 fail the final server shutdown with exit status 1 and
 `service shutdown exceeded five seconds`. This occurred on two unchanged runs.
-An earlier narrower campaign and a later full campaign passed. The failure remains open; resource load
-is a possible investigation variable, not an established cause.
+An earlier narrower campaign and a later full campaign passed. A later controlled
+reproduction on the split LO tree identified a storage close dependency: the
+default final memtable flush waits for space in L0 when its eight slots are full.
+The same retained failed store times out when closed directly through the KV
+adapter without a Promise actor. Allowing fifteen seconds of background activity
+before shutdown lets another copy close. This establishes the reproduced mechanism;
+it does not assign a cause to every shutdown timeout.
+
+The correction selects a final WAL flush while retaining the engine's shutdown
+sequence. A targeted regression disables compaction, fills L0, and verifies
+exact values, an updated version and a deletion after close/reopen. The test
+fails under the old policy. The fix belongs to the neutral SlateDB adapter in
+LO's split stack; this repository accepts an explicit server binary and does
+not automatically upgrade it. Qualification must record the tested binary hash.
 
 Reproduction: run `experimental/promise-recovery/s3_compare.py` with its pinned
 RustFS fixture and explicit server binaries. Retain `report.json`, the Promise
@@ -63,10 +75,27 @@ server log, worker logs and completion receipts. The process-exit check must
 remain enabled. Do not increase the fixture's wait or classify the shutdown
 failure as an expected content refusal to obtain a passing report.
 
-Investigate the server's shutdown tasks and persistence completion at the
-five-second boundary. Already verified S3 effects and resolved tasks must remain
+Other provider I/O or cleanup can still exceed the five-second boundary.
+Already verified S3 effects and resolved tasks must remain
 accounted for even when shutdown fails; the failed campaign is not globally
 complete.
+
+## LO-CLOSE-ERROR-001: remaining cleanup error reporting limits
+
+**Component:** LO cleanup paths outside the detailed workflow service close.
+
+The workflow service's detailed close path retains admission, backend and reply
+channel causes. Its compatibility methods and custom backends using the default
+compatibility implementation retain their older error contract. Source review
+also identifies an optional GNAP authorizer close that maps storage failures to
+a generic unavailable error, and actor cleanup after all senders disappear that
+discards its close result. The S3 fixture disables authentication and requests
+explicit service shutdown; it does not qualify those paths.
+
+SlateDB itself logs some task/cache cleanup failures without returning them from
+close. Preserving errors returned by the adapter cannot recover those omitted
+causes. These remain separate reporting work; a successful workflow shutdown
+test does not establish exhaustive cleanup error retention.
 
 ## Qualification and accounting
 
