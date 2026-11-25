@@ -51,6 +51,8 @@ pub enum Error {
     },
     #[error("contract fixtures cannot add a second mapping pipeline")]
     ContractPipeline,
+    #[error("tagged JSON fixtures require a native contract and its physical JSON column")]
+    ContractProfile,
     #[error("incompatible contract fixture: {0:?}")]
     IncompatibleContract(Box<rsigma_data::Report>),
     #[error("{case} {profile}: conversion failed: {errors:?}")]

@@ -27,6 +27,32 @@ def command(args, *, sql=None, timeout=120, check=True):
     return result
 
 
+def native_fixture(query, ice, observe):
+    root = Path(__file__).resolve().parents[2]
+    encoded = command(['cargo', 'run', '--locked', '--manifest-path',
+                       str(root / 'rsigma-data/Cargo.toml'), '--', 'native',
+                       str(root / 'rsigma-data/examples/native-contract.json'),
+                       str(root / 'rsigma-data/examples/native-events.jsonl')])
+    rows = [json.loads(line) for line in encoded.stdout.splitlines()]
+    if len(rows) != 3:
+        raise RuntimeError('Expected three native envelope fixture rows')
+    for index, row in enumerate(rows):
+        row.update(event_id=str(index), ts=(index + 1) * 1_000_000, tenant='a')
+    query("CREATE TABLE rsigma_ice_fixture.native_raw(event_id String,ts DateTime64(6,'UTC'),tenant String,payload JSON) ENGINE=MergeTree ORDER BY event_id; INSERT INTO rsigma_ice_fixture.native_raw FORMAT JSONEachRow\n"
+          + '\n'.join(json.dumps(row) for row in rows) + '\n')
+    query("CREATE TABLE rsigma_ice_fixture.native_hot AS rsigma_ice_fixture.native_raw; INSERT INTO rsigma_ice_fixture.native_hot SELECT * FROM rsigma_ice_fixture.native_raw WHERE event_id='0'")
+    hot_uuid = query("SELECT toString(uuid) FROM system.tables WHERE database='rsigma_ice_fixture' AND name='native_hot'")
+    # Iceberg exposes this envelope as String. Export UTF8 Parquet directly:
+    # encoded integer words and prefixed strings survive native serialization.
+    # This also avoids the pinned importer's JSON-logical-type footer-metrics bug.
+    query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/native.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT event_id,ts,tenant,toJSONString(payload) AS payload FROM rsigma_ice_fixture.native_raw SETTINGS output_format_json_quote_64bit_integers=0")
+    ice('s3://warehouse/staging/native.parquet', create=True, table='logs.native')
+    initial = observe('namespaces/logs/tables/native')
+    query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/native-append.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT '3' AS event_id,fromUnixTimestamp64Micro(4000000) AS ts,tenant,toJSONString(payload) AS payload FROM rsigma_ice_fixture.native_raw AS raw WHERE raw.event_id='0' SETTINGS output_format_json_quote_64bit_integers=0")
+    ice('s3://warehouse/staging/native-append.parquet', table='logs.native')
+    return {'initial': initial, 'current': observe('namespaces/logs/tables/native'), 'hot_uuid': hot_uuid}
+
+
 def main():
     ch = os.environ['ANTALYA_TEST_CONTAINER']
     if not ch.startswith('antalya-rs-') or not all(c.isalnum() or c == '-' for c in ch):
@@ -130,6 +156,7 @@ INSERT INTO rsigma_ice_fixture.cold_input VALUES
         query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/append.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT '00000000-0000-0000-0000-000000000004' AS event_id,toDateTime64('2026-11-10 12:00:00.700000',6,'UTC') AS ts,'dmz' AS host_group,'a' AS E,toInt64(4) AS n,CAST([], 'Array(String)') AS arr UNION ALL SELECT toString(event_id),ts,toString(host_group),E,n,arr FROM rsigma_ice_fixture.hot WHERE n=2")
         ice('s3://warehouse/staging/append.parquet')
         current = observe('namespaces/logs/tables/events_cold')
+        native = native_fixture(query, ice, observe) if os.environ.get('RSIGMA_ICEBERG_NATIVE') == '1' else None
         ecspect = None
         if os.environ.get('RSIGMA_ICEBERG_ECSPECT') == '1':
             # Register exact SDK Parquet bytes, preserving its nested layout.
@@ -159,7 +186,7 @@ GRANT SELECT ON system.tables TO team_dmz;
 GRANT SELECT ON system.query_log TO team_dmz;
 GRANT KILL QUERY,SYSTEM FLUSH LOGS ON *.* TO team_dmz;""")
         metadata = work / 'snapshots.json'
-        metadata.write_text(json.dumps({'initial': initial, 'current': current, 'ecspect': ecspect}))
+        metadata.write_text(json.dumps({'initial': initial, 'current': current, 'ecspect': ecspect, 'native': native}))
         (work / 'native-metadata.tsv').write_text(query("DESCRIBE TABLE rsigma_ice.`logs.events_cold`; SELECT count() FROM rsigma_ice.`logs.events_cold`; SELECT database,name,toString(uuid),engine FROM system.tables WHERE database='rsigma_ice'; SELECT name,type FROM system.columns WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_history; SELECT * FROM system.iceberg_history WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_files;"))
         print(f'Iceberg append fixture ready; artifacts: {work}', flush=True)
         return subprocess.run(sys.argv[1:], env=dict(os.environ, RSIGMA_ICEBERG_METADATA=str(metadata),

@@ -20,9 +20,17 @@ use std::{io::Read, process::Command, sync::Arc, time::Duration};
 use uuid::Uuid;
 #[path = "projected_iceberg/contributions.rs"]
 mod contributions;
+#[path = "projected_iceberg/native_json.rs"]
+mod native_json;
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[error(transparent)]
+    Data(#[from] rsigma_data::Error),
+    #[error(transparent)]
+    Qualified(#[from] rsigma_antalya_runner::data::QualifiedError),
+    #[error(transparent)]
+    Convert(#[from] rsigma_convert::ConvertError),
     #[error(transparent)]
     Output(#[from] rsigma_antalya_runner::output::OutputError),
     #[error(transparent)]
@@ -65,9 +73,20 @@ async fn columns(
     endpoint: &Endpoint,
     snapshot: i64,
 ) -> Result<Vec<(String, String)>, Error> {
+    table_columns(client, endpoint, snapshot, "logs.ecspect").await
+}
+async fn table_columns(
+    client: &AntalyaClient,
+    endpoint: &Endpoint,
+    snapshot: i64,
+    table: &str,
+) -> Result<Vec<(String, String)>, Error> {
     let request = AuthorizedRequest::new(
         Query::new(
-            "DESCRIBE TABLE rsigma_ice.`logs.ecspect`",
+            format!(
+                "DESCRIBE TABLE rsigma_ice.{}",
+                rsigma_convert::backends::clickhouse::quote_ident(table)?
+            ),
             Uuid::new_v4().to_string(),
         )?
         .iceberg_snapshot(snapshot)?,

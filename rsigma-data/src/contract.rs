@@ -93,6 +93,8 @@ struct Wire {
     fields: BTreeMap<String, Field>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     json_string_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tagged_json_column: Option<String>,
 }
 /// Construct only through `from_json`: version, bounds and mappings are validated.
 #[derive(Debug, Clone, Serialize)]
@@ -113,8 +115,20 @@ impl Contract {
         let mut wire: Wire = serde_json::from_slice(bytes)?;
         let has_states = wire.fields.values().any(|f| f.state_column.is_some());
         let valid_version = match wire.version {
-            1 => wire.json_string_column.is_none() && !has_states,
-            2 => wire.json_string_column.is_some() != has_states,
+            1 => {
+                wire.json_string_column.is_none()
+                    && wire.tagged_json_column.is_none()
+                    && !has_states
+            }
+            2 => {
+                wire.tagged_json_column.is_none()
+                    && (wire.json_string_column.is_some() != has_states)
+            }
+            3 => {
+                wire.tagged_json_column.is_some()
+                    && wire.json_string_column.is_none()
+                    && !has_states
+            }
             _ => false,
         };
         if !valid_version
@@ -127,6 +141,7 @@ impl Contract {
         if wire
             .json_string_column
             .as_ref()
+            .or(wire.tagged_json_column.as_ref())
             .is_some_and(|s| !identifier(s))
         {
             return Err(Error::Contract);
@@ -144,8 +159,9 @@ impl Contract {
         }
         let mut columns = BTreeSet::new();
         let mut shape_nodes = 0;
+        let nested = wire.json_string_column.is_some() || wire.tagged_json_column.is_some();
         for (name, f) in &mut wire.fields {
-            if wire.json_string_column.is_some() && f.column.is_empty() {
+            if nested && f.column.is_empty() {
                 f.column = name.clone();
             }
             if !identifier(name)
@@ -163,7 +179,7 @@ impl Contract {
             {
                 return Err(Error::Contract);
             }
-            if wire.json_string_column.is_some() {
+            if nested {
                 if f.column != *name {
                     return Err(Error::Contract);
                 }
@@ -192,6 +208,21 @@ impl Contract {
     }
     pub fn json_string_column(&self) -> Option<&str> {
         self.wire.json_string_column.as_deref()
+    }
+    /// Native JSON payload containing the versioned, type-preserving envelope.
+    /// This profile requires encoding through `native_row` before ingestion.
+    pub fn tagged_json_column(&self) -> Option<&str> {
+        self.wire.tagged_json_column.as_deref()
+    }
+    /// Export the typed native JSON decoder descriptor for standalone converters.
+    pub fn tagged_json_schema(
+        &self,
+    ) -> Option<rsigma_convert::backends::clickhouse::TaggedJsonSchema> {
+        self.tagged_json_column()
+            .map(|_| crate::tagged_json::schema(self))
+    }
+    pub(crate) fn nested_storage(&self) -> bool {
+        self.json_string_column().is_some() || self.tagged_json_column().is_some()
     }
 }
 pub(crate) fn identifier(s: &str) -> bool {

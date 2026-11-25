@@ -10,6 +10,8 @@ use std::{
     io::Write,
     process::{Command, Stdio},
 };
+#[path = "rule_support_engine/tagged.rs"]
+mod tagged;
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
@@ -20,6 +22,8 @@ enum TestError {
     Convert(#[from] rsigma_convert::ConvertError),
     #[error(transparent)]
     Data(#[from] rsigma_data::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
     #[error(transparent)]
     Qualified(#[from] rsigma_antalya_runner::data::QualifiedError),
     #[error(transparent)]
@@ -517,6 +521,114 @@ fn native_keyword_literal_columns_survive_frozen_source_projection() -> Result<(
                 .to_string()
                 .contains("native keyword column type mismatch"),
             "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn tagged_json_survives_frozen_deduplication_and_refuses_drift() -> Result<(), TestError> {
+    use serde_json::json;
+    let contract = rsigma_data::Contract::from_json(&serde_json::to_vec(&json!({
+        "version":3,"dataset":"native","tagged_json_column":"data",
+        "logsource":{"category":"test"},"fields":{
+            "S":{"path":["s"],"type":"string"},
+            "F":{"path":["f"],"type":"float64"},
+            "A":{"path":["a"],"type":"object","array":true,"element_nullable":true,
+                "properties":{"x":{"type":"string","optional":true}}}
+        }
+    }))?)?;
+    let source = SourceManifest::new(
+        "native".into(),
+        "a".into(),
+        "tenant".into(),
+        "id".into(),
+        "ts".into(),
+        vec![SourceSpec::new(
+            "fixture".into(),
+            "events".into(),
+            SourceVersion::SealedHot {
+                table_uuid: uuid::Uuid::from_u128(1),
+            },
+            vec![
+                ("tenant".into(), "String".into()),
+                ("id".into(), "String".into()),
+                ("ts".into(), "DateTime64(6,'UTC')".into()),
+                ("data".into(), "JSON".into()),
+            ],
+        )?],
+    )?;
+    let rules = rsigma_parser::parse_sigma_yaml(
+        "title: native frozen\nsigma-version: 3\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {category: test}\ndetection:\n  sel:\n    S|cased: '2026-11-25T12:34:56.123456Z'\n    A[any]: {x: needle}\n  words: ['-0.0']\n  condition: sel and words\n",
+    )?;
+    assert!(rules.diagnostics.is_empty(), "{:?}", rules.diagnostics);
+    let window = ScanWindow::new(0, 10_000_000, 10_000_000)?;
+    let query =
+        rsigma_antalya_runner::data::prepare_qualified_scan(&contract, &rules, &source, window)?
+            .queries
+            .pop()
+            .ok_or(TestError::Missing("native frozen query"))?;
+    let row = |id: &str, float: f64| -> Result<serde_json::Value, TestError> {
+        let event = contract.project(
+            &json!({"s":"2026-11-25T12:34:56.123456Z","f":float,"a":[null,{}, {"x":"needle"}]}),
+        )?;
+        let mut row = contract.native_row(&event)?;
+        row["tenant"] = json!("a");
+        row["id"] = json!(id);
+        row["ts"] = json!(1);
+        Ok(row)
+    };
+    let matching = row("0", -0.0)?;
+    let other = row("1", 0.0)?;
+    let run = |rows: &[serde_json::Value], physical_type: &str| -> Result<String, TestError> {
+        let mut sql = format!(
+            "CREATE DATABASE fixture; CREATE TABLE fixture.events(tenant String,id String,ts DateTime64(6,'UTC'),data {physical_type}) ENGINE=MergeTree ORDER BY id; INSERT INTO fixture.events FORMAT JSONEachRow\n"
+        );
+        for row in rows {
+            sql.push_str(&serde_json::to_string(row)?);
+            sql.push('\n');
+        }
+        sql.push('\n');
+        sql.push_str(&settings(&query)?);
+        sql.push_str(&format!(
+            "SELECT id FROM ({}) ORDER BY id;",
+            bound(&query, window)
+        ));
+        execute(&sql)
+    };
+    assert_eq!(
+        run(&[matching.clone(), other, matching.clone()], "JSON")?,
+        "0\n"
+    );
+    let mut drift = matching.clone();
+    drift["data"] = json!(serde_json::to_string(&drift["data"])?);
+    let mut malformed = matching.clone();
+    malformed["data"]["c"] = json!("wrong contract");
+    for (rows, ty, message) in [
+        (
+            vec![matching.clone(), row("0", 0.0)?],
+            "JSON",
+            "conflicting or empty event identity",
+        ),
+        (
+            vec![drift],
+            "String",
+            "tagged JSON physical column type mismatch",
+        ),
+        (
+            vec![malformed],
+            "JSON",
+            "invalid native JSON envelope or contract identity",
+        ),
+    ] {
+        let error = run(&rows, ty)
+            .err()
+            .ok_or(TestError::Missing("native frozen refusal"))?;
+        let text = error.to_string();
+        assert!(
+            text.contains("Code: 395") && text.contains(message),
+            "{text}"
         );
     }
     Ok(())

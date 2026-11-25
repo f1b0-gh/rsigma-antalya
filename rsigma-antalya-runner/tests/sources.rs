@@ -357,17 +357,25 @@ fn schema_mismatches_and_multiple_iceberg_pins_are_rejected() -> Result<(), Test
         ),
         Err(SourceError::MultipleIcebergSources)
     ));
-    assert!(matches!(
-        SourceSpec::new(
-            "d".into(),
-            "t".into(),
-            SourceVersion::SealedHot {
-                table_uuid: uuid::Uuid::from_u128(1)
-            },
-            vec![("bad".into(), "Map(String,String)".into())]
-        ),
-        Err(SourceError::ColumnType)
-    ));
+    for ty in [
+        "Map(String,String)",
+        "Array(JSON)",
+        "Nullable(JSON)",
+        "LowCardinality(JSON)",
+        "JSON(max_dynamic_paths=0)",
+    ] {
+        assert!(matches!(
+            SourceSpec::new(
+                "d".into(),
+                "t".into(),
+                SourceVersion::SealedHot {
+                    table_uuid: uuid::Uuid::from_u128(1)
+                },
+                vec![("bad".into(), ty.into())]
+            ),
+            Err(SourceError::ColumnType)
+        ));
+    }
     Ok(())
 }
 

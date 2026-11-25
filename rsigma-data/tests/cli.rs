@@ -24,6 +24,84 @@ fn directory() -> TestResult<PathBuf> {
     Ok(p)
 }
 #[test]
+fn native_command_encodes_ingestion_rows_and_never_emits_partial_batches() -> TestResult {
+    let p = directory()?;
+    fs::write(
+        p.join("contract.json"),
+        r#"{"version":3,"dataset":"native","tagged_json_column":"payload","fields":{"S":{"path":["s"],"type":"string","optional":true,"nullable":true},"F":{"path":["f"],"type":"float64"}}}"#,
+    )?;
+    fs::write(
+        p.join("events.jsonl"),
+        "{\"f\":-0.0}\n{\"s\":null,\"f\":1.0}\n{\"s\":\"2026-11-25T12:34:56Z\",\"f\":2.0}\n",
+    )?;
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_rsigma-data"))
+            .arg("native")
+            .arg(p.join("contract.json"))
+            .arg(p.join("events.jsonl"))
+            .output()
+    };
+    let output = run()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let rows = String::from_utf8(output.stdout)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["payload"]["o"]["k53"]["t"], 0);
+    assert_eq!(rows[1]["payload"]["o"]["k53"]["t"], 1);
+    assert_eq!(
+        rows[2]["payload"]["o"]["k53"]["s"],
+        "s:2026-11-25T12:34:56Z"
+    );
+    assert_eq!(
+        rows[0]["payload"]["o"]["k46"]["f"],
+        serde_json::json!(1_u64 << 63)
+    );
+    let schema = Command::new(env!("CARGO_BIN_EXE_rsigma-data"))
+        .arg("native-schema")
+        .arg(p.join("contract.json"))
+        .output()?;
+    assert!(
+        schema.status.success(),
+        "{}",
+        String::from_utf8_lossy(&schema.stderr)
+    );
+    let options = std::collections::HashMap::from([
+        ("json_string_field".into(), "payload".into()),
+        (
+            "tagged_json_schema".into(),
+            String::from_utf8(schema.stdout)?,
+        ),
+    ]);
+    let backend = rsigma_convert::backends::clickhouse::ClickHouseBackend::from_options(&options);
+    backend.validate_options()?;
+    let descriptor = backend
+        .tagged_json
+        .ok_or(TestError::Missing("native schema"))?;
+    assert_eq!(rows[0]["payload"]["c"], descriptor.contract_id);
+    assert!(descriptor.fields["S"].optional);
+    for invalid in [
+        "{\"f\":1}",
+        "{\"f\":1.0,\"s\":true}",
+        "{\"f\":1.0,\"f\":2.0}",
+    ] {
+        fs::write(
+            p.join("events.jsonl"),
+            format!("{{\"f\":-0.0}}\n{invalid}\n"),
+        )?;
+        let output = run()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+    }
+    fs::remove_dir_all(p)?;
+    Ok(())
+}
+#[test]
 fn command_reports_compatible_and_incompatible_schemas_with_distinct_exit_codes() -> TestResult {
     let p = directory()?;
     fs::write(

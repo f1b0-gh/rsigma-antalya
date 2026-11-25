@@ -100,7 +100,7 @@ impl Contract {
                     _ => return Err(bad()),
                 };
             }
-            let cell = if self.json_string_column().is_some() {
+            let cell = if self.nested_storage() {
                 if let Some(v) = value {
                     measure(v, 0, &mut projected_budget)?;
                 }
@@ -129,6 +129,9 @@ impl Contract {
     pub fn native_row(&self, event: &CanonicalEvent) -> Result<Value> {
         if event.contract_id != self.id() {
             return Err(Error::Contract);
+        }
+        if let Some(column) = self.tagged_json_column() {
+            return crate::tagged_json::row(column, event);
         }
         if let Some(column) = self.json_string_column() {
             let text = serde_json::to_string(&event.to_sigma_json())?;

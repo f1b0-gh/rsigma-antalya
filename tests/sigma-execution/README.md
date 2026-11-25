@@ -19,7 +19,8 @@ and conversion are checked; that mode does **not** prove SQL execution.
 The unfiltered engine run is the CI gate.
 
 The engine command uses the pinned Antalya image from `src/process.rs` with an
-isolated Memory table per case, no network, two CPUs, a 1 GiB container limit,
+isolated table per case (Memory, or MergeTree for tagged JSON), no network, two CPUs,
+a 1 GiB container limit,
 a 700 MB query memory limit and a 45-second deadline. Docker must be available.
 `RSIGMA_MATRIX_ENGINE_JSON` optionally supplies an argv array for a local engine;
 the report records this override and does not certify it as the pinned image.
@@ -66,6 +67,13 @@ whole-field states, exact UInt64/Float64 text, Unicode/cased matching, independe
 array leaves and count correlations. Their logical event excludes undeclared
 physical columns, as in the qualified JSON-text fixtures.
 
+Version 3 tagged fixtures execute both physical `JSON` and encoded `String`
+carriers. They cover nested/scoped reads, structured field references, literal
+projections, keywords, numeric aggregation and all three correlation window modes.
+A timestamp-boundary case checks that JSONEachRow microsecond ingestion and the
+reference event clock agree. These profiles preserve the declared logical values
+through the tagged envelope; they do not repair lossy natural JSON ingestion.
+
 Field-predicate Unicode fixtures cover exact and substring comparisons, wildcard
 case folding, cased controls, lists/negation, scalar arrays, scopes, positions and
 qualified count correlations. Separate converter engine regressions check all
@@ -97,11 +105,11 @@ identities before computing the final correlation. Fixtures cover shared child
 nodes and distinct detections sharing an ID but referenced by unique names.
 Converter regressions separately check ambiguous references, graph/input limits
 and unsupported runtime behavior. Approximate sessions are not used by this matrix.
-Native JSON also cannot recover distinctions lost at ingestion, such as explicit
+Untagged native JSON cannot recover distinctions lost at ingestion, such as explicit
 null versus an absent path for distinct counting. See the
 [backend limits](../../docs/clickhouse.md).
 
 The fixture set is finite regression coverage, not a claim that every Sigma rule,
 modifier, stateful combination, or input distribution is supported. These local
-Memory-table checks establish expression semantics; runner transport, Iceberg
+table checks establish expression semantics; runner transport, Iceberg
 snapshots, authorization, performance and durable scheduling have separate tests.

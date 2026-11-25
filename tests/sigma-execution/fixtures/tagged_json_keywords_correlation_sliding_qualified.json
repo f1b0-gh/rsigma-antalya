@@ -1,0 +1,61 @@
+{
+  "id": "tagged_json_keywords_correlation_sliding_qualified",
+  "description": "Tagged native JSON ingestion: Keyword detections feed correlation windows; qualified projection excludes undeclared values",
+  "family": "event_count",
+  "rule": "title: hits\nname: hits\nlogsource: {category: test}\ndetection: {sel: [k], condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: event_count\n  rules: [hits]\n  timespan: 10s\n  window: sliding\n  condition: {gte: 2}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "K"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": "x",
+      "hidden": "k"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": "k"
+    }
+  ],
+  "schema": {
+    "data": "JSON"
+  },
+  "profiles": [
+    "tagged_json",
+    "tagged_json_text"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 2,
+  "select": "event_count AS value",
+  "expected": [
+    {
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "value": 2
+    }
+  ],
+  "data_contract": {
+    "version": 3,
+    "dataset": "keywords",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "type": "string"
+      }
+    },
+    "tagged_json_column": "data"
+  }
+}

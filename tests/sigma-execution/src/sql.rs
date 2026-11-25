@@ -37,11 +37,27 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         .as_ref()
         .map(|v| rsigma_data::Contract::from_json(&serde_json::to_vec(v)?))
         .transpose()?;
+    let tagged = matches!(profile, "tagged_json" | "tagged_json_text");
+    let mut physical_schema = case.schema.clone();
+    if tagged {
+        let column = contract
+            .as_ref()
+            .and_then(rsigma_data::Contract::tagged_json_column)
+            .ok_or(Error::ContractProfile)?;
+        if physical_schema.len() != 1
+            || physical_schema.get(column).map(String::as_str) != Some("JSON")
+        {
+            return Err(Error::ContractProfile);
+        }
+        if profile == "tagged_json_text" {
+            physical_schema.insert(column.into(), "String".into());
+        }
+    }
     let (collection, mut backend) = if let Some(contract) = &contract {
         if !pipelines.is_empty() {
             return Err(Error::ContractPipeline);
         }
-        let mut metadata = case.schema.clone();
+        let mut metadata = physical_schema.clone();
         metadata.insert("timestamp".into(), "DateTime64(6, 'UTC')".into());
         metadata.insert("id".into(), "UInt32".into());
         let qualified = rsigma_data::qualify(contract, &collection, &metadata, backend)?;
@@ -90,14 +106,19 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
     } else if profile == "json_string" {
         "data String".into()
     } else {
-        case.schema
+        physical_schema
             .iter()
             .map(|(k, v)| Ok(format!("{} {v}", quote_ident(k)?)))
             .collect::<Result<Vec<_>>>()?
             .join(", ")
     };
+    let storage = if tagged {
+        "MergeTree ORDER BY id"
+    } else {
+        "Memory"
+    };
     setup.push_str(&format!(
-        "CREATE TABLE events (timestamp DateTime64(6,'UTC'), id UInt32, {defs}) ENGINE=Memory;\n"
+        "CREATE TABLE events (timestamp DateTime64(6,'UTC'), id UInt32, {defs}) ENGINE={storage};\n"
     ));
     for event in &case.events {
         let ts = crate::fixture::timestamp(case, event)?
@@ -110,6 +131,24 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         } else {
             event
         };
+        if tagged {
+            let mut row = physical.clone();
+            if profile == "tagged_json_text" {
+                let column = contract
+                    .as_ref()
+                    .and_then(rsigma_data::Contract::tagged_json_column)
+                    .ok_or(Error::ContractProfile)?;
+                row[column] = Value::String(serde_json::to_string_pretty(&row[column])?);
+            }
+            row["id"] = event["id"].clone();
+            // Integer JSONEachRow DateTime64 values are precision-scaled ticks.
+            row["timestamp"] = Value::from(ts);
+            setup.push_str(&format!(
+                "INSERT INTO events FORMAT JSONEachRow\n{}\n\n",
+                serde_json::to_string(&row)?
+            ));
+            continue;
+        }
         let values = if profile == "json_string" && contract.is_some() {
             let column = contract
                 .as_ref()

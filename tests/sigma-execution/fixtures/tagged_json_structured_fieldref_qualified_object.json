@@ -1,0 +1,172 @@
+{
+  "id": "tagged_json_structured_fieldref_qualified_object",
+  "description": "Tagged native JSON ingestion: Qualified structural references preserve shape, presence and member types",
+  "family": "data_contract",
+  "data_contract": {
+    "version": 3,
+    "dataset": "structures",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "V": {
+        "path": [
+          "v"
+        ],
+        "column": "V",
+        "type": "object",
+        "array": false,
+        "optional": true,
+        "nullable": true,
+        "properties": {
+          "a": {
+            "type": "int64",
+            "array": true,
+            "element_nullable": true
+          },
+          "s": {
+            "type": "string",
+            "optional": true,
+            "nullable": true
+          }
+        }
+      },
+      "W": {
+        "path": [
+          "w"
+        ],
+        "column": "W",
+        "type": "object",
+        "array": false,
+        "optional": true,
+        "nullable": true,
+        "properties": {
+          "a": {
+            "type": "int64",
+            "array": true,
+            "element_nullable": true
+          },
+          "s": {
+            "type": "string",
+            "optional": true,
+            "nullable": true
+          }
+        }
+      }
+    },
+    "tagged_json_column": "data"
+  },
+  "rule": "title: structures\nlogsource: {category: test}\ndetection: {sel: {'V|fieldref': W}, condition: sel}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "v": {
+        "a": [
+          1,
+          null
+        ],
+        "s": "X"
+      },
+      "w": {
+        "s": "X",
+        "a": [
+          1,
+          null
+        ]
+      }
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "v": {
+        "a": [
+          1
+        ],
+        "s": "X"
+      },
+      "w": {
+        "a": [
+          1
+        ],
+        "s": "x"
+      }
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "v": {
+        "a": [
+          1,
+          2
+        ]
+      },
+      "w": {
+        "a": [
+          2,
+          1
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "v": {
+        "a": []
+      },
+      "w": {
+        "a": []
+      }
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "v": {
+        "a": [],
+        "s": null
+      },
+      "w": {
+        "a": []
+      }
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "v": null,
+      "w": null
+    },
+    {
+      "id": 6,
+      "t": 6
+    }
+  ],
+  "schema": {
+    "data": "JSON"
+  },
+  "profiles": [
+    "tagged_json",
+    "tagged_json_text"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 5
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 5
+    }
+  ]
+}

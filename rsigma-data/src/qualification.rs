@@ -1,5 +1,5 @@
 use crate::{Contract, Error, Result};
-use rsigma_convert::backends::clickhouse::ClickHouseBackend;
+use rsigma_convert::backends::clickhouse::{ClickHouseBackend, TaggedJsonStorage};
 use rsigma_eval::pipeline::{apply_pipelines, apply_pipelines_to_correlation, parse_pipeline};
 use rsigma_parser::{CorrelationCondition, CorrelationType, SigmaCollection};
 use serde::Serialize;
@@ -77,7 +77,7 @@ fn field(
     usage: Use,
     r: &mut RuleReport,
 ) {
-    if contract.json_string_column().is_some() {
+    if contract.nested_storage() {
         let Some(_) = crate::shape::lookup(contract, None, name) else {
             r.issue("field_unmapped", Some(name));
             return;
@@ -180,8 +180,34 @@ pub fn qualify(
     if !collection.diagnostics.is_empty() {
         global("parser_diagnostics");
     }
-    let json_text = contract.json_string_column().is_some();
-    if let Some(column) = contract.json_string_column() {
+    let json_text = contract.nested_storage();
+    let tagged = contract
+        .tagged_json_column()
+        .map(|_| crate::tagged_json::schema(contract));
+    let tagged_storage = if contract
+        .tagged_json_column()
+        .and_then(|column| columns.get(column))
+        .map(String::as_str)
+        == Some("String")
+    {
+        TaggedJsonStorage::Text
+    } else {
+        TaggedJsonStorage::Json
+    };
+    if (backend.tagged_json.is_some()
+        && (backend.tagged_json != tagged || backend.tagged_json_storage != tagged_storage))
+        || (tagged.is_none() && backend.tagged_json_storage != TaggedJsonStorage::Json)
+        || (backend.tagged_json_storage != TaggedJsonStorage::Json
+            && backend.tagged_json_storage != tagged_storage)
+    {
+        global("execution_profile_unsupported");
+    }
+    backend.tagged_json = tagged;
+    backend.tagged_json_storage = tagged_storage;
+    if let Some(column) = contract
+        .json_string_column()
+        .or(contract.tagged_json_column())
+    {
         if backend.json_field.is_some()
             || !backend.array_fields.is_empty()
             || backend
@@ -191,7 +217,12 @@ pub fn qualify(
         {
             global("execution_profile_unsupported");
         }
-        if columns.get(column).map(String::as_str) != Some("String") {
+        let ty = if contract.tagged_json_column().is_some() {
+            tagged_storage.physical_type()
+        } else {
+            "String"
+        };
+        if columns.get(column).map(String::as_str) != Some(ty) {
             global("payload_column_type_mismatch");
         }
         backend.json_string_field = Some(column.into());

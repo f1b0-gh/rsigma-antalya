@@ -18,6 +18,13 @@ pub enum TestError {
     Utf8(#[from] std::string::FromUtf8Error),
     #[error(transparent)]
     Float(#[from] std::num::ParseFloatError),
+    #[error("engine command is unavailable")]
+    Environment(#[from] std::env::VarError),
+    #[error("engine failed with {status}: {stderr}")]
+    Engine {
+        status: std::process::ExitStatus,
+        stderr: String,
+    },
     #[error("missing fixture value: {0}")]
     Missing(&'static str),
     #[error("incompatible fixture: {0:?}")]

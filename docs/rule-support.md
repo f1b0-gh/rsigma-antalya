@@ -7,10 +7,10 @@ checks succeed. Unsupported or ambiguous cases are refused rather than approxima
 | Area | Supported behavior | Conditions and limits |
 | --- | --- | --- |
 | Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier/regex subset; field references support nullable scalars and declared native scalar arrays when presence is preserved |
-| Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar/structured `fieldref` inside scopes; no implicit array traversal |
-| Whole-event keywords | Recursive string/numeric leaves, independent values, Unicode casing, wildcard search, lists and negation | JSON-text or declared native scalar/array columns; qualified search excludes undeclared fields and physical metadata; raw flat/native JSON semantics remain restricted |
+| Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String or version 3 tagged JSON contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar/structured `fieldref` inside scopes; no implicit array traversal |
+| Whole-event keywords | Recursive string/numeric leaves, independent values, Unicode casing, wildcard search, lists and negation | JSON-text, tagged JSON or declared native scalar/array columns; qualified search excludes undeclared fields and physical metadata; raw flat/native JSON semantics remain restricted |
 | Displayed fields | Literal mapped columns or canonical paths | Names resembling SQL expressions, aliases or `*` are treated literally; each displayed field must be declared |
-| Presence | Missing, explicit null, empty string and empty array remain distinguishable | JSON-text payload or explicit UInt8 state column; legacy SQL NULL cannot recover a lost distinction |
+| Presence | Missing, explicit null, empty string and empty array remain distinguishable | JSON-text/tagged payload or explicit UInt8 state column; legacy SQL NULL cannot recover a lost distinction |
 | Ordinary correlations | Event count, value count, sum, average, median, percentile, temporal and ordered temporal | Declared detection dependencies, scalar keys with explicit container exclusion, thresholds, boolean expressions and any/all/N selectors over declared references; undeclared references remain errors |
 | Windows | Sliding, tumbling and exact gap/span sessions | Explicit clocks for deterministic replay; no approximate sessions in qualification; numeric/session row validity and bounded state are checked during execution |
 | Chains | Multiple detection inputs, event-count children, distinct/numeric intermediates, count/temporal roots | Identical ordered groups without aliases; numeric/distinct intermediates take detections, not aggregate payloads; intermediate inputs must share propagation depth; no temporal intermediates |
@@ -34,8 +34,15 @@ metadata, including unused declared state columns. Invalid codes and inconsisten
 state/value rows fail execution. Fields without state metadata keep legacy
 presence restrictions only where both missing and null are possible. Required
 nullable fields support `exists`; optional nonnullable fields support distinct
-counts without extra state. A native JSON column is supported by the raw
-converter but is not a qualified data-contract profile.
+counts without extra state.
+
+Version 3 tagged JSON supports the declared nested shapes with explicit types,
+presence states and Float64 bit patterns. Hot `JSON` and Iceberg `String` carriers
+share a contract; SQL decodes them before source deduplication and rule evaluation.
+The same shape/array limits apply, with a 1 MiB encoded payload limit. Export the
+encoded payload as UTF8 Parquet text for Iceberg. Natural JSON that has already
+lost null/missing distinctions or numeric precision requires re-ingestion from
+original events. See [tagged storage](../rsigma-data/README.md#version-3-tagged-native-json).
 
 Numeric detection predicates preserve integer-first parsing and exact Int64
 comparisons, including against typed floating values. Decimal strings preserve

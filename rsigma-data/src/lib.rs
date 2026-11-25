@@ -8,6 +8,7 @@ mod nested;
 mod qualification;
 mod requirements;
 mod shape;
+mod tagged_json;
 mod value;
 pub use contract::{Contract, Field, ScalarType, SourceKind};
 pub use qualification::{Issue, Qualification, Report, RuleReport, qualify};

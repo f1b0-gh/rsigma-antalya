@@ -22,6 +22,10 @@ missing, null and typed values. It validates the complete bounded input before
 writing output, so a bad later event does not leave a partial successful result.
 The commands perform no network queries and do not execute the rules.
 
+`native CONTRACT.json EVENTS.jsonl` emits physical ingestion rows using the same
+bounded, all-or-nothing batch validation. `native-schema CONTRACT.json` exports
+the decoder descriptor for a version 3 contract.
+
 ## Contract
 
 The [example](examples/contract.json) is the complete version 1 format. Each field
@@ -120,6 +124,46 @@ rejected during byte ingestion. `-0` is retained as floating negative zero and
 encoded as `-0.0`. Both guarded profiles require
 `short_circuit_function_evaluation=disable`; conflicting host settings fail.
 
+## Version 3 tagged native JSON
+
+`tagged_json_column` selects a required physical `JSON` or `String` column. The
+[native contract](examples/native-contract.json) supports the same declared
+shapes as version 2 JSON text. Ingest through `native_row` or the CLI:
+
+```sh
+cargo run --locked --manifest-path rsigma-data/Cargo.toml -- native \
+  rsigma-data/examples/native-contract.json rsigma-data/examples/native-events.jsonl
+cargo run --locked --manifest-path rsigma-data/Cargo.toml -- native-schema \
+  rsigma-data/examples/native-contract.json
+```
+
+The envelope encodes field states, scalar types and literal keys. Float64 values
+use unsigned IEEE bit patterns; strings carry a prefix that prevents date
+inference. SQL validates the contract identity and encoded values, then restores
+the logical event before evaluating predicates and correlations. No Rust fallback
+executes rules. Existing natural JSON requires re-ingestion from original events
+to recover distinctions already lost in storage.
+
+Pass the exported descriptor as the `tagged_json_schema` backend option and the
+physical column name as `json_string_field` when using standalone CLI/MCP
+conversion. Set `tagged_json_storage=text` for a `String` carrier; the default
+`json` requires `JSON`. The runner infers the carrier from verified source
+metadata. The descriptor is data,
+not a SQL expression; unknown/duplicate fields and invalid shapes are rejected.
+Keep event identity, tenant and timestamps as separate physical scan columns.
+
+For Iceberg, export the encoded payload as a Parquet UTF8 string with
+`toJSONString(payload) AS payload` and
+`SETTINGS output_format_json_quote_64bit_integers=0`. This preserves the envelope's integer bit
+patterns and prefixed strings and avoids the pinned Iceberg importer's unsupported
+JSON-annotated Parquet statistics. Do not export the original natural JSON in its
+place. Hot `JSON` and cold `String` payloads use the same contract identity; the
+runner decodes each source before merging and checking duplicate event IDs.
+Whitespace and key order do not create conflicts, but different logical values do.
+Malformed envelopes, duplicate keys and contract mismatches fail execution.
+Generated queries also require this integer-serialization setting and reject
+conflicting overrides; the runner forwards it with the other query settings.
+
 ## Sigma Filters
 
 `expand_filters` validates stable ID/name targets and logsource containment, then
@@ -157,10 +201,11 @@ included in the report. Existing collections with parser diagnostics are refused
 | `timestamp_schema` / `event_identity_schema` | Required physical metadata is absent or incompatible |
 | `backend_*_unsupported` / `backend_unsupported` / `backend_approximation` | Conversion refused the rule or requires approximation |
 
-Native JSON, `clickhouse.*`/`rsigma.*` rule behavior overrides and approximate
+Untagged native JSON, `clickhouse.*`/`rsigma.*` rule behavior overrides and approximate
 sessions are not qualified. Whole-event keywords support JSON-text storage and
-declared native scalar/array columns; undeclared physical metadata is excluded. Object scopes require version 2
-JSON-text storage. Cased scalar field references preserve value types; default
+declared native scalar/array columns, including decoded version 3 events;
+undeclared physical metadata is excluded. Object scopes require version 2
+JSON-text storage or version 3 tagged JSON. Cased scalar field references preserve value types; default
 scalar comparisons use evaluator scalar text. Exact JSON-text array/object comparisons
 preserve nested types and case; object key order is irrelevant. Explicit null equals explicit null; missing
 never matches. Field references follow the evaluator's promotion of UInt64 values

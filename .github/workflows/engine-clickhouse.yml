@@ -81,6 +81,9 @@ jobs:
           export RSIGMA_CLICKHOUSE_LOCAL="docker run -i --rm --memory=1g --cpus=2 --entrypoint clickhouse ${CLICKHOUSE_IMAGE} local --max_threads=1 --max_memory_usage=700000000"
           cargo test --manifest-path local/upstream/rsigma/Cargo.toml -p rsigma-convert --locked --test clickhouse_regressions \
             --test engine_clickhouse --test clickhouse_workload -- --ignored --test-threads=1 --nocapture
+          CARGO_TARGET_DIR="${{ github.workspace }}/local/upstream/rsigma/target" \
+            RSIGMA_CLICKHOUSE_LOCAL="${RSIGMA_CLICKHOUSE_LOCAL} --multiquery" \
+            cargo test --locked --manifest-path rsigma-data/Cargo.toml --test tagged_json -- --ignored --test-threads=1
           python3 -m unittest discover -s scripts/clickhouse-corpus -p 'test_engine.py' -v
       - name: Preserve Sigma execution evidence
         if: always()

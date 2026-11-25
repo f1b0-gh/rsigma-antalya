@@ -42,6 +42,8 @@ Pass options via `-O key=value`. Unknown keys are ignored.
 | `correlation_evidence_limit` | unset | Include complete sorted `(detection, event_id, timestamp)` contributions in `__rsigma_contributions`. Requires `event_id_field` and a limit of 1 to 16,384. Missing/empty identities, duplicate detection/event pairs and excess contributions fail the query; they are never truncated. Detection names are limited to 256 bytes and event IDs to 1,024 bytes. Unsupported for per-event `sliding_window` event counts. |
 | `json_field` | unset | Events live in this native `JSON` column; see [JSON mode](#json-mode). |
 | `json_string_field` | unset | Events live in a validated `String` column containing JSON documents; supports [object scopes and positional paths](#json-text-and-object-scopes). Mutually exclusive with `json_field` and `array_fields`. |
+| `tagged_json_schema` | unset | Version 3 tagged JSON decoder descriptor exported by `rsigma-data native-schema`. With this option, `json_string_field` names the physical column; SQL restores its logical document before applying predicates. See [tagged storage](../rsigma-data/README.md#version-3-tagged-native-json). |
+| `tagged_json_storage` | `json` | Physical carrier for `tagged_json_schema`: `json` requires `JSON`, `text` requires `String` (including encoded Iceberg payloads). Both preserve the same logical contract. Tagged conversion requires `output_format_json_quote_64bit_integers=0`; conflicting overrides are rejected. |
 | `array_fields` | unset | Comma-separated flat columns declared as scalar arrays, for example `tags,EventIDs`. The execution host must validate the source schema before dispatch. Incompatible with both JSON profiles. |
 | `keyword_field` | unset | Column searched by keyword detections, such as a raw `message` column; see [Keywords](#keywords). |
 | `object_storage_cluster` | unset | Antalya swarm cluster: appends `SETTINGS object_storage_cluster = '<name>'` so scans of Iceberg/Parquet data run on the swarm. |
@@ -103,7 +105,8 @@ semantics. Only equivalence classes used by the literal pattern are emitted.
 
 A comparison on a missing field is NULL, and `NOT NULL` is still NULL, so a plain `NOT` would drop an event Sigma matches: `selection and not filter` must match when the event lacks the filtered field. `ifNull(expr, false)` makes the negation true for it. `IS NOT TRUE` would do the same, but older ClickHouse releases lack it.
 
-Array object scopes and positional paths require the [JSON text profile](#json-text-and-object-scopes); flat columns and native JSON refuse these constructs.
+Array object scopes and positional paths require the [JSON text profile](#json-text-and-object-scopes)
+or a tagged native JSON descriptor; flat columns and untagged native JSON refuse these constructs.
 
 Numeric text conversion expands shortest scientific notation (`1e-7` becomes
 `0.0000001`) and resolves decimal ties to match Rust Display. It preserves negative
@@ -361,10 +364,11 @@ successful predicate cannot hide a later path guard. Generated queries include
 this setting; `take_query_settings` transfers it to the host together with
 `precise_float_parsing = 1`. Conflicting overrides are refused.
 
-The current `rsigma-data` contract and runner preparation APIs require a flat
-projection and explicitly refuse this profile, as they do native JSON. This is
-SQL conversion support; nested contract qualification and runner publication
-need a separate data-model extension.
+The `rsigma-data` version 2 JSON-text contract qualifies this profile and carries
+it through runner source scans. Version 3 tagged JSON restores the same logical
+document from native `JSON` or encoded `String` storage before applying these
+predicates. See [data contracts](../rsigma-data/README.md) for ingestion, shape
+validation and the Iceberg export path.
 
 ## Antalya: Iceberg tables and swarms
 

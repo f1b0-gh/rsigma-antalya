@@ -69,10 +69,16 @@ pub fn load_cases() -> Result<Vec<Case>> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
             || !["detection", "last", "trace"].contains(&case.evaluation.as_str())
-            || case
-                .profiles
-                .iter()
-                .any(|p| !["columns", "json", "json_string"].contains(&p.as_str()))
+            || case.profiles.iter().any(|p| {
+                ![
+                    "columns",
+                    "json",
+                    "json_string",
+                    "tagged_json",
+                    "tagged_json_text",
+                ]
+                .contains(&p.as_str())
+            })
         {
             return Err(Error::InvalidFixture(path));
         }

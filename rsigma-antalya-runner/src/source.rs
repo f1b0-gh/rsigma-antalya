@@ -9,7 +9,7 @@ use crate::{
 };
 use antalya_rs::Parameter;
 use rsigma_convert::backends::clickhouse::{
-    ClickHouseBackend, quote_literal_ident as quote_ident, str_literal,
+    ClickHouseBackend, TaggedJsonStorage, quote_literal_ident as quote_ident, str_literal,
 };
 use rsigma_parser::{SigmaCollection, WindowMode};
 use serde::Serialize;
@@ -163,6 +163,7 @@ enum Scalar {
     UInt,
     Float,
     Time,
+    Json,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct LogicalType {
@@ -170,7 +171,23 @@ struct LogicalType {
     array: bool,
 }
 impl LogicalType {
+    // Only a later tagged-contract preparation may normalize these carriers.
+    fn carrier_compatible(self, other: Self) -> bool {
+        self == other
+            || (!self.array
+                && !other.array
+                && matches!(
+                    (self.scalar, other.scalar),
+                    (Scalar::Json, Scalar::Text) | (Scalar::Text, Scalar::Json)
+                ))
+    }
     fn parse(input: &str) -> Result<Self, SourceError> {
+        if input == "JSON" {
+            return Ok(Self {
+                scalar: Scalar::Json,
+                array: false,
+            });
+        }
         if input.len() > 256 {
             return Err(SourceError::Limit);
         }
@@ -238,13 +255,33 @@ impl LogicalType {
             Scalar::UInt => "UInt64",
             Scalar::Float => "Float64",
             Scalar::Time => "DateTime64(6, 'UTC')",
+            Scalar::Json => "JSON",
         };
         if self.array {
             format!("Array(Nullable({scalar}))")
-        } else if required {
+        } else if required || self.scalar == Scalar::Json {
             scalar.into()
         } else {
             format!("Nullable({scalar})")
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ContractPayload<'a> {
+    Text(&'a str),
+    Tagged(&'a str),
+}
+impl<'a> ContractPayload<'a> {
+    fn column(self) -> &'a str {
+        match self {
+            Self::Text(column) | Self::Tagged(column) => column,
+        }
+    }
+    fn accepts(self, physical: &str) -> bool {
+        match self {
+            Self::Text(_) => physical == "String",
+            Self::Tagged(_) => matches!(physical, "String" | "JSON"),
         }
     }
 }
@@ -458,7 +495,17 @@ impl SourceManifest {
             {
                 return Err(SourceError::Schema);
             }
-            if source.logical != first.logical {
+            if source.logical.len() != first.logical.len()
+                || source.logical.iter().any(|(name, ty)| {
+                    first.logical.get(name).is_none_or(|other| {
+                        if name == &event_id || name == &tenant_field || name == &timestamp {
+                            ty != other
+                        } else {
+                            !ty.carrier_compatible(*other)
+                        }
+                    })
+                })
+            {
                 return Err(SourceError::Schema);
             }
         }
@@ -546,14 +593,31 @@ impl SourceManifest {
     }
     pub(crate) fn contract_backend(
         &self,
-        payload: Option<&str>,
+        payload: Option<ContractPayload<'_>>,
     ) -> Result<(ClickHouseBackend, BTreeMap<String, String>), SourceError> {
         let first = self.sources.first().ok_or(SourceError::Schema)?;
-        // The canonical payload is required String in every physical source.
-        if let Some(column) = payload {
+        self.validate_carriers(payload.and_then(|payload| match payload {
+            ContractPayload::Tagged(column) => Some(column),
+            _ => None,
+        }))?;
+        if let Some(payload) = payload {
+            let column = payload.column();
+            if matches!(payload, ContractPayload::Tagged(_))
+                && [
+                    self.event_id.as_str(),
+                    self.timestamp.as_str(),
+                    self.tenant_field.as_str(),
+                ]
+                .contains(&column)
+            {
+                return Err(SourceError::Schema);
+            }
             for source in &self.sources {
                 if source.projection.is_some()
-                    || source.columns.get(column).map(String::as_str) != Some("String")
+                    || source
+                        .columns
+                        .get(column)
+                        .is_none_or(|ty| !payload.accepts(ty))
                 {
                     return Err(SourceError::ColumnType);
                 }
@@ -573,10 +637,13 @@ impl SourceManifest {
                 .logical
                 .iter()
                 .map(|(name, ty)| {
+                    if payload.is_some_and(|p| p.column() == name) {
+                        // Tagged sources are decoded before union and identity checks.
+                        return (name.clone(), "String".into());
+                    }
                     let required = name == &self.event_id
                         || name == &self.timestamp
-                        || name == &self.tenant_field
-                        || payload == Some(name.as_str());
+                        || name == &self.tenant_field;
                     (name.clone(), ty.sql(required))
                 })
                 .collect()
@@ -585,6 +652,17 @@ impl SourceManifest {
         backend.timestamp_field = self.timestamp.clone();
         backend.event_id_field = Some(self.event_id.clone());
         Ok((backend, columns))
+    }
+    fn validate_carriers(&self, tagged_payload: Option<&str>) -> Result<(), SourceError> {
+        let first = &self.sources.first().ok_or(SourceError::Schema)?.logical;
+        for source in &self.sources {
+            for (name, ty) in &source.logical {
+                if first.get(name) != Some(ty) && tagged_payload != Some(name.as_str()) {
+                    return Err(SourceError::Schema);
+                }
+            }
+        }
+        Ok(())
     }
     fn prefix(&self, backend: &ClickHouseBackend) -> Result<String, SourceError> {
         let payload = backend.json_string_field.as_deref();
@@ -626,6 +704,18 @@ impl SourceManifest {
                         .and_then(|fields| fields.get(name)).map(String::as_str)
                         .or_else(|| state.then_some("UInt8"));
                     let column = quote_ident(name)?;
+                    if let Some(decoder) = &backend.tagged_json
+                        && payload == Some(name.as_str()) {
+                        let physical = source.columns.get(name).ok_or(SourceError::Schema)?;
+                        let storage = TaggedJsonStorage::from_physical_type(physical)
+                            .map_err(rsigma_convert::ConvertError::from)?;
+                        return Ok(format!("{} AS {column}", decoder.decode_column(name, storage)?));
+                    }
+                    // Native JSON casts can serialize/reparse nested Dynamic values.
+                    // Preserve the original payload and refuse physical type drift.
+                    if ty.scalar == Scalar::Json {
+                        return Ok(format!("tupleElement(({column}, throwIf(toTypeName({column}) != 'JSON', 'RSigma: native JSON column type mismatch')), 1) AS {column}"));
+                    }
                     // A contract qualifies physical metadata. Validate that type
                     // before casts can conceal drift, including empty arrays.
                     let value = match expected {
@@ -678,6 +768,12 @@ pub(crate) fn prepare_scan_backend(
     window: ScanWindow,
     mut backend: ClickHouseBackend,
 ) -> Result<Vec<PreparedSelect>, SourceError> {
+    source.validate_carriers(
+        backend
+            .tagged_json
+            .as_ref()
+            .and(backend.json_string_field.as_deref()),
+    )?;
     let limits = PreparationLimits::default();
     if collection
         .rules
@@ -789,9 +885,23 @@ pub(crate) fn prepare_scan_backend(
         ("rsigma_emit_from".into(), Parameter::Int64(window.from)),
     ]));
     if backend.json_string_field.is_some() || !backend.state_fields.is_empty() {
-        source.contract_backend(backend.json_string_field.as_deref())?;
+        source.contract_backend(backend.json_string_field.as_deref().map(|column| {
+            if backend.tagged_json.is_some() {
+                ContractPayload::Tagged(column)
+            } else {
+                ContractPayload::Text(column)
+            }
+        }))?;
     }
     let prefix = source.prefix(&backend)?;
+    if backend.tagged_json.is_some() {
+        // Retain the prefix decoder's required settings after removing its schema.
+        // Preparation still checks their counts/bytes and host-setting conflicts.
+        backend.settings = backend.take_query_settings()?;
+    }
+    // The prefix already decoded each carrier before canonical deduplication.
+    backend.tagged_json = None;
+    backend.tagged_json_storage = TaggedJsonStorage::Json;
     let mut prepared = prepare(collection, backend, settings)?;
     let mut total = 0_usize;
     for draft in &mut prepared {

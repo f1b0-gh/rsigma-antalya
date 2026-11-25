@@ -60,7 +60,7 @@ directory:
 ```sh
 python3 ../../antalya-rs/scripts/fixture.py \
   cargo test --locked --test live_antalya -- --ignored --test-threads=1
-RSIGMA_ICEBERG_ECSPECT=1 python3 ../../antalya-rs/scripts/fixture.py \
+RSIGMA_ICEBERG_ECSPECT=1 RSIGMA_ICEBERG_NATIVE=1 python3 ../../antalya-rs/scripts/fixture.py \
   python3 scripts/iceberg_fixture.py \
   cargo test --locked --test hot_copy --test snapshot_plan \
     --test projected_iceberg -- --ignored --test-threads=1
@@ -87,9 +87,17 @@ binding, row validation or authorization. The existing preparation APIs remain
 available. Build from the repository root so the sibling `rsigma-data` package is
 present as well as the prepared upstream and restored dependency bundle.
 
-Use `data::prepare_qualified_scan` to carry a qualified JSON-text or flat-state
-profile into a retained hot/Iceberg source scan. Required backend settings are
-kept in `PreparedSelect::settings` and forwarded by the runner.
+Use `data::prepare_qualified_scan` to carry a qualified JSON-text, flat-state or
+version 3 tagged JSON profile into a retained hot/Iceberg source scan. Tagged
+payloads may use `JSON` in hot storage and `String` in Iceberg. Each source is
+validated and decoded to the same logical event before deduplication; conflicting
+values under one event ID fail execution. Identity, tenant, time and unrelated
+columns must still have compatible physical schemas. Required backend settings
+are kept in `PreparedSelect::settings` and forwarded by the runner.
+
+The native Iceberg fixture exercises detection and count correlation on an original
+snapshot and an appended snapshot, both alone and with an overlapping hot source.
+See the [tagged ingestion and export instructions](../rsigma-data/README.md#version-3-tagged-native-json).
 
 ## Scheduled sessions and filters
 

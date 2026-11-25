@@ -625,6 +625,7 @@ dependencies = [
  "rsigma-eval",
  "rsigma-ir",
  "rsigma-parser",
+ "serde",
  "serde_json",
  "thiserror",
  "yaml_serde",

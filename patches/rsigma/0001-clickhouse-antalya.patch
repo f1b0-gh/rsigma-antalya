@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 2f54e1b6c560c14a7a6ca74e00abe2146ff4088c..23de9aab19c5ee1ea4162fef9df874d1c4a067f6 100644
+index 2f54e1b6c560c14a7a6ca74e00abe2146ff4088c..d4b96aa2074ec7a4337a23a7a25e2ab49ff86f0b 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -4604,6 +4604,7 @@ dependencies = [
+@@ -4604,9 +4604,11 @@ dependencies = [
   "insta",
   "log",
   "regex",
@@ -10,6 +10,10 @@ index 2f54e1b6c560c14a7a6ca74e00abe2146ff4088c..23de9aab19c5ee1ea4162fef9df874d1
   "rsigma-eval",
   "rsigma-ir",
   "rsigma-parser",
++ "serde",
+  "serde_json",
+  "testcontainers",
+  "testcontainers-modules",
 diff --git a/Cargo.toml b/Cargo.toml
 index f2a301f50fd1b758bac2cfa0f0b86573638b11d0..e5e71ac76325b803d1d1dadfd08ed3bf5564df12 100644
 --- a/Cargo.toml
@@ -80,7 +84,7 @@ index 1c822555f181fde5a591b5cf0d7515b434d2b33d..4edf2e6911cb6728036081b79cff160b
      match listing {
          Some(conversion) => {
 diff --git a/crates/rsigma-cli/tests/cli_convert.rs b/crates/rsigma-cli/tests/cli_convert.rs
-index 071c75d58acd93de4e2aafdf9877647ead8c8566..af482eb7adfa409256712e94f5169168086573f8 100644
+index 071c75d58acd93de4e2aafdf9877647ead8c8566..1acb604b234f6fe238684187331c4e01a045aa75 100644
 --- a/crates/rsigma-cli/tests/cli_convert.rs
 +++ b/crates/rsigma-cli/tests/cli_convert.rs
 @@ -480,7 +480,10 @@ fn list_targets() {
@@ -95,7 +99,7 @@ index 071c75d58acd93de4e2aafdf9877647ead8c8566..af482eb7adfa409256712e94f5169168
          ))
          .stdout(predicate::str::contains("lynxdb"))
          .stdout(predicate::str::contains("fibratus"))
-@@ -489,6 +492,59 @@ fn list_targets() {
+@@ -489,6 +492,101 @@ fn list_targets() {
          ));
  }
  
@@ -124,6 +128,48 @@ index 071c75d58acd93de4e2aafdf9877647ead8c8566..af482eb7adfa409256712e94f5169168
 +        .assert()
 +        .failure()
 +        .stderr(predicate::str::contains("WordUnicode"));
++}
++
++#[test]
++#[deny(clippy::unwrap_used, clippy::expect_used)]
++fn convert_clickhouse_tagged_json_options_reach_sql_and_refuse_invalid_schema()
++-> std::io::Result<()> {
++    let rule = tempfile::NamedTempFile::with_suffix(".yml")?;
++    std::fs::write(rule.path(), SIMPLE_DETECTION)?;
++    let descriptor = serde_json::json!({"contract_id":"a".repeat(64),"fields":{"CommandLine":{"type":"string"}}}).to_string();
++    for (schema, storage, success) in [
++        (descriptor.as_str(), "json", true),
++        (descriptor.as_str(), "text", true),
++        (descriptor.as_str(), "invalid", false),
++        ("{broken", "json", false),
++        ("{broken", "text", false),
++    ] {
++        let output = rsigma()
++            .args(["backend", "convert"])
++            .arg(rule.path())
++            .args(["-t", "antalya", "-O", "json_string_field=payload", "-O"])
++            .arg(format!("tagged_json_schema={schema}"))
++            .arg("-O")
++            .arg(format!("tagged_json_storage={storage}"))
++            .output()?;
++        assert_eq!(
++            output.status.success(),
++            success,
++            "{}",
++            String::from_utf8_lossy(&output.stderr)
++        );
++        let sql = String::from_utf8_lossy(&output.stdout);
++        if success {
++            assert!(sql.contains("invalid native JSON envelope or contract identity"));
++            assert!(sql.contains("output_format_json_quote_64bit_integers = 0"));
++            let physical_type = if storage == "json" { "JSON" } else { "String" };
++            assert!(sql.contains(&format!("toTypeName(`payload`) != '{physical_type}'")));
++        } else {
++            assert!(!sql.contains("SELECT"));
++            assert!(!output.stderr.is_empty());
++        }
++    }
++    Ok(())
 +}
 +
 +#[test]
@@ -285,11 +331,14 @@ index 20bcf478513ef1d726d1f6a11d31594a4904bc99..dac2c78e726d8bac833a6a471fc6c339
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/Cargo.toml b/crates/rsigma-convert/Cargo.toml
-index 8f807b948aec40cf7e91619e446ce68035068c3b..6350b30b195b1b655f567d1f20bf90d7ae2c92ed 100644
+index 8f807b948aec40cf7e91619e446ce68035068c3b..f1c42a3aba57f8d325d6c70eb2113822be98c11a 100644
 --- a/crates/rsigma-convert/Cargo.toml
 +++ b/crates/rsigma-convert/Cargo.toml
-@@ -29,6 +29,8 @@ thiserror = "2"
+@@ -27,8 +27,11 @@ rsigma-eval = { path = "../rsigma-eval", version = "0.27.0" }
+ rsigma-ir = { path = "../rsigma-ir", version = "0.27.0", default-features = false }
+ thiserror = "2"
  serde_json = "1"
++serde = { version = "1", features = ["derive"] }
  yaml_serde = "0.10"
  regex = "1"
 +# Reuse the parser already locked through rsigma-eval; render a verified RE2 subset.
@@ -3876,7 +3925,7 @@ index 0000000000000000000000000000000000000000..30beb39b94f4cee55b09f488bf02b5cb
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/keyword.rs b/crates/rsigma-convert/src/backends/clickhouse/keyword.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..29a506f5f9c95ac1e01e64c03329ddeb99f923ac
+index 0000000000000000000000000000000000000000..f6ac7a39ea85409e47079c980f9bce6524d6e1dc
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/keyword.rs
 @@ -0,0 +1,374 @@
@@ -3895,7 +3944,7 @@ index 0000000000000000000000000000000000000000..29a506f5f9c95ac1e01e64c03329ddeb
 +/// serde_json's finite Float64 representation uses the shortest even-tie
 +/// decimal, fixed notation for decimal exponents -5..=15, and `.0` for whole
 +/// floating values. This is deliberately distinct from Rust f64 Display.
-+fn float_text(value: &str) -> String {
++pub(super) fn float_text(value: &str) -> String {
 +    let rendered = "toString(__rsigma_kw_float)";
 +    let mantissa = "replaceAll(arrayElement(__rsigma_kw_parts, 1), '-', '')";
 +    let point = format!(
@@ -4369,10 +4418,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a412784654
+index 0000000000000000000000000000000000000000..30ae6c69d7825c6be20ec9ebc9e2afe9d6b17cc3
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,1997 @@
+@@ -0,0 +1,2080 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -4416,6 +4465,10 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +pub use template::TemplateError;
 +mod field_state;
 +mod json_text;
++mod tagged_json;
++pub use tagged_json::{
++    TaggedJsonError, TaggedJsonField, TaggedJsonKind, TaggedJsonSchema, TaggedJsonStorage,
++};
 +mod keyword;
 +pub use field_state::FieldState;
 +mod numeric;
@@ -4840,6 +4893,10 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +#[derive(Debug, thiserror::Error)]
 +#[non_exhaustive]
 +pub enum ConfigurationError {
++    #[error("invalid tagged_json_schema backend option")]
++    TaggedJson(#[source] Box<TaggedJsonError>),
++    #[error("tagged JSON requires output_format_json_quote_64bit_integers=0")]
++    TaggedJsonQuotedIntegers,
 +    #[error("correlation_evidence_limit must be an unsigned integer")]
 +    EvidenceLimit(#[source] std::num::ParseIntError),
 +    #[error("correlation_evidence_limit must be between 1 and 16384")]
@@ -4907,6 +4964,10 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +    pub json_field: Option<String>,
 +    /// Validated JSON documents stored in a String column, preserving source structure.
 +    pub json_string_field: Option<String>,
++    /// Physical tagged JSON is decoded to the canonical String payload in the
++    /// source projection. The paired json_string_field names that payload.
++    pub tagged_json: Option<TaggedJsonSchema>,
++    pub tagged_json_storage: TaggedJsonStorage,
 +    json_scope: Option<Vec<json_text::Location>>,
 +    json_scope_depth: usize,
 +    keyword_scope: bool,
@@ -4972,7 +5033,13 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +        for (name, ty) in columns {
 +            if let Some(field) = &self.json_string_field {
 +                if name == field {
-+                    if ty != "String" {
++                    if ty
++                        != if self.tagged_json.is_some() {
++                            self.tagged_json_storage.physical_type()
++                        } else {
++                            "String"
++                        }
++                    {
 +                        return Err(ArrayProfileError::UnsupportedType {
 +                            field: name.into(),
 +                            actual: ty.into(),
@@ -5059,6 +5126,8 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +            correlation_evidence_limit: None,
 +            json_field: None,
 +            json_string_field: None,
++            tagged_json: None,
++            tagged_json_storage: TaggedJsonStorage::Json,
 +            state_fields: Default::default(),
 +            canonical_field_refs: false,
 +            literal_select_fields: false,
@@ -5086,6 +5155,8 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +    ///
 +    /// Recognized keys: `table`, `database`, `timestamp_field`, `json_field`,
 +    /// `json_string_field` (original JSON text in a String column),
++    /// `tagged_json_schema` (tagged JSON descriptor paired with `json_string_field`),
++    /// `tagged_json_storage` (`json`, the default, or `text` for a String carrier),
 +    /// `array_fields` (comma-separated native scalar-array columns),
 +    /// `keyword_field`, `object_storage_cluster` (Antalya swarm), `settings`
 +    /// (comma-separated `name=value` pairs), `alert_table`,
@@ -5113,6 +5184,29 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +        }
 +        if let Some(v) = options.get("json_string_field") {
 +            backend.json_string_field = Some(v.clone());
++        }
++        if let Some(value) = options.get("tagged_json_schema") {
++            match TaggedJsonSchema::from_json(value.as_bytes()) {
++                Ok(schema) => backend.tagged_json = Some(schema),
++                Err(error) => {
++                    backend.configuration_error.get_or_insert_with(|| {
++                        Arc::new(ConfigurationError::TaggedJson(Box::new(error)))
++                    });
++                }
++            }
++        }
++        if let Some(value) = options.get("tagged_json_storage") {
++            match value.as_str() {
++                "json" => backend.tagged_json_storage = TaggedJsonStorage::Json,
++                "text" => backend.tagged_json_storage = TaggedJsonStorage::Text,
++                _ => {
++                    backend.configuration_error.get_or_insert_with(|| {
++                        Arc::new(ConfigurationError::TaggedJson(Box::new(
++                            TaggedJsonError::Storage,
++                        )))
++                    });
++                }
++            }
 +        }
 +        if let Some(v) = options.get("array_fields") {
 +            backend.array_fields.extend(
@@ -5205,7 +5299,27 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +    /// # Errors
 +    /// Returns the typed constructor failure, retaining its original source.
 +    pub fn validate_options(&self) -> Result<()> {
++        if let Some(error) = &self.configuration_error {
++            return Err(ConvertError::ClickHouseConfiguration(Arc::clone(error)));
++        }
 +        self.validate_states()?;
++        if self.tagged_json.is_none() && self.tagged_json_storage != TaggedJsonStorage::Json {
++            return Err(TaggedJsonError::Schema.into());
++        }
++        if let Some(schema) = &self.tagged_json {
++            if self.json_string_field.is_none() || self.json_field.is_some() {
++                return Err(TaggedJsonError::Schema.into());
++            }
++            schema.validate()?;
++            if self.settings.iter().any(|(key, value)| {
++                key == "output_format_json_quote_64bit_integers"
++                    && !matches!(value.trim(), "0" | "false")
++            }) {
++                return Err(ConvertError::ClickHouseConfiguration(Arc::new(
++                    ConfigurationError::TaggedJsonQuotedIntegers,
++                )));
++            }
++        }
 +        if let Some(fields) = &self.keyword_fields {
 +            if fields.len() > 64 || self.has_json_storage() || self.keyword_field.is_some() {
 +                return Err(ConvertError::ClickHouseConfiguration(Arc::new(
@@ -5258,10 +5372,7 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +                ConfigurationError::ImpreciseFloatParsing,
 +            )));
 +        }
-+        match &self.configuration_error {
-+            Some(error) => Err(ConvertError::ClickHouseConfiguration(Arc::clone(error))),
-+            None => Ok(()),
-+        }
++        Ok(())
 +    }
 +
 +    /// Transfer all query settings, including required numeric semantics, to a
@@ -5272,7 +5383,7 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +    /// Rejects invalid configuration and preserves allocation failure causes.
 +    pub fn take_query_settings(&mut self) -> Result<Vec<(String, String)>> {
 +        self.validate_options()?;
-+        self.settings.try_reserve(2).map_err(|source| {
++        self.settings.try_reserve(3).map_err(|source| {
 +            ConvertError::ClickHouseConfiguration(Arc::new(ConfigurationError::SettingAllocation(
 +                source,
 +            )))
@@ -5286,6 +5397,10 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +        {
 +            settings.retain(|(k, _)| k != "short_circuit_function_evaluation");
 +            settings.push(("short_circuit_function_evaluation".into(), "disable".into()));
++        }
++        if self.tagged_json.is_some() {
++            settings.retain(|(k, _)| k != "output_format_json_quote_64bit_integers");
++            settings.push(("output_format_json_quote_64bit_integers".into(), "0".into()));
 +        }
 +        self.emit_required_settings = false;
 +        Ok(settings)
@@ -5308,6 +5423,8 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +            .iter()
 +            .filter(|(key, _)| {
 +                key != "precise_float_parsing"
++                    && !(self.tagged_json.is_some()
++                        && key == "output_format_json_quote_64bit_integers")
 +                    && !((self.json_string_field.is_some()
 +                        || !self.state_fields.is_empty()
 +                        || self.keyword_fields.is_some())
@@ -5323,6 +5440,9 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +            .collect::<Result<Vec<_>>>()?;
 +        if self.emit_required_settings {
 +            parts.insert(0, "precise_float_parsing = 1".into());
++            if self.tagged_json.is_some() {
++                parts.push("output_format_json_quote_64bit_integers = 0".into());
++            }
 +            if self.json_string_field.is_some()
 +                || !self.state_fields.is_empty()
 +                || self.keyword_fields.is_some()
@@ -5354,7 +5474,19 @@ index 0000000000000000000000000000000000000000..4fd12f94559735434f0b1d8b141456a4
 +            .or(state.get("database").and_then(|v| v.as_str()))
 +            .or(state.get("schema").and_then(|v| v.as_str()))
 +            .or(self.database.as_deref());
-+        self.qualify_table(table, database)
++        let table = self.qualify_table(table, database)?;
++        if let Some(schema) = &self.tagged_json {
++            let column = self
++                .json_string_field
++                .as_deref()
++                .ok_or(TaggedJsonError::Schema)?;
++            let document = schema.decode_column(column, self.tagged_json_storage)?;
++            let column = quote_literal_ident(column)?;
++            return Ok(format!(
++                "(SELECT * REPLACE ({document} AS {column}) FROM {table})"
++            ));
++        }
++        Ok(table)
 +    }
 +
 +    pub(crate) fn qualify_table(&self, table: &str, database: Option<&str>) -> Result<String> {
@@ -6871,6 +7003,368 @@ index 0000000000000000000000000000000000000000..fd63bb2a7dc9130efb68ca13ec3226f1
 +        "if(dynamicType({value}) IN ('String', 'Int64', 'UInt64', 'Float64', 'Bool'), toString({value}), NULL)"
 +    )
 +}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..17eb4062de439ac087620d192d6345995c92308c
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
+@@ -0,0 +1,356 @@
++//! Decode the explicit native JSON envelope in SQL. Its numeric leaves are
++//! integer words (Float64 uses IEEE bits), so native JSON serialization cannot
++//! erase decimal types or negative zero before the logical document is rebuilt.
++use super::{keyword, quote_literal_ident, str_literal};
++use serde::{Deserialize, Serialize};
++use std::collections::BTreeMap;
++
++/// Physical carrier of the same versioned envelope; not part of its identity.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub enum TaggedJsonStorage {
++    #[default]
++    Json,
++    Text,
++}
++impl TaggedJsonStorage {
++    pub fn physical_type(self) -> &'static str {
++        match self {
++            Self::Json => "JSON",
++            Self::Text => "String",
++        }
++    }
++    pub fn from_physical_type(value: &str) -> Result<Self> {
++        match value {
++            "JSON" => Ok(Self::Json),
++            "String" => Ok(Self::Text),
++            _ => Err(TaggedJsonError::Storage),
++        }
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum TaggedJsonKind {
++    String,
++    Int64,
++    UInt64,
++    Float64,
++    Object,
++    Bool,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct TaggedJsonField {
++    #[serde(rename = "type")]
++    pub kind: TaggedJsonKind,
++    #[serde(default)]
++    pub array: bool,
++    #[serde(default)]
++    pub optional: bool,
++    #[serde(default)]
++    pub nullable: bool,
++    #[serde(default)]
++    pub element_nullable: bool,
++    #[serde(default, deserialize_with = "unique_fields")]
++    pub properties: BTreeMap<String, TaggedJsonField>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct TaggedJsonSchema {
++    pub contract_id: String,
++    #[serde(deserialize_with = "unique_fields")]
++    pub fields: BTreeMap<String, TaggedJsonField>,
++}
++
++fn unique_fields<'de, D: serde::Deserializer<'de>>(
++    deserializer: D,
++) -> std::result::Result<BTreeMap<String, TaggedJsonField>, D::Error> {
++    struct Fields;
++    impl<'de> serde::de::Visitor<'de> for Fields {
++        type Value = BTreeMap<String, TaggedJsonField>;
++        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++            formatter.write_str("unique tagged JSON field names")
++        }
++        fn visit_map<M: serde::de::MapAccess<'de>>(
++            self,
++            mut map: M,
++        ) -> std::result::Result<Self::Value, M::Error> {
++            let mut fields = BTreeMap::new();
++            while let Some((name, field)) = map.next_entry::<String, TaggedJsonField>()? {
++                if fields.insert(name, field).is_some() {
++                    return Err(serde::de::Error::custom("duplicate tagged JSON field"));
++                }
++            }
++            Ok(fields)
++        }
++    }
++    deserializer.deserialize_map(Fields)
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum TaggedJsonError {
++    #[error("invalid tagged native JSON contract or storage profile")]
++    Schema,
++    #[error("tagged JSON storage must be native JSON or required String text")]
++    Storage,
++    #[error("tagged native JSON schema exceeds its depth or node budget")]
++    Limit,
++    #[error("invalid tagged JSON schema document")]
++    Document(#[source] serde_json::Error),
++    #[error("unable to serialize a logical JSON field name")]
++    FieldName(#[from] serde_json::Error),
++}
++
++type Result<T> = std::result::Result<T, TaggedJsonError>;
++
++fn encoded_key(name: &str) -> String {
++    let mut key = String::from("k");
++    for byte in name.bytes() {
++        const HEX: &[u8; 16] = b"0123456789abcdef";
++        key.push(char::from(HEX[usize::from(byte >> 4)]));
++        key.push(char::from(HEX[usize::from(byte & 15)]));
++    }
++    key
++}
++
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
++}
++fn duplicate_keys(value: &str) -> String {
++    format!("length(arrayDistinct(JSONExtractKeys({value}))) != length(JSONExtractKeys({value}))")
++}
++
++impl TaggedJsonSchema {
++    /// Parse a bounded descriptor shared by API, CLI and MCP backend options.
++    ///
++    /// # Errors
++    /// Rejects malformed/duplicate/unknown fields and invalid or oversized shapes.
++    pub fn from_json(bytes: &[u8]) -> Result<Self> {
++        if bytes.len() > 1024 * 1024 {
++            return Err(TaggedJsonError::Limit);
++        }
++        let schema: Self = serde_json::from_slice(bytes).map_err(TaggedJsonError::Document)?;
++        schema.validate()?;
++        Ok(schema)
++    }
++    pub(super) fn validate(&self) -> Result<()> {
++        if self.contract_id.len() != 64
++            || !self
++                .contract_id
++                .bytes()
++                .all(|byte| byte.is_ascii_hexdigit())
++            || self.fields.is_empty()
++        {
++            return Err(TaggedJsonError::Schema);
++        }
++        fn fields(
++            entries: &BTreeMap<String, TaggedJsonField>,
++            depth: usize,
++            nodes: &mut usize,
++        ) -> Result<()> {
++            if depth > 10 || entries.len() > 64 {
++                return Err(TaggedJsonError::Limit);
++            }
++            for (name, field) in entries {
++                *nodes += 1;
++                if *nodes > 1024 {
++                    return Err(TaggedJsonError::Limit);
++                }
++                if name.is_empty()
++                    || name.len() > 128
++                    || name.chars().any(char::is_control)
++                    || (!field.array && field.element_nullable)
++                    || (field.kind != TaggedJsonKind::Object && !field.properties.is_empty())
++                {
++                    return Err(TaggedJsonError::Schema);
++                }
++                if !field.properties.is_empty() {
++                    fields(&field.properties, depth + 1, nodes)?;
++                }
++            }
++            Ok(())
++        }
++        fields(&self.fields, 0, &mut 0)
++    }
++
++    /// Decode a physical column to canonical logical JSON, validating all fields.
++    /// Use `short_circuit_function_evaluation=disable` and
++    /// `output_format_json_quote_64bit_integers=0`; configured backend conversion
++    /// and `take_query_settings` supply these required settings.
++    ///
++    /// # Errors
++    /// Rejects invalid descriptors or identifiers. Row/type errors fail in SQL.
++    pub fn decode_column(
++        &self,
++        column: &str,
++        storage: TaggedJsonStorage,
++    ) -> std::result::Result<String, crate::error::ConvertError> {
++        Ok(self.document(&quote_literal_ident(column)?, storage)?)
++    }
++
++    fn document(&self, column: &str, storage: TaggedJsonStorage) -> Result<String> {
++        self.validate()?;
++        let mut renderer = Renderer { next: 0 };
++        let document = "__rsigma_native_document";
++        let logical = renderer.fields(&self.fields, document, "true")?;
++        let invalid = format!(
++            "length({document}) > 1048576 OR NOT isValidJSON({document}) OR JSONType({document}) != 'Object' OR ({}) OR JSONExtractRaw({document}, 'v') != '1' OR JSONExtractString({document}, 'c') != {}",
++            duplicate_keys(document),
++            str_literal(&self.contract_id)
++        );
++        let physical = match storage {
++            TaggedJsonStorage::Json => format!("toJSONString({column})"),
++            TaggedJsonStorage::Text => column.to_owned(),
++        };
++        // Check the physical type outside the document lambda so a literal
++        // source column named like that lambda cannot be captured by it.
++        let physical = format!(
++            "if(throwIf(toTypeName({column}) != {}, 'RSigma: tagged JSON physical column type mismatch') = 0, {physical}, '')",
++            str_literal(storage.physical_type())
++        );
++        Ok(bind(
++            document,
++            &physical,
++            &format!(
++                "if(throwIf({invalid}, 'RSigma: invalid native JSON envelope or contract identity') = 0, {logical}, '')"
++            ),
++        ))
++    }
++}
++
++struct Renderer {
++    next: usize,
++}
++
++impl Renderer {
++    fn fields(
++        &mut self,
++        fields: &BTreeMap<String, TaggedJsonField>,
++        parent: &str,
++        active: &str,
++    ) -> Result<String> {
++        let mut entries = Vec::with_capacity(fields.len());
++        for (name, field) in fields {
++            let value = self.node(
++                field,
++                &format!(
++                    "JSONExtractRaw({parent}, 'o', {})",
++                    str_literal(&encoded_key(name))
++                ),
++                active,
++            )?;
++            let key = str_literal(&serde_json::to_string(name)?);
++            entries.push(format!("ifNull(concat({key}, ':', {value}), '')"));
++        }
++        let body = if fields.is_empty() {
++            "'{}'".into()
++        } else {
++            format!(
++                "concat('{{', arrayStringConcat(arrayFilter(__rsigma_native_entry -> __rsigma_native_entry != '', [{}]), ','), '}}')",
++                entries.join(", ")
++            )
++        };
++        let duplicates = duplicate_keys(&format!("JSONExtractRaw({parent}, 'o')"));
++        Ok(format!(
++            "if(throwIf({active} AND JSONHas({parent}, 'o') AND (JSONType({parent}, 'o') != 'Object' OR ({duplicates})), 'RSigma: invalid native JSON object or duplicate keys') = 0, {body}, '')"
++        ))
++    }
++
++    fn node(&mut self, field: &TaggedJsonField, value: &str, active: &str) -> Result<String> {
++        let index = self.next;
++        self.next += 1;
++        let node = format!("__rsigma_native_node_{index}");
++        let tag = format!("__rsigma_native_tag_{index}");
++        let enabled = format!("__rsigma_native_active_{index}");
++        let kind_tag = if field.array {
++            7
++        } else {
++            match field.kind {
++                TaggedJsonKind::String => 2,
++                TaggedJsonKind::Int64 => 3,
++                TaggedJsonKind::UInt64 => 4,
++                TaggedJsonKind::Float64 => 5,
++                TaggedJsonKind::Object => 6,
++                TaggedJsonKind::Bool => 8,
++            }
++        };
++        let mut allowed = vec![format!("'{kind_tag}'")];
++        if field.optional {
++            allowed.push("'0'".into());
++        }
++        if field.nullable {
++            allowed.push("'1'".into());
++        }
++        let present = format!("({enabled} AND {tag} = {kind_tag})");
++        let (body, invalid) = if field.array {
++            let items = format!("JSONExtractArrayRaw({node}, 'a')");
++            let member_name = format!("__rsigma_native_member_{index}");
++            let mut member = field.clone();
++            member.array = false;
++            member.optional = false;
++            member.nullable = field.element_nullable;
++            member.element_nullable = false;
++            let element = self.node(&member, &member_name, &present)?;
++            (
++                format!(
++                    "concat('[', arrayStringConcat(arrayMap({member_name} -> assumeNotNull({element}), {items}), ','), ']')"
++                ),
++                format!("JSONType({node}, 'a') != 'Array' OR length({items}) > 4096"),
++            )
++        } else {
++            match field.kind {
++                TaggedJsonKind::Object => (
++                    self.fields(&field.properties, &node, &present)?,
++                    format!("JSONHas({node}, 'o') AND JSONType({node}, 'o') != 'Object'"),
++                ),
++                TaggedJsonKind::String => {
++                    let value = format!("JSONExtractString({node}, 's')");
++                    (
++                        format!("toJSONString(substring({value}, 3))"),
++                        format!(
++                            "JSONType({node}, 's') != 'String' OR NOT startsWith({value}, 's:') OR NOT isValidUTF8({value})"
++                        ),
++                    )
++                }
++                TaggedJsonKind::Bool => (
++                    format!("if(JSONExtractBool({node}, 'b'), 'true', 'false')"),
++                    format!("JSONType({node}, 'b') != 'Bool'"),
++                ),
++                kind => {
++                    let (key, ty) = match kind {
++                        TaggedJsonKind::Int64 => ("i", "Int64"),
++                        TaggedJsonKind::UInt64 => ("u", "UInt64"),
++                        _ => ("f", "UInt64"),
++                    };
++                    let number =
++                        format!("accurateCastOrNull(JSONExtractRaw({node}, '{key}'), '{ty}')");
++                    let mut invalid = format!(
++                        "JSONType({node}, '{key}') NOT IN ('Int64', 'UInt64') OR isNull({number})"
++                    );
++                    let value = format!("ifNull({number}, CAST(0, '{ty}'))");
++                    let body = if kind == TaggedJsonKind::Float64 {
++                        let floating = format!("reinterpretAsFloat64({value})");
++                        invalid.push_str(&format!(" OR NOT isFinite({floating})"));
++                        keyword::float_text(&floating)
++                    } else {
++                        format!("toString({value})")
++                    };
++                    (body, invalid)
++                }
++            }
++        };
++        let guard = format!(
++            "{enabled} AND (JSONType({node}) != 'Object' OR ({}) OR JSONExtractRaw({node}, 't') NOT IN ({}) OR ({tag} = {kind_tag} AND ({invalid})))",
++            duplicate_keys(&node),
++            allowed.join(", ")
++        );
++        let body = format!(
++            "if(throwIf({guard}, 'RSigma: invalid native JSON node, state, value or array limit') = 0, multiIf({tag} = 0, CAST(NULL, 'Nullable(String)'), {tag} = 1, 'null', {body}), '')"
++        );
++        let body = bind(&tag, &format!("JSONExtractUInt({node}, 't')"), &body);
++        let body = bind(&node, value, &body);
++        Ok(bind(&enabled, active, &body))
++    }
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/template.rs b/crates/rsigma-convert/src/backends/clickhouse/template.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..ba5ad4595af1c5d39a8a014abfb55725b5358fe5
@@ -8050,10 +8544,10 @@ index 4cbd9ca1cd4fd6ddebc1d4c0ceaed13b0c7d2ce8..2a4b39d5b971a2ac681fb50dd36841fa
                  Ok(queries) => {
                      if emit_standalone {
 diff --git a/crates/rsigma-convert/src/error.rs b/crates/rsigma-convert/src/error.rs
-index 119727fa72706bc4ac652420f614b5e4ccdc9984..4c958419e2b95b61b6806d479f6163cdbc7c8d18 100644
+index 119727fa72706bc4ac652420f614b5e4ccdc9984..92afd1e3219f8457d6706716311ddc3c483f9cc5 100644
 --- a/crates/rsigma-convert/src/error.rs
 +++ b/crates/rsigma-convert/src/error.rs
-@@ -30,6 +30,27 @@ pub enum ConvertError {
+@@ -30,6 +30,30 @@ pub enum ConvertError {
      #[error("regex error: {0}")]
      Regex(String),
  
@@ -8065,6 +8559,9 @@ index 119727fa72706bc4ac652420f614b5e4ccdc9984..4c958419e2b95b61b6806d479f6163cd
 +
 +    #[error(transparent)]
 +    ClickHouseArrayProfile(#[from] crate::backends::clickhouse::ArrayProfileError),
++
++    #[error(transparent)]
++    ClickHouseTaggedJson(#[from] crate::backends::clickhouse::TaggedJsonError),
 +
 +    #[error(transparent)]
 +    ClickHouseConfiguration(std::sync::Arc<crate::backends::clickhouse::ConfigurationError>),
@@ -13419,6 +13916,115 @@ index 0000000000000000000000000000000000000000..89683e39ba1af972a355d2052ead4d9e
 +    assert_eq!(execute(&sql)?, "0\n");
 +    Ok(())
 +}
+diff --git a/crates/rsigma-convert/tests/clickhouse_tagged_options.rs b/crates/rsigma-convert/tests/clickhouse_tagged_options.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6dd058b1c0a3b9c6ba9d846eb3e44e2e45bb8d01
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_tagged_options.rs
+@@ -0,0 +1,103 @@
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_convert::backends::clickhouse::ClickHouseBackend;
++use std::{collections::HashMap, error::Error};
++
++fn descriptor() -> String {
++    serde_json::json!({"contract_id":"a".repeat(64),"fields":{"S":{"type":"string"}}}).to_string()
++}
++
++#[test]
++fn native_descriptor_options_are_applied_and_invalid_inputs_keep_their_causes() {
++    let mut options = HashMap::from([
++        ("json_string_field".into(), "payload".into()),
++        ("tagged_json_schema".into(), descriptor()),
++    ]);
++    let backend = ClickHouseBackend::from_options(&options);
++    assert!(backend.tagged_json.is_some());
++    assert!(backend.validate_options().is_ok());
++    for invalid in [
++        "{broken".into(),
++        descriptor().replace("string", "unknown"),
++        descriptor().replace("\"type\":\"string\"", "\"type\":\"string\",\"typo\":true"),
++        descriptor().replace(
++            "\"S\":{\"type\":\"string\"}",
++            "\"S\":{\"type\":\"string\"},\"S\":{\"type\":\"int64\"}",
++        ),
++        " ".repeat(1024 * 1024 + 1),
++    ] {
++        options.insert("tagged_json_schema".into(), invalid);
++        let result = ClickHouseBackend::from_options(&options).validate_options();
++        assert!(result.is_err());
++        if let Err(error) = result {
++            assert!(error.source().is_some());
++        }
++    }
++    options.insert("tagged_json_schema".into(), descriptor());
++    options.remove("json_string_field");
++    assert!(
++        ClickHouseBackend::from_options(&options)
++            .validate_options()
++            .is_err()
++    );
++}
++
++#[test]
++fn text_carrier_options_require_matching_metadata_and_keep_parse_causes() {
++    let mut options = HashMap::from([
++        ("json_string_field".into(), "payload".into()),
++        ("tagged_json_schema".into(), descriptor()),
++        ("tagged_json_storage".into(), "text".into()),
++    ]);
++    let backend = ClickHouseBackend::from_options(&options);
++    assert!(backend.validate_options().is_ok());
++    assert!(backend.validate_schema([("payload", "String")]).is_ok());
++    assert!(backend.validate_schema([("payload", "JSON")]).is_err());
++    options.insert("tagged_json_schema".into(), "{broken".into());
++    let error = ClickHouseBackend::from_options(&options)
++        .validate_options()
++        .err();
++    let mut cause = error.as_ref().map(|e| e as &dyn Error);
++    let mut has_parse_cause = false;
++    while let Some(error) = cause {
++        has_parse_cause |= error.downcast_ref::<serde_json::Error>().is_some();
++        cause = error.source();
++    }
++    assert!(has_parse_cause);
++}
++
++#[test]
++fn tagged_json_pins_integer_serialization_and_refuses_conflicting_overrides()
++-> Result<(), rsigma_convert::ConvertError> {
++    for storage in ["json", "text"] {
++        let mut options = HashMap::from([
++            ("json_string_field".into(), "payload".into()),
++            ("tagged_json_schema".into(), descriptor()),
++            ("tagged_json_storage".into(), storage.into()),
++        ]);
++        let settings = ClickHouseBackend::from_options(&options).take_query_settings()?;
++        assert!(
++            settings
++                .iter()
++                .any(|(k, v)| k == "output_format_json_quote_64bit_integers" && v == "0")
++        );
++        options.insert(
++            "settings".into(),
++            "output_format_json_quote_64bit_integers=1".into(),
++        );
++        assert!(
++            ClickHouseBackend::from_options(&options)
++                .validate_options()
++                .is_err()
++        );
++        options.insert(
++            "settings".into(),
++            "output_format_json_quote_64bit_integers=false".into(),
++        );
++        assert!(
++            ClickHouseBackend::from_options(&options)
++                .validate_options()
++                .is_ok()
++        );
++    }
++    Ok(())
++}
 diff --git a/crates/rsigma-convert/tests/clickhouse_workload.rs b/crates/rsigma-convert/tests/clickhouse_workload.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..433ccda0096ecb298f2ecb14e75da2fc9600b04e
@@ -16998,7 +17604,7 @@ index 0000000000000000000000000000000000000000..1bf4938f15c55b29a675340f89d303b6
 +    Ok(())
 +}
 diff --git a/crates/rsigma-mcp/src/tools/convert_rules.rs b/crates/rsigma-mcp/src/tools/convert_rules.rs
-index 4c26066f4e527c78856d56dab36941fa49b92c80..34eef12d5f45f7881ce169f219252e31e7a87e96 100644
+index 4c26066f4e527c78856d56dab36941fa49b92c80..4394f4fbcbbdd08d4f99f685e9947976d349c8ec 100644
 --- a/crates/rsigma-mcp/src/tools/convert_rules.rs
 +++ b/crates/rsigma-mcp/src/tools/convert_rules.rs
 @@ -1,6 +1,6 @@
@@ -17030,10 +17636,55 @@ index 4c26066f4e527c78856d56dab36941fa49b92c80..34eef12d5f45f7881ce169f219252e31
      )]
      async fn convert_rules(
          &self,
-@@ -366,6 +367,21 @@ mod tests {
+@@ -366,6 +367,66 @@ mod tests {
          }
      }
  
++    #[test]
++    fn clickhouse_native_json_options_reach_conversion_and_refuse_bad_descriptors()
++    -> Result<(), McpError> {
++        for storage in ["json", "text", "invalid"] {
++            let mut input = convert_input("antalya");
++            input.yaml = Some("title: Native\nlogsource: {category: test}\ndetection: {sel: {S: needle}, condition: sel}".into());
++            input
++                .options
++                .insert("json_string_field".into(), "payload".into());
++            input
++                .options
++                .insert("tagged_json_storage".into(), storage.into());
++            input.options.insert(
++                "tagged_json_schema".into(),
++                json!({"contract_id":"a".repeat(64),"fields":{"S":{"type":"string"}}}).to_string(),
++            );
++            let result = handler().run_convert_rules(input)?;
++            assert_eq!(result["ok"], storage != "invalid");
++            if storage == "invalid" {
++                assert_eq!(result["queries"], json!([]));
++            } else {
++                let sql = result["queries"][0]["query"]
++                    .as_str()
++                    .ok_or_else(|| McpError::internal_error("missing SQL query", None))?;
++                assert!(sql.contains("invalid native JSON envelope or contract identity"));
++                assert!(sql.contains("output_format_json_quote_64bit_integers = 0"));
++                let physical_type = if storage == "json" { "JSON" } else { "String" };
++                assert!(sql.contains(&format!("toTypeName(`payload`) != '{physical_type}'")));
++            }
++        }
++        for storage in ["json", "text"] {
++            let mut input = convert_input("antalya");
++            input
++                .options
++                .insert("tagged_json_storage".into(), storage.into());
++            input
++                .options
++                .insert("tagged_json_schema".into(), "{broken".into());
++            let result = handler().run_convert_rules(input)?;
++            assert_eq!(result["ok"], false);
++            assert_eq!(result["queries"], json!([]));
++        }
++        Ok(())
++    }
++
 +    #[test]
 +    fn clickhouse_reports_unsupported_regex_without_a_query() -> Result<(), McpError> {
 +        let mut input = convert_input("antalya");

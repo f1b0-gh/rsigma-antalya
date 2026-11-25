@@ -19,11 +19,17 @@ fn read(path: &str, limit: usize) -> Result<Vec<u8>, CliError> {
 }
 fn run() -> Result<i32, CliError> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.len() < 3 {
+    if args.len() < 2 {
         return Err(CliError::Usage);
     }
     let contract = Contract::from_json(&read(&args[1], 1024 * 1024)?)?;
     let (bytes, code) = match args[0].as_str() {
+        "native-schema" if args.len() == 2 => {
+            let schema = contract
+                .tagged_json_schema()
+                .ok_or(CliError::NativeProfile)?;
+            (serde_json::to_vec_pretty(&schema)?, 0)
+        }
         "qualify" if args.len() == 4 => {
             let yaml = String::from_utf8(read(&args[2], 4 * 1024 * 1024)?)?;
             let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
@@ -40,7 +46,7 @@ fn run() -> Result<i32, CliError> {
                 },
             )
         }
-        "project" if args.len() == 3 => {
+        "project" | "native" if args.len() == 3 => {
             let input = String::from_utf8(read(&args[2], 4 * 1024 * 1024)?)?;
             let mut output = Vec::new();
             for (index, line) in input.lines().filter(|s| !s.trim().is_empty()).enumerate() {
@@ -48,7 +54,11 @@ fn run() -> Result<i32, CliError> {
                     return Err(CliError::EventLimit);
                 }
                 let row = contract.project_json(line.as_bytes())?;
-                let bytes = serde_json::to_vec(&row)?;
+                let bytes = if args[0] == "native" {
+                    serde_json::to_vec(&contract.native_row(&row)?)?
+                } else {
+                    serde_json::to_vec(&row)?
+                };
                 if output.len() + bytes.len() + 1 > 8 * 1024 * 1024 {
                     return Err(CliError::OutputLimit);
                 }
@@ -82,9 +92,11 @@ fn main() {
 #[derive(Debug, thiserror::Error)]
 enum CliError {
     #[error(
-        "usage: rsigma-data qualify CONTRACT.json RULES.yml COLUMNS.json | project CONTRACT.json EVENTS.jsonl"
+        "usage: rsigma-data qualify CONTRACT.json RULES.yml COLUMNS.json | project CONTRACT.json EVENTS.jsonl | native CONTRACT.json EVENTS.jsonl | native-schema CONTRACT.json"
     )]
     Usage,
+    #[error("native-schema requires a tagged native JSON contract")]
+    NativeProfile,
     #[error("input {path} exceeds {limit} bytes")]
     InputLimit { path: String, limit: usize },
     #[error("too many events")]
