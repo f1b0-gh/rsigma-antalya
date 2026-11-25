@@ -87,8 +87,7 @@ physical schema exactly; this profile does not infer safe ingestion casts.
 `project` validates the rows passed to it. Schema metadata alone cannot establish
 that historical rows obeyed the contract, or repair information already lost.
 The caller must use authoritative metadata, validate ingestion and reject drift.
-This increment does not change the ECSpect storage recipe: its existing scalar
-projection remains available, with its current null/presence limitations.
+ECSpect sources use the [runner’s contract-aware adapters](../rsigma-antalya-runner/README.md#optional-data-contract-gate); support depends on the retained physical descriptor.
 
 ## Version 2 storage profiles
 
@@ -162,6 +161,22 @@ ingestion in JSON-text/tagged profiles. They cannot combine `elements` with
 `items`, legacy array flags or optional positions. Flat storage and retained
 sidecar tuple descriptors remain unsupported.
 
+Use `type: union` with 2–16 `alternatives` for declared heterogeneous values:
+
+```json
+{"type":"union","nullable":true,"alternatives":[{"type":"string"},{"type":"object","properties":{"id":{"type":"uint64"}}}]}
+```
+
+The original value must match exactly one alternative, including its nested
+properties and members. No match or several matches returns a typed union error;
+declaration order never resolves ambiguity. For example, positive integers match
+both `int64` and `uint64`, and an empty array matches multiple array alternatives.
+The enclosing union controls absence/null; alternative roots cannot be optional
+or nullable. Nested unions, arrays and tuples share the existing shape limits.
+Each visited alternative node adds 16 bytes to the cumulative projection work
+budget, including unsuccessful probes; only the selected value is projected.
+Flat storage and retained sidecar variant descriptors remain unsupported.
+
 ## Version 3 tagged native JSON
 
 `tagged_json_column` selects a required physical `JSON` or `String` column. The
@@ -177,7 +192,11 @@ cargo run --locked --manifest-path rsigma-data/Cargo.toml -- native-schema \
 
 The envelope encodes field states, scalar types and literal keys. Float64 values
 use unsigned IEEE bit patterns; strings carry a prefix that prevents date
-inference. SQL validates the contract identity and encoded values, then restores
+inference. Union nodes retain the declared alternative as
+`{"t":9,"i":"u:0","v":...}` (zero-based index). SQL validates that selected
+branch; it does not infer the alternative again after projection has discarded
+unknown properties. Logical Sigma values omit the union wrapper.
+SQL validates the contract identity and encoded values, then restores
 the logical event before evaluating predicates and correlations. No Rust fallback
 executes rules. Existing natural JSON requires re-ingestion from original events
 to recover distinctions already lost in storage.

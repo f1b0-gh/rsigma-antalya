@@ -29,6 +29,8 @@ pub enum Error {
     Limit,
     #[error("invalid event value for field {field}")]
     Value { field: String },
+    #[error("field {field} matches {matched} union alternatives; exactly one is required")]
+    Union { field: String, matched: usize },
     #[error("input is not an event object")]
     Event,
     #[error("invalid JSON document")]

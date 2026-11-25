@@ -286,7 +286,11 @@ impl Compiler {
                         format!("toString(reinterpretAsUInt64(ifNull({value},toFloat64(0))))"),
                     )
                 }
-                ScalarType::Object | ScalarType::Number | ScalarType::Array | ScalarType::Tuple => {
+                ScalarType::Object
+                | ScalarType::Number
+                | ScalarType::Array
+                | ScalarType::Tuple
+                | ScalarType::Union => {
                     return Err(ProjectionError::Field);
                 }
             };
@@ -410,6 +414,7 @@ pub(super) fn payload(layout: &Value, contract: &Contract) -> Result<String, Pro
             properties: field.properties.clone(),
             items: field.items.clone(),
             elements: field.elements.clone(),
+            alternatives: field.alternatives.clone(),
         };
         type_guards(descriptor, &shape, &value, &mut checks)?;
         let missing = format!(

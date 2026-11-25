@@ -19,6 +19,8 @@ pub enum ScalarType {
     Array,
     /// Fixed-length heterogeneous array with positional shapes.
     Tuple,
+    /// Exactly one declared alternative, retained in the typed envelope.
+    Union,
 }
 impl ScalarType {
     pub fn sql(self) -> &'static str {
@@ -28,7 +30,7 @@ impl ScalarType {
             Self::Int64 => "Int64",
             Self::UInt64 => "UInt64",
             Self::Float64 => "Float64",
-            Self::Object | Self::Number | Self::Array | Self::Tuple => "String",
+            Self::Object | Self::Number | Self::Array | Self::Tuple | Self::Union => "String",
         }
     }
 }
@@ -75,6 +77,8 @@ pub struct Field {
     pub items: Option<Box<crate::shape::Shape>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elements: Vec<crate::shape::Shape>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<crate::shape::Shape>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_column: Option<String>,
 }
@@ -199,11 +203,16 @@ impl Contract {
                 crate::shape::validate((&*f).into(), 0, &mut shape_nodes)?;
             } else if matches!(
                 f.kind,
-                ScalarType::Object | ScalarType::Number | ScalarType::Array | ScalarType::Tuple
+                ScalarType::Object
+                    | ScalarType::Number
+                    | ScalarType::Array
+                    | ScalarType::Tuple
+                    | ScalarType::Union
             ) || f.scalar_or_array
                 || !f.properties.is_empty()
                 || f.items.is_some()
                 || !f.elements.is_empty()
+                || !f.alternatives.is_empty()
             {
                 return Err(Error::Contract);
             }

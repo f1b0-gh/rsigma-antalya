@@ -11409,14 +11409,15 @@ index 0000000000000000000000000000000000000000..fd63bb2a7dc9130efb68ca13ec3226f1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..05643f50a0efb74ccdb0475cc76d5a8b94cfcbb6
+index 0000000000000000000000000000000000000000..edf3bbdddbb91e00ce40f95878199e27205a89b8
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,582 @@
 +//! Decode the explicit native JSON envelope in SQL. Its numeric leaves are
 +//! integer words (Float64 uses IEEE bits), so native JSON serialization cannot
 +//! erase decimal types or negative zero before the logical document is rebuilt.
 +mod encode;
++mod probe;
 +use super::{keyword, quote_literal_ident, str_literal};
 +pub use encode::JsonProjectionMode;
 +use serde::{Deserialize, Serialize};
@@ -11456,6 +11457,7 @@ index 0000000000000000000000000000000000000000..05643f50a0efb74ccdb0475cc76d5a8b
 +    Object,
 +    Array,
 +    Tuple,
++    Union,
 +    Bool,
 +}
 +
@@ -11480,6 +11482,8 @@ index 0000000000000000000000000000000000000000..05643f50a0efb74ccdb0475cc76d5a8b
 +    pub items: Option<Box<TaggedJsonField>>,
 +    #[serde(default, skip_serializing_if = "Vec::is_empty")]
 +    pub elements: Vec<TaggedJsonField>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub alternatives: Vec<TaggedJsonField>,
 +}
 +
 +#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11544,6 +11548,26 @@ index 0000000000000000000000000000000000000000..05643f50a0efb74ccdb0475cc76d5a8b
 +fn bind(name: &str, value: &str, body: &str) -> String {
 +    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
 +}
++// Reuse identical branch codecs without changing declared branch identities.
++// Probe multiplicity still determines ambiguity and the canonical work charge.
++fn union_layout(alternatives: &[TaggedJsonField]) -> (Vec<&TaggedJsonField>, String) {
++    let mut unique = Vec::new();
++    let mut positions = Vec::with_capacity(alternatives.len());
++    for alternative in alternatives {
++        let position = match unique
++            .iter()
++            .position(|candidate| *candidate == alternative)
++        {
++            Some(position) => position,
++            None => {
++                unique.push(alternative);
++                unique.len() - 1
++            }
++        };
++        positions.push((position + 1).to_string());
++    }
++    (unique, format!("[{}]", positions.join(",")))
++}
 +fn duplicate_keys(value: &str) -> String {
 +    format!("length(arrayDistinct(JSONExtractKeys({value}))) != length(JSONExtractKeys({value}))")
 +}
@@ -11573,7 +11597,11 @@ index 0000000000000000000000000000000000000000..05643f50a0efb74ccdb0475cc76d5a8b
 +        }
 +        fn field(value: &TaggedJsonField, depth: usize, nodes: &mut usize) -> Result<()> {
 +            *nodes = nodes.saturating_add(1);
-+            if depth > 10 || *nodes > 1024 || value.elements.len() > 64 {
++            if depth > 10
++                || *nodes > 1024
++                || value.elements.len() > 64
++                || value.alternatives.len() > 16
++            {
 +                return Err(TaggedJsonError::Limit);
 +            }
 +            if (!value.array && !value.scalar_or_array && value.element_nullable)
@@ -11592,6 +11620,19 @@ index 0000000000000000000000000000000000000000..05643f50a0efb74ccdb0475cc76d5a8b
 +                || value.elements.iter().any(|element| element.optional)
 +            {
 +                return Err(TaggedJsonError::Schema);
++            }
++            if (value.kind == TaggedJsonKind::Union
++                && (value.alternatives.len() < 2
++                    || value.array
++                    || value.scalar_or_array
++                    || value.element_nullable))
++                || (value.kind != TaggedJsonKind::Union && !value.alternatives.is_empty())
++                || value.alternatives.iter().any(|a| a.optional || a.nullable)
++            {
++                return Err(TaggedJsonError::Schema);
++            }
++            for alternative in &value.alternatives {
++                field(alternative, depth + 1, nodes)?;
 +            }
 +            for element in &value.elements {
 +                field(element, depth + 1, nodes)?;
@@ -11812,6 +11853,7 @@ index 0000000000000000000000000000000000000000..05643f50a0efb74ccdb0475cc76d5a8b
 +                    TaggedJsonKind::Float64 => 5,
 +                    TaggedJsonKind::Object => 6,
 +                    TaggedJsonKind::Bool => 8,
++                    TaggedJsonKind::Union => 9,
 +                    TaggedJsonKind::Number | TaggedJsonKind::Array | TaggedJsonKind::Tuple => {
 +                        return Err(TaggedJsonError::Schema);
 +                    }
@@ -11825,7 +11867,27 @@ index 0000000000000000000000000000000000000000..05643f50a0efb74ccdb0475cc76d5a8b
 +            allowed.push("'1'".into());
 +        }
 +        let present = format!("({enabled} AND {tag} = {kind_tag})");
-+        let (body, invalid) = if field.kind == TaggedJsonKind::Tuple {
++        let (body, invalid) = if field.kind == TaggedJsonKind::Union {
++            let allowed = (0..field.alternatives.len())
++                .map(|i| format!("'u:{i}'"))
++                .collect::<Vec<_>>()
++                .join(",");
++            let choice = format!("indexOf([{allowed}], JSONExtractString({node}, 'i'))");
++            let (unique, positions) = union_layout(&field.alternatives);
++            let selected = format!("arrayElement({positions}, {choice})");
++            let mut children = Vec::with_capacity(unique.len());
++            for (index, alternative) in unique.into_iter().enumerate() {
++                children.push(self.node(
++                    alternative,
++                    &format!("JSONExtractRaw({node}, 'v')"),
++                    &format!("({present} AND {selected} = {})", index + 1),
++                )?);
++            }
++            (
++                format!("arrayElement([{}], {selected})", children.join(",")),
++                format!("JSONType({node}, 'i') != 'String' OR {choice} = 0"),
++            )
++        } else if field.kind == TaggedJsonKind::Tuple {
 +            let items = format!("JSONExtractArrayRaw({node}, 'a')");
 +            let mut children = Vec::with_capacity(field.elements.len());
 +            for (position, element) in field.elements.iter().enumerate() {
@@ -11935,10 +11997,10 @@ index 0000000000000000000000000000000000000000..05643f50a0efb74ccdb0475cc76d5a8b
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a22331f722f0ff67fc6551fb08880a0f6c981027
+index 0000000000000000000000000000000000000000..b9a3acf92935ad739943fdb53a0b3ad917f35591
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,535 @@
 +//! Project original JSON tokens into the typed envelope entirely in SQL.
 +use super::super::{json_text::path, numeric};
 +use super::{
@@ -12022,6 +12084,7 @@ index 0000000000000000000000000000000000000000..a22331f722f0ff67fc6551fb08880a0f
 +                            | TaggedJsonKind::Number
 +                            | TaggedJsonKind::Array
 +                            | TaggedJsonKind::Tuple
++                            | TaggedJsonKind::Union
 +                    )
 +            })
 +        {
@@ -12118,17 +12181,17 @@ index 0000000000000000000000000000000000000000..a22331f722f0ff67fc6551fb08880a0f
 +}
 +
 +// Integer casts can wrap on overflow, so compare decimal magnitude first.
-+fn signed(token: &str) -> String {
++pub(super) fn signed(token: &str) -> String {
 +    format!(
 +        "match({token},'^-?(0|[1-9][0-9]*)$') AND if(startsWith({token},'-'),length({token})<20 OR (length({token})=20 AND substring({token},2)<='9223372036854775808'),length({token})<19 OR (length({token})=19 AND {token}<='9223372036854775807')) AND {token}!='-0'"
 +    )
 +}
-+fn unsigned(token: &str) -> String {
++pub(super) fn unsigned(token: &str) -> String {
 +    format!(
 +        "match({token},'^(0|[1-9][0-9]*)$') AND (length({token})<20 OR (length({token})=20 AND {token}<='18446744073709551615'))"
 +    )
 +}
-+fn floating(token: &str) -> String {
++pub(super) fn floating(token: &str) -> String {
 +    format!("({token}='-0' OR match({token},'[.eE]'))")
 +}
 +
@@ -12198,12 +12261,16 @@ index 0000000000000000000000000000000000000000..a22331f722f0ff67fc6551fb08880a0f
 +            present.clone()
 +        };
 +        let explicit_array = shape.kind == TaggedJsonKind::Array;
-+        let scalar = if explicit_array || shape.kind == TaggedJsonKind::Tuple {
++        let scalar = if explicit_array
++            || matches!(shape.kind, TaggedJsonKind::Tuple | TaggedJsonKind::Union)
++        {
 +            "('',toUInt64(0))".into()
 +        } else {
 +            self.scalar(&node, shape, &scalar_active)?
 +        };
-+        let values = if shape.kind == TaggedJsonKind::Tuple {
++        let values = if shape.kind == TaggedJsonKind::Union {
++            self.union(&node, shape, &present, index)?
++        } else if shape.kind == TaggedJsonKind::Tuple {
 +            let mut children = Vec::with_capacity(shape.elements.len());
 +            for (position, element) in shape.elements.iter().enumerate() {
 +                children.push(self.node(
@@ -12248,20 +12315,23 @@ index 0000000000000000000000000000000000000000..a22331f722f0ff67fc6551fb08880a0f
 +            let item = format!("__rsigma_encode_item_{index}");
 +            // Recursive members enter project_cell; scalar/object members
 +            // enter project_value and omit one 128-byte cell charge.
-+            let cost = if matches!(member.kind, TaggedJsonKind::Array | TaggedJsonKind::Tuple)
-+                || member.array
++            let cost = if matches!(
++                member.kind,
++                TaggedJsonKind::Array | TaggedJsonKind::Tuple | TaggedJsonKind::Union
++            ) || member.array
 +                || member.scalar_or_array
 +            {
 +                "i.2"
 +            } else {
 +                "if(i.1='{\"t\":1}',i.2,toUInt64(i.2-least(i.2,toUInt64(128))))"
 +            };
-+            let child = self.node(
-+                &item,
-+                &member,
-+                &format!("{present} AND JSONType({node})='Array'"),
-+            )?;
-+            let items = format!("arrayMap({item} -> {child},JSONExtractArrayRaw({node}))");
++            // Inactive union alternatives have no visited members. Gate the
++            // input before the lambda, avoiding both discarded projections and
++            // repeated ancestor captures through recursive array scopes.
++            let child = self.node(&item, &member, "true")?;
++            let items = format!(
++                "arrayMap({item} -> {child},if({present} AND JSONType({node})='Array',JSONExtractArrayRaw({node}),CAST([],'Array(String)')))"
++            );
 +            let arr = bind(
 +                &format!("__rsigma_encode_items_{index}"),
 +                &items,
@@ -12297,6 +12367,50 @@ index 0000000000000000000000000000000000000000..a22331f722f0ff67fc6551fb08880a0f
 +        );
 +        Ok(bind(&pair, &input, &result))
 +    }
++    fn union(
++        &mut self,
++        node: &str,
++        shape: &TaggedJsonField,
++        active: &str,
++        index: usize,
++    ) -> Result<String> {
++        let probes = format!("__rsigma_union_probes_{index}");
++        let mut probe = super::probe::Probe::default();
++        let tested = shape
++            .alternatives
++            .iter()
++            .map(|a| probe.node(node, a, active))
++            .collect::<Result<Vec<_>>>()?;
++        let choice = format!("__rsigma_union_choice_{index}");
++        let (unique, positions) = super::union_layout(&shape.alternatives);
++        let codec = format!("arrayElement({positions},{choice})");
++        let mut children = Vec::with_capacity(unique.len());
++        for (index, alternative) in unique.into_iter().enumerate() {
++            children.push(self.node(
++                node,
++                alternative,
++                &format!("({active}) AND {codec}={}", index + 1),
++            )?);
++        }
++        let selected = format!("__rsigma_union_value_{index}");
++        let value = bind(
++            &selected,
++            &format!("arrayElement([{}],{codec})", children.join(",")),
++            &format!(
++                "(concat('{{\"t\":9,\"i\":\"u:',toString(greatest({choice},toUInt64(1))-1),'\",\"v\":',{selected}.1,'}}'),toUInt64(128)+arraySum(arrayMap(p -> p.2,{probes}))+{selected}.2)"
++            ),
++        );
++        let checked = format!(
++            "if(throwIf(({active}) AND arrayCount(p -> p.1,{probes})!=1,'RSigma: exactly one union alternative must match')=0,{value},('',toUInt64(0)))"
++        );
++        let body = bind(
++            &choice,
++            &format!("arrayFirstIndex(p -> p.1,{probes})"),
++            &checked,
++        );
++        Ok(bind(&probes, &format!("[{}]", tested.join(",")), &body))
++    }
++
 +    fn scalar(&mut self, node: &str, shape: &TaggedJsonField, active: &str) -> Result<String> {
 +        let (valid, payload, cost): (String, String, String) = match shape.kind {
 +            TaggedJsonKind::String => (
@@ -12339,7 +12453,9 @@ index 0000000000000000000000000000000000000000..a22331f722f0ff67fc6551fb08880a0f
 +                    "if(throwIf({active} AND JSONType({node})!='Object','RSigma: canonical object type mismatch')=0,{object},('',toUInt64(0)))"
 +                ));
 +            }
-+            TaggedJsonKind::Array | TaggedJsonKind::Tuple => return Err(TaggedJsonError::Schema),
++            TaggedJsonKind::Array | TaggedJsonKind::Tuple | TaggedJsonKind::Union => {
++                return Err(TaggedJsonError::Schema);
++            }
 +            kind @ (TaggedJsonKind::Int64
 +            | TaggedJsonKind::UInt64
 +            | TaggedJsonKind::Float64
@@ -12363,9 +12479,22 @@ index 0000000000000000000000000000000000000000..a22331f722f0ff67fc6551fb08880a0f
 +                    TaggedJsonKind::Float64 => "5".into(),
 +                    _ => format!("multiIf({is_float},5,({is_signed}),3,4)"),
 +                };
-+                let payload = format!(
-+                    "multiIf(__rsigma_encode_tag=3,concat('{{\"i\":',{token},',\"t\":3}}'),__rsigma_encode_tag=4,concat('{{\"t\":4,\"u\":',{token},'}}'),concat('{{\"f\":',toString(reinterpretAsUInt64(ifNull({number},0))),',\"t\":5}}'))"
++                let signed_payload = format!("concat('{{\"i\":',{token},',\"t\":3}}')");
++                let unsigned_payload = format!("concat('{{\"t\":4,\"u\":',{token},'}}')");
++                let floating_payload = format!(
++                    "concat('{{\"f\":',toString(reinterpretAsUInt64(ifNull({number},0))),',\"t\":5}}')"
 +                );
++                // Fixed integer schemas never need the floating parser. Emitting
++                // its inactive branch still costs SQL analysis with short circuit
++                // disabled, especially across distinct union object alternatives.
++                let payload = match kind {
++                    TaggedJsonKind::Int64 => signed_payload,
++                    TaggedJsonKind::UInt64 => unsigned_payload,
++                    TaggedJsonKind::Float64 => floating_payload,
++                    _ => format!(
++                        "multiIf(__rsigma_encode_tag=3,{signed_payload},__rsigma_encode_tag=4,{unsigned_payload},{floating_payload})"
++                    ),
++                };
 +                let checked = format!(
 +                    "if(throwIf({active} AND (NOT startsWith(JSONExtractString({node}),'n') OR NOT ({valid})),'RSigma: canonical numeric type mismatch')=0,{payload},'')"
 +                );
@@ -12406,6 +12535,185 @@ index 0000000000000000000000000000000000000000..a22331f722f0ff67fc6551fb08880a0f
 +    format!(
 +        "arrayStringConcat(arrayMap(__rsigma_json_chunk -> {chunk},splitByString({pair},toJSONString({value}))),{pair})"
 +    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json/probe.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/probe.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..064a2d6e8e377a372b1d4ef4ea2febb7ecec25a0
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/probe.rs
+@@ -0,0 +1,173 @@
++//! Non-allocating shape selection over original token-preserving JSON. Results
++//! are (matches UInt8, visited-shape charge UInt64); only active children count.
++use super::super::numeric;
++use super::encode::{floating, signed, unsigned};
++use super::{Result, TaggedJsonError, TaggedJsonField, TaggedJsonKind, bind, str_literal};
++
++#[derive(Default)]
++pub(super) struct Probe {
++    next: usize,
++}
++impl Probe {
++    pub(super) fn node(
++        &mut self,
++        value: &str,
++        shape: &TaggedJsonField,
++        active: &str,
++    ) -> Result<String> {
++        let index = self.next;
++        self.next += 1;
++        let pair = format!("__rsigma_probe_pair_{index}");
++        let node = format!("{pair}.1");
++        let enabled = format!("{pair}.2");
++        let present = format!("({enabled} AND notEmpty({node}) AND {node}!='null')");
++        let body = self.body(&node, shape, &present)?;
++        let result = format!("__rsigma_probe_result_{index}");
++        let checked = bind(
++            &result,
++            &body,
++            &format!(
++                "(multiIf(NOT {enabled},toUInt8(1),empty({node}),toUInt8({}),{node}='null',toUInt8({}),{result}.1),if({enabled},toUInt64(16)+if({present},{result}.2,toUInt64(0)),toUInt64(0)))",
++                shape.optional, shape.nullable
++            ),
++        );
++        Ok(bind(
++            &pair,
++            &format!("({value},toUInt8({active}))"),
++            &checked,
++        ))
++    }
++    fn combined(&mut self, children: Vec<String>, valid: &str, union: bool) -> String {
++        let index = self.next;
++        self.next += 1;
++        let name = format!("__rsigma_probe_children_{index}");
++        let items = if children.is_empty() {
++            "CAST([],'Array(Tuple(UInt8,UInt64))')".into()
++        } else {
++            format!("[{}]", children.join(","))
++        };
++        let matches = if union {
++            format!("arrayCount(p -> p.1,{name})=1")
++        } else {
++            format!("arrayAll(p -> p.1,{name})")
++        };
++        bind(
++            &name,
++            &items,
++            &format!("(toUInt8(({valid}) AND ({matches})),arraySum(arrayMap(p -> p.2,{name})))"),
++        )
++    }
++    fn body(&mut self, node: &str, shape: &TaggedJsonField, active: &str) -> Result<String> {
++        let array = shape.kind == TaggedJsonKind::Array || shape.array || shape.scalar_or_array;
++        if array {
++            let member = if shape.kind == TaggedJsonKind::Array {
++                shape
++                    .items
++                    .as_deref()
++                    .ok_or(TaggedJsonError::Schema)?
++                    .clone()
++            } else {
++                let mut member = shape.clone();
++                member.array = false;
++                member.scalar_or_array = false;
++                member.optional = false;
++                member.nullable = shape.element_nullable;
++                member.element_nullable = false;
++                member
++            };
++            let index = self.next;
++            self.next += 1;
++            let item = format!("__rsigma_probe_item_{index}");
++            let items = format!("JSONExtractArrayRaw({node})");
++            let valid = format!("JSONType({node})='Array' AND length({items})<=4096");
++            let child = self.node(&item, &member, "true")?;
++            let name = format!("__rsigma_probe_array_{index}");
++            let body = bind(
++                &name,
++                &format!(
++                    "arrayMap({item} -> {child},if(({active}) AND ({valid}),{items},CAST([],'Array(String)')))"
++                ),
++                &format!(
++                    "(toUInt8(({valid}) AND arrayAll(p -> p.1,{name})),arraySum(arrayMap(p -> p.2,{name})))"
++                ),
++            );
++            if shape.scalar_or_array {
++                let mut scalar = shape.clone();
++                scalar.scalar_or_array = false;
++                scalar.element_nullable = false;
++                let single = self.body(
++                    node,
++                    &scalar,
++                    &format!("({active}) AND JSONType({node})!='Array'"),
++                )?;
++                return Ok(format!("if(JSONType({node})='Array',{body},{single})"));
++            }
++            return Ok(body);
++        }
++        let valid = match shape.kind {
++            TaggedJsonKind::Object => {
++                let valid = format!("JSONType({node})='Object'");
++                let mut children = Vec::new();
++                for (name, child) in &shape.properties {
++                    children.push(self.node(
++                        &format!("JSONExtractRaw({node},{})", str_literal(name)),
++                        child,
++                        &format!("({active}) AND ({valid})"),
++                    )?);
++                }
++                return Ok(self.combined(children, &valid, false));
++            }
++            TaggedJsonKind::Tuple => {
++                let items = format!("JSONExtractArrayRaw({node})");
++                let valid = format!(
++                    "JSONType({node})='Array' AND length({items})={}",
++                    shape.elements.len()
++                );
++                let mut children = Vec::new();
++                for (index, child) in shape.elements.iter().enumerate() {
++                    children.push(self.node(
++                        &format!("arrayElement({items},{})", index + 1),
++                        child,
++                        &format!("({active}) AND ({valid})"),
++                    )?);
++                }
++                return Ok(self.combined(children, &valid, false));
++            }
++            TaggedJsonKind::Union => {
++                let mut children = Vec::new();
++                for alternative in &shape.alternatives {
++                    children.push(self.node(node, alternative, active)?);
++                }
++                return Ok(self.combined(children, "true", true));
++            }
++            TaggedJsonKind::String => {
++                format!("JSONType({node})='String' AND startsWith(JSONExtractString({node}),'s')")
++            }
++            TaggedJsonKind::Bool => format!("{node} IN ('true','false')"),
++            TaggedJsonKind::Int64
++            | TaggedJsonKind::UInt64
++            | TaggedJsonKind::Float64
++            | TaggedJsonKind::Number => {
++                let token = format!("substring(JSONExtractString({node}),2)");
++                let parsed = numeric::parse_float(&token);
++                let float = format!(
++                    "({}) AND isNotNull({parsed}) AND isFinite(ifNull({parsed},0))",
++                    floating(&token)
++                );
++                let valid = match shape.kind {
++                    TaggedJsonKind::Int64 => signed(&token),
++                    TaggedJsonKind::UInt64 => unsigned(&token),
++                    TaggedJsonKind::Float64 => float,
++                    _ => format!(
++                        "({}) OR ({}) OR ({float})",
++                        signed(&token),
++                        unsigned(&token)
++                    ),
++                };
++                format!("startsWith(JSONExtractString({node}),'n') AND ({valid})")
++            }
++            TaggedJsonKind::Array => return Err(TaggedJsonError::Schema),
++        };
++        Ok(format!("(toUInt8({valid}),toUInt64(0))"))
++    }
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/template.rs b/crates/rsigma-convert/src/backends/clickhouse/template.rs
 new file mode 100644

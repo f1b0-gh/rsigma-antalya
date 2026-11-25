@@ -14,6 +14,10 @@ pub enum TypedValue {
     Float64(f64),
     Array(Vec<Option<TypedValue>>),
     Object(BTreeMap<String, Cell>),
+    Union {
+        alternative: usize,
+        value: Box<TypedValue>,
+    },
 }
 impl TypedValue {
     fn json(&self) -> Value {
@@ -29,6 +33,7 @@ impl TypedValue {
                     .collect(),
             ),
             Self::Object(fields) => cells_json(fields),
+            Self::Union { value, .. } => value.json(),
         }
     }
 }

@@ -3,6 +3,7 @@ use crate::{Cell, Contract, Error, Field, Result, ScalarType, TypedValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+mod probe;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +26,8 @@ pub struct Shape {
     pub items: Option<Box<Shape>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elements: Vec<Shape>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<Shape>,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct View<'a> {
@@ -39,6 +42,7 @@ pub(crate) struct View<'a> {
     pub properties: &'a BTreeMap<String, Shape>,
     pub items: Option<&'a Shape>,
     pub elements: &'a [Shape],
+    pub alternatives: &'a [Shape],
 }
 impl<'a> From<&'a Field> for View<'a> {
     fn from(f: &'a Field) -> Self {
@@ -53,6 +57,7 @@ impl<'a> From<&'a Field> for View<'a> {
             properties: &f.properties,
             items: f.items.as_deref(),
             elements: &f.elements,
+            alternatives: &f.alternatives,
         }
     }
 }
@@ -69,10 +74,28 @@ impl<'a> From<&'a Shape> for View<'a> {
             properties: &f.properties,
             items: f.items.as_deref(),
             elements: &f.elements,
+            alternatives: &f.alternatives,
         }
     }
 }
 impl View<'_> {
+    pub(crate) fn expanded(self) -> Vec<Self> {
+        if self.kind != ScalarType::Union {
+            return vec![self];
+        }
+        self.alternatives
+            .iter()
+            .flat_map(|alternative| {
+                let mut child: Self = alternative.into();
+                child.optional |= self.optional;
+                child.nullable |= self.nullable;
+                child.collected |= self.collected;
+                child.scalar_or_array |= self.scalar_or_array;
+                child.expanded()
+            })
+            .collect()
+    }
+
     pub(crate) fn is_array(&self) -> bool {
         self.array || matches!(self.kind, ScalarType::Array | ScalarType::Tuple)
     }
@@ -84,12 +107,23 @@ impl View<'_> {
                 !self.elements.is_empty()
                     && self.elements.iter().all(|s| View::from(s).object_only())
             }
+            ScalarType::Union => self
+                .alternatives
+                .iter()
+                .all(|s| View::from(s).object_only()),
             ScalarType::Object => true,
             _ => false,
         }
     }
 
     pub(crate) fn members(self) -> Vec<Self> {
+        if self.kind == ScalarType::Union {
+            return self
+                .expanded()
+                .into_iter()
+                .flat_map(Self::members)
+                .collect();
+        }
         if self.kind == ScalarType::Tuple {
             let mut result: Vec<_> = self.elements.iter().map(Into::into).collect();
             if self.collected {
@@ -146,7 +180,12 @@ impl View<'_> {
 }
 pub(crate) fn validate(shape: View<'_>, depth: usize, nodes: &mut usize) -> Result<()> {
     *nodes = nodes.saturating_add(1);
-    if depth > 10 || *nodes > 1024 || shape.properties.len() > 64 || shape.elements.len() > 64 {
+    if depth > 10
+        || *nodes > 1024
+        || shape.properties.len() > 64
+        || shape.elements.len() > 64
+        || shape.alternatives.len() > 16
+    {
         return Err(Error::Limit);
     }
     if (!shape.array && !shape.scalar_or_array && shape.element_nullable)
@@ -168,6 +207,19 @@ pub(crate) fn validate(shape: View<'_>, depth: usize, nodes: &mut usize) -> Resu
         || shape.elements.iter().any(|element| element.optional)
     {
         return Err(Error::Contract);
+    }
+    if (shape.kind == ScalarType::Union
+        && (shape.alternatives.len() < 2
+            || shape.array
+            || shape.scalar_or_array
+            || shape.element_nullable))
+        || (shape.kind != ScalarType::Union && !shape.alternatives.is_empty())
+        || shape.alternatives.iter().any(|a| a.optional || a.nullable)
+    {
+        return Err(Error::Contract);
+    }
+    for alternative in shape.alternatives {
+        validate(alternative.into(), depth + 1, nodes)?;
     }
     for element in shape.elements {
         validate(element.into(), depth + 1, nodes)?;
@@ -197,6 +249,17 @@ pub(crate) fn project_cell(
         None if shape.optional => Ok(Cell::Missing),
         Some(Value::Null) if shape.nullable => Ok(Cell::Null),
         None | Some(Value::Null) => Err(bad()),
+        Some(v) if shape.kind == ScalarType::Union => {
+            let alternative = probe::select(v, shape, field, budget)?;
+            let branch = shape.alternatives.get(alternative).ok_or(Error::Contract)?;
+            let Cell::Value(value) = project_cell(Some(v), branch.into(), field, budget)? else {
+                return Err(bad());
+            };
+            Ok(Cell::Value(TypedValue::Union {
+                alternative,
+                value: Box::new(value),
+            }))
+        }
         Some(v) if shape.kind == ScalarType::Tuple => {
             let items = v.as_array().ok_or_else(bad)?;
             if items.len() != shape.elements.len() {
@@ -226,7 +289,10 @@ pub(crate) fn project_cell(
                 if item.is_null() && member.nullable {
                     charge(budget, 128)?;
                     values.push(None);
-                } else if member.is_array() || member.scalar_or_array {
+                } else if member.is_array()
+                    || member.scalar_or_array
+                    || member.kind == ScalarType::Union
+                {
                     match project_cell(Some(item), member, field, budget)? {
                         Cell::Value(value) => values.push(Some(value)),
                         Cell::Null => values.push(None),
@@ -332,6 +398,11 @@ fn key_children<'a>(
         ScalarType::Array => {
             key_children(parent.items?.into(), key, collected, absent, result, work)?;
         }
+        ScalarType::Union => {
+            for child in parent.expanded() {
+                key_children(child, key, collected, absent, result, work)?;
+            }
+        }
         ScalarType::Tuple => {
             for element in parent.elements {
                 key_children(element.into(), key, collected, absent, result, work)?;
@@ -363,9 +434,14 @@ pub(crate) fn lookup<'a>(
     };
     let mut result = Vec::new();
     let mut known = scopes.is_empty();
-    for scope in scopes {
-        if let Some(mut shapes) =
-            lookup_one(contract, Some(std::slice::from_ref(scope)), path, &mut work).ok()?
+    for scope in scopes.iter().flat_map(|v| v.expanded()) {
+        if let Some(mut shapes) = lookup_one(
+            contract,
+            Some(std::slice::from_ref(&scope)),
+            path,
+            &mut work,
+        )
+        .ok()?
         {
             known = true;
             result.append(&mut shapes);
@@ -390,12 +466,13 @@ fn lookup_one<'a>(
             Some(values) => values
                 .iter()
                 .filter(|v| !v.is_array() && v.kind == ScalarType::Object)
-                .filter_map(|v| v.properties.get(name).map(Into::into))
+                .filter_map(|v| v.properties.get(name))
+                .flat_map(|v| View::from(v).expanded())
                 .collect(),
             None => contract
                 .fields()
                 .get(name)
-                .map(|f| vec![f.into()])
+                .map(|f| View::from(f).expanded())
                 .unwrap_or_default(),
         }
     };
@@ -461,6 +538,7 @@ fn lookup_one<'a>(
                     }
                 }
             }
+            next = next.into_iter().flat_map(View::expanded).collect();
             if next.len() > 65536 {
                 return None;
             }

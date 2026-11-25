@@ -57,7 +57,11 @@ shapes preserve nested arrays and their null states. `type: tuple` / `elements`
 declares fixed-length heterogeneous arrays (up to 64 required positions, each
 with its own type and nullability). JSON-text/tagged SQL ingestion and decoding
 preserve their positions; these contracts also support implicit member paths
-and quantified scopes. Sigma 3 supports chained
+and quantified scopes. General `type: union` / `alternatives` shapes accept
+2–16 declared alternatives, requiring exactly one match on the original value.
+Nested variants preserve their selected type through tagged storage; no-match
+and ambiguous inputs fail explicitly. Probing charges every visited alternative
+node against the shared projection budget. Sigma 3 supports chained
 signed indices and indexed prefixes before a quantified scope. Flat storage
 remains fixed-typed. The retained `ecspect.parquet.v1` sidecar adapter also
 accepts recursive array contracts: controlled physical-row tests cover payloads,
