@@ -1,0 +1,25 @@
+title: Recovery input
+name: recovery_input
+id: 19000000-0000-0000-0000-000000000001
+status: test
+logsource:
+  category: test
+detection:
+  selection:
+    kind: recovery
+  condition: selection
+level: low
+---
+title: Recovery count
+id: 19000000-0000-0000-0000-000000000002
+status: test
+correlation:
+  type: event_count
+  rules:
+    - recovery_input
+  group-by:
+    - host
+  timespan: 1h
+  condition:
+    gte: 2
+level: high

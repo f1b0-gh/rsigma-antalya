@@ -36,7 +36,9 @@ cargo run --locked --manifest-path tests/sigma-execution/Cargo.toml -- \
 The output directory must be new. See [test details](tests/sigma-execution/README.md).
 
 For a real streaming-versus-SQL interface campaign, see the
-[pipeline comparison](tests/pipeline-comparison/README.md).
+[pipeline comparison](tests/pipeline-comparison/README.md). The separate
+[Promise recovery experiment](experimental/promise-recovery/README.md) tests
+checkpoint gaps, durable replay and duplicate alert delivery.
 
 ## Results and limits
 
