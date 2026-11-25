@@ -60,7 +60,9 @@ directory:
 ```sh
 python3 ../../antalya-rs/scripts/fixture.py \
   cargo test --locked --test live_antalya -- --ignored --test-threads=1
-RSIGMA_ICEBERG_ECSPECT=1 RSIGMA_ICEBERG_NATIVE=1 python3 ../../antalya-rs/scripts/fixture.py \
+RSIGMA_ICEBERG_ECSPECT=1 RSIGMA_ICEBERG_NATIVE=1 RSIGMA_ICEBERG_MAPPING=1 \
+RSIGMA_ICEBERG_ECSPECT_STATES=1 RSIGMA_ICEBERG_ECSPECT_ARRAYS=1 \
+python3 ../../antalya-rs/scripts/fixture.py \
   python3 scripts/iceberg_fixture.py \
   cargo test --locked --test hot_copy --test snapshot_plan \
     --test projected_iceberg -- --ignored --test-threads=1
