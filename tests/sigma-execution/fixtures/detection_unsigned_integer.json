@@ -1,0 +1,41 @@
+{
+  "id": "detection_unsigned_integer",
+  "description": "Adjacent UInt64 values retain exact rule and event identity across storage profiles",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {Value: 18446744073709551614}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "Value": 9223372036854775807
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "Value": 18446744073709551614
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "Value": 18446744073709551615
+    }
+  ],
+  "schema": {
+    "Value": "UInt64"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 mod error;
+mod shard;
 use error::{Error, Result};
 mod fixture;
 mod process;
@@ -20,6 +21,7 @@ fn run() -> Result<()> {
     let mut output = None;
     let mut filter = None;
     let mut profile_filter = None;
+    let mut shard = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--engine" if !live => live = true,
@@ -38,14 +40,24 @@ fn run() -> Result<()> {
                         .ok_or(Error::Arguments("missing profile filter"))?,
                 )
             }
+            "--shard" if shard.is_none() => {
+                shard = Some(
+                    args.next()
+                        .ok_or(Error::Arguments("missing shard INDEX/COUNT"))?
+                        .parse::<shard::Shard>()?,
+                );
+            }
             _ => return Err(Error::UnknownArgument(arg)),
         }
     }
     let out = output.ok_or(Error::Arguments(
-        "use --output NEW_DIRECTORY [--engine] [--filter ID_SUBSTRING] [--profile NAME]",
+        "use --output NEW_DIRECTORY [--engine] [--filter ID_SUBSTRING] [--profile NAME] [--shard INDEX/COUNT]",
     ))?;
     let cases = load_cases()?
         .into_iter()
+        .enumerate()
+        .filter(|(ordinal, _)| shard.is_none_or(|s| s.contains(*ordinal)))
+        .map(|(_, case)| case)
         .filter(|c| filter.as_ref().is_none_or(|f| c.id.contains(f)))
         .map(|mut case| {
             case.profiles
@@ -108,7 +120,7 @@ fn run() -> Result<()> {
             records.push(serde_json::json!({"case":case.id,"family":case.family,"profile":profile,"status":status,"reason":case.rejection,"error":error}));
         }
     }
-    let report = serde_json::json!({"engine_requested":live,"image":process::IMAGE,"filter":filter,"profile_filter":profile_filter,"engine_command_override":std::env::var("RSIGMA_MATRIX_ENGINE_JSON").ok(),"failures":failures,"cases":records});
+    let report = serde_json::json!({"engine_requested":live,"shard":shard,"image":process::IMAGE,"filter":filter,"profile_filter":profile_filter,"engine_command_override":std::env::var("RSIGMA_MATRIX_ENGINE_JSON").ok(),"failures":failures,"cases":records});
     std::fs::write(out.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
     println!(
         "{} profile cases; {failures} failures; report {}",

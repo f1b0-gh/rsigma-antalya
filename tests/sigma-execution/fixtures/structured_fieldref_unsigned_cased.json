@@ -1,0 +1,110 @@
+{
+  "id": "structured_fieldref_unsigned_cased",
+  "description": "Nested UInt64 values remain distinct from adjacent integers, float and string values",
+  "family": "fieldref",
+  "rule": "title: structures\nlogsource: {category: test}\ndetection: {sel: {'V|fieldref|cased': W}, condition: sel}\n",
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "V": {
+        "k": [
+          18446744073709551615
+        ]
+      },
+      "W": {
+        "k": [
+          18446744073709551615
+        ]
+      }
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "V": {
+        "k": [
+          18446744073709551615
+        ]
+      },
+      "W": {
+        "k": [
+          18446744073709551614
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "V": {
+        "k": [
+          18446744073709551615
+        ]
+      },
+      "W": {
+        "k": [
+          1.8446744073709552e+19
+        ]
+      }
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "V": {
+        "k": [
+          18446744073709551615
+        ]
+      },
+      "W": {
+        "k": [
+          "18446744073709551615"
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "V": {
+        "k": [
+          18446744073709551615
+        ]
+      },
+      "W": {
+        "k": [
+          null
+        ]
+      }
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "V": [
+        9223372036854775808,
+        18446744073709551615
+      ],
+      "W": [
+        9223372036854775808,
+        18446744073709551615
+      ]
+    }
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 5
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 5
+    }
+  ]
+}

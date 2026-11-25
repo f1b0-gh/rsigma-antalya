@@ -61,23 +61,11 @@
   "expected": [
     {
       "id": 0
-    },
-    {
-      "id": 1
-    },
-    {
-      "id": 4
     }
   ],
   "expected_eval": [
     {
       "id": 0
-    },
-    {
-      "id": 1
-    },
-    {
-      "id": 4
     }
   ],
   "data_contract": {

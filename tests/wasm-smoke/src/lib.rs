@@ -37,14 +37,16 @@ pub extern "C" fn run_selftest() {
 enum SelfTestError {
     Parse(rsigma_parser::SigmaParserError),
     Evaluate(rsigma_eval::error::EvalError),
-    MatchCount { actual: usize },
+    MatchCount { expected: usize, actual: usize },
 }
 impl std::fmt::Display for SelfTestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Parse(e) => write!(f, "parse: {e}"),
             Self::Evaluate(e) => write!(f, "evaluate: {e}"),
-            Self::MatchCount { actual } => write!(f, "expected one match, got {actual}"),
+            Self::MatchCount { expected, actual } => {
+                write!(f, "expected {expected} matches, got {actual}")
+            }
         }
     }
 }
@@ -73,7 +75,10 @@ fn selftest() -> Result<(), SelfTestError> {
     }
 
     if count != 1 {
-        return Err(SelfTestError::MatchCount { actual: count });
+        return Err(SelfTestError::MatchCount {
+            expected: 1,
+            actual: count,
+        });
     }
     let recursive = parse_sigma_yaml(
         "title: Recursive indices\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  selection:\n    Matrix[0][-1]: 7\n  condition: selection\n",
@@ -90,7 +95,24 @@ fn selftest() -> Result<(), SelfTestError> {
     .map(|event| nested.evaluate(&JsonEvent::borrow(event)).len())
     .sum();
     if count != 1 {
-        return Err(SelfTestError::MatchCount { actual: count });
+        return Err(SelfTestError::MatchCount {
+            expected: 1,
+            actual: count,
+        });
+    }
+    let unsigned = parse_sigma_yaml(
+        "title: Unsigned\nlogsource: {category: test}\ndetection: {s: {Value: 18446744073709551615}, condition: s}\n",
+    ).map_err(SelfTestError::Parse)?;
+    let mut exact = Engine::new();
+    exact
+        .add_collection(&unsigned)
+        .map_err(SelfTestError::Evaluate)?;
+    for (value, expected) in [(u64::MAX - 1, 0), (u64::MAX, 1)] {
+        let event = serde_json::json!({"Value": value});
+        let actual = exact.evaluate(&JsonEvent::borrow(&event)).len();
+        if actual != expected {
+            return Err(SelfTestError::MatchCount { expected, actual });
+        }
     }
     Ok(())
 }

@@ -118,15 +118,15 @@ encoded payload as UTF8 Parquet text for Iceberg. Natural JSON that has already
 lost null/missing distinctions or numeric precision requires re-ingestion from
 original events. See [tagged storage](../rsigma-data/README.md#version-3-tagged-native-json).
 
-Numeric detection predicates preserve integer-first parsing and exact Int64
+Numeric detection predicates preserve integer-first parsing and exact Int64/UInt64
 comparisons, including against typed floating values. Decimal strings preserve
 signed underflow and overflow; invalid strings do not match, and NaN satisfies
 no comparison. Floating rule literals use the evaluator's epsilon equality and
 are rendered by their bits, including parsed infinities/NaN. Numeric lists keep
 integer and float literals separate; `all` may match distinct array members.
-Unsigned rule constants beyond Int64 currently become Float64 in the upstream
-parser. Exact retained UInt64 storage does not remove that rule-literal limit;
-nearby large values can compare equal after floating conversion.
+Unsigned rule constants and event values through UInt64::MAX remain exact,
+including mixed signed/unsigned lists, distinct keys and retained original fields.
+Numeric aggregates still use the evaluator's floating-point arithmetic.
 JSON-text and declared-native whole-event keywords separately preserve serde JSON
 numeric spelling; raw flat-column and native-JSON keyword parity remains unqualified.
 
@@ -162,9 +162,9 @@ text with lowercasing; `cased` compares values without coercing types.
 Explicit null equals explicit null, but missing never equals null or missing.
 For native fields that can be both missing and null, state metadata is required.
 Comparisons follow the evaluator's value model: UInt64 values through Int64::MAX
-are integers; larger UInt64 values are promoted to Float64 for field references.
-That promotion can merge distinct large unsigned values even when storage retains
-their original bits. JSON-text exact references also compare arrays and objects:
+are signed integers; larger UInt64 values retain their unsigned type and exact
+bits. Cased equality distinguishes those values from floating-point numbers.
+JSON-text exact references also compare arrays and objects:
 array order and length matter, object key order does not, and nested values retain
 their types and case even without `cased`. A container never equals a scalar.
 The comparison reads original JSON tokens so `1` and `1.0` remain distinct inside

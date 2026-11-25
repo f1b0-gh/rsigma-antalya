@@ -49,8 +49,8 @@ checkpoint gaps, durable replay and duplicate alert delivery.
 
 - Detection predicates, nested events, count/numeric/temporal correlations,
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
-- Local validation: **2,288 SQL executions and 2 expected refusals** across
-  **1,174 fixtures**, plus targeted recursive-array, clock, source-state and replay regressions.
+- Local validation: **2,302 SQL executions and 2 expected refusals** across
+  **1,180 fixtures**, plus targeted recursive-array, clock, source-state and replay regressions.
   Real HTTP and Iceberg fixtures verify retained sources, alert identities and
   evidence. The SQL/daemon comparison retains six explicit periodic coverage gaps.
 - Support is still incomplete: raw flat/native JSON keywords, other runtime attributes,

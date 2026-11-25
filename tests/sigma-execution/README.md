@@ -18,7 +18,15 @@ and conversion are checked; that mode does **not** prove SQL execution.
 Generated SQL is retained in either mode for inspection and byte comparisons.
 `--filter ID_SUBSTRING` selects cases for debugging and fails if none match.
 `--profile NAME` selects one exact storage profile and also fails if none match.
-Use the unfiltered engine run for complete local qualification.
+Use the unfiltered engine run for complete local qualification. To distribute
+that same inventory, `--shard INDEX/COUNT` selects a zero-based partition of the
+sorted fixture files. Each shard needs its own output directory and reports its
+index/count. Run every shard without case/profile filters, then verify that the
+combined reports contain every declared case/profile exactly once. A single
+shard is partial qualification. Per-query engine limits remain identical.
+Nested session chains can exhaust the 20-second query budget under concurrent
+load. Preserve failed reports and verify isolated retries against identical SQL
+and unchanged limits; a retry does not make the original campaign successful.
 
 The engine command uses the pinned Antalya image from `src/process.rs` with an
 isolated table per case (Memory, or MergeTree for tagged JSON), no network, two CPUs,

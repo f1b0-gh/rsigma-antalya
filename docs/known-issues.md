@@ -12,7 +12,7 @@ Sliding expiry uses a monotone watermark: the maximum timestamp admitted to
 correlation evaluation or supplied by explicit eviction. Decoder/filter/routing
 drops and errors do not enter that clock domain. It removes expired entries from every position while
 preserving arrival order and original evidence timestamps. Expired late input
-does not update correlation state. Snapshot schema 7 retains the watermark,
+does not update correlation state. Snapshot schema 8 retains the watermark,
 including when the retained correlation state is empty.
 
 Reproduction: the `late-outside-window` case in

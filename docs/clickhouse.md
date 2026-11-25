@@ -85,7 +85,7 @@ before authorization. Detection-only query defaults are unchanged.
 In this table, `text_expr(field)` denotes the emitted inline scalar conversion
 expression, not a server function to install. It preserves strings and NULL,
 formats physical Float64 and promoted Float32 values like the evaluator, and
-converts UInt64 values above Int64's maximum through Float64 as the evaluator does.
+preserves the exact decimal text of UInt64 values.
 
 | Sigma modifier | ClickHouse SQL |
 |----------------|----------------|
@@ -96,11 +96,11 @@ converts UInt64 values above Int64's maximum through Float64 as the evaluator do
 | wildcards `*`, `?` | `LIKE` after explicit `translateUTF8` simple case folding of values and pattern literals. The mapping comes from the evaluator’s Unicode regex tables and is shared across large lists; anchors follow the substring modifier. |
 | `re` | `match` for RE2-compatible expressions; a bounded SQL automaton for Unicode, directional and CRLF assertions. Both use the evaluator’s parsed Unicode classes, case folding and inline flags. Syntax and compilation-budget errors remain typed. |
 | `cidr` | `toIPv4OrNull(text_expr(field)) BETWEEN toIPv4('lo') AND toIPv4('hi')` (or `toIPv6OrNull` / `toIPv6`), with the range computed at conversion time. `isIPAddressInRange` is not used because it throws on a value that is not an address, failing the whole query. |
-| number, `lt`, `lte`, `gt`, `gte` | Integer literals use checked Int64 parsing and an integer comparison, falling back to a Float64 comparison for fractional or exponent values. The comparison branches remain separate to preserve all Int64 bits, including near 2^53. String parsing preserves signed underflow/overflow and rejects non-Rust syntax; invalid strings do not match. Physical Float64/Float32 values retain their bits; float rule literals (including parsed NaN/infinities) use `reinterpretAsFloat64(toUInt64(bits))` to avoid SQL decimal-parser rounding; floating-literal equality follows the evaluator's absolute epsilon tolerance. |
+| number, `lt`, `lte`, `gt`, `gte` | Integer literals use checked Int64/UInt64 parsing and an Int128 comparison, falling back to a Float64 comparison for fractional or exponent values. The comparison branches remain separate to preserve all Int64/UInt64 bits, including near 2^53. String parsing preserves signed underflow/overflow and rejects non-Rust syntax; invalid strings do not match. Physical Float64/Float32 values retain their bits; float rule literals (including parsed NaN/infinities) use `reinterpretAsFloat64(toUInt64(bits))` to avoid SQL decimal-parser rounding; floating-literal equality follows the evaluator's absolute epsilon tolerance. |
 | boolean | Case-insensitive `true`/`1`/`yes` and `false`/`0`/`no`, matching the evaluator. |
 | `null` value | `field IS NULL` |
 | `exists` | `field IS NOT NULL` / `field IS NULL` |
-| `fieldref` | Default comparison uses scalar text and `lowerUTF8`; `contains`, `startswith`, `endswith` use `positionUTF8`, `startsWith`, `endsWith`. JSON-text and qualified native profiles preserve presence and compare typed values for cased exact equality (including null/null). Raw native/native-JSON profiles retain their legacy text comparison; `cased` drops `lowerUTF8`. |
+| `fieldref` | Default comparison uses scalar text and `lowerUTF8`; `contains`, `startswith`, `endswith` use `positionUTF8`, `startsWith`, `endsWith`. JSON-text and qualified native profiles preserve presence and compare typed values for cased exact equality (including null/null). Native JSON scalar references also retain their types; arrays and objects require the JSON-text or qualified native profiles. Raw flat columns retain their legacy text comparison; `cased` drops `lowerUTF8`. |
 | `neq`, `not` | `NOT ifNull(expr, false)` |
 | keywords | see [Keywords](#keywords) |
 
