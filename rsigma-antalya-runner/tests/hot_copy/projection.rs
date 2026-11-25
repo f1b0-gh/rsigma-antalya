@@ -155,6 +155,16 @@ fn projected_input_requires_the_physical_publication_envelope() -> Result<(), Te
 #[tokio::test]
 #[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
 async fn live_projected_copy_checks_original_schema_receipt_and_release() -> Result<(), TestError> {
+    live_copy(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
+async fn live_contract_copy_preserves_states_through_receipt_recovery() -> Result<(), TestError> {
+    live_copy(true).await
+}
+
+async fn live_copy(states: bool) -> Result<(), TestError> {
     use antalya_rs::{
         AntalyaClient, AuthorizationContext, AuthorizedRequest, Config, Credentials, Endpoint,
         Format, JwtReceiverProfile, Outcome, Query, RemoteTermination,
@@ -194,8 +204,11 @@ async fn live_projected_copy_checks_original_schema_receipt_and_release() -> Res
     let client = AntalyaClient::new(config)?;
     let database = format!("rsigma_projected_{}", Uuid::new_v4().simple());
     let filename = format!("{database}.parquet");
-    let parquet = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/ecspect-scalar/native.parquet");
+    let parquet = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(if states {
+        "tests/fixtures/ecspect-states/native.parquet"
+    } else {
+        "tests/fixtures/ecspect-scalar/native.parquet"
+    });
     if !Command::new("docker")
         .arg("cp")
         .arg(parquet)
@@ -260,7 +273,13 @@ async fn live_projected_copy_checks_original_schema_receipt_and_release() -> Res
         }
     }
     assert_eq!(read.outcome(), Outcome::Succeeded);
-    let selected = projection(&["user", "name"])?;
+    let selected = if states {
+        let descriptor = include_bytes!("../fixtures/ecspect-states/descriptor.json");
+        let contract=rsigma_data::Contract::from_json(br#"{"version":2,"dataset":"identity.events","fields":{"E":{"path":["optional","name"],"column":"E","type":"string","optional":true,"nullable":true,"state_column":"E_state"}}}"#)?;
+        Projection::compile_contract(descriptor, Sha256::digest(descriptor).into(), &contract)?
+    } else {
+        projection(&["user", "name"])?
+    };
     let input = HotCopyInput::projected(
         database.clone(),
         "events".into(),
@@ -270,12 +289,17 @@ async fn live_projected_copy_checks_original_schema_receipt_and_release() -> Res
         &selected,
         "evidence:fixture-selection/1".into(),
     )?;
-    let deployment = deployment("team")?;
+    let deployment = deployment(if states { "a" } else { "team" })?;
+    let start = if states {
+        1_000_000
+    } else {
+        1_794_916_800_000_000
+    };
     let run = Uuid::new_v4();
     let plan = HotCopyPlan::new(
         &deployment,
         run,
-        ScanWindow::new(1_794_916_800_000_000, 1_794_916_800_000_010, 0)?,
+        ScanWindow::new(start, start + 10, 0)?,
         &address,
         input,
     )?;
@@ -304,10 +328,15 @@ async fn live_projected_copy_checks_original_schema_receipt_and_release() -> Res
     restored
         .verify_copy(&client, &receipt, &observation, &grant())
         .await?;
+    let extra = if states {
+        ",toString(countIf(E_state=0)) AS missing,toString(countIf(E_state=1)) AS nulls,toString(countIf(E_state=2)) AS present"
+    } else {
+        ""
+    };
     let request = AuthorizedRequest::new(
         Query::new(
             format!(
-                "SELECT toString(count()) AS rows,toString(uniqExact(event_id)) AS occurrences,toString(countIf(E='alice')) AS matches FROM {database}.{}",
+                "SELECT toString(count()) AS rows,toString(uniqExact(event_id)) AS occurrences,toString(countIf(E='alice')) AS matches{extra} FROM {database}.{}",
                 restored.table_name()
             ),
             Uuid::new_v4().to_string(),
@@ -318,7 +347,19 @@ async fn live_projected_copy_checks_original_schema_receipt_and_release() -> Res
     )?;
     let mut result = client.fetch_authorized_arrow(request).await?;
     let batch = result.next_batch().await?.ok_or(TestError::Fixture)?;
-    for (name, expected) in [("rows", "4"), ("occurrences", "3"), ("matches", "4")] {
+    let expected = if states {
+        vec![
+            ("rows", "6"),
+            ("occurrences", "6"),
+            ("matches", "1"),
+            ("missing", "3"),
+            ("nulls", "1"),
+            ("present", "2"),
+        ]
+    } else {
+        vec![("rows", "4"), ("occurrences", "3"), ("matches", "4")]
+    };
+    for (name, expected) in expected {
         let values = batch
             .column_by_name(name)
             .and_then(|c| c.as_any().downcast_ref::<StringArray>())
@@ -331,7 +372,7 @@ async fn live_projected_copy_checks_original_schema_receipt_and_release() -> Res
     let empty = HotCopyPlan::new(
         &deployment,
         Uuid::new_v4(),
-        ScanWindow::new(1_794_916_800_000_010, 1_794_916_800_000_020, 0)?,
+        ScanWindow::new(start + 10, start + 20, 0)?,
         &address,
         HotCopyInput::projected(
             database.clone(),

@@ -115,7 +115,29 @@ session-history settings. Sources without mappings keep their existing formats.
 
 Set `RSIGMA_ICEBERG_MAPPING=1` alongside the fixture flags above to include the
 live test with distinct hot/cold column names and restored mappings. The mapping
-API does not remove the remaining ECSpect nested-shape or presence restrictions.
+API alone does not add ECSpect state or nested-shape decoding.
+
+For scalar ECSpect data, use `Projection::compile_contract(descriptor, schema_id,
+&contract)` with a flat data contract. The projection reads `null_paths`,
+`absent_paths` and `scalar_paths`, distinguishes absent/null ancestors, checks
+selected physical scalar types and rejects inconsistent rows. It preserves
+exact integers, decimal UInt64 storage and finite Float64 bits. Missing/null
+states can be exposed through the contract's UInt8 state columns.
+
+Bind it with `SourceSpec::projected` before `prepare_qualified_scan`. Restoration
+requires `bind_projection` with the same descriptor and contract. Source mappings
+may rename the publication metadata while preserving identity; they cannot
+redirect the contract's value/state columns to other fields. SDK publication
+validation and retained provenance remain host responsibilities. The older
+`Projection::compile` API remains an unqualified scalar projection.
+
+`RSIGMA_ICEBERG_ECSPECT_STATES=1` enables the snapshot fixture for scalar presence,
+detection, counts and hot overlap. Fields containing arrays or objects, variants
+and shared tree fragments remain unsupported by this contract-aware adapter.
+The existing limits of 16 path components, 64 columns and 128 KiB of projection
+SQL still apply. Source preflight ignores formatting whitespace between type
+tokens, while preserving quoted names, type parameters and column ordering
+inside nested types.
 
 ## Scheduled sessions and filters
 

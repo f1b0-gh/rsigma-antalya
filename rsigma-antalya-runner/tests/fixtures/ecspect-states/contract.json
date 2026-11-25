@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "dataset": "identity.events",
+  "logsource": {"category": "test"},
+  "fields": {
+    "User": {"path": ["optional", "name"], "column": "user_name", "type": "string", "optional": true, "nullable": true, "state_column": "user_state"},
+    "Counter": {"path": ["counter"], "column": "counter", "type": "uint64"},
+    "Bits": {"path": ["bits"], "column": "bits", "type": "float64"}
+  }
+}

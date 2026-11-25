@@ -26,9 +26,10 @@ are rejected; an empty list is an intentional wildcard, not a malformed target.
 Explicit source column mappings allow hot and Iceberg inputs to use different
 physical names while presenting the same typed contract. Original metadata and
 mappings are retained together; restored scans reproduce the selection. Mapping
-performs no implicit casts and preserves ECSpect publication identity. Qualified
-ECSpect nested/presence reconstruction and broader typed normalization remain
-separate restrictions.
+performs no implicit casts and preserves ECSpect publication identity.
+Contract-aware ECSpect scalar projections decode SDK presence sidecars and check
+physical types before conversion. Nested ECSpect shapes, variants, shared tree
+fragments and broader typed normalization remain separate restrictions.
 
 Version 2 JSON text requires a physical nonnullable `String` payload. Recursive
 contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,
@@ -79,9 +80,10 @@ Qualified scans support retained hot tables and explicit Iceberg snapshots.
 They require authoritative metadata, stable event identity and source retention.
 JSON-text payloads require String carriers; tagged payloads accept JSON or String.
 Qualified flat sources require matching output types after declared column
-mappings. ECSpect-projected sources need a
-separate adapter for the data-contract scan gate. No source check can restore
-information already lost by ingestion.
+mappings. ECSpect scalar scans require `Projection::compile_contract` and the
+original descriptor/contract binding; legacy scalar projections remain outside
+the data-contract scan gate. No source check can restore information already
+lost by ingestion.
 
 Scoped `fieldref` reads the left operand from the current array member and the
 right operand from the event root. The raw JSON-text backend preserves missing

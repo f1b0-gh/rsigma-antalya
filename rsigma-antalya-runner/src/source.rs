@@ -24,6 +24,7 @@ use std::{
 pub mod ecspect;
 pub mod hot;
 mod mapping;
+mod metadata;
 mod restore;
 
 #[derive(thiserror::Error)]
@@ -600,6 +601,7 @@ impl SourceManifest {
     pub(crate) fn contract_backend(
         &self,
         payload: Option<ContractPayload<'_>>,
+        contract: Option<&rsigma_data::Contract>,
     ) -> Result<(ClickHouseBackend, BTreeMap<String, String>), SourceError> {
         let first = self.sources.first().ok_or(SourceError::Schema)?;
         self.validate_carriers(payload.and_then(|payload| match payload {
@@ -631,7 +633,26 @@ impl SourceManifest {
         let columns = if payload.is_none() {
             let columns = first.query_columns()?;
             for source in &self.sources {
-                if source.projection.is_some() || source.query_columns()? != columns {
+                if source.projection.is_some() {
+                    let selected = source
+                        .compiled
+                        .as_ref()
+                        .ok_or(SourceError::ProjectionRequired)?;
+                    if selected.contract_id().is_none()
+                        || contract.is_some_and(|c| selected.contract_id() != Some(c.id().as_str()))
+                    {
+                        return Err(SourceError::ProjectionMismatch);
+                    }
+                    for field in contract.into_iter().flat_map(|c| c.fields().values()) {
+                        for name in std::iter::once(&field.column).chain(field.state_column.iter())
+                        {
+                            if source.input_name(name) != Some(name.as_str()) {
+                                return Err(SourceError::ProjectionMismatch);
+                            }
+                        }
+                    }
+                }
+                if source.query_columns()? != columns {
                     return Err(SourceError::Schema);
                 }
             }
@@ -890,13 +911,16 @@ pub(crate) fn prepare_scan_backend(
         ("rsigma_emit_from".into(), Parameter::Int64(window.from)),
     ]));
     if backend.json_string_field.is_some() || !backend.state_fields.is_empty() {
-        source.contract_backend(backend.json_string_field.as_deref().map(|column| {
-            if backend.tagged_json.is_some() {
-                ContractPayload::Tagged(column)
-            } else {
-                ContractPayload::Text(column)
-            }
-        }))?;
+        source.contract_backend(
+            backend.json_string_field.as_deref().map(|column| {
+                if backend.tagged_json.is_some() {
+                    ContractPayload::Tagged(column)
+                } else {
+                    ContractPayload::Text(column)
+                }
+            }),
+            None,
+        )?;
     }
     let prefix = source.prefix(&backend)?;
     if backend.tagged_json.is_some() {
@@ -1124,7 +1148,13 @@ async fn validate_manifest(
                 let name = name.ok_or(SourceError::ChangedSource)?;
                 if name.len() > 128
                     || seen.len() >= 64
-                    || expected.get(name).and_then(Value::as_str) != ty
+                    || !expected
+                        .get(name)
+                        .and_then(Value::as_str)
+                        .zip(ty)
+                        .is_some_and(|(expected, actual)| {
+                            metadata::equivalent_types(expected, actual)
+                        })
                     || !seen.insert(name.to_owned())
                 {
                     return Err(SourceError::ChangedSource);

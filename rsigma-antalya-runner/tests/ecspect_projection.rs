@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, thiserror::Error)]
 enum Error {
     #[error(transparent)]
+    Data(#[from] rsigma_data::Error),
+    #[error(transparent)]
     Projection(#[from] ProjectionError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
@@ -26,7 +28,10 @@ fn engine(sql: &str) -> Result<std::process::Output, Error> {
         io::Write,
         process::{Command, Stdio},
     };
-    let mut child = Command::new(std::env::var("RSIGMA_CLICKHOUSE_LOCAL")?)
+    let command = std::env::var("RSIGMA_CLICKHOUSE_LOCAL")?;
+    let mut parts = command.split_whitespace();
+    let mut child = Command::new(parts.next().ok_or(Error::Fixture)?)
+        .args(parts)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -43,6 +48,39 @@ const TABLE: &str = "CREATE DATABASE fixture; CREATE TABLE fixture.raw (
     tenant String, producer String, occurrence_id String,
     document Tuple(`@timestamp` Nullable(String), event Tuple(dataset Nullable(String), id Nullable(String)),
                    user Tuple(name Nullable(String), count Nullable(Decimal(20,0))))) ENGINE=Memory;";
+
+#[test]
+#[ignore = "requires pinned engine with ECSpect state fixture mounted at /fixture-states"]
+fn real_ecspect_parquet_preserves_scalar_states_and_exact_numbers() -> Result<(), Error> {
+    let bytes = include_bytes!("fixtures/ecspect-states/descriptor.json");
+    let contract=rsigma_data::Contract::from_json(br#"{"version":2,"dataset":"identity.events","fields":{
+        "User":{"path":["optional","name"],"column":"user_name","type":"string","optional":true,"nullable":true,"state_column":"user_state"},
+        "Counter":{"path":["counter"],"column":"counter","type":"uint64"},
+        "Bits":{"path":["bits"],"column":"bits","type":"float64"}
+    }}"#)?;
+    let projection = Projection::compile_contract(bytes, Sha256::digest(bytes).into(), &contract)?;
+    let select = projection.select("fixture", "raw")?;
+    let output = engine(&format!(
+        "CREATE DATABASE fixture; CREATE TABLE fixture.raw ENGINE=Memory AS SELECT * FROM file('/fixture-states/native.parquet',Parquet); SELECT user_state,counter,reinterpretAsUInt64(bits) FROM ({select}) ORDER BY event_id FORMAT TSV;"
+    ))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        concat!(
+            "0\t18446744073709551615\t9223372036854775808\n",
+            "0\t18446744073709551615\t9223372036854775808\n",
+            "0\t18446744073709551615\t9223372036854775808\n",
+            "1\t18446744073709551615\t9223372036854775808\n",
+            "2\t18446744073709551615\t9223372036854775808\n",
+            "2\t18446744073709551615\t9223372036854775808\n"
+        )
+    );
+    Ok(())
+}
 
 fn row(tenant: &str, producer: &str, id: &str, ts: &str) -> String {
     use rsigma_convert::backends::clickhouse::str_literal as s;

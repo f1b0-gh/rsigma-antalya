@@ -10,12 +10,16 @@ use std::{
     io::Write,
     process::{Command, Stdio},
 };
+#[path = "rule_support_engine/ecspect.rs"]
+mod ecspect;
 #[path = "rule_support_engine/mapping.rs"]
 mod mapping;
 #[path = "rule_support_engine/tagged.rs"]
 mod tagged;
 #[derive(Debug, thiserror::Error)]
 enum TestError {
+    #[error(transparent)]
+    Projection(#[from] rsigma_antalya_runner::source::ecspect::ProjectionError),
     #[error(transparent)]
     Source(#[from] rsigma_antalya_runner::source::SourceError),
     #[error(transparent)]

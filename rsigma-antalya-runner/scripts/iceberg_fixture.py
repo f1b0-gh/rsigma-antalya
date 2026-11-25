@@ -167,6 +167,20 @@ INSERT INTO rsigma_ice_fixture.cold_input VALUES
         ice('s3://warehouse/staging/append.parquet')
         current = observe('namespaces/logs/tables/events_cold')
         native = native_fixture(query, ice, observe) if any(os.environ.get(name) == '1' for name in ('RSIGMA_ICEBERG_NATIVE', 'RSIGMA_ICEBERG_MAPPING')) else None
+        ecspect_states = None
+        if os.environ.get('RSIGMA_ICEBERG_ECSPECT_STATES') == '1':
+            parquet = Path(__file__).resolve().parent.parent / 'tests/fixtures/ecspect-states/native.parquet'
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect-states.parquet'])
+            ice('s3://warehouse/staging/ecspect-states.parquet', create=True, table='logs.ecspect_states')
+            states_initial = observe('namespaces/logs/tables/ecspect_states')
+            raw = "s3('http://rustfs:9000/warehouse/staging/ecspect-states.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet')"
+            query(f"CREATE TABLE rsigma_ice_fixture.ecspect_states_raw ENGINE=MergeTree ORDER BY tuple() AS SELECT * FROM {raw}")
+            hot_uuid = query("SELECT toString(uuid) FROM system.tables WHERE database='rsigma_ice_fixture' AND name='ecspect_states_raw' FORMAT TSVRaw").strip()
+            query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/ecspect-states-append.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT * REPLACE('new-producer' AS producer) FROM rsigma_ice_fixture.ecspect_states_raw AS raw WHERE raw.occurrence_id='3' LIMIT 1")
+            ice('s3://warehouse/staging/ecspect-states-append.parquet', table='logs.ecspect_states')
+            ecspect_states = {'initial': states_initial, 'current': observe('namespaces/logs/tables/ecspect_states'), 'hot_uuid': hot_uuid}
         ecspect = None
         if os.environ.get('RSIGMA_ICEBERG_ECSPECT') == '1':
             # Register exact SDK Parquet bytes, preserving its nested layout.
@@ -196,7 +210,7 @@ GRANT SELECT ON system.tables TO team_dmz;
 GRANT SELECT ON system.query_log TO team_dmz;
 GRANT KILL QUERY,SYSTEM FLUSH LOGS ON *.* TO team_dmz;""")
         metadata = work / 'snapshots.json'
-        metadata.write_text(json.dumps({'initial': initial, 'current': current, 'ecspect': ecspect, 'native': native}))
+        metadata.write_text(json.dumps({'initial': initial, 'current': current, 'ecspect': ecspect, 'native': native, 'ecspect_states': ecspect_states}))
         (work / 'native-metadata.tsv').write_text(query("DESCRIBE TABLE rsigma_ice.`logs.events_cold`; SELECT count() FROM rsigma_ice.`logs.events_cold`; SELECT database,name,toString(uuid),engine FROM system.tables WHERE database='rsigma_ice'; SELECT name,type FROM system.columns WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_history; SELECT * FROM system.iceberg_history WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_files;"))
         print(f'Iceberg append fixture ready; artifacts: {work}', flush=True)
         return subprocess.run(sys.argv[1:], env=dict(os.environ, RSIGMA_ICEBERG_METADATA=str(metadata),

@@ -123,3 +123,8 @@ jobs:
         env:
           RSIGMA_CLICKHOUSE_LOCAL: docker run --rm -i --network none --memory 1g --cpus 2 altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf clickhouse local --multiquery --max_threads 1 --max_memory_usage 700000000
         run: cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml --test rule_support_engine -- --ignored --test-threads=1
+      - name: ECSpect Parquet and scalar presence tests
+        env:
+          RSIGMA_ECSPECT_FIXTURE: ${{ github.workspace }}/rsigma-antalya-runner/tests/fixtures/ecspect-scalar
+          RSIGMA_CLICKHOUSE_LOCAL: docker run --rm -i --network none --memory 1g --cpus 2 -v ${{ github.workspace }}/rsigma-antalya-runner/tests/fixtures/ecspect-scalar:/fixture:ro -v ${{ github.workspace }}/rsigma-antalya-runner/tests/fixtures/ecspect-states:/fixture-states:ro altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf clickhouse local --multiquery --max_threads 1 --max_memory_usage 700000000
+        run: cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml --test ecspect_projection -- --ignored --test-threads=1

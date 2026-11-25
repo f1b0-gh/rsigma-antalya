@@ -17,6 +17,8 @@ const RULE: &str = "title: selected\nid: 49f487da-7466-4025-9ee0-55ac847e418c\nl
 
 #[derive(Debug, thiserror::Error)]
 enum TestError {
+    #[error(transparent)]
+    Data(#[from] rsigma_data::Error),
     #[error("LO source intake failed")]
     Lo(#[from] rsigma_antalya_runner::lo::Error),
     #[error("LO engine failed")]

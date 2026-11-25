@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fmt};
 
 mod binding;
+mod contract;
 pub(super) use binding::{ProjectionBinding, validate_raw_columns};
 
 const MAX_DESCRIPTOR: usize = 4 * 1024 * 1024;
@@ -55,6 +56,7 @@ pub struct Projection {
     id: [u8; 32],
     columns: Vec<(String, String)>,
     expressions: Vec<String>,
+    contract: Option<contract::ContractProjection>,
 }
 
 impl Projection {
@@ -168,6 +170,7 @@ impl Projection {
             id: hash.finalize().into(),
             columns,
             expressions,
+            contract: None,
         })
     }
 
@@ -186,6 +189,9 @@ impl Projection {
     pub fn select(&self, database: &str, table: &str) -> Result<String, ProjectionError> {
         identifier(database)?;
         identifier(table)?;
+        if let Some(contract) = &self.contract {
+            return contract.select(database, table, &self.columns);
+        }
         Ok(format!(
             "SELECT {} FROM {}.{}",
             self.expressions.join(", "),
@@ -225,7 +231,13 @@ fn expression(path: &[&str]) -> String {
 }
 
 fn timestamp() -> String {
-    let raw = "tupleElement(`document`, '@timestamp')";
+    format!(
+        "{} AS `ts`",
+        timestamp_value("tupleElement(`document`, '@timestamp')")
+    )
+}
+
+fn timestamp_value(raw: &str) -> String {
     let parsed = format!("parseDateTime64BestEffortOrNull({raw}, 6, 'UTC')");
     // Reject precision loss, noncanonical UTC input, invalid dates normalized by
     // the engine, and missing timestamps. No OrNull filter can hide a bad row.
@@ -235,6 +247,6 @@ fn timestamp() -> String {
         "arrayElement([assumeNotNull({parsed})], 1 + throwIf(\
         isNull({parsed}) OR NOT ifNull(match({raw}, {pattern}), false) \
         OR ifNull(formatDateTime({parsed}, '%Y-%m-%dT%H:%i:%S', 'UTC') != substring({raw}, 1, 19), true), \
-        'RSigma: invalid ECSpect microsecond timestamp')) AS `ts`"
+        'RSigma: invalid ECSpect microsecond timestamp'))"
     )
 }
