@@ -3134,13 +3134,14 @@ index 0000000000000000000000000000000000000000..c96125337a2686b7548775e5fb5bfa92
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e6a635c5d55cb9b7051a6e5532d61609af0f44ef
+index 0000000000000000000000000000000000000000..175e36a152b3d393a8cf226726e2686c055f2fc0
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,456 @@
 +//! Read typed leaves from the original document. Raw fragments are structural
 +//! probes only: JSONExtractRaw normalizes numbers and cannot carry value types.
 +mod fieldref;
++mod keyword;
 +mod structured;
 +
 +use super::{ClickHouseBackend, quote_ident, str_literal};
@@ -3655,6 +3656,384 @@ index 0000000000000000000000000000000000000000..e419b2a77f9a232377eb81f6e0261285
 +        ))
 +    }
 +}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f39e549391731618820c0a1534a50441bd7434cc
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword.rs
+@@ -0,0 +1,259 @@
++//! Whole-event keywords visit values, never serialized keys or punctuation.
++//! Tag numeric tokens before subtree extraction can erase integer/float types.
++use super::{ClickHouseBackend, quote_ident, str_literal};
++use crate::error::{ConvertError, Result};
++use crate::{backend::Backend, state::ConversionState};
++use rsigma_ir::{IrDetectionItem, IrMatcher, IrPattern, IrPatternPart, IrStrOp};
++mod lowercase;
++
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
++}
++
++/// serde_json's finite Float64 representation uses the shortest even-tie
++/// decimal, fixed notation for decimal exponents -5..=15, and `.0` for whole
++/// floating values. This is deliberately distinct from Rust f64 Display.
++fn float_text(value: &str) -> String {
++    let rendered = "toString(__rsigma_kw_float)";
++    let mantissa = "replaceAll(arrayElement(__rsigma_kw_parts, 1), '-', '')";
++    let point = format!(
++        "toInt32OrZero(arrayElement(__rsigma_kw_parts, 2)) + toInt32(if(position({mantissa}, '.') = 0, length({mantissa}), position({mantissa}, '.') - 1)) - toInt32(length(__rsigma_kw_digits) - length(replaceRegexpOne(__rsigma_kw_digits, '^0+', '')))"
++    );
++    let digits = "__rsigma_kw_significant";
++    let pos = "__rsigma_kw_point";
++    let scientific = format!(
++        "concat(substring({digits}, 1, 1), if(length({digits}) > 1, concat('.', substring({digits}, 2)), ''), 'e', if({pos} > 0, '+', ''), toString({pos} - 1))"
++    );
++    let left_zeros = format!("repeat('0', toUInt32(least(324, greatest(0, -{pos}))))");
++    let right_zeros = format!(
++        "repeat('0', toUInt32(least(309, greatest(0, {pos} - toInt32(length({digits}))))))"
++    );
++    let fixed = format!(
++        "multiIf({pos} <= 0, concat('0.', {left_zeros}, {digits}), {pos} >= length({digits}), concat({digits}, {right_zeros}, '.0'), concat(substring({digits}, 1, greatest(1, {pos})), '.', substring({digits}, greatest(1, {pos} + 1))))"
++    );
++    let body = format!(
++        "if(__rsigma_kw_float = 0, if(bitTest(reinterpretAsUInt64(__rsigma_kw_float), 63), '-0.0', '0.0'), concat(if(__rsigma_kw_float < 0, '-', ''), if({pos} < -4 OR {pos} > 16, {scientific}, {fixed})))"
++    );
++    let body = bind(
++        digits,
++        "replaceRegexpOne(replaceRegexpOne(__rsigma_kw_digits, '^0+', ''), '0+$', '')",
++        &bind(pos, &point, &body),
++    );
++    let body = bind(
++        "__rsigma_kw_digits",
++        &format!("replaceAll({mantissa}, '.', '')"),
++        &body,
++    );
++    let body = bind(
++        "__rsigma_kw_parts",
++        &format!("splitByChar('e', {rendered})"),
++        &body,
++    );
++    bind("__rsigma_kw_float", value, &body)
++}
++
++fn number_text() -> String {
++    // JSON is already validated. Preserve UInt64 rather than applying the
++    // evaluator's separate EventValue promotion used by field predicates.
++    let integer = "NOT match(__rsigma_kw_number, '[.eE]') AND __rsigma_kw_number != '-0' AND if(startsWith(__rsigma_kw_number, '-'), length(__rsigma_kw_number) < 20 OR (length(__rsigma_kw_number) = 20 AND __rsigma_kw_number <= '-9223372036854775808'), length(__rsigma_kw_number) < 20 OR (length(__rsigma_kw_number) = 20 AND __rsigma_kw_number <= '18446744073709551615'))";
++    let parsed = super::super::numeric::parse_float("__rsigma_kw_number");
++    let floating = float_text(&format!("ifNull({parsed}, toFloat64(0))"));
++    bind(
++        "__rsigma_kw_number",
++        "substring(__rsigma_kw_tag, 2)",
++        &format!("if({integer}, __rsigma_kw_number, {floating})"),
++    )
++}
++
++fn needs_lowercase(matcher: &IrMatcher) -> bool {
++    let mut pending = vec![matcher];
++    while let Some(matcher) = pending.pop() {
++        match matcher {
++            IrMatcher::Str {
++                pattern,
++                case_insensitive: true,
++                ..
++            } if !pattern.has_wildcards() => return true,
++            IrMatcher::NumericEq(_) => return true,
++            IrMatcher::AnyOf(items) | IrMatcher::AllOf(items) => pending.extend(items),
++            IrMatcher::Not(inner) => pending.push(inner),
++            _ => {}
++        }
++    }
++    false
++}
++
++impl ClickHouseBackend {
++    pub(in crate::backends::clickhouse) fn text_keyword_matcher(
++        &self,
++        matcher: &IrMatcher,
++        state: &mut ConversionState,
++    ) -> Result<String> {
++        if !self.keyword_scope {
++            return self.bind_keyword_values(needs_lowercase(matcher), |bound| {
++                bound.text_keyword_matcher(matcher, state)
++            });
++        }
++        match matcher {
++            IrMatcher::Str {
++                op: IrStrOp::Exact | IrStrOp::Contains,
++                pattern,
++                case_insensitive,
++            } => {
++                crate::backend::reject_nul_pattern("ClickHouse", pattern)?;
++                self.keyword_pattern(pattern, *case_insensitive)
++            }
++            IrMatcher::AnyOf(items) | IrMatcher::AllOf(items) => {
++                let all = matches!(matcher, IrMatcher::AllOf(_));
++                if items.is_empty() {
++                    return Ok(if all { "true" } else { "false" }.into());
++                }
++                let parts = items
++                    .iter()
++                    .map(|item| {
++                        self.text_keyword_matcher(item, state)
++                            .map(|sql| format!("({sql})"))
++                    })
++                    .collect::<Result<Vec<_>>>()?;
++                Ok(parts.join(if all { " AND " } else { " OR " }))
++            }
++            IrMatcher::Not(inner) => {
++                self.convert_condition_not(&self.text_keyword_matcher(inner, state)?)
++            }
++            _ => crate::ir_convert::default_convert_ir_detection_item(
++                self,
++                &IrDetectionItem {
++                    field: None,
++                    matcher: matcher.clone(),
++                    exists: None,
++                },
++                state,
++            ),
++        }
++    }
++
++    pub(in crate::backends::clickhouse) fn text_keyword(
++        &self,
++        pattern: &IrPattern,
++    ) -> Result<String> {
++        self.keyword_pattern(pattern, true)
++    }
++    fn keyword_pattern(&self, pattern: &IrPattern, case_insensitive: bool) -> Result<String> {
++        let expression = if let Some(plain) = pattern.as_plain() {
++            let (plain, values) = if case_insensitive {
++                (plain.to_lowercase(), "__rsigma_kw_lower_values")
++            } else {
++                (plain, "__rsigma_kw_values")
++            };
++            format!(
++                "arrayExists(v -> position(v, {}) > 0, {values})",
++                str_literal(&plain)
++            )
++        } else {
++            let mut regex = String::new();
++            for part in &pattern.parts {
++                match part {
++                    IrPatternPart::Literal(text) => regex.push_str(&regex::escape(text)),
++                    IrPatternPart::WildcardMulti => regex.push_str(".*"),
++                    IrPatternPart::WildcardSingle => regex.push('.'),
++                }
++            }
++            let regex = super::super::re2::translate(
++                &regex,
++                crate::backend::RegexFlags {
++                    case_insensitive,
++                    multiline: false,
++                    dotall: true,
++                    cased: false,
++                },
++            )?;
++            format!(
++                "arrayExists(v -> match(v, {}), __rsigma_kw_values)",
++                str_literal(&regex)
++            )
++        };
++        if self.keyword_scope {
++            Ok(expression)
++        } else {
++            self.bind_keyword_values(case_insensitive && !pattern.has_wildcards(), |_| {
++                Ok(expression)
++            })
++        }
++    }
++
++    fn bind_keyword_values(
++        &self,
++        lowercase: bool,
++        read: impl FnOnce(&Self) -> Result<String>,
++    ) -> Result<String> {
++        let mut bound = self.clone();
++        bound.keyword_scope = true;
++        let expression = read(&bound)?;
++        // Preserve every original character. Numeric tokens followed by a
++        // colon stay unquoted, so invalid numeric object keys cannot become
++        // valid string keys. Validation happens after number tagging because
++        // the engine rejects some integers that serde parses as finite f64.
++        let tokens = str_literal(
++            r#""(?:[^"\\]|\\.)*"(?:\s*:)?|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:\s*:)?|[\s\S]"#,
++        );
++        let numeric = str_literal(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z");
++        let parsed = super::super::numeric::parse_float("__rsigma_kw_token");
++        let tagged_number = format!(
++            "if(throwIf(match(__rsigma_kw_token, {numeric}) AND NOT ifNull(isFinite({parsed}), false), 'RSigma: non-finite JSON keyword number') = 0, concat('\"n', __rsigma_kw_token, '\"'), '')"
++        );
++        let tagged = format!(
++            "arrayStringConcat(arrayMap(__rsigma_kw_token -> multiIf(endsWith(__rsigma_kw_token, ':'), __rsigma_kw_token, startsWith(__rsigma_kw_token, '\"'), concat('\"s', substring(__rsigma_kw_token, 2)), match(__rsigma_kw_token, {numeric}), {tagged_number}, __rsigma_kw_token), extractAll(__rsigma_kw_document, {tokens})))"
++        );
++        let number = number_text();
++        let leaf = bind(
++            "__rsigma_kw_tag",
++            "JSONExtractString(__rsigma_kw_node)",
++            &format!(
++                "if(JSONType(__rsigma_kw_node) = 'String', [if(startsWith(__rsigma_kw_tag, 's'), substring(__rsigma_kw_tag, 2), {number})], [])"
++            ),
++        );
++        // Traverse all visited nodes, even after a match: duplicate keys must
++        // not be hidden behind an early successful predicate. Sixty-four
++        // levels reproduce JsonEvent's MAX_NESTING_DEPTH, including the root.
++        let children = "arrayConcat(JSONExtractArrayRaw(__rsigma_kw_node), arrayMap(kv -> kv.2, JSONExtractKeysAndValuesRaw(__rsigma_kw_node)))";
++        let duplicate = "length(JSONExtractKeys(__rsigma_kw_node)) != length(arrayDistinct(JSONExtractKeys(__rsigma_kw_node)))";
++        let nodes = format!(
++            "arrayMap(__rsigma_kw_node -> ({leaf}, {children}, toUInt8({duplicate})), __rsigma_kw_walk.1)"
++        );
++        let step = bind(
++            "__rsigma_kw_nodes",
++            &nodes,
++            "(arrayFlatten(arrayMap(n -> n.2, __rsigma_kw_nodes)), arrayConcat(__rsigma_kw_walk.2, arrayFlatten(arrayMap(n -> n.1, __rsigma_kw_nodes))), toUInt8(__rsigma_kw_walk.3 OR arrayExists(n -> n.3, __rsigma_kw_nodes)))",
++        );
++        let walk = format!(
++            "arrayFold((__rsigma_kw_walk, __rsigma_kw_depth) -> {step}, range(64), ([__rsigma_kw_root], CAST([], 'Array(String)'), toUInt8(0)))"
++        );
++        let expression = if lowercase {
++            bind(
++                "__rsigma_kw_lower_values",
++                &format!("arrayMap(v -> {}, __rsigma_kw_values)", lowercase::sql("v")),
++                &expression,
++            )
++        } else {
++            expression
++        };
++        let matched = bind("__rsigma_kw_values", "__rsigma_kw_result.2", &expression);
++        let checked = format!(
++            "if(throwIf(__rsigma_kw_result.3, 'RSigma: duplicate keys in keyword event') = 0, {matched}, false)"
++        );
++        let result = bind("__rsigma_kw_result", &walk, &checked);
++        let valid = format!(
++            "if(throwIf(NOT isValidJSON(__rsigma_kw_root) OR JSONType(__rsigma_kw_root) != 'Object', 'RSigma: invalid JSON keyword document') = 0, {result}, false)"
++        );
++        let result = bind("__rsigma_kw_root", &tagged, &valid);
++        let column = quote_ident(
++            self.json_string_field
++                .as_deref()
++                .ok_or(ConvertError::UnsupportedKeyword)?,
++        )?;
++        let document = format!(
++            "if(throwIf(length({column}) > 1048576, 'RSigma: keyword document exceeds 1 MiB') = 0, {column}, '')"
++        );
++        Ok(bind("__rsigma_kw_document", &document, &result))
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword/lowercase.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword/lowercase.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fdf069ee3a
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword/lowercase.rs
+@@ -0,0 +1,107 @@
++//! Emit Rust's Unicode lowercase semantics without relying on the engine's
++//! Unicode version. Contextual final sigma uses the same standard library as
++//! the evaluator; wildcard matching has separate regex case-fold semantics.
++use super::{bind, str_literal};
++use std::sync::LazyLock;
++
++struct Tables {
++    from: String,
++    to: String,
++    expanded: Vec<(char, String)>,
++    cased: String,
++    ignorable: String,
++}
++static TABLES: LazyLock<Tables> = LazyLock::new(build);
++
++fn range(ranges: &mut Vec<(u32, u32)>, value: u32) {
++    if let Some(last) = ranges.last_mut()
++        && last.1 + 1 == value
++    {
++        last.1 = value;
++    } else {
++        ranges.push((value, value));
++    }
++}
++fn pattern(ranges: &[(u32, u32)]) -> String {
++    let mut pattern = String::from("[");
++    for (first, last) in ranges {
++        pattern.push_str(&format!("\\x{{{first:x}}}"));
++        if first != last {
++            pattern.push_str(&format!("-\\x{{{last:x}}}"));
++        }
++    }
++    pattern.push(']');
++    pattern
++}
++fn build() -> Tables {
++    let mut from = String::new();
++    let mut to = String::new();
++    let mut expanded = Vec::new();
++    let mut cased = Vec::new();
++    let mut ignorable = Vec::new();
++    let mut probe = String::with_capacity(16);
++    for code in 0..=0x10ffff {
++        let Some(ch) = char::from_u32(code) else {
++            continue;
++        };
++        let mut lowercase = ch.to_lowercase();
++        if let Some(first) = lowercase.next() {
++            if lowercase.next().is_some() {
++                expanded.push((ch, ch.to_lowercase().collect()));
++            } else if first != ch {
++                from.push(ch);
++                to.push(first);
++            }
++        }
++        // Ask the actual Rust contextual lowercase implementation whether this
++        // scalar is a non-ignorable cased character or transparent to sigma.
++        // This avoids copying/versioning Unicode property data independently.
++        probe.clear();
++        probe.push_str("AΣ");
++        probe.push(ch);
++        if probe.to_lowercase().chars().nth(1) == Some('σ') {
++            range(&mut cased, code);
++        } else {
++            probe.push('A');
++            if probe.to_lowercase().chars().nth(1) == Some('σ') {
++                range(&mut ignorable, code);
++            }
++        }
++    }
++    Tables {
++        from,
++        to,
++        expanded,
++        cased: pattern(&cased),
++        ignorable: pattern(&ignorable),
++    }
++}
++
++pub(super) fn sql(value: &str) -> String {
++    let table = &*TABLES;
++    let classes = format!(
++        "arrayMap(c -> toUInt8(multiIf(match(c, {}), 0, match(c, {}), 1, 2)), __rsigma_lower_chars)",
++        str_literal(&table.ignorable),
++        str_literal(&table.cased)
++    );
++    let contextual = "arrayStringConcat(arrayMap((c, before, after) -> if(c = 'Σ' AND before = 1 AND after != 1, 'ς', c), __rsigma_lower_chars, arrayPopBack(arrayFill(x -> x != 0, arrayPushFront(__rsigma_lower_classes, toUInt8(2)))), arrayPopFront(arrayReverseFill(x -> x != 0, arrayPushBack(__rsigma_lower_classes, toUInt8(2))))))";
++    let contextual = bind("__rsigma_lower_classes", &classes, contextual);
++    let contextual = bind(
++        "__rsigma_lower_chars",
++        &format!("extractAll(if(position({value}, 'Σ') = 0, '', {value}), '(?s).')"),
++        &contextual,
++    );
++    let mut text = format!("if(position({value}, 'Σ') = 0, {value}, {contextual})");
++    for (ch, expanded) in &table.expanded {
++        text = format!(
++            "replaceAll({text}, {}, {})",
++            str_literal(&ch.to_string()),
++            str_literal(expanded)
++        );
++    }
++    format!(
++        "translateUTF8({text}, {}, {})",
++        str_literal(&table.from),
++        str_literal(&table.to)
++    )
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..30beb39b94f4cee55b09f488bf02b5cb91fc4a9a
@@ -3867,10 +4246,10 @@ index 0000000000000000000000000000000000000000..30beb39b94f4cee55b09f488bf02b5cb
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ababd450e2f7badfc5e1dcc86e1fd429bd169355
+index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd29804006
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,1915 @@
+@@ -0,0 +1,1916 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -4089,23 +4468,12 @@ index 0000000000000000000000000000000000000000..ababd450e2f7badfc5e1dcc86e1fd429
 +    })
 +}
 +
-+/// Render a numeric literal for SQL, rejecting values ClickHouse cannot parse.
-+fn number_text(value: NumericLiteral) -> Result<String> {
-+    match value {
-+        NumericLiteral::Integer(i) => Ok(i.to_string()),
-+        NumericLiteral::Float(f) if f.is_finite() => Ok(value.to_string()),
-+        NumericLiteral::Float(f) => Err(ConvertError::UnsupportedValue(format!(
-+            "non-finite number {f} has no ClickHouse literal"
-+        ))),
-+    }
-+}
-+
 +/// Avoid the SQL parser's approximate Float64 literal conversion, including
-+/// underflow of subnormal constants. Keywords still use the Sigma text above.
++/// underflow of subnormal constants. Keywords separately use Sigma display text.
 +fn number_literal(value: NumericLiteral) -> Result<String> {
 +    match value {
 +        NumericLiteral::Float(f) => Ok(format!("reinterpretAsFloat64(toUInt64({}))", f.to_bits())),
-+        other => number_text(other),
++        NumericLiteral::Integer(i) => Ok(i.to_string()),
 +    }
 +}
 +
@@ -4388,6 +4756,7 @@ index 0000000000000000000000000000000000000000..ababd450e2f7badfc5e1dcc86e1fd429
 +    pub json_string_field: Option<String>,
 +    json_scope: Option<Vec<json_text::Location>>,
 +    json_scope_depth: usize,
++    keyword_scope: bool,
 +    /// Flat columns declared by the caller's schema profile as scalar arrays.
 +    /// The execution host must verify these types against the source schema.
 +    pub array_fields: HashSet<String>,
@@ -4541,6 +4910,7 @@ index 0000000000000000000000000000000000000000..ababd450e2f7badfc5e1dcc86e1fd429
 +            session_history_start: None,
 +            json_scope: None,
 +            json_scope_depth: 0,
++            keyword_scope: false,
 +            array_fields: HashSet::new(),
 +            keyword_field: None,
 +            settings: Vec::new(),
@@ -5001,9 +5371,9 @@ index 0000000000000000000000000000000000000000..ababd450e2f7badfc5e1dcc86e1fd429
 +        )))
 +    }
 +
-+    /// A keyword (unbound) search for a `LIKE` pattern body, which already
-+    /// carries its `%` anchors.
++    /// Render a keyword search for the configured source profile.
 +    ///
++    /// - JSON text: typed recursive value search with evaluator casing.
 +    /// - `keyword_field`: that column.
 +    /// - flat columns: each column of the row as text, so a wildcard never
 +    ///   spans two fields.
@@ -5011,7 +5381,7 @@ index 0000000000000000000000000000000000000000..ababd450e2f7badfc5e1dcc86e1fd429
 +    ///   The pattern is JSON-escaped to match the encoded text.
 +    fn keyword_expr(&self, pattern: &IrPattern) -> Result<String> {
 +        if self.json_string_field.is_some() && self.keyword_field.is_none() {
-+            return Err(ConvertError::UnsupportedKeyword);
++            return self.text_keyword(pattern);
 +        }
 +        match (&self.keyword_field, &self.json_field) {
 +            (Some(k), _) => Ok(format!(
@@ -5316,6 +5686,10 @@ index 0000000000000000000000000000000000000000..ababd450e2f7badfc5e1dcc86e1fd429
 +        if self.json_scope.is_some() && item.field.is_none() {
 +            return self.scoped_item(item, state);
 +        }
++        if item.field.is_none() && self.json_string_field.is_some() && self.keyword_field.is_none()
++        {
++            return self.text_keyword_matcher(&item.matcher, state);
++        }
 +        if let Some(field) = item.field.as_deref()
 +            && (!field_has_positional_index(field) || self.supports_field_index())
 +        {
@@ -5376,6 +5750,12 @@ index 0000000000000000000000000000000000000000..ababd450e2f7badfc5e1dcc86e1fd429
 +                },
 +                state,
 +            );
++        }
++        if let rsigma_ir::IrDetection::Keywords(matcher) = det
++            && self.json_string_field.is_some()
++            && self.keyword_field.is_none()
++        {
++            return self.text_keyword_matcher(matcher, state);
 +        }
 +        crate::ir_convert::default_convert_ir_detection(self, det, state)
 +    }
@@ -5590,7 +5970,7 @@ index 0000000000000000000000000000000000000000..ababd450e2f7badfc5e1dcc86e1fd429
 +        _state: &mut ConversionState,
 +    ) -> Result<String> {
 +        reject_nul_pattern("ClickHouse", pattern)?;
-+        if pattern.parts.is_empty() {
++        if pattern.parts.is_empty() && self.json_string_field.is_none() {
 +            return Err(ConvertError::UnsupportedKeyword);
 +        }
 +        self.keyword_expr(pattern)
@@ -5601,7 +5981,7 @@ index 0000000000000000000000000000000000000000..ababd450e2f7badfc5e1dcc86e1fd429
 +        value: NumericLiteral,
 +        _state: &mut ConversionState,
 +    ) -> Result<String> {
-+        let text = number_text(value)?;
++        let text = value.to_string();
 +        self.keyword_expr(&IrPattern {
 +            parts: vec![IrPatternPart::Literal(text)],
 +        })
@@ -7416,10 +7796,10 @@ index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c
                  .into_iter()
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..11e2579d6b7c3f4351f398d0773afd54a0b285b8
+index 0000000000000000000000000000000000000000..86245f9ffcdec3806fd8392c949f7db221d41ae2
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2729 @@
+@@ -0,0 +1,2733 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -7439,6 +7819,8 @@ index 0000000000000000000000000000000000000000..11e2579d6b7c3f4351f398d0773afd54
 +    Eval(#[from] rsigma_eval::error::EvalError),
 +    #[error(transparent)]
 +    Environment(#[from] std::env::VarError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
 +    #[error(transparent)]
 +    Float(#[from] std::num::ParseFloatError),
 +    #[error(transparent)]
@@ -7467,6 +7849,8 @@ index 0000000000000000000000000000000000000000..11e2579d6b7c3f4351f398d0773afd54
 +mod field_state;
 +#[path = "clickhouse_regressions/json_text.rs"]
 +mod json_text;
++#[path = "clickhouse_regressions/keywords.rs"]
++mod keywords;
 +#[path = "clickhouse_regressions/ordinary_numeric.rs"]
 +mod ordinary_numeric;
 +#[path = "clickhouse_regressions/sessions.rs"]
@@ -11149,6 +11533,216 @@ index 0000000000000000000000000000000000000000..2102ae1676861fab2b4da32d070996a4
 +        );
 +        assert_eq!(execute(&sql)?, expected, "{raw}");
 +    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/keywords.rs b/crates/rsigma-convert/tests/clickhouse_regressions/keywords.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c1d6fa6700b3e47569aa5049fbd662028470ff7
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/keywords.rs
+@@ -0,0 +1,204 @@
++use super::*;
++use rsigma_convert::backends::clickhouse::str_literal;
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn keyword_json_numbers_match_serde_spelling() -> TestResult<()> {
++    let query = one_query(
++        "title: keywords\nlogsource: {category: test}\ndetection: {s: [sentinel], condition: s}\n",
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    // Compare full strings so a wrong rendering cannot pass by substring.
++    // The execution matrix separately tests the unmodified keyword predicate.
++    assert!(query.contains("position(v, 'sentinel') > 0"));
++    let query = query.replace("position(v, 'sentinel') > 0", "v = expected");
++    let mut values = vec![
++        serde_json::json!(i64::MIN),
++        serde_json::json!(i64::MAX),
++        serde_json::json!(u64::MAX),
++        serde_json::json!(0),
++    ];
++    for value in [
++        0.0,
++        -0.0,
++        1.0,
++        -1.0,
++        1e-5,
++        1e-6,
++        1e15,
++        1e16,
++        f64::MIN_POSITIVE,
++        f64::MAX,
++        f64::from_bits(1),
++        f64::from_bits(2),
++        1.2345678901234567,
++        0.00009999999999999999,
++    ] {
++        values.push(serde_json::json!(value));
++    }
++    let mut bits = 0x8c12_3749_bfad_8931_u64;
++    for _ in 0..512 {
++        bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
++        let value = f64::from_bits(bits);
++        if value.is_finite() {
++            values.push(serde_json::json!(value));
++        }
++    }
++    let mut sql = String::from(
++        "CREATE TABLE security_events(id UInt32, data String, expected String) ENGINE=Memory; INSERT INTO security_events VALUES ",
++    );
++    for (i, value) in values.iter().enumerate() {
++        if i > 0 {
++            sql.push(',');
++        }
++        sql.push_str(&format!(
++            "({i},{},{})",
++            str_literal(&format!("{{\"n\":{value}}}")),
++            str_literal(&value.to_string())
++        ));
++    }
++    let extra = [
++        "-0",
++        "18446744073709551616",
++        "-9223372036854775809",
++        "999999999999999999999999999999999999",
++        "1e-999",
++        "-1e-999",
++        "1.00000000000000011102230246251565404236316680908203125",
++    ];
++    for (i, raw) in extra.iter().enumerate() {
++        let number: serde_json::Value = serde_json::from_str(raw)?;
++        sql.push_str(&format!(
++            ",({},{},{})",
++            values.len() + i,
++            str_literal(&format!("{{\"n\":{raw}}}")),
++            str_literal(&number.to_string())
++        ));
++    }
++    sql.push_str(&format!("; SELECT count() FROM ({query});"));
++    assert_eq!(execute(&sql)?, format!("{}\n", values.len() + extra.len()));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn keyword_json_checks_duplicates_even_after_a_match() -> TestResult<()> {
++    let query = one_query(
++        "title: keywords\nlogsource: {category: test}\ndetection: {s: [needle], condition: s}\n",
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    for document in [
++        r#"{"a":"needle","a":"other"}"#,
++        r#"{"a":"needle","z":{"x":"first","x":"last"}}"#,
++        r#"{"a":"needle","z":[{"x":"first","x":"last"}]}"#,
++        r#"{"a":"needle","z":{"x":0,"\u0078":1}}"#,
++        r#"{1:2}"#,
++        r#"{"a":-}"#,
++        r#"{"a":+1}"#,
++        r#"{"a":01}"#,
++        r#"{"a":.1}"#,
++        r#"{"a":1.}"#,
++        r#"{"a":1e}"#,
++        r#"{"a":1e999}"#,
++        r#"{"a":"\q"}"#,
++        r#"{"a":"\uD800"}"#,
++        r#"{"a":"\uDC00"}"#,
++        r#"{"a":true false}"#,
++        r#"{"a":"unfinished}"#,
++        "[]",
++    ] {
++        let error = execute(&format!("CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});", str_literal(document))).err().ok_or(TestError::Missing("duplicate keyword document rejection"))?;
++        assert!(
++            error
++                .to_string()
++                .contains("Code: 395. DB::Exception: RSigma:"),
++            "{error}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn keyword_json_uses_evaluator_depth_and_shares_large_list_scan() -> TestResult<()> {
++    let words = (0..128)
++        .map(|i| format!("needle{i}"))
++        .collect::<Vec<_>>()
++        .join(", ");
++    let query = one_query(
++        &format!(
++            "title: keywords\nlogsource: {{category: test}}\ndetection: {{s: [{words}], condition: s}}\n"
++        ),
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    assert!(query.len() < 100_000, "{} bytes", query.len());
++    assert_eq!(query.matches("arrayFold(").count(), 1);
++    let mut sql =
++        String::from("CREATE TABLE security_events(id UInt32, data String) ENGINE=Memory;");
++    for (i, depth) in [0, 9, 61, 62, 63, 64].into_iter().enumerate() {
++        let document = format!(
++            "{{\"value\":{}\"needle127\"{}}}",
++            "[".repeat(depth),
++            "]".repeat(depth)
++        );
++        sql.push_str(&format!(
++            "INSERT INTO security_events VALUES ({i},{});",
++            str_literal(&document)
++        ));
++    }
++    sql.push_str(&format!("SELECT id FROM ({query}) ORDER BY id;"));
++    assert_eq!(execute(&sql)?, "0\n1\n2\n3\n");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn keyword_json_unicode_lowercase_matches_rust() -> TestResult<()> {
++    let query = one_query(
++        "title: keywords\nlogsource: {category: test}\ndetection: {s: [sentinel], condition: s}\n",
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    assert!(query.contains("position(v, 'sentinel') > 0"));
++    let query = query.replace("position(v, 'sentinel') > 0", "v = expected");
++    let mut values = vec![
++        "".to_owned(),
++        "\nΣ\n".into(),
++        "Ο'Σ".into(),
++        "AΣ\u{301}".into(),
++    ];
++    for code in 0..=0x10ffff {
++        let Some(ch) = char::from_u32(code) else {
++            continue;
++        };
++        if ch.to_lowercase().to_string() != ch.to_string() || code % 997 == 0 {
++            values.push(ch.to_string());
++            values.push(format!("AΣ{ch}"));
++            values.push(format!("AΣ{ch}A"));
++        }
++    }
++    let mut sql = String::from(
++        "CREATE TABLE security_events(id UInt32,data String,expected String) ENGINE=Memory;",
++    );
++    for (offset, chunk) in values.chunks(128).enumerate() {
++        sql.push_str("INSERT INTO security_events VALUES ");
++        for (i, value) in chunk.iter().enumerate() {
++            if i > 0 {
++                sql.push(',');
++            }
++            sql.push_str(&format!(
++                "({},{},{})",
++                offset * 128 + i,
++                str_literal(&serde_json::json!({"v":value}).to_string()),
++                str_literal(&value.to_lowercase())
++            ));
++        }
++        sql.push(';');
++    }
++    sql.push_str(&format!("SELECT groupArray(id) FROM (SELECT id FROM security_events WHERE id NOT IN (SELECT id FROM ({query})) LIMIT 10);"));
++    assert_eq!(execute(&sql)?, "[]\n");
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs b/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs
@@ -15279,6 +15873,19 @@ index 0000000000000000000000000000000000000000..a43f77750e739a3addbce8e1b5066aba
 +fn golden_wildcard() -> Result<(), GoldenError> {
 +    run_golden("wildcard")
 +}
+diff --git a/crates/rsigma-eval/Cargo.toml b/crates/rsigma-eval/Cargo.toml
+index ccaa6afbf39335d13658dc5297c356a97319333a..9d90c20a832fe35f7fc324713e9fd3c74e1bc846 100644
+--- a/crates/rsigma-eval/Cargo.toml
++++ b/crates/rsigma-eval/Cargo.toml
+@@ -17,7 +17,7 @@ daachorse-index = ["dep:daachorse"]
+ rsigma-parser = { path = "../rsigma-parser", version = "0.27.0", default-features = false }
+ rsigma-ir = { path = "../rsigma-ir", version = "0.27.0", default-features = false }
+ serde = { version = "1", features = ["derive", "rc"] }
+-serde_json = "1"
++serde_json = { version = "1", features = ["float_roundtrip"] }
+ yaml_serde = "0.10"
+ regex = "1"
+ regex-syntax = "0.8"
 diff --git a/crates/rsigma-eval/src/correlation/tests.rs b/crates/rsigma-eval/src/correlation/tests.rs
 index 2fdc1ad9d21f8e027896a3c266f3c427341a1a85..eafe698d3f36d49454269d3118617b557e7ff110 100644
 --- a/crates/rsigma-eval/src/correlation/tests.rs
@@ -15525,6 +16132,22 @@ index 849cfb2ec0e3c715949aa380a6d485bb43f8454e..d16145c832f34ae067a469e53aa9027e
 +    }
 +    let unversioned = serde_json::from_value(json)?;
 +    assert!(!engine.import_state(unversioned));
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/json_rounding.rs b/crates/rsigma-eval/tests/json_rounding.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2f96b218f66beff3864cbfa416f891463e9028a
+--- /dev/null
++++ b/crates/rsigma-eval/tests/json_rounding.rs
+@@ -0,0 +1,10 @@
++//! JSON ingestion must preserve correctly rounded IEEE values before matching.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++
++#[test]
++fn json_decimal_midpoints_round_to_even() -> Result<(), serde_json::Error> {
++    let number: serde_json::Value =
++        serde_json::from_str("1.00000000000000011102230246251565404236316680908203125")?;
++    assert_eq!(number.as_f64().map(f64::to_bits), Some(1.0_f64.to_bits()));
 +    Ok(())
 +}
 diff --git a/crates/rsigma-eval/tests/state_snapshot.rs b/crates/rsigma-eval/tests/state_snapshot.rs

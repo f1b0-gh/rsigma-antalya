@@ -372,3 +372,46 @@ fn completed_value_sessions_use_accumulator_anchors_and_keep_excluded_evidence()
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn keywords_execute_on_projected_values_through_runner_preparation() -> Result<(), TestError> {
+    let contract = rsigma_data::Contract::from_json(br#"{"version":2,"dataset":"keywords","json_string_column":"data","logsource":{"category":"test"},"fields":{"Messages":{"path":["messages"],"type":"object","array":true,"properties":{"text":{"type":"string"},"number":{"type":"float64"}}}}}"#)?;
+    let yaml = "title: keywords\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {category: test}\ndetection: {sel: {'|all': [k, '-0.0']}, condition: sel}";
+    let mut backend = ClickHouseBackend::new();
+    backend.table = "events".into();
+    backend.event_id_field = Some("id".into());
+    backend.as_of_unix_micros = Some(100);
+    let draft = rsigma_antalya_runner::data::prepare_qualified(
+        &contract,
+        &rsigma_parser::parse_sigma_yaml(yaml)?,
+        &BTreeMap::from([
+            ("id".into(), "UInt32".into()),
+            ("data".into(), "String".into()),
+        ]),
+        backend,
+        BTreeMap::new(),
+    )?
+    .queries
+    .pop()
+    .ok_or(TestError::Missing("keyword query"))?;
+    let mut sql = String::from("CREATE TABLE events(id UInt32,data String) ENGINE=Memory;");
+    for (i, raw) in [
+        r#"{"messages":[{"text":"\u212a","number":-0.0}]}"#,
+        r#"{"messages":[{"text":"k","number":0.0}]}"#,
+        r#"{"messages":[{"text":"x","number":-0.0}],"hidden":"k"}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let row = contract.native_row(&contract.project_json(raw.as_bytes())?)?;
+        sql.push_str(&format!(
+            "INSERT INTO events VALUES ({i},{});",
+            str_literal(row["data"].as_str().ok_or(TestError::Missing("payload"))?)
+        ));
+    }
+    sql.push_str(&settings(&draft)?);
+    sql.push_str(&format!("SELECT id FROM ({});", draft.sql()));
+    assert_eq!(execute(&sql)?, "0\n");
+    Ok(())
+}

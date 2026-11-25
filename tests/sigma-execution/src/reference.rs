@@ -4,24 +4,20 @@ use rsigma_eval::{CorrelationConfig, CorrelationEngine, Engine, JsonEvent};
 use serde_json::{Value, json};
 
 pub fn verify_reference(case: &Case) -> Result<Vec<Value>> {
-    let mut projected;
-    let case = if let Some(spec) = &case.data_contract {
+    // Physical IDs/clocks are harness metadata, not extra searchable values
+    // in a qualified logical event. Preserve them separately from projection.
+    let projected = if let Some(spec) = &case.data_contract {
         let contract = rsigma_data::Contract::from_json(&serde_json::to_vec(spec)?)?;
-        projected = case.clone();
-        projected.events = case
-            .events
-            .iter()
-            .map(|event| {
-                let mut row = contract.project(event)?.to_sigma_json();
-                row["id"] = event["id"].clone();
-                row["t"] = event["t"].clone();
-                Ok(row)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        &projected
+        Some(
+            case.events
+                .iter()
+                .map(|event| Ok(contract.project(event)?.to_sigma_json()))
+                .collect::<Result<Vec<_>>>()?,
+        )
     } else {
-        case
+        None
     };
+    let inputs = projected.as_deref().unwrap_or(&case.events);
     let collection = rsigma_parser::parse_sigma_yaml(&case.rule)?;
     if !collection.diagnostics.is_empty() {
         return Err(Error::Diagnostics {
@@ -36,8 +32,8 @@ pub fn verify_reference(case: &Case) -> Result<Vec<Value>> {
             engine.add_pipeline(parse_pipeline(p)?);
         }
         engine.add_collection(&collection)?;
-        for event in &case.events {
-            for result in engine.evaluate(&JsonEvent::borrow(event)) {
+        for (event, input) in case.events.iter().zip(inputs) {
+            for result in engine.evaluate(&JsonEvent::borrow(input)) {
                 if case.target.is_empty() || result.header.rule_title == case.target {
                     actual.push(json!({"id":event["id"]}));
                 }
@@ -53,21 +49,23 @@ pub fn verify_reference(case: &Case) -> Result<Vec<Value>> {
         let mut events = case
             .events
             .iter()
-            .map(|event| {
+            .zip(inputs)
+            .map(|(event, input)| {
                 Ok((
                     crate::fixture::timestamp(case, event)?,
                     crate::fixture::event_id(case, event)?.to_string(),
                     event,
+                    input,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        events.retain(|(t, _, _)| *t <= case.as_of);
+        events.retain(|(t, _, _, _)| *t <= case.as_of);
         events.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        for (timestamp, _, event) in events {
+        for (timestamp, _, event, input) in events {
             if case.evaluation == "last" {
                 actual.clear();
             }
-            for result in engine.process_event_at(&JsonEvent::borrow(event), timestamp) {
+            for result in engine.process_event_at(&JsonEvent::borrow(input), timestamp) {
                 if result.header.rule_title != case.target {
                     continue;
                 }

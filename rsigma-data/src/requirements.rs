@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 pub(crate) struct Requirements {
     pub fields: BTreeSet<String>,
     pub unsupported: bool,
+    pub keywords: bool,
     pub exists: BTreeSet<String>,
     pub exact_refs: BTreeSet<(String, String)>,
     pub expansion: usize,
@@ -69,6 +70,7 @@ fn detection(d: &Detection, r: &mut Requirements, depth: usize) {
                         r.exists.insert(name.clone());
                     }
                 } else {
+                    r.keywords = true;
                     r.unsupported = true;
                 }
                 if item.field.modifiers.contains(&Modifier::FieldRef) {
@@ -100,6 +102,10 @@ fn detection(d: &Detection, r: &mut Requirements, depth: usize) {
             named,
             condition: expr,
         } => condition(expr, named, r, depth + 1),
-        Detection::Keywords(_) | Detection::ArrayMatch { .. } => r.unsupported = true,
+        Detection::Keywords(_) => {
+            r.keywords = true;
+            r.unsupported = true;
+        }
+        Detection::ArrayMatch { .. } => r.unsupported = true,
     }
 }

@@ -55,6 +55,12 @@ for engine cases. Only `executed` establishes SQL execution; an explicit refusal
 is a tested limitation, not supported behavior. Refusals must match the error
 variant and payload exactly and must not emit a target query.
 
+JSON-text keyword fixtures additionally cover keys versus values, nested leaves,
+boolean/null exclusion, per-value wildcards, cross-value `all`, whole-event
+negation, Unicode lowercase versus regex folding, numeric spelling, and exclusion
+of physical metadata from qualified events. The Rust reference keeps projected
+logical values separate from its replay IDs and clocks.
+
 ## Semantic contract and limits
 
 The evaluator replays events by timestamp, then decimal textual event ID (so

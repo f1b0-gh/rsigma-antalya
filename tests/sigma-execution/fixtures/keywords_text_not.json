@@ -1,0 +1,52 @@
+{
+  "id": "keywords_text_not",
+  "description": "Whole-event keywords visit individual string and numeric leaves, excluding keys, booleans and null",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: ['needle']\n  condition: not sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "needle": "x"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": "needle"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": [
+        {
+          "b": "needle"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": null
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    }
+  ]
+}

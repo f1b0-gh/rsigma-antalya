@@ -238,11 +238,38 @@ With flat columns, make event fields `Nullable` (or `LowCardinality(Nullable(Str
 
 ## Keywords
 
-Keyword (unbound) detections search the event for the value, case-insensitively, with wildcards honored:
+Keyword detections have different source profiles:
 
-- With `keyword_field`: `message ILIKE '%value%'` on that column. This is the fastest option and the one to use for raw log lines.
-- Flat columns: `arrayExists(v -> v ILIKE '%value%', [* APPLY toString])`, which tests each column of the row on its own, so a wildcard never spans two fields.
-- JSON mode: the event's JSON text, `replaceAll(toString(data), '\\/', '/') ILIKE '%value%'`, with the value JSON-escaped to match the encoded text. A wildcard can span fields here. Numeric keyword serialization is a separate path; Float32 promotion and floating-point spelling parity are not yet qualified.
+- **JSON text (`json_string_field`)**: searches individual string and numeric
+  values recursively, excluding keys, booleans and null. A wildcard never spans
+  two values. `all` terms may match different values; negation applies to the
+  whole search. Qualified contracts search only the declared logical event,
+  excluding physical IDs, clocks and undeclared raw fields.
+- **Explicit `keyword_field`**: searches that physical column using `ILIKE`.
+  This restricted search is not accepted as a whole-event qualified contract.
+- **Flat columns**: searches each physical column rendered as text. Boolean,
+  container and numeric formatting parity is not yet qualified.
+- **Native JSON**: searches serialized event text, including keys; wildcards can
+  span fields. This legacy profile does not establish evaluator keyword parity.
+
+By default, JSON-text plain keywords use Rust Unicode lowercase, including
+contextual final sigma and expanding lowercase characters. `cased` retains the
+original case for both plain and wildcard keywords. Wildcards instead use the evaluator's
+Unicode regex case folding, translated to explicit RE2 ranges. The two operations
+are intentionally distinct. Numeric event leaves use serde JSON spelling, retaining
+UInt64 integers, floating `.0`, signed zero and scientific notation. Numeric rule
+literals use Sigma's own display spelling, including infinity and NaN as search
+text. Production JSON parsing enables correctly rounded Float64 conversion;
+previously rounded caller-provided values cannot recover discarded precision.
+
+One shared traversal serves each keyword list. It visits 64 levels including the
+root, matching the current evaluator's depth semantics; deeper leaves are ignored.
+Documents are limited to 1 MiB, malformed JSON and duplicate keys are refused,
+and overflowing non-finite JSON numbers are rejected. These are implementation
+and data-contract boundaries, not claims that recursive keywords cannot be
+expressed in SQL. Unlike other raw JSON-text predicates, keyword token tagging
+also preserves the integer spelling `-0` and oversized integer tokens parsed as
+finite Float64. Qualified ingestion retains its stricter integer range policy.
 
 ## JSON mode
 
@@ -296,7 +323,7 @@ explicit null equals explicit null. Other field-reference string operations use
 the evaluator's scalar text coercion and recurse through left arrays. Exact
 array/object references preserve structure; string operations ignore objects
 and require a scalar right operand, as described above.
-Unbound whole-event keywords require `keyword_field`.
+Whole-event keywords use the recursive value search described in [Keywords](#keywords).
 Ordinary scalar predicates retain the existing modifier and numeric limits.
 
 The profile limits a document to 1 MiB, each traversed array to 4096 members,

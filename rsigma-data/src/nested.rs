@@ -89,6 +89,10 @@ impl<'a> Checker<'a, '_> {
             Detection::AllOf(items) => {
                 for item in items {
                     let field = item.field.name.as_deref();
+                    if field.is_none() && scope.is_none() {
+                        // Root field-less items search the complete projected event.
+                        continue;
+                    }
                     let shape = if let Some(name) = field {
                         self.resolve(scope, name, prefix)
                     } else {
@@ -135,7 +139,7 @@ impl<'a> Checker<'a, '_> {
             Detection::Conditional { named, condition } => {
                 self.condition(condition, named, scope, prefix, depth + 1)
             }
-            Detection::Keywords(_) => self.report.issue("detection_shape_unsupported", None),
+            Detection::Keywords(_) => {}
         }
     }
 }

@@ -3,8 +3,6 @@
 `upstream.lock.json` pins the upstream repository and commit, the ordered patch
 hashes, and the exact reconstructed Git tree. `prepare` requires Git, Jujutsu and
 Python 3.10+. The committed Cargo locks pin registry dependencies separately.
-The initial pin retains the already-qualified RSigma base; restructuring the
-repository does not itself upgrade it.
 
 ## Edit our changes
 
@@ -70,10 +68,10 @@ one reviewed Jujutsu change. No release or tag is needed.
 The maintained patch currently contains the ClickHouse backend and tests,
 correlation conversion hooks, CLI/MCP registration, CLI feature-gating fixes,
 the converter dependency lock change, strict Sigma Filter target/logsource parsing,
-temporal selector evaluation, and the Rust toolchain adjustment. Unchanged parser/evaluator source and
+temporal selector evaluation, evaluator correctness fixes, precise JSON numeric
+parsing, and the Rust toolchain adjustment. Unchanged parser/evaluator source and
 upstream documentation stay upstream.
 
-The initial patch is an exact functional extraction from the qualified code.
 Before proposing upstream PRs, split it into focused changes (for example,
 generic correlation behavior, backend implementation and CLI/MCP registration).
 The runner, LO bindings, dependency bundle and synthetic corpus remain in our

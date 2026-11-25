@@ -1,0 +1,54 @@
+{
+  "id": "keywords_text_all",
+  "description": "Whole-event keywords visit individual string and numeric leaves, excluding keys, booleans and null",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel:\n    '|all': ['alpha', 'omega']\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "alpha",
+      "b": "omega"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": [
+        "alpha",
+        {
+          "b": "omega"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "alpha": "omega"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": "alpha"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ]
+}

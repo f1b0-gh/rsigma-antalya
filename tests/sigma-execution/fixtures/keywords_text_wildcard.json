@@ -1,0 +1,57 @@
+{
+  "id": "keywords_text_wildcard",
+  "description": "Whole-event keywords visit individual string and numeric leaves, excluding keys, booleans and null",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: ['alpha*omega']\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "alpha",
+      "b": "omega"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "alpha": "omega"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": "alpha\nomega"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": [
+        "alpha",
+        "omega"
+      ]
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "a": "alpha xx omega"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 2
+    },
+    {
+      "id": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 2
+    },
+    {
+      "id": 4
+    }
+  ]
+}

@@ -213,3 +213,35 @@ fn nested_optional_shapes_cannot_amplify_small_input_past_projection_budget() ->
     assert!(matches!(c.project(&raw), Err(rsigma_data::Error::Limit)));
     Ok(())
 }
+
+#[test]
+fn keyword_rules_search_the_declared_json_event() -> TestResult {
+    let c = contract()?;
+    for detection in [
+        "  selection: ['needle']\n",
+        "  selection:\n    '|all': ['needle', 'other']\n",
+    ] {
+        let collection = rsigma_parser::parse_sigma_yaml(&format!(
+            "title: keywords\nlogsource: {{category: test}}\ndetection:\n{detection}  condition: selection\n"
+        ))?;
+        let q = qualify(&c, &collection, &columns(), backend())?;
+        assert!(q.report().is_compatible(), "{:?}", q.report());
+        let mut overridden = backend();
+        overridden.keyword_field = Some("id".into());
+        let q = qualify(&c, &collection, &columns(), overridden)?;
+        assert!(!q.report().is_compatible());
+    }
+    Ok(())
+}
+
+#[test]
+fn canonical_json_ingestion_rounds_decimal_midpoints_to_even() -> TestResult {
+    let c = Contract::from_json(br#"{"version":2,"dataset":"rounding","json_string_column":"data","logsource":{"category":"test"},"fields":{"N":{"path":["n"],"type":"float64"}}}"#)?;
+    let event =
+        c.project_json(br#"{"n":1.00000000000000011102230246251565404236316680908203125}"#)?;
+    let value = event.to_sigma_json()["N"]
+        .as_f64()
+        .ok_or(TestError::Missing("float"))?;
+    assert_eq!(value.to_bits(), 1.0_f64.to_bits());
+    Ok(())
+}

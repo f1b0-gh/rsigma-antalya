@@ -8,6 +8,7 @@ checks succeed. Unsupported or ambiguous cases are refused rather than approxima
 | --- | --- | --- |
 | Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier/regex subset; field references support nullable scalars and declared native scalar arrays when presence is preserved |
 | Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar/structured `fieldref` inside scopes; no implicit array traversal |
+| Whole-event keywords | Recursive string/numeric leaves, independent values, Unicode casing, wildcard search, lists and negation | JSON-text profile; qualified search excludes undeclared fields and physical metadata; flat/native JSON semantics remain restricted |
 | Displayed fields | Literal mapped columns or canonical paths | Names resembling SQL expressions, aliases or `*` are treated literally; each displayed field must be declared |
 | Presence | Missing, explicit null, empty string and empty array remain distinguishable | JSON-text payload or explicit UInt8 state column; legacy SQL NULL cannot recover a lost distinction |
 | Ordinary correlations | Event count, value count, sum, average, median, percentile, temporal and ordered temporal | Declared detection dependencies, scalar keys with explicit container exclusion, thresholds, boolean expressions and any/all/N selectors over declared references; undeclared references remain errors |
@@ -42,7 +43,8 @@ signed underflow and overflow; invalid strings do not match, and NaN satisfies
 no comparison. Floating rule literals use the evaluator's epsilon equality and
 are rendered by their bits, including parsed infinities/NaN. Numeric lists keep
 integer and float literals separate; `all` may match distinct array members.
-These field-predicate guarantees do not establish numeric keyword parity.
+JSON-text whole-event keywords separately preserve serde JSON numeric spelling;
+flat-column and native-JSON keyword parity remains unqualified.
 
 Grouping excludes missing, null and container values. Distinct counts exclude
 missing and container values, but include a whole-field null as the key `null`.

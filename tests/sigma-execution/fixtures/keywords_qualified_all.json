@@ -1,0 +1,69 @@
+{
+  "id": "keywords_qualified_all",
+  "description": "Keyword search excludes undeclared raw fields and physical event metadata",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel:\n    '|all': ['needle', 'other']\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "message": "clear",
+      "hidden": "needle other"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "message": "needle",
+      "tags": [
+        "other"
+      ]
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "needle": "other"
+    }
+  ],
+  "schema": {
+    "data": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "keywords",
+    "logsource": {
+      "category": "test"
+    },
+    "json_string_column": "data",
+    "fields": {
+      "Message": {
+        "path": [
+          "message"
+        ],
+        "type": "string",
+        "optional": true,
+        "nullable": true
+      },
+      "Tags": {
+        "path": [
+          "tags"
+        ],
+        "type": "string",
+        "array": true,
+        "optional": true
+      }
+    }
+  }
+}

@@ -294,6 +294,14 @@ pub fn qualify(
         let required = &requirements[i];
         if json_text {
             crate::nested::check(contract, &rule.detection, r);
+            if required.keywords {
+                if backend.keyword_field.is_some() {
+                    r.issue("execution_profile_unsupported", None);
+                }
+                for name in contract.fields().keys() {
+                    field(contract, columns, name, Use::Predicate, r);
+                }
+            }
         }
         if required.unsupported && !json_text {
             r.issue("detection_shape_unsupported", None);

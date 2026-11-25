@@ -1,0 +1,54 @@
+{
+  "id": "keywords_text_float",
+  "description": "Whole-event keywords visit individual string and numeric leaves, excluding keys, booleans and null",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: [\"1.0\"]\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": 1
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": 1.0
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": "1.0"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": 11.0
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ]
+}
