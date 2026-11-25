@@ -397,12 +397,10 @@ pub fn qualify(
             let dep = indices[0];
             deps.insert(dep);
             let Some(base) = collection.rules.get(dep) else {
-                // Supported chains retain group fields from child emissions.
-                // The backend validates graph shape and replay constraints;
-                // dependency propagation below retains each child's diagnostics.
-                for group in &corr.group_by {
-                    field(contract, columns, group, Use::Group, r);
-                }
+                // Child groups are emitted logical fields, not source columns.
+                // The backend resolves their aliases and excludes occurrences
+                // missing a required parent field. Qualify each child's physical
+                // inputs separately and propagate its diagnostics below.
                 continue;
             };
             for group in &corr.group_by {

@@ -91,10 +91,12 @@ before publishing, and keep local backups of work in progress.
 
 ## Evaluator state compatibility
 
-The patched evaluator exports correlation snapshot schema version 2. Multi-field
-`value_count` keys use UTF-8 byte-length prefixes; embedded separators cannot merge
-distinct tuples. Version 1 and unversioned snapshots are rejected on import,
-because their composite keys cannot be decoded unambiguously. Rebuild evaluator
-state by replaying retained events; do not relabel an old snapshot as version 2.
+The patched evaluator exports correlation snapshot schema version 3. Child IDs
+and names resolve to one identity, and independent child groups propagate
+separately. Earlier snapshots may contain missing or duplicated child occurrences
+and noncanonical temporal keys. Versions 1, 2 and unversioned snapshots are
+rejected on import. Rebuild evaluator state by replaying retained events; do not
+relabel an old snapshot. Multi-field `value_count` keys retain UTF-8 byte-length
+prefixes, so embedded separators cannot merge distinct tuples.
 Single-field scalar rendering is unchanged, including null/string-null equivalence.
 This evaluator snapshot version is separate from runner source-plan versions.

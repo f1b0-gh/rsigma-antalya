@@ -44,9 +44,9 @@ checkpoint gaps, durable replay and duplicate alert delivery.
 
 - Detection predicates, nested events, count/numeric/temporal correlations,
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
-- Local validation: **1,200 SQL case/profile executions passed on Antalya**,
-  plus **2 expected rejections** for undeclared rule references. Runner tests cover
-  HTTP execution, native ECSpect Parquet and Iceberg snapshots with hot/cold overlap.
+- Local validation: **205 chain case/profile executions passed on Antalya** and
+  **2,397 core tests passed**. Runner tests cover HTTP execution, native ECSpect
+  Parquet and Iceberg snapshots with hot/cold overlap.
 - Support is still incomplete: raw flat/native JSON keywords, some modifiers and
   chain shapes, incremental state and late arrivals retain restrictions. See the
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).

@@ -1,0 +1,49 @@
+{
+  "description": "Preserve logical groups and occurrence multiplicity through correlation chains",
+  "family": "event_count",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Host": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 101,
+  "select": "User, event_count AS value",
+  "filter": "1",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Host": "x"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "b",
+      "User": "alice",
+      "Host": "x"
+    }
+  ],
+  "id": "chained_groups_mixed_depth",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: [a, b]}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {gte: 1}}\n---\ntitle: middle\nname: middle\ncorrelation: {type: event_count, rules: [b, child], group-by: [User], timespan: 10s, condition: {gte: 1}}\n---\ntitle: root\nname: root\nid: 33333333-3333-4333-8333-333333333333\ncorrelation: {type: event_count, rules: [middle], group-by: [User], timespan: 10s, condition: {gte: 1}}\n",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ]
+}

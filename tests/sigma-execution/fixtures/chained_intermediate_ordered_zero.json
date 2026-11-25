@@ -1,0 +1,52 @@
+{
+  "description": "Replay temporal intermediate state before propagating each emitted occurrence",
+  "family": "event_count",
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 102,
+  "select": "User, event_count AS value",
+  "filter": "1",
+  "id": "chained_intermediate_ordered_zero",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: b}, condition: s}\n---\ntitle: middle\nname: middle\ncorrelation: {type: temporal_ordered, rules: [a, b], group-by: [User], timespan: 10s, condition: {eq: 0}}\n---\ntitle: root\nname: root\nid: 33333333-3333-4333-8333-333333333333\ncorrelation: {type: event_count, rules: [middle], group-by: [User], timespan: 10s, condition: {gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "b",
+      "User": "alice"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "alice"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ]
+}

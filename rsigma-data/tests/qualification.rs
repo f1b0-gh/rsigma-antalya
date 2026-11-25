@@ -436,3 +436,26 @@ fn native_keywords_qualify_all_logical_fields_and_reject_schema_drift() -> TestR
     );
     Ok(())
 }
+
+#[test]
+fn chained_groups_use_emitted_fields_without_requiring_physical_columns() -> TestResult {
+    let yaml = format!(
+        "{RULE}---\ntitle: child\nname: child\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n---\ntitle: parent\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [Account]\n  aliases: {{Account: {{child: User}}}}\n  timespan: 10s\n  condition: {{gte: 1}}\n"
+    );
+    let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
+    let qualified = qualify(&contract(false)?, &rules, &schema(), backend())?;
+    assert!(
+        qualified.report().is_compatible(),
+        "{:?}",
+        qualified.report()
+    );
+    // A direct detection still needs its own physical grouping field.
+    let mixed =
+        rsigma_parser::parse_sigma_yaml(&yaml.replace("rules: [child]", "rules: [a,child]"))?;
+    assert!(
+        !qualify(&contract(false)?, &mixed, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    Ok(())
+}

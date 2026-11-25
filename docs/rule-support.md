@@ -13,7 +13,7 @@ checks succeed. Unsupported or ambiguous cases are refused rather than approxima
 | Presence | Missing, explicit null, empty string and empty array remain distinguishable | JSON-text/tagged payload or explicit UInt8 state column; legacy SQL NULL cannot recover a lost distinction |
 | Ordinary correlations | Event count, value count, sum, average, median, percentile, temporal and ordered temporal | Declared detection dependencies, scalar keys with explicit container exclusion, thresholds, boolean expressions and any/all/N selectors over declared references; undeclared references remain errors |
 | Windows | Sliding, tumbling and exact gap/span sessions | Explicit clocks for deterministic replay; no approximate sessions in qualification; numeric/session row validity and bounded state are checked during execution |
-| Chains | Multiple detection inputs, event-count children, distinct/numeric intermediates, count/temporal roots | Identical ordered groups without aliases; numeric/distinct intermediates take detections, not aggregate payloads; intermediate inputs must share propagation depth; no temporal intermediates |
+| Chains | Mixed-depth inputs, per-node groups and aliases, count/temporal intermediates and roots; distinct/numeric intermediates | Numeric/distinct intermediates require detection inputs; aggregate payloads and contribution evidence are not propagated |
 | Scheduled sessions | Complete sessions published in exactly their closure interval; restart/backfill preserves source/window identity | Fixed retained history origin, initial observed quiet gap, allowed-lateness policy and frozen source; hot-copy and Iceberg plans retain the same history |
 | Filters | Validated upstream Sigma Filters before mapping, qualification and deployment | Stable ID/name targets, compatible logsource/version/taxonomy, bounded expansion; invalid targets/conditions, namespace collisions and runtime overrides are rejected |
 
@@ -137,7 +137,8 @@ qualified contracts retain their declared scalar-array and object-array shapes.
 
 Temporal selectors (`1 of them`, `all of rule_*`, `N of ...`) are an RSigma
 extension implemented consistently in this patch's evaluator and SQL backend.
-They count distinct declared literal references, not events. Empty selections
+They count rule presence rather than event multiplicity. In chains, alternate
+child ID/name references count once. Empty selections
 are false; `them` and ordinary patterns exclude names beginning with `_` unless
 the pattern explicitly begins with `_`, as in detection selectors. Ordered
 correlations still require the full declared sequence. Do not assume these
@@ -151,15 +152,16 @@ Chained replay requires fixed `as_of_unix_micros`, stable event IDs (1–1024 by
 nonnegative whole-second timestamps, at most 4096 occurrences per intermediate
 group, ten correlation levels including the root and 64 intermediate nodes.
 Two detections may match one event, but their observations of its time and value
-must agree. Child emissions are deduplicated per physical event and propagation
-wave. Invalid numeric strings do not enter numeric state. Parsed nonfinite inputs
+must agree. Child emissions are deduplicated per emitted group, physical event and propagation
+wave; merging groups preserves their distinct occurrences. Detector declaration
+order and child dispatch order are retained within each event. Invalid numeric strings do not enter numeric state. Parsed nonfinite inputs
 remain in sum/average state and establish session anchors; median/percentile
 calculations use only finite inputs. Infinite results retain their comparison
 meaning; NaN results satisfy no threshold. Empty median/percentile state has no
 aggregate and emits nothing.
 
-Chains do not support contribution evidence, per-event output formats, mixed-depth
-intermediate inputs, custom runtime attributes or window overrides. Therefore the
+Chains do not support contribution evidence, per-event output formats, numeric
+parents of correlations, custom runtime attributes or window overrides. Therefore the
 ordinary prepared-query API can run supported chains, while the frozen scan API
 that requires complete contribution evidence still refuses them. Final chain SQL
 returns checkpoint/window aggregates, not every transient streaming root alert.

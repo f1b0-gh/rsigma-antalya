@@ -1,0 +1,56 @@
+{
+  "id": "chained_alias_temporal",
+  "description": "Group aliases join direct detections with a preceding child occurrence",
+  "family": "temporal",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: [a, x]}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: [b, x]}, condition: s}\n---\ntitle: middle\nname: middle\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  aliases:\n    User: {a: SourceUser, b: TargetUser}\n  timespan: 10s\n  condition: {gte: 1}\n---\ntitle: root\nname: root\nid: 33333333-3333-4333-8333-333333333333\ncorrelation:\n  type: temporal\n  rules: [middle,b]\n  group-by: [User]\n  aliases:\n    User: {b: TargetUser}\n  timespan: 10s\n  condition: {gte: 2}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "SourceUser": "alice",
+      "TargetUser": "unused"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "b",
+      "SourceUser": "unused",
+      "TargetUser": "bob"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "b",
+      "SourceUser": "unused",
+      "TargetUser": "alice"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "SourceUser": "String",
+    "TargetUser": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 102,
+  "select": "User, distinct_rules AS value",
+  "filter": "1",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ]
+}

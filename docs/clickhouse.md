@@ -595,22 +595,25 @@ one recorded hit into hits under both aliases.
 
 ### Chained correlations
 
-The collection converter replays intermediate event counts, distinct counts and
-numeric aggregates (sum, average, median and percentile), then feeds their
+The collection converter replays intermediate event counts, temporal/ordered-temporal
+conditions, distinct counts and numeric aggregates (sum, average, median and
+percentile), then feeds their
 occurrences into a final `event_count`, `temporal` or `temporal_ordered` rule.
-Intermediate event counts may combine multiple detections or child correlations
-at one propagation depth. Numeric/distinct intermediates require detection inputs:
+Intermediate event counts and temporal rules may combine detections and child
+correlations from different propagation depths. Numeric/distinct intermediates require detection inputs:
 the upstream evaluator does not forward numeric aggregate payloads into parents.
 A final rule may combine several children and detections.
 For example, a failed-login count can precede a successful-login detection in an
 ordered temporal rule. Declare every dependency in the converted collection;
-document order does not determine dependency order.
+dependencies are resolved independently of document order. Within one event,
+detector declaration order and child dispatch order are preserved, including
+transient temporal conditions with negation.
 
 Intermediate rules are evaluated after each input hit in timestamp and textual
 event-ID order. Each satisfied condition emits one occurrence at the triggering
 hit's timestamp, carrying that hit's ID. Multiple matched detections contribute
 separately to the intermediate aggregate; each fired child is propagated at most
-once per physical event and propagation wave. The parent counts these occurrences,
+once per emitted group, physical event and propagation wave. The parent counts these occurrences,
 not the child's original events or final aggregate. Sliding, tumbling and exact
 session windows are supported at each level. As with ordinary SQL correlations,
 the final query returns window aggregates; it does not return every transient
@@ -621,8 +624,10 @@ This bounded profile requires:
 
 - A fixed `as_of_unix_micros` and `event_id_field`, with complete preceding input
   history. Detection queries discard future rows before replay validation.
-- Identical ordered `group-by` fields throughout the chain, without aliases.
-  Field-mapping pipelines remain supported. Missing group values are excluded.
+- Each parent group field must be available in the child's emitted logical group
+  after resolving aliases. Fields may be reordered, renamed or omitted; separate
+  child groups that merge into one parent still contribute separately. Missing
+  group values exclude that child occurrence. Detection field mappings remain supported.
 - Unique detection/event pairs, nonempty event IDs of at most 1024 bytes, and
   nonnegative whole-second event times. One event ID must have one timestamp
   within a group. Duplicate copies and subsecond times fail execution.
@@ -631,13 +636,18 @@ This bounded profile requires:
   nodes per root. Overflow raises an error instead of truncating data. Host query
   time and memory budgets still govern the number of groups and total query work.
 
-Cycles, ambiguous identities, referring to one child by multiple aliases,
-mixed-depth intermediate inputs, temporal intermediates, numeric parents of
-correlations, custom `rsigma.*`/`clickhouse.*`
+Cycles, ambiguous identities, numeric parents of correlations, custom `rsigma.*`/`clickhouse.*`
 behavior anywhere in the collection (including unreferenced rules), approximate
 sessions, correlation-window overrides, contribution evidence and per-event output
 formats are rejected. References resolve against declared IDs or names, never
-titles; distinct declarations remain distinct even when they share an unused ID. Use `default` or `view`.
+titles; distinct declarations remain distinct even when they share an unused ID.
+Child IDs and names resolve to the same identity. Repeating either spelling
+contributes one occurrence per emitted group, event and wave. Temporal identifiers
+and selectors use this same identity; selector patterns match declared references
+before counting distinct resolved rules. Conflicting field aliases for the same
+child are rejected. When a temporal condition is omitted, its default requires all
+resolved child identities; an explicit numeric threshold keeps its stated value.
+Use `default` or `view`.
 A single-rule conversion call has no dependency context; use collection conversion
 or qualified runner preparation. `rsigma-data` propagates incompatible child
 contracts to their parents.

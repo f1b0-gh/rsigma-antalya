@@ -1027,10 +1027,10 @@ index 5148846dc4116833aab86989d55b07590eaa2a4a..94e56ade0b8f675f7c8fc4ca70d60ebf
      ///
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104a231b9bb
+index 0000000000000000000000000000000000000000..5c40be2bb350dffaabf55457b950924caa900f32
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1431 @@
+@@ -0,0 +1,1449 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -1050,7 +1050,7 @@ index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104
 +//! single-input count chains. Absent, malformed or unsupported dependencies
 +//! are rejected rather than scanning an unrestricted events table.
 +
-+use std::collections::{BTreeSet, HashSet};
++use std::collections::HashSet;
 +
 +use rsigma_eval::pipeline::state::PipelineState;
 +use rsigma_parser::*;
@@ -1060,6 +1060,7 @@ index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104
 +
 +mod chain;
 +mod chain_replay;
++mod chain_temporal;
 +
 +/// Invalid inputs to a ClickHouse correlation. Callers can distinguish absent
 +/// dependencies from malformed internal state without parsing error messages.
@@ -1216,7 +1217,14 @@ index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104
 +        pipeline_state: &PipelineState,
 +        warnings: &mut Vec<String>,
 +    ) -> Result<Vec<String>> {
-+        self.convert_correlation_input(rule, output_format, pipeline_state, warnings, None)
++        self.convert_correlation_input(
++            rule,
++            output_format,
++            pipeline_state,
++            warnings,
++            None,
++            &rsigma_eval::correlation::TemporalReferences::default(),
++        )
 +    }
 +
 +    fn convert_correlation_input(
@@ -1226,6 +1234,7 @@ index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104
 +        pipeline_state: &PipelineState,
 +        warnings: &mut Vec<String>,
 +        input: Option<&str>,
++        temporal_references: &rsigma_eval::correlation::TemporalReferences,
 +    ) -> Result<Vec<String>> {
 +        self.validate_options()?;
 +        if self.correlation_evidence_limit.is_some() {
@@ -1245,35 +1254,7 @@ index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104
 +                    .into(),
 +            ));
 +        }
-+        let mut group_labels = HashSet::new();
-+        for field in &rule.group_by {
-+            if field.starts_with("__rsigma_")
-+                || field.starts_with("__step_")
-+                || matches!(
-+                    field.as_str(),
-+                    "rule_name"
-+                        | "event_count"
-+                        | "value_count"
-+                        | "value_sum"
-+                        | "value_avg"
-+                        | "pct_value"
-+                        | "distinct_rules"
-+                        | "first_seen"
-+                        | "last_seen"
-+                        | "session_id"
-+                        | "correlation_bucket"
-+                        | "correlation_timestamp"
-+                        | "correlation_event_count"
-+                        | "correlation_event_id"
-+                )
-+                || !group_labels.insert(field)
-+            {
-+                return Err(CorrelationError::ConflictingGroupLabel {
-+                    field: field.clone(),
-+                }
-+                .into());
-+            }
-+        }
++        validate_group_labels(rule)?;
 +        if rule.timespan.seconds == 0 {
 +            return Err(CorrelationError::ZeroDuration.into());
 +        }
@@ -1314,7 +1295,7 @@ index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104
 +            CorrelationCondition::Extended(expr) if temporal => {
 +                format!(
 +                    "({}) AND count() > 0",
-+                    Self::temporal_expression(expr, rule)?
++                    Self::temporal_expression(expr, rule, temporal_references)?
 +                )
 +            }
 +            _ => build_having(&rule.condition)?,
@@ -1785,23 +1766,30 @@ index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104
 +    }
 +
 +    /// Presence predicates are aggregates over the same tagged occurrences as
-+    /// temporal counting. Preserve literal reference identity and group/window boundaries.
-+    fn temporal_expression(expr: &ConditionExpr, rule: &CorrelationRule) -> Result<String> {
++    /// temporal counting. Use the resolved child identity and preserve group/window boundaries.
++    fn temporal_expression(
++        expr: &ConditionExpr,
++        rule: &CorrelationRule,
++        references: &rsigma_eval::correlation::TemporalReferences,
++    ) -> Result<String> {
 +        match expr {
 +            ConditionExpr::Identifier(name) => {
-+                if !rule.rules.contains(name) {
++                let name = references.canonical(name);
++                if !rule.rules.iter().any(|r| r == name) {
 +                    return Err(ConvertError::UnsupportedCorrelation(format!(
 +                        "temporal condition references undeclared rule '{name}'"
 +                    )));
 +                }
-+                // Eval records a hit under one literal ID-or-name reference.
-+                // Rewriting a second alias here would create extra alerts.
++                // Child aliases resolve to the same occurrence tag. Direct
++                // detections retain the identity supplied by their input stream.
 +                Ok(format!("countIf(rule_name = {}) > 0", str_literal(name)))
 +            }
 +            ConditionExpr::And(children) | ConditionExpr::Or(children) => {
 +                let parts = children
 +                    .iter()
-+                    .map(|child| Self::temporal_expression(child, rule).map(|s| format!("({s})")))
++                    .map(|child| {
++                        Self::temporal_expression(child, rule, references).map(|s| format!("({s})"))
++                    })
 +                    .collect::<Result<Vec<_>>>()?;
 +                if parts.is_empty() {
 +                    return Ok(if matches!(expr, ConditionExpr::And(_)) {
@@ -1817,18 +1805,15 @@ index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104
 +                    " OR "
 +                }))
 +            }
-+            ConditionExpr::Not(child) => {
-+                Ok(format!("NOT ({})", Self::temporal_expression(child, rule)?))
-+            }
++            ConditionExpr::Not(child) => Ok(format!(
++                "NOT ({})",
++                Self::temporal_expression(child, rule, references)?
++            )),
 +            ConditionExpr::Selector {
 +                quantifier,
 +                pattern,
 +            } => {
-+                let selected = rule
-+                    .rules
-+                    .iter()
-+                    .filter(|name| pattern.matches_detection_name(name))
-+                    .collect::<BTreeSet<_>>();
++                let selected = references.select(pattern, &rule.rules);
 +                if selected.is_empty() {
 +                    return Ok("false".into());
 +                }
@@ -1976,6 +1961,39 @@ index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104
 +    } else {
 +        "count(DISTINCT rule_name)".into()
 +    }
++}
++
++fn validate_group_labels(rule: &CorrelationRule) -> Result<()> {
++    let mut group_labels = HashSet::new();
++    for field in &rule.group_by {
++        if field.starts_with("__rsigma_")
++            || field.starts_with("__step_")
++            || matches!(
++                field.as_str(),
++                "rule_name"
++                    | "event_count"
++                    | "value_count"
++                    | "value_sum"
++                    | "value_avg"
++                    | "pct_value"
++                    | "distinct_rules"
++                    | "first_seen"
++                    | "last_seen"
++                    | "session_id"
++                    | "correlation_bucket"
++                    | "correlation_timestamp"
++                    | "correlation_event_count"
++                    | "correlation_event_id"
++            )
++            || !group_labels.insert(field)
++        {
++            return Err(CorrelationError::ConflictingGroupLabel {
++                field: field.clone(),
++            }
++            .into());
++        }
++    }
++    Ok(())
 +}
 +
 +/// HAVING predicates with `{agg}` standing for the aggregate.
@@ -2464,14 +2482,15 @@ index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277daeabcc17a
+index 0000000000000000000000000000000000000000..30d106510445593f986b20ba4ec7497f8a6a3ab5
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
-@@ -0,0 +1,344 @@
+@@ -0,0 +1,396 @@
 +//! Bounded, deterministic count-alert replay for correlation dependencies.
 +//! Final root aggregates still use the ordinary ClickHouse window strategies.
 +use std::collections::{HashMap, HashSet};
 +
++use rsigma_eval::correlation::{ChildReferences, TemporalReferences};
 +use rsigma_eval::pipeline::apply_pipelines_to_correlation;
 +use rsigma_eval::pipeline::state::PipelineState;
 +use rsigma_parser::{CorrelationRule, CorrelationType};
@@ -2535,6 +2554,17 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +                "custom runtime behavior is unsupported in chains",
 +            ));
 +        }
++        let references = ChildReferences::new(
++            correlations
++                .iter()
++                .map(|c| (c.id.as_deref(), c.name.as_deref())),
++            sources
++                .detections
++                .iter()
++                .map(|d| (d.id.as_deref(), d.name.as_deref())),
++        );
++        let (normalized, temporal_references) = resolve_references(rule, &references)?;
++        let rule = &normalized;
 +        validate_rule(rule)?;
 +        if !matches!(
 +            rule.correlation_type,
@@ -2550,7 +2580,7 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +            backend: self,
 +            sources,
 +            correlations: &correlations,
-+            groups: rule.group_by.clone(),
++            reference_catalog: &references,
 +            active: HashSet::new(),
 +            visited: HashSet::new(),
 +            cache: HashMap::new(),
@@ -2558,7 +2588,14 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +        };
 +        let input = builder.input(rule, 1)?;
 +        let matched = format!("WITH {} {input}", builder.ctes.join(", "));
-+        self.convert_correlation_input(rule, format, state, warnings, Some(&matched))
++        self.convert_correlation_input(
++            rule,
++            format,
++            state,
++            warnings,
++            Some(&matched),
++            &temporal_references,
++        )
 +    }
 +}
 +
@@ -2566,10 +2603,20 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +    rule.id.as_deref() == Some(reference) || rule.name.as_deref() == Some(reference)
 +}
 +
++fn resolve_references(
++    rule: &CorrelationRule,
++    references: &ChildReferences,
++) -> Result<(CorrelationRule, TemporalReferences)> {
++    references.resolve(rule).map_err(|error| match error {
++        rsigma_eval::EvalError::AmbiguousCorrelationReference { reference } => {
++            ConvertError::AmbiguousRuleReference { reference }
++        }
++        other => other.into(),
++    })
++}
++
 +fn validate_rule(rule: &CorrelationRule) -> Result<()> {
-+    if !rule.aliases.is_empty() {
-+        return Err(unsupported("group aliases are unsupported in chains"));
-+    }
++    super::validate_group_labels(rule)?;
 +    if has_runtime_attributes(&rule.custom_attributes) {
 +        return Err(unsupported(
 +            "custom runtime behavior is unsupported in chains",
@@ -2600,7 +2647,7 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +    backend: &'a ClickHouseBackend,
 +    sources: &'a CorrelationSources<'b>,
 +    correlations: &'a [CorrelationRule],
-+    groups: Vec<String>,
++    reference_catalog: &'a ChildReferences,
 +    active: HashSet<usize>,
 +    visited: HashSet<usize>,
 +    cache: HashMap<usize, (String, usize)>,
@@ -2608,14 +2655,6 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +}
 +
 +impl Builder<'_, '_> {
-+    fn group_columns(&self) -> Vec<String> {
-+        self.groups
-+            .iter()
-+            .enumerate()
-+            .map(|(i, _)| format!("__rsigma_group_{i}"))
-+            .collect()
-+    }
-+
 +    fn input(&mut self, owner: &CorrelationRule, depth: usize) -> Result<String> {
 +        if owner.rules.is_empty() {
 +            return Err(CorrelationError::EmptyReferences.into());
@@ -2623,9 +2662,8 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +        let mut arms = Vec::new();
 +        let mut seen_references = HashSet::new();
 +        let mut seen_detections = HashSet::new();
-+        let mut seen_children = HashSet::new();
-+        let groups = self.group_columns();
-+        let prefix = prefix(&groups);
++        let groups = group_columns(owner);
++        let prefix = columns_prefix(&groups);
 +        let value_columns = (0..self.backend.value_fields(owner)?.len())
 +            .map(|i| format!(", __rsigma_value_{i}"))
 +            .collect::<String>();
@@ -2656,12 +2694,47 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +                });
 +            }
 +            let (source, tag) = if let Some(&index) = candidates.first() {
-+                if !seen_children.insert(index) {
-+                    return Err(unsupported(
-+                        "a child cannot be referenced by multiple aliases",
-+                    ));
-+                }
-+                (self.stream(index, depth + 1)?, reference.clone())
++                let child = &self.correlations[index];
++                let identities = child.id.iter().chain(child.name.iter()).collect::<Vec<_>>();
++                let reference_order = identities
++                    .iter()
++                    .position(|id| *id == reference)
++                    .ok_or_else(|| CorrelationError::InvalidIdentities {
++                        reference: reference.clone(),
++                    })?;
++                let mut missing = false;
++                let mapped = owner
++                    .group_by
++                    .iter()
++                    .enumerate()
++                    .map(|(position, group)| {
++                        let field = owner
++                            .aliases
++                            .iter()
++                            .find(|alias| &alias.alias == group)
++                            .and_then(|alias| {
++                                identities.iter().find_map(|id| alias.mapping.get(*id))
++                            })
++                            .unwrap_or(group);
++                        let value =
++                            if let Some(index) = child.group_by.iter().position(|g| g == field) {
++                                format!("__rsigma_child.__rsigma_group_{index}")
++                            } else {
++                                missing = true;
++                                "CAST(NULL AS Nullable(String))".to_owned()
++                            };
++                        format!("{value} AS __rsigma_group_{position}")
++                    })
++                    .collect::<Vec<_>>();
++                let source = self.stream(index, depth + 1)?;
++                let filter = if missing { " WHERE 0" } else { "" };
++                let mapped = columns_prefix(&mapped);
++                (
++                    format!(
++                        "SELECT {mapped}__rsigma_child.__rsigma_timestamp AS __rsigma_timestamp, __rsigma_child.__rsigma_event_id AS __rsigma_event_id, __rsigma_child.__chain_wave AS __chain_wave, __rsigma_child.__chain_occurrence AS __chain_occurrence, arrayPushBack(__rsigma_child.__chain_order, toUInt32({reference_order})) AS __chain_order FROM ({source}) AS __rsigma_child{filter}"
++                    ),
++                    reference.clone(),
++                )
 +            } else {
 +                let index =
 +                    *detections
@@ -2707,9 +2780,12 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +                } else {
 +                    normalized
 +                };
++                let source = format!(
++                    "SELECT *, toUInt32(0) AS __chain_wave, '' AS __chain_occurrence, [toUInt32({index})] AS __chain_order FROM ({source})"
++                );
 +                (source, tag.clone())
 +            };
-+            arms.push(format!("SELECT {prefix}__rsigma_timestamp, __rsigma_event_id{value_columns}, {} AS rule_name FROM ({source})", str_literal(&tag)));
++            arms.push(format!("SELECT {prefix}__rsigma_timestamp, __rsigma_event_id{value_columns}, __chain_wave, __chain_occurrence, __chain_order, {} AS rule_name FROM ({source})", str_literal(&tag)));
 +        }
 +        Ok(arms.join(" UNION ALL "))
 +    }
@@ -2732,47 +2808,35 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +            return Err(unsupported("chain exceeds 64 intermediate nodes"));
 +        }
 +        self.active.insert(index);
-+        let rule = self.correlations[index].clone();
++        let (rule, temporal_references) =
++            resolve_references(&self.correlations[index], self.reference_catalog)?;
 +        validate_rule(&rule)?;
-+        if rule.group_by != self.groups {
-+            return Err(unsupported(
-+                "all chain nodes require identical ordered group fields",
-+            ));
-+        }
-+        if matches!(
-+            rule.correlation_type,
-+            CorrelationType::Temporal | CorrelationType::TemporalOrdered
-+        ) {
-+            return Err(unsupported("temporal intermediate nodes are unsupported"));
-+        }
 +        let child_indices = rule
 +            .rules
 +            .iter()
 +            .filter_map(|r| self.correlations.iter().position(|c| identifies(c, r)))
 +            .collect::<HashSet<_>>();
-+        if rule.correlation_type != CorrelationType::EventCount && !child_indices.is_empty() {
++        if !matches!(
++            rule.correlation_type,
++            CorrelationType::EventCount
++                | CorrelationType::Temporal
++                | CorrelationType::TemporalOrdered
++        ) && !child_indices.is_empty()
++        {
 +            return Err(unsupported(
 +                "numeric and distinct intermediates require detection inputs",
 +            ));
 +        }
 +        let input = self.input(&rule, depth)?;
-+        let mut waves = HashSet::new();
-+        for reference in &rule.rules {
-+            let wave = self
-+                .correlations
-+                .iter()
-+                .position(|c| identifies(c, reference))
-+                .and_then(|i| self.cache.get(&i).map(|(_, height)| *height))
-+                .unwrap_or(0);
-+            waves.insert(wave);
-+        }
-+        if waves.len() > 1 {
-+            return Err(unsupported(
-+                "intermediate inputs require one propagation depth",
-+            ));
-+        }
-+        let groups = self.group_columns();
-+        let query = super::chain_replay::replay(self.backend, &rule, &input, &groups)?;
++        let groups = group_columns(&rule);
++        let query = super::chain_replay::replay(
++            self.backend,
++            &rule,
++            &input,
++            &groups,
++            index,
++            &temporal_references,
++        )?;
 +        let name = format!("__rsigma_chain_{index}");
 +        self.ctes.push(format!("{name} AS ({query})"));
 +        let query = format!("SELECT * FROM {name}");
@@ -2793,7 +2857,13 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +    }
 +}
 +
-+fn prefix(groups: &[String]) -> String {
++fn group_columns(rule: &CorrelationRule) -> Vec<String> {
++    (0..rule.group_by.len())
++        .map(|i| format!("__rsigma_group_{i}"))
++        .collect()
++}
++
++fn columns_prefix(groups: &[String]) -> String {
 +    if groups.is_empty() {
 +        String::new()
 +    } else {
@@ -2808,29 +2878,31 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR toUnixTimestamp64Micro(__rsigma_timestamp) < 0 OR modulo(toUnixTimestamp64Micro(__rsigma_timestamp), 1000000) != 0) > 0";
 +    format!(
 +        "SELECT {}if(throwIf(count() > 4096 OR {invalid} OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != count(), 'RSigma: chain input exceeds capacity or has invalid replay identity/time') = 0, arraySort({entries}), CAST([] AS Array(Tuple(Int64, String)))) AS __chain_entries FROM ({input}){}",
-+        prefix(groups),
++        columns_prefix(groups),
 +        group_by_clause(groups)
 +    )
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f097704a23789056ced12643ff172784e2e48ef7
+index 0000000000000000000000000000000000000000..430709d079b4034d52cd3edbc09a4b42b05ac47f
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,166 @@
 +//! Replay intermediate count/distinct/numeric state before emitting child occurrences.
 +use super::{
 +    ClickHouseBackend, CorrelationError, distinct_key, group_by_clause, numeric_calculation,
 +    numeric_threshold, threshold,
 +};
 +use crate::error::Result;
-+use rsigma_parser::{CorrelationRule, CorrelationType, WindowMode};
++use rsigma_parser::{CorrelationCondition, CorrelationRule, CorrelationType, WindowMode};
 +
 +pub(super) fn replay(
 +    backend: &ClickHouseBackend,
 +    rule: &CorrelationRule,
 +    input: &str,
 +    groups: &[String],
++    node: usize,
++    references: &rsigma_eval::correlation::TemporalReferences,
 +) -> Result<String> {
 +    let prefix = if groups.is_empty() {
 +        String::new()
@@ -2840,13 +2912,19 @@ index 0000000000000000000000000000000000000000..f097704a23789056ced12643ff172784
 +    let fields = backend.value_fields(rule)?;
 +    let count = rule.correlation_type == CorrelationType::EventCount;
 +    let distinct = rule.correlation_type == CorrelationType::ValueCount;
++    let temporal = matches!(
++        rule.correlation_type,
++        CorrelationType::Temporal | CorrelationType::TemporalOrdered
++    );
 +    let key = if distinct {
 +        distinct_key(fields.len())
++    } else if temporal {
++        "rule_name".into()
 +    } else {
 +        "''".into()
 +    };
 +    let parsed_input;
-+    let input = if count || distinct {
++    let input = if count || distinct || temporal {
 +        input
 +    } else {
 +        parsed_input = format!(
@@ -2855,12 +2933,12 @@ index 0000000000000000000000000000000000000000..f097704a23789056ced12643ff172784
 +        );
 +        &parsed_input
 +    };
-+    let number = if count || distinct {
++    let number = if count || distinct || temporal {
 +        "toFloat64(0)"
 +    } else {
 +        "__chain_number"
 +    };
-+    let valid = if count {
++    let valid = if count || temporal {
 +        "true".into()
 +    } else if distinct {
 +        format!("isNotNull({key})")
@@ -2868,11 +2946,16 @@ index 0000000000000000000000000000000000000000..f097704a23789056ced12643ff172784
 +        format!("isNotNull({number})")
 +    };
 +    let entries = format!(
-+        "groupArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, ifNull({key}, ''), ifNull({number}, toFloat64(0)), toUInt8({valid})))"
++        "groupArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), __chain_wave, rule_name, __chain_occurrence, ifNull({key}, ''), ifNull({number}, toFloat64(0)), toUInt8({valid}), __chain_order))"
 +    );
 +    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR toUnixTimestamp64Micro(__rsigma_timestamp) < 0 OR modulo(toUnixTimestamp64Micro(__rsigma_timestamp), 1000000) != 0) > 0";
++    let identity = if temporal {
++        "(e.1,e.2)"
++    } else {
++        "(e.1,e.2,e.6,reinterpretAsUInt64(e.7),e.8)"
++    };
 +    let guarded = format!(
-+        "SELECT {prefix}if(throwIf(count() > 4096 OR {invalid} OR length(arrayDistinct(arrayMap(e -> (e.2,e.3), {entries}))) != count() OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != length(arrayDistinct(arrayMap(e -> (e.1,e.2,e.4,reinterpretAsUInt64(e.5),e.6), {entries}))), 'RSigma: chain input exceeds capacity or has invalid replay identity/time') = 0, arraySort({entries}), CAST([] AS Array(Tuple(Int64,String,String,String,Float64,UInt8)))) AS __chain_entries FROM ({input}){}",
++        "SELECT {prefix}if(throwIf(count() > 4096 OR {invalid} OR length(arrayDistinct(arrayMap(e -> (e.2,e.3,e.4,e.5), {entries}))) != count() OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != length(arrayDistinct(arrayMap(e -> {identity}, {entries}))), 'RSigma: chain input exceeds capacity or has invalid replay identity/time') = 0, arraySort(e -> (e.1,e.2,e.3,e.9,e.4,e.5), {entries}), CAST([] AS Array(Tuple(Int64,String,UInt32,String,String,String,Float64,UInt8,Array(UInt32))))) AS __chain_entries FROM ({input}){}",
 +        group_by_clause(groups)
 +    );
 +    let window = i64::try_from(rule.timespan.seconds.checked_mul(1_000_000).ok_or(
@@ -2899,8 +2982,10 @@ index 0000000000000000000000000000000000000000..f097704a23789056ced12643ff172784
 +            )
 +        }
 +    };
-+    let queue = format!("if(e.6 = 1, arrayPushBack({retained}, (e.1,e.4,e.5)), {retained})");
-+    let aggregate = if count {
++    let queue = format!("if(e.8 = 1, arrayPushBack({retained}, (e.1,e.6,e.7)), {retained})");
++    let aggregate = if temporal {
++        super::chain_temporal::aggregate(rule)
++    } else if count {
 +        "toFloat64(length(q))".into()
 +    } else if distinct {
 +        "toFloat64(length(arrayDistinct(arrayMap(t -> t.2, q))))".into()
@@ -2908,7 +2993,14 @@ index 0000000000000000000000000000000000000000..f097704a23789056ced12643ff172784
 +        numeric(rule)
 +    };
 +    let value = aggregate;
-+    let emitted = format!("arrayPushBack(a.2,(e.1,e.2,{value}))");
++    let emitted = format!(
++        "arrayPushBack(a.2,(e.1,e.2,{value},toUInt32(e.3 + 1),arrayPushBack(e.9,toUInt32({node}))))"
++    );
++    let emitted = if let Some(condition) = super::chain_temporal::condition(rule, references)? {
++        format!("if({condition}, {emitted}, a.2)")
++    } else {
++        emitted
++    };
 +    let emitted = if matches!(
 +        rule.correlation_type,
 +        CorrelationType::ValueMedian | CorrelationType::ValuePercentile
@@ -2918,16 +3010,31 @@ index 0000000000000000000000000000000000000000..f097704a23789056ced12643ff172784
 +        emitted
 +    };
 +    let fold = format!(
-+        "arrayFold((a,e) -> arrayElement(arrayMap(q -> (q, {emitted}), [{queue}]),1), __chain_entries, ({empty},CAST([] AS Array(Tuple(Int64,String,Float64)))))"
++        "arrayFold((a,e) -> arrayElement(arrayMap(q -> (q, {emitted}), [{queue}]),1), __chain_entries, ({empty},CAST([] AS Array(Tuple(Int64,String,Float64,UInt32,Array(UInt32))))))"
 +    );
-+    let having = if count || distinct {
++    let having = if temporal && matches!(rule.condition, CorrelationCondition::Extended(_)) {
++        "true".to_owned()
++    } else if count || distinct || temporal {
 +        threshold(&rule.condition, "__chain_alert.3")?
 +    } else {
 +        numeric_threshold(&rule.condition)?.replace("__rsigma_result", "__chain_alert.3")
 +    };
-+    // Upstream propagates each fired child once per physical event and wave.
++    // Propagate once per emitted group, physical input and wave. Preserve the
++    // child group identity when a later node merges several groups together.
++    let occurrence = if groups.is_empty() {
++        "''".to_owned()
++    } else {
++        format!("toJSONString(tuple({}))", groups.join(", "))
++    };
++    let mut output_groups = groups.to_vec();
++    output_groups.extend([
++        "__rsigma_timestamp".to_owned(),
++        "__rsigma_event_id".to_owned(),
++        "__chain_wave".to_owned(),
++    ]);
++    let output_group_by = group_by_clause(&output_groups);
 +    Ok(format!(
-+        "SELECT DISTINCT {prefix}fromUnixTimestamp64Micro(__chain_alert.1) AS __rsigma_timestamp, CAST(__chain_alert.2 AS Nullable(String)) AS __rsigma_event_id FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having})"
++        "SELECT {prefix}fromUnixTimestamp64Micro(__chain_alert.1) AS __rsigma_timestamp, CAST(__chain_alert.2 AS Nullable(String)) AS __rsigma_event_id, __chain_alert.4 AS __chain_wave, {occurrence} AS __chain_occurrence, min(__chain_alert.5) AS __chain_order FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having}){output_group_by}"
 +    ))
 +}
 +fn numeric(rule: &CorrelationRule) -> String {
@@ -2946,6 +3053,108 @@ index 0000000000000000000000000000000000000000..f097704a23789056ced12643ff172784
 +        "arrayElement(arrayMap(__rsigma_values -> {}, [{values}]), 1)",
 +        numeric_calculation(rule)
 +    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_temporal.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_temporal.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba5df11999830b41864ae0ea2b7429c09ea517c1
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_temporal.rs
+@@ -0,0 +1,96 @@
++//! Temporal conditions evaluated against each intermediate replay queue.
++
++use rsigma_parser::{
++    ConditionExpr, CorrelationCondition, CorrelationRule, CorrelationType, Quantifier,
++};
++
++use super::ClickHouseBackend;
++use crate::backends::clickhouse::str_literal;
++use crate::error::Result;
++
++pub(super) fn aggregate(rule: &CorrelationRule) -> String {
++    let count = "toFloat64(length(arrayDistinct(arrayMap(t -> t.2, q))))";
++    if rule.correlation_type != CorrelationType::TemporalOrdered {
++        return count.to_owned();
++    }
++    let refs = rule
++        .rules
++        .iter()
++        .map(|r| str_literal(r))
++        .collect::<Vec<_>>()
++        .join(", ");
++    // Greedily choose the earliest timestamp at or after the previous choice.
++    // Equal timestamps may satisfy successive steps, as in the evaluator.
++    let ordered = format!(
++        "arrayFold((step, ref) -> arrayElement(arrayMap(hits -> (if(empty(hits), step.1, arrayMin(hits)), toUInt8(step.2 = 1 AND notEmpty(hits))), [arrayMap(t -> t.1, arrayFilter(t -> t.2 = ref AND t.1 >= step.1, q))]), 1), [{refs}], (toInt64('-9223372036854775808'), toUInt8(1))).2 = 1"
++    );
++    format!("if({ordered}, {count}, toFloat64(0))")
++}
++
++pub(super) fn condition(
++    rule: &CorrelationRule,
++    references: &rsigma_eval::correlation::TemporalReferences,
++) -> Result<Option<String>> {
++    let CorrelationCondition::Extended(expr) = &rule.condition else {
++        return Ok(None);
++    };
++    // Reuse ordinary temporal validation, including undeclared references.
++    ClickHouseBackend::temporal_expression(expr, rule, references)?;
++    let condition = expression(expr, rule, references);
++    Ok(Some(
++        if rule.correlation_type == CorrelationType::TemporalOrdered {
++            format!("({condition}) AND ({}) >= 1", aggregate(rule))
++        } else {
++            condition
++        },
++    ))
++}
++
++fn expression(
++    expr: &ConditionExpr,
++    rule: &CorrelationRule,
++    references: &rsigma_eval::correlation::TemporalReferences,
++) -> String {
++    match expr {
++        ConditionExpr::Identifier(name) => {
++            format!(
++                "has(arrayMap(t -> t.2, q), {})",
++                str_literal(references.canonical(name))
++            )
++        }
++        ConditionExpr::And(children) | ConditionExpr::Or(children) => {
++            let and = matches!(expr, ConditionExpr::And(_));
++            if children.is_empty() {
++                return if and { "true" } else { "false" }.to_owned();
++            }
++            children
++                .iter()
++                .map(|child| format!("({})", expression(child, rule, references)))
++                .collect::<Vec<_>>()
++                .join(if and { " AND " } else { " OR " })
++        }
++        ConditionExpr::Not(child) => format!("NOT ({})", expression(child, rule, references)),
++        ConditionExpr::Selector {
++            quantifier,
++            pattern,
++        } => {
++            let selected = references.select(pattern, &rule.rules);
++            if selected.is_empty() {
++                return "false".to_owned();
++            }
++            let threshold = match quantifier {
++                Quantifier::Any => 1,
++                Quantifier::All => selected.len() as u64,
++                Quantifier::Count(n) => n.get(),
++            };
++            let names = selected
++                .iter()
++                .map(|r| str_literal(r))
++                .collect::<Vec<_>>()
++                .join(", ");
++            format!(
++                "length(arrayDistinct(arrayMap(t -> t.2, arrayFilter(t -> t.2 IN ({names}), q)))) >= {threshold}"
++            )
++        }
++    }
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs b/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs
 new file mode 100644
@@ -12005,10 +12214,10 @@ index 0000000000000000000000000000000000000000..43b84af58fa2cbeda59df9879d7544de
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..db01086431dcc735951022ec5dcd113dbf8103a1
+index 0000000000000000000000000000000000000000..be3c6e48a5d2a13c96d1363c6d05fb9d39945c3d
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,295 @@
 +use super::*;
 +
 +fn yaml() -> &'static str {
@@ -12023,12 +12232,13 @@ index 0000000000000000000000000000000000000000..db01086431dcc735951022ec5dcd113d
 +#[test]
 +fn chain_profiles_refuse_ambiguous_or_unrepresented_state() -> TestResult<()> {
 +    let cases = [
++        yaml().replacen("group-by: [User]", "group-by: [rule_name]", 1),
++        yaml().replacen("group-by: [User]", "group-by: [User,User]", 1),
 +        yaml().replace("rules: [a]", "rules: [a, child]"),
 +        yaml().replace("rules: [a]", "rules: [child]"),
 +        yaml()
 +            .replace("name: child", "name: a")
 +            .replace("rules: [child]", "rules: [a]"),
-+        yaml().replacen("group-by: [User]", "group-by: []", 1),
 +        yaml()
 +            .replace("type: event_count", "type: value_count")
 +            .replacen(
@@ -12146,7 +12356,7 @@ index 0000000000000000000000000000000000000000..db01086431dcc735951022ec5dcd113d
 +}
 +
 +#[test]
-+fn chain_graph_limits_and_duplicate_aliases_are_explicit() -> TestResult<()> {
++fn chain_graph_limits_and_literal_aliases_are_explicit() -> TestResult<()> {
 +    let mut source = "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n".to_owned();
 +    for i in 0..65 {
 +        source.push_str(&format!("---\ntitle: child{i}\nname: child{i}\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n"));
@@ -12173,11 +12383,12 @@ index 0000000000000000000000000000000000000000..db01086431dcc735951022ec5dcd113d
 +            "rules: [child,22222222-2222-4222-8222-222222222222]",
 +        );
 +    let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
 +    assert!(
 +        output
-+            .errors
++            .queries
 +            .iter()
-+            .any(|(name, e)| name == "corr" && e.to_string().contains("multiple aliases"))
++            .any(|query| query.rule_title == "corr")
 +    );
 +    Ok(())
 +}
@@ -17980,8 +18191,204 @@ index ccaa6afbf39335d13658dc5297c356a97319333a..9d90c20a832fe35f7fc324713e9fd3c7
  yaml_serde = "0.10"
  regex = "1"
  regex-syntax = "0.8"
+diff --git a/crates/rsigma-eval/src/correlation/compiler.rs b/crates/rsigma-eval/src/correlation/compiler.rs
+index 600771d0b51d09e96cf5ed6835a62f4e57961f17..b2e2ffb9b5deca51a73d6d26b0c74135d9bcb702 100644
+--- a/crates/rsigma-eval/src/correlation/compiler.rs
++++ b/crates/rsigma-eval/src/correlation/compiler.rs
+@@ -114,6 +114,7 @@ pub fn compile_correlation(rule: &CorrelationRule) -> Result<CompiledCorrelation
+         gap_secs,
+         condition,
+         extended_expr,
++        temporal_references: super::TemporalReferences::default(),
+         generate: rule.generate,
+         suppress_secs,
+         action,
+diff --git a/crates/rsigma-eval/src/correlation/keys.rs b/crates/rsigma-eval/src/correlation/keys.rs
+index bc9e4bd4105594d9aad895d89af478f04cfdadd6..32772bcd492a50e30b86c9ed6f8813e10a69d19c 100644
+--- a/crates/rsigma-eval/src/correlation/keys.rs
++++ b/crates/rsigma-eval/src/correlation/keys.rs
+@@ -45,10 +45,20 @@ impl GroupKey {
+     /// Returns `None` when the child correlation did not provide every field
+     /// required by the parent.
+     pub fn from_pairs(pairs: &[(String, String)], group_by: &[GroupByField]) -> Option<Self> {
++        Self::from_pairs_for_refs(pairs, group_by, &[])
++    }
++
++    /// Resolve parent aliases against the child correlation's identities before
++    /// reading its emitted logical group fields.
++    pub fn from_pairs_for_refs(
++        pairs: &[(String, String)],
++        group_by: &[GroupByField],
++        rule_refs: &[&str],
++    ) -> Option<Self> {
+         let values: Option<Vec<_>> = group_by
+             .iter()
+             .map(|field| {
+-                let name = field.name();
++                let name = field.resolve(rule_refs);
+                 pairs
+                     .iter()
+                     .find(|(k, _)| k == name)
+diff --git a/crates/rsigma-eval/src/correlation/mod.rs b/crates/rsigma-eval/src/correlation/mod.rs
+index e9f593a4a225b93e7b757bdaca11e57e8749f1e5..b494ecfb91fc528c05b7532dd6cc7d97c46ab457 100644
+--- a/crates/rsigma-eval/src/correlation/mod.rs
++++ b/crates/rsigma-eval/src/correlation/mod.rs
+@@ -6,6 +6,7 @@
+ mod buffers;
+ mod compiler;
+ mod keys;
++mod references;
+ #[cfg(test)]
+ mod tests;
+ mod types;
+@@ -14,6 +15,7 @@ mod window;
+ pub use buffers::{EventBuffer, EventRef, EventRefBuffer};
+ pub use compiler::compile_correlation;
+ pub use keys::GroupKey;
++pub use references::{ChildReferences, TemporalReferences};
+ pub use types::{CompiledCondition, CompiledCorrelation, GroupByField};
+ pub use window::{WindowDecision, WindowState, apply_window_open};
+ 
+diff --git a/crates/rsigma-eval/src/correlation/references.rs b/crates/rsigma-eval/src/correlation/references.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..73209ec9858068c853b2e735f3a3fe2c71cc1b7f
+--- /dev/null
++++ b/crates/rsigma-eval/src/correlation/references.rs
+@@ -0,0 +1,132 @@
++//! Canonical child identities with the original selector population retained.
++use std::collections::{BTreeSet, HashMap, HashSet};
++
++use crate::error::{EvalError, Result};
++use rsigma_parser::{ConditionOperator, CorrelationCondition, CorrelationRule, SelectorPattern};
++
++#[derive(Debug, Clone, Default)]
++pub struct TemporalReferences {
++    original: Vec<String>,
++    aliases: HashMap<String, String>,
++}
++
++impl TemporalReferences {
++    pub fn canonical<'a>(&'a self, name: &'a str) -> &'a str {
++        self.aliases.get(name).map(String::as_str).unwrap_or(name)
++    }
++
++    /// Match patterns before resolution, then count each resolved identity once.
++    pub fn select(&self, pattern: &SelectorPattern, references: &[String]) -> BTreeSet<String> {
++        let original = if self.original.is_empty() {
++            references
++        } else {
++            &self.original
++        };
++        original
++            .iter()
++            .filter(|name| pattern.matches_detection_name(name))
++            .map(|name| self.canonical(name).to_owned())
++            .collect()
++    }
++}
++
++pub struct ChildReferences {
++    aliases: HashMap<String, String>,
++    ambiguous: HashSet<String>,
++}
++
++impl ChildReferences {
++    pub fn new<'a>(
++        children: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
++        detections: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
++    ) -> Self {
++        let children = children.into_iter().collect::<Vec<_>>();
++        let mut counts = HashMap::<&str, usize>::new();
++        for (id, name) in children.iter().copied().chain(detections) {
++            for key in id.into_iter().chain(name.filter(|n| Some(*n) != id)) {
++                *counts.entry(key).or_default() += 1;
++            }
++        }
++        let mut aliases = HashMap::new();
++        for (id, name) in children {
++            // An unused ID may collide with another declaration. In that case,
++            // retain the unique name rather than inventing an ambiguous lookup.
++            let canonical = id
++                .into_iter()
++                .chain(name)
++                .find(|key| counts.get(key) == Some(&1));
++            if let Some(canonical) = canonical {
++                for key in id
++                    .into_iter()
++                    .chain(name)
++                    .filter(|key| counts.get(key) == Some(&1))
++                {
++                    aliases.insert(key.to_owned(), canonical.to_owned());
++                }
++            }
++        }
++        Self {
++            aliases,
++            ambiguous: counts
++                .into_iter()
++                .filter(|(_, count)| *count > 1)
++                .map(|(key, _)| key.to_owned())
++                .collect(),
++        }
++    }
++
++    pub fn resolve(
++        &self,
++        source: &CorrelationRule,
++    ) -> Result<(CorrelationRule, TemporalReferences)> {
++        let references = TemporalReferences {
++            original: source.rules.clone(),
++            aliases: self.aliases.clone(),
++        };
++        let mut rule = source.clone();
++        let mut seen = HashSet::new();
++        rule.rules.clear();
++        for original in &source.rules {
++            if self.ambiguous.contains(original) {
++                return Err(EvalError::AmbiguousCorrelationReference {
++                    reference: original.clone(),
++                });
++            }
++            let canonical = references.canonical(original).to_owned();
++            if seen.insert(canonical.clone()) {
++                rule.rules.push(canonical);
++            }
++        }
++        // An omitted temporal condition means all resolved rules. An explicit
++        // threshold keeps its numeric value even if several aliases collapse.
++        if rule.condition_is_default {
++            rule.condition = CorrelationCondition::Threshold {
++                predicates: vec![(ConditionOperator::Gte, rule.rules.len() as u64)],
++                field: None,
++                percentile: None,
++            };
++        }
++        for alias in source
++            .aliases
++            .iter()
++            .filter(|a| source.group_by.contains(&a.alias))
++        {
++            let mut fields = HashMap::new();
++            for (key, value) in &alias.mapping {
++                let canonical = references.canonical(key);
++                if !rule.rules.iter().any(|r| r == canonical) {
++                    continue;
++                }
++                if let Some(previous) = fields.insert(canonical, value)
++                    && previous != value
++                {
++                    return Err(EvalError::ConflictingCorrelationAlias {
++                        alias: alias.alias.clone(),
++                        reference: canonical.to_owned(),
++                    });
++                }
++            }
++        }
++        Ok((rule, references))
++    }
++}
 diff --git a/crates/rsigma-eval/src/correlation/tests.rs b/crates/rsigma-eval/src/correlation/tests.rs
-index 2fdc1ad9d21f8e027896a3c266f3c427341a1a85..eafe698d3f36d49454269d3118617b557e7ff110 100644
+index 2fdc1ad9d21f8e027896a3c266f3c427341a1a85..2738dfe94a577daa4338b4badf3aef41f2897ef1 100644
 --- a/crates/rsigma-eval/src/correlation/tests.rs
 +++ b/crates/rsigma-eval/src/correlation/tests.rs
 @@ -357,7 +357,7 @@ fn test_eval_temporal_expr_and() {
@@ -18064,8 +18471,29 @@ index 2fdc1ad9d21f8e027896a3c266f3c427341a1a85..eafe698d3f36d49454269d3118617b55
  }
  
  #[test]
+@@ -1078,6 +1078,7 @@ fn test_compile_correlation_with_custom_attributes() {
+         timespan: Timespan::parse("60s").unwrap(),
+         window: WindowMode::Sliding,
+         gap: None,
++        condition_is_default: false,
+         condition: CorrelationCondition::Threshold {
+             predicates: vec![(ConditionOperator::Gte, 5)],
+             field: None,
+diff --git a/crates/rsigma-eval/src/correlation/types.rs b/crates/rsigma-eval/src/correlation/types.rs
+index c6e3f53a691b4ab2d007c63aa1981ab6915af8c5..94fe6b157331dd2936e6099b642961b41445d19f 100644
+--- a/crates/rsigma-eval/src/correlation/types.rs
++++ b/crates/rsigma-eval/src/correlation/types.rs
+@@ -39,6 +39,8 @@ pub struct CompiledCorrelation {
+     /// When set, evaluates this expression against fired rules instead of
+     /// a simple threshold count.
+     pub extended_expr: Option<ConditionExpr>,
++    /// Original selector references and canonical child identities.
++    pub temporal_references: super::TemporalReferences,
+     /// Whether referenced detection rules should also generate standalone matches.
+     pub generate: bool,
+     /// Per-correlation suppression window in seconds, resolved from the
 diff --git a/crates/rsigma-eval/src/correlation/window.rs b/crates/rsigma-eval/src/correlation/window.rs
-index db421176eca7d619906f81939c5eb800f53de293..5d54de23266997658a3f756a2291ed73258971c8 100644
+index db421176eca7d619906f81939c5eb800f53de293..127e63edb6dae57c0d2ec0d67b8f5d5640f1cb04 100644
 --- a/crates/rsigma-eval/src/correlation/window.rs
 +++ b/crates/rsigma-eval/src/correlation/window.rs
 @@ -1,6 +1,6 @@
@@ -18076,33 +18504,76 @@ index db421176eca7d619906f81939c5eb800f53de293..5d54de23266997658a3f756a2291ed73
  use serde::Serialize;
  
  use super::CompiledCondition;
-@@ -233,7 +233,7 @@ impl WindowState {
+@@ -220,6 +220,23 @@ impl WindowState {
+         corr_type: CorrelationType,
+         rule_refs: &[String],
+         extended_expr: Option<&ConditionExpr>,
++    ) -> Option<f64> {
++        self.check_condition_with_references(
++            condition,
++            corr_type,
++            rule_refs,
++            extended_expr,
++            &super::TemporalReferences::default(),
++        )
++    }
++
++    pub fn check_condition_with_references(
++        &self,
++        condition: &CompiledCondition,
++        corr_type: CorrelationType,
++        rule_refs: &[String],
++        extended_expr: Option<&ConditionExpr>,
++        references: &super::TemporalReferences,
+     ) -> Option<f64> {
+         let value = match (self, corr_type) {
+             (WindowState::EventCount { timestamps }, CorrelationType::EventCount) => {
+@@ -233,7 +250,7 @@ impl WindowState {
              (WindowState::Temporal { rule_hits }, CorrelationType::Temporal) => {
                  // If an extended expression is provided, evaluate it
                  if let Some(expr) = extended_expr {
 -                    if eval_temporal_expr(expr, rule_hits) {
-+                    if eval_temporal_expr(expr, rule_hits, rule_refs) {
++                    if eval_temporal_expr_with_references(expr, rule_hits, rule_refs, references) {
                          return Some(count_fired_rules(rule_refs, rule_hits) as f64);
                      } else {
                          return None;
-@@ -244,7 +244,7 @@ impl WindowState {
+@@ -244,7 +261,7 @@ impl WindowState {
              (WindowState::Temporal { rule_hits }, CorrelationType::TemporalOrdered) => {
                  // If an extended expression is provided, evaluate it first
                  if let Some(expr) = extended_expr
 -                    && !eval_temporal_expr(expr, rule_hits)
-+                    && !eval_temporal_expr(expr, rule_hits, rule_refs)
++                    && !eval_temporal_expr_with_references(expr, rule_hits, rule_refs, references)
                  {
                      return None;
                  }
-@@ -481,17 +481,40 @@ pub(super) fn check_temporal_ordered(
+@@ -478,20 +495,57 @@ pub(super) fn check_temporal_ordered(
+ ///
+ /// Each `Identifier` in the expression is treated as a rule reference — it's
+ /// `true` if that rule has at least one hit in `rule_hits`.
++#[cfg(test)]
  pub(super) fn eval_temporal_expr(
      expr: &ConditionExpr,
      rule_hits: &HashMap<String, VecDeque<i64>>,
 +    rule_refs: &[String],
++) -> bool {
++    eval_temporal_expr_with_references(
++        expr,
++        rule_hits,
++        rule_refs,
++        &super::TemporalReferences::default(),
++    )
++}
++
++fn eval_temporal_expr_with_references(
++    expr: &ConditionExpr,
++    rule_hits: &HashMap<String, VecDeque<i64>>,
++    rule_refs: &[String],
++    references: &super::TemporalReferences,
  ) -> bool {
      match expr {
          ConditionExpr::Identifier(name) => rule_hits
-             .get(name.as_str())
+-            .get(name.as_str())
++            .get(references.canonical(name))
              .is_some_and(|ts| !ts.is_empty()),
 -        ConditionExpr::And(children) => children.iter().all(|c| eval_temporal_expr(c, rule_hits)),
 -        ConditionExpr::Or(children) => children.iter().any(|c| eval_temporal_expr(c, rule_hits)),
@@ -18112,19 +18583,18 @@ index db421176eca7d619906f81939c5eb800f53de293..5d54de23266997658a3f756a2291ed73
 -            false
 +        ConditionExpr::And(children) => children
 +            .iter()
-+            .all(|c| eval_temporal_expr(c, rule_hits, rule_refs)),
++            .all(|c| eval_temporal_expr_with_references(c, rule_hits, rule_refs, references)),
 +        ConditionExpr::Or(children) => children
 +            .iter()
-+            .any(|c| eval_temporal_expr(c, rule_hits, rule_refs)),
-+        ConditionExpr::Not(child) => !eval_temporal_expr(child, rule_hits, rule_refs),
++            .any(|c| eval_temporal_expr_with_references(c, rule_hits, rule_refs, references)),
++        ConditionExpr::Not(child) => {
++            !eval_temporal_expr_with_references(child, rule_hits, rule_refs, references)
++        }
 +        ConditionExpr::Selector {
 +            quantifier,
 +            pattern,
 +        } => {
-+            let selected = rule_refs
-+                .iter()
-+                .filter(|name| pattern.matches_detection_name(name))
-+                .collect::<HashSet<_>>();
++            let selected = references.select(pattern, rule_refs);
 +            let fired = selected
 +                .iter()
 +                .filter(|name| {
@@ -18142,20 +18612,161 @@ index db421176eca7d619906f81939c5eb800f53de293..5d54de23266997658a3f756a2291ed73
      }
  }
 diff --git a/crates/rsigma-eval/src/correlation_engine/mod.rs b/crates/rsigma-eval/src/correlation_engine/mod.rs
-index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..e81a728df7465240367b1e04aa39cf14ae408741 100644
+index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..8f4ecdad0d5072aa858623083ff6821828651eb2 100644
 --- a/crates/rsigma-eval/src/correlation_engine/mod.rs
 +++ b/crates/rsigma-eval/src/correlation_engine/mod.rs
-@@ -47,7 +47,8 @@ type RuleIdentity = (Option<String>, Option<String>);
+@@ -47,7 +47,9 @@ type RuleIdentity = (Option<String>, Option<String>);
  // =============================================================================
  
  /// Current snapshot schema version. Bump when the serialized format changes.
 -const SNAPSHOT_VERSION: u32 = 1;
-+// Version 2 uses unambiguous byte-length-prefixed composite distinct keys.
-+const SNAPSHOT_VERSION: u32 = 2;
++// Version 3 canonicalizes child identities and preserves independent groups.
++// Earlier counters/temporal keys may have lost or duplicated child occurrences.
++const SNAPSHOT_VERSION: u32 = 3;
  
  /// Parent hops evaluated after a first-level correlation fire in one event.
  /// The first-level result is produced by `feed_detections`; each loop
-@@ -1647,26 +1648,24 @@ fn value_to_string_for_count(v: &EventValue) -> Option<String> {
+@@ -273,6 +275,23 @@ impl<L> CorrelationEngine<L> {
+ 
+     /// Add a single correlation rule.
+     pub fn add_correlation(&mut self, corr: &CorrelationRule) -> Result<()> {
++        let references = crate::correlation::ChildReferences::new(
++            self.correlations
++                .iter()
++                .map(|c| (c.id.as_deref(), c.name.as_deref()))
++                .chain(std::iter::once((corr.id.as_deref(), corr.name.as_deref()))),
++            self.rule_ids
++                .iter()
++                .map(|(id, name, _)| (id.as_deref(), name.as_deref())),
++        );
++        self.add_correlation_with_references(corr, &references)
++    }
++
++    fn add_correlation_with_references(
++        &mut self,
++        corr: &CorrelationRule,
++        references: &crate::correlation::ChildReferences,
++    ) -> Result<()> {
+         let owned;
+         let effective = if self.pipelines.is_empty() {
+             corr
+@@ -289,7 +308,9 @@ impl<L> CorrelationEngine<L> {
+         // correlation rule (e.g. rsigma.timestamp_field).
+         self.apply_custom_attributes(&effective.custom_attributes);
+ 
+-        let compiled = compile_correlation(effective)?;
++        let (effective, temporal_references) = references.resolve(effective)?;
++        let mut compiled = compile_correlation(&effective)?;
++        compiled.temporal_references = temporal_references;
+         if self.has_unbounded_long_window(&compiled) {
+             log::warn!(
+                 "Correlation '{}' has a {}s timespan and no per-group entry cap; \
+@@ -370,8 +391,22 @@ impl<L> CorrelationEngine<L> {
+         for filter in &collection.filters {
+             self.engine.apply_filter(filter)?;
+         }
++        let references = crate::correlation::ChildReferences::new(
++            self.correlations
++                .iter()
++                .map(|c| (c.id.as_deref(), c.name.as_deref()))
++                .chain(
++                    collection
++                        .correlations
++                        .iter()
++                        .map(|c| (c.id.as_deref(), c.name.as_deref())),
++                ),
++            self.rule_ids
++                .iter()
++                .map(|(id, name, _)| (id.as_deref(), name.as_deref())),
++        );
+         for corr in &collection.correlations {
+-            self.add_correlation(corr)?;
++            self.add_correlation_with_references(corr, &references)?;
+         }
+         self.validate_rule_refs()?;
+         self.detect_correlation_cycles()?;
+@@ -990,11 +1025,12 @@ impl<L> CorrelationEngine<L> {
+         }
+ 
+         // Check condition — after this, `state` is no longer used (NLL drops the borrow).
+-        let fired = state.check_condition(
++        let fired = state.check_condition_with_references(
+             &corr.condition,
+             corr_type,
+             &corr.rule_refs,
+             corr.extended_expr.as_ref(),
++            &corr.temporal_references,
+         );
+ 
+         if let Some(agg_value) = fired {
+@@ -1117,16 +1153,25 @@ impl<L> CorrelationEngine<L> {
+         while !pending.is_empty() && depth < MAX_CHAIN_DEPTH {
+             depth += 1;
+ 
+-            // Collect work items: (corr_idx, group_key_pairs, fired_ref)
+-            #[allow(clippy::type_complexity)]
+-            let mut work: Vec<(usize, Vec<(String, String)>, String)> = Vec::new();
+-            let mut seen = std::collections::HashSet::<(usize, String)>::new();
++            // Collect work items with the parent group already resolved.
++            let mut work: Vec<(usize, GroupKey, String)> = Vec::new();
++            // One physical event may fire the child for several aliased groups.
++            // Suppress repeated work only within the same emitted group.
++            let mut seen = std::collections::HashSet::new();
+             for (source_idx, group_key) in &pending {
+-                for key in self.chain_lookup_keys(*source_idx) {
+-                    if let Some(indices) = self.rule_index.get(&key) {
++                let keys = self.chain_lookup_keys(*source_idx);
++                let identities = keys.iter().map(String::as_str).collect::<Vec<_>>();
++                for key in &keys {
++                    if let Some(indices) = self.rule_index.get(key) {
+                         for &corr_idx in indices {
+-                            if seen.insert((corr_idx, key.clone())) {
+-                                work.push((corr_idx, group_key.clone(), key.clone()));
++                            if seen.insert((corr_idx, key.clone(), group_key.clone()))
++                                && let Some(parent_group) = GroupKey::from_pairs_for_refs(
++                                    group_key,
++                                    &self.correlations[corr_idx].group_by,
++                                    &identities,
++                                )
++                            {
++                                work.push((corr_idx, parent_group, key.clone()));
+                             }
+                         }
+                     }
+@@ -1134,7 +1179,7 @@ impl<L> CorrelationEngine<L> {
+             }
+ 
+             let mut next_pending = Vec::new();
+-            for (corr_idx, group_key_pairs, fired_ref) in work {
++            for (corr_idx, group_key, fired_ref) in work {
+                 let corr = &self.correlations[corr_idx];
+                 let corr_type = corr.correlation_type;
+                 let timespan = corr.timespan_secs;
+@@ -1144,9 +1189,6 @@ impl<L> CorrelationEngine<L> {
+                 let suppress_secs = corr.suppress_secs.or(self.config.suppress);
+                 let action = corr.action.unwrap_or(self.config.action_on_match);
+ 
+-                let Some(group_key) = GroupKey::from_pairs(&group_key_pairs, &corr.group_by) else {
+-                    continue;
+-                };
+                 let state_key = (corr_idx, group_key.clone());
+                 let state = self
+                     .state
+@@ -1180,11 +1222,12 @@ impl<L> CorrelationEngine<L> {
+                     state.truncate_oldest(cap, window_mode == WindowMode::Session);
+                 }
+ 
+-                let fired = state.check_condition(
++                let fired = state.check_condition_with_references(
+                     &corr.condition,
+                     corr_type,
+                     &corr.rule_refs,
+                     corr.extended_expr.as_ref(),
++                    &corr.temporal_references,
+                 );
+ 
+                 if let Some(agg_value) = fired {
+@@ -1647,26 +1690,24 @@ fn value_to_string_for_count(v: &EventValue) -> Option<String> {
  
  /// Build a composite distinct-key for `value_count` over one or more fields.
  ///
@@ -18226,6 +18837,303 @@ index 849cfb2ec0e3c715949aa380a6d485bb43f8454e..d16145c832f34ae067a469e53aa9027e
 +    }
 +    let unversioned = serde_json::from_value(json)?;
 +    assert!(!engine.import_state(unversioned));
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/src/error.rs b/crates/rsigma-eval/src/error.rs
+index 9b0697d41e65e412824eae6e42eec4582d8f0768..87aeb81685269991c70e7bf56efc979362d312ff 100644
+--- a/crates/rsigma-eval/src/error.rs
++++ b/crates/rsigma-eval/src/error.rs
+@@ -6,6 +6,12 @@ use thiserror::Error;
+ #[derive(Debug, Error)]
+ #[non_exhaustive]
+ pub enum EvalError {
++    #[error("ambiguous correlation reference: {reference}")]
++    AmbiguousCorrelationReference { reference: String },
++
++    #[error("conflicting field alias {alias} for correlation reference {reference}")]
++    ConflictingCorrelationAlias { alias: String, reference: String },
++
+     /// A regex pattern failed to compile.
+     #[error("invalid regex pattern: {0}")]
+     InvalidRegex(#[from] regex::Error),
+diff --git a/crates/rsigma-eval/src/pipeline/tests.rs b/crates/rsigma-eval/src/pipeline/tests.rs
+index 202d6f0a0f263f31ae77602628e3b26c72741e3f..f1c6915f3b98bd2b8b4d4d8e21ef475697592c53 100644
+--- a/crates/rsigma-eval/src/pipeline/tests.rs
++++ b/crates/rsigma-eval/src/pipeline/tests.rs
+@@ -735,6 +735,7 @@ fn make_test_correlation() -> CorrelationRule {
+         timespan: rsigma_parser::Timespan::parse("5m").unwrap(),
+         window: rsigma_parser::WindowMode::Sliding,
+         gap: None,
++        condition_is_default: false,
+         condition: rsigma_parser::CorrelationCondition::Threshold {
+             predicates: vec![(rsigma_parser::ConditionOperator::Gte, 10)],
+             field: None,
+diff --git a/crates/rsigma-eval/tests/chained_groups.rs b/crates/rsigma-eval/tests/chained_groups.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3785738d07a24423e0a84e4df8cccde0f16fdf7b
+--- /dev/null
++++ b/crates/rsigma-eval/tests/chained_groups.rs
+@@ -0,0 +1,262 @@
++//! Each emitted correlation group must propagate independently through a chain.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{CorrelationConfig, CorrelationEngine, JsonEvent};
++use serde_json::json;
++use std::collections::BTreeMap;
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error("fixture missing {0}")]
++    Fixture(&'static str),
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++}
++
++const RULES: &str = r#"
++title: source
++name: source
++logsource: {category: test}
++detection: {s: {E: match}, condition: s}
++---
++title: target
++name: target
++logsource: {category: test}
++detection: {s: {E: match}, condition: s}
++---
++title: child
++name: child
++correlation:
++  type: event_count
++  rules: [source, target]
++  group-by: [User]
++  aliases:
++    User: {source: SourceUser, target: TargetUser}
++  timespan: 10s
++  condition: {gte: 1}
++---
++title: parent
++name: parent
++correlation:
++  type: event_count
++  rules: [child]
++  group-by: [User]
++  timespan: 10s
++  condition: {gte: 1}
++"#;
++
++#[test]
++fn one_event_propagates_all_child_groups_without_duplicate_group_alerts() -> Result<(), Error> {
++    let rules = rsigma_parser::parse_sigma_yaml(RULES)?;
++    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
++    engine.add_collection(&rules)?;
++    for (second, source, target, expected) in [
++        (100, "alice", "bob", vec![("alice", 1.0), ("bob", 1.0)]),
++        (101, "alice", "bob", vec![("alice", 2.0), ("bob", 2.0)]),
++        // Two child alerts for the same group and physical input propagate once.
++        (102, "alice", "alice", vec![("alice", 3.0)]),
++    ] {
++        let event = json!({"E":"match","SourceUser":source,"TargetUser":target});
++        let results = engine.process_event_at(&JsonEvent::borrow(&event), second);
++        let mut actual = BTreeMap::new();
++        let mut alerts = 0;
++        for hit in results {
++            if hit.header.rule_title == "parent"
++                && let Some(correlation) = hit.as_correlation()
++            {
++                alerts += 1;
++                actual.insert(correlation.group_key.clone(), correlation.aggregated_value);
++            }
++        }
++        assert_eq!(alerts, expected.len());
++        let expected: BTreeMap<_, _> = expected
++            .into_iter()
++            .map(|(user, value)| (vec![("User".to_owned(), user.to_owned())], value))
++            .collect();
++        assert_eq!(actual, expected);
++    }
++    Ok(())
++}
++
++#[test]
++fn child_group_alias_resolves_the_emitted_field() -> Result<(), Error> {
++    let rules = RULES
++        .replacen("group-by: [User]", "group-by: [ChildUser]", 1)
++        .replacen("User: {source:", "ChildUser: {source:", 1)
++        .replace(
++            "rules: [child]",
++            "rules: [child]\n  aliases: {User: {child: ChildUser}}",
++        );
++    let collection = rsigma_parser::parse_sigma_yaml(&rules)?;
++    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
++    engine.add_collection(&collection)?;
++    let event = json!({"E":"match","SourceUser":"alice","TargetUser":"bob"});
++    let results = engine.process_event_at(&JsonEvent::borrow(&event), 100);
++    let actual: BTreeMap<_, _> = results
++        .iter()
++        .filter(|hit| hit.header.rule_title == "parent")
++        .filter_map(|hit| hit.as_correlation())
++        .map(|hit| (hit.group_key.clone(), hit.aggregated_value))
++        .collect();
++    let expected = BTreeMap::from([
++        (vec![("User".to_owned(), "alice".to_owned())], 1.0),
++        (vec![("User".to_owned(), "bob".to_owned())], 1.0),
++    ]);
++    assert_eq!(actual, expected);
++    Ok(())
++}
++
++#[test]
++fn child_id_and_name_share_one_occurrence_and_selector_identity() -> Result<(), Error> {
++    let child_id = "f1111111-1111-4111-8111-111111111111";
++    let declarations = RULES
++        .split("---\ntitle: parent")
++        .next()
++        .ok_or(Error::Fixture("parent section"))?
++        .replace("name: child", &format!("name: child\nid: {child_id}"));
++    for (kind, condition, expected) in [
++        ("event_count", "{gte: 2}".to_owned(), 0),
++        ("temporal", "{gte: 2}".to_owned(), 0),
++        ("temporal_ordered", "{gte: 2}".to_owned(), 0),
++        ("temporal", format!("'{child_id} and not child'"), 0),
++        ("temporal", "'2 of them'".to_owned(), 0),
++        ("temporal", "'all of them'".to_owned(), 1),
++        ("temporal", "'all of child*'".to_owned(), 1),
++        ("temporal", format!("'child and {child_id}'"), 1),
++    ] {
++        let yaml = format!(
++            "{declarations}---\ntitle: parent\ncorrelation: {{type: {kind}, rules: [child,{child_id}], group-by: [User], timespan: 10s, condition: {condition}}}\n"
++        );
++        let collection = rsigma_parser::parse_sigma_yaml(&yaml)?;
++        let mut engine = CorrelationEngine::new(CorrelationConfig::default());
++        engine.add_collection(&collection)?;
++        let event = json!({"E":"match","SourceUser":"alice","TargetUser":"alice"});
++        let hits = engine.process_event_at(&JsonEvent::borrow(&event), 100);
++        let parent = hits
++            .iter()
++            .filter(|h| h.header.rule_title == "parent")
++            .collect::<Vec<_>>();
++        assert_eq!(parent.len(), expected, "{kind} {condition}");
++        for hit in parent {
++            assert_eq!(hit.as_correlation().map(|c| c.aggregated_value), Some(1.0));
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn canonical_children_support_forward_collections_and_incremental_loading() -> Result<(), Error> {
++    let id = "f1111111-1111-4111-8111-111111111111";
++    let yaml = RULES
++        .replace("name: child", &format!("name: child\nid: {id}"))
++        .replace("rules: [child]", &format!("rules: [child,{id}]"));
++    let mut collection = rsigma_parser::parse_sigma_yaml(&yaml)?;
++    for incremental in [true, false] {
++        let mut engine = CorrelationEngine::new(CorrelationConfig::default());
++        if incremental {
++            for rule in &collection.rules {
++                engine.add_rule(rule)?;
++            }
++            for correlation in &collection.correlations {
++                engine.add_correlation(correlation)?;
++            }
++        } else {
++            collection.correlations.reverse();
++            engine.add_collection(&collection)?;
++        }
++        let event = json!({"E":"match","SourceUser":"alice","TargetUser":"alice"});
++        let hits = engine.process_event_at(&JsonEvent::borrow(&event), 100);
++        let parent = hits
++            .iter()
++            .filter(|h| h.header.rule_title == "parent")
++            .filter_map(|h| h.as_correlation())
++            .collect::<Vec<_>>();
++        assert_eq!(parent.len(), 1);
++        assert_eq!(parent[0].aggregated_value, 1.0);
++    }
++    Ok(())
++}
++
++#[test]
++fn canonical_snapshot_roundtrips_and_rejects_old_reference_states() -> Result<(), Error> {
++    let id = "f1111111-1111-4111-8111-111111111111";
++    let yaml = RULES
++        .replace("name: child", &format!("name: child\nid: {id}"))
++        .replace("rules: [child]", &format!("rules: [child,{id}]"));
++    let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
++    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
++    engine.add_collection(&rules)?;
++    let event = json!({"E":"match","SourceUser":"alice","TargetUser":"alice"});
++    engine.process_event_at(&JsonEvent::borrow(&event), 100);
++    let snapshot = engine.export_state();
++    assert_eq!(snapshot.version, 3);
++    let mut restored = CorrelationEngine::new(CorrelationConfig::default());
++    restored.add_collection(&rules)?;
++    let mut legacy = snapshot.clone();
++    legacy.version = 2;
++    assert!(!restored.import_state(legacy));
++    assert!(restored.import_state(snapshot));
++    let hits = restored.process_event_at(&JsonEvent::borrow(&event), 101);
++    let parent = hits
++        .iter()
++        .filter(|h| h.header.rule_title == "parent")
++        .filter_map(|h| h.as_correlation())
++        .collect::<Vec<_>>();
++    assert_eq!(parent.len(), 1);
++    assert_eq!(parent[0].aggregated_value, 2.0);
++    Ok(())
++}
++
++#[test]
++fn conflicting_child_field_aliases_have_a_typed_error() -> Result<(), Error> {
++    let id = "f1111111-1111-4111-8111-111111111111";
++    let yaml = RULES
++        .replace("name: child", &format!("name: child\nid: {id}"))
++        .replace(
++            "rules: [child]",
++            &format!("rules: [child,{id}]\n  aliases: {{User: {{child: User, {id}: Other}}}}"),
++        );
++    let collection = rsigma_parser::parse_sigma_yaml(&yaml)?;
++    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
++    assert!(
++        matches!(engine.add_collection(&collection), Err(rsigma_eval::EvalError::ConflictingCorrelationAlias { alias, reference }) if alias == "User" && reference == id)
++    );
++    Ok(())
++}
++
++#[test]
++fn implicit_temporal_threshold_uses_canonical_child_count() -> Result<(), Error> {
++    let id = "f1111111-1111-4111-8111-111111111111";
++    let declarations = RULES
++        .split("---\ntitle: parent")
++        .next()
++        .ok_or(Error::Fixture("parent section"))?
++        .replace("name: child", &format!("name: child\nid: {id}"));
++    for kind in ["temporal", "temporal_ordered"] {
++        for condition in ["", ", condition: {gte: 2}"] {
++            let yaml = format!(
++                "{declarations}---\ntitle: parent\ncorrelation: {{type: {kind}, rules: [child,{id}], group-by: [User], timespan: 10s{condition}}}\n"
++            );
++            let collection = rsigma_parser::parse_sigma_yaml(&yaml)?;
++            let mut engine = CorrelationEngine::new(CorrelationConfig::default());
++            engine.add_collection(&collection)?;
++            let event = json!({"E":"match","SourceUser":"alice","TargetUser":"alice"});
++            let hits = engine.process_event_at(&JsonEvent::borrow(&event), 100);
++            let parent = hits
++                .iter()
++                .filter(|h| h.header.rule_title == "parent")
++                .filter_map(|h| h.as_correlation())
++                .collect::<Vec<_>>();
++            assert_eq!(
++                parent.len(),
++                usize::from(condition.is_empty()),
++                "{kind}{condition}"
++            );
++            for hit in parent {
++                assert_eq!(hit.aggregated_value, 1.0);
++            }
++        }
++    }
 +    Ok(())
 +}
 diff --git a/crates/rsigma-eval/tests/json_rounding.rs b/crates/rsigma-eval/tests/json_rounding.rs
@@ -18453,6 +19361,42 @@ index b0d02b5269534fa42f5e3165f24ba5c29e66e304..3d270bf8e46694a34c30aa42e4ba8ac0
          "lynxdb" => Some(Box::new(
              rsigma_convert::backends::lynxdb::LynxDbBackend::new(),
          )),
+diff --git a/crates/rsigma-parser/src/ast.rs b/crates/rsigma-parser/src/ast.rs
+index b2478d1208cc5fdec3008b997b032d21441ffae0..d137078c637baa0c43bb1de955d75ecef9a008b0 100644
+--- a/crates/rsigma-parser/src/ast.rs
++++ b/crates/rsigma-parser/src/ast.rs
+@@ -752,6 +752,11 @@ pub struct CorrelationRule {
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub gap: Option<Timespan>,
+     pub condition: CorrelationCondition,
++    /// True when the source omitted a temporal condition. The threshold above
++    /// then means all distinct references, and must be recomputed after resolving
++    /// rule identities. Set this to false when assigning an explicit condition.
++    #[serde(skip_serializing_if = "condition_is_explicit")]
++    pub condition_is_default: bool,
+     pub aliases: Vec<FieldAlias>,
+     pub generate: bool,
+ 
+@@ -918,3 +923,7 @@ impl Default for SigmaCollection {
+         Self::new()
+     }
+ }
++
++fn condition_is_explicit(is_default: &bool) -> bool {
++    !is_default
++}
+diff --git a/crates/rsigma-parser/src/parser/correlation.rs b/crates/rsigma-parser/src/parser/correlation.rs
+index db4a8d050816bb6e31e942e0d878e735500ff814..e5330e3e5ff69f8c93c0fd491f623668b5467b59 100644
+--- a/crates/rsigma-parser/src/parser/correlation.rs
++++ b/crates/rsigma-parser/src/parser/correlation.rs
+@@ -206,6 +206,7 @@ pub(super) fn parse_correlation_rule(
+         window,
+         gap,
+         condition,
++        condition_is_default: !corr.contains_key(val_key("condition")),
+         aliases,
+         generate,
+         custom_attributes,
 diff --git a/crates/rsigma-parser/src/parser/filter.rs b/crates/rsigma-parser/src/parser/filter.rs
 index 061e6839bf7c481d5d4871076c9e81d438efc8a5..262b4c8e960f28c30ade3e62fa82e1bf8ddcfbcf 100644
 --- a/crates/rsigma-parser/src/parser/filter.rs
@@ -18584,6 +19528,18 @@ index 0000000000000000000000000000000000000000..a39eeaa5dea1352d61f759fb458e16b1
 +    }
 +    Ok(())
 +}
+diff --git a/crates/rsigma-parser/tests/snapshots/ast_snapshots__correlation_event_count.snap b/crates/rsigma-parser/tests/snapshots/ast_snapshots__correlation_event_count.snap
+index 8bef1808e39df97a6eb79c07e4976d9608b24c23..c3a7846a11208769bc9f4e9d2d182ec274139173 100644
+--- a/crates/rsigma-parser/tests/snapshots/ast_snapshots__correlation_event_count.snap
++++ b/crates/rsigma-parser/tests/snapshots/ast_snapshots__correlation_event_count.snap
+@@ -52,6 +52,7 @@ CorrelationRule {
+         field: None,
+         percentile: None,
+     },
++    condition_is_default: false,
+     aliases: [],
+     generate: false,
+     custom_attributes: {},
 diff --git a/rust-toolchain.toml b/rust-toolchain.toml
 index 6043162090eeab02647fb43406b13048a1a2a015..1ef9e529ec9ea10426b10de5bd1f6b3691df8e19 100644
 --- a/rust-toolchain.toml
