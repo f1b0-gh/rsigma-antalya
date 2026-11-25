@@ -32,10 +32,11 @@ process kill may require removing the exact resource names in `services.json`.
 ## Workload and admission
 
 Four routes: RSigma→Antalya, pySigma→Antalya, pySigma→Elasticsearch ES|QL and
-pySigma→Elasticsearch Lucene DSL. Fourteen cases cover equality, substring,
+pySigma→Elasticsearch Lucene DSL. Nineteen cases cover equality, substring,
 prefix/suffix, case, anchored regex, integers, array membership, null, empty,
-negation and fixed-window count/distinct correlations. This is not a benchmark
-of every supported Sigma modifier or correlation kind, the original production
+negation, integer/float and mixed/all/negated numeric lists, and fixed-window
+count/distinct correlations. This is not a benchmark of every supported Sigma
+modifier or correlation kind, the original production
 events behind `tests.txt`, or Iceberg scan performance.
 
 Eight original events provide independent expected identities; larger datasets
@@ -54,6 +55,24 @@ seven recorded samples, plus three conversion warmups and 25 conversion samples.
 Reports retain samples, median and nearest-rank p95 (the maximum with seven
 samples), generated queries/settings, schema, package versions and source hashes.
 Execution evidence belongs in ignored `local/`.
+
+## Paired numeric measurements
+
+Pass `--paired-baseline /path/to/prior/conversions.json` to qualify and measure
+prior RSigma SQL, current generic RSigma SQL, current schema-specialized RSigma
+SQL and pySigma ClickHouse SQL on the same numeric table at each size. Route
+order rotates; every warmup and sample must match the oracle. Baseline SQL is
+also checked against exact control identities before scaling. Reports retain
+raw samples, SQL, settings, action/pipeline plans and SQL byte counts. The
+baseline file is hashed in metadata. A mismatch aborts the paired run and the
+service context removes its owned resources.
+
+The specialized route supplies the observed `Value Int64` schema to the Rust
+converter and guards it in the emitted SQL. It is reported separately from
+generic conversion; it does not establish schema-free CLI performance. The
+runner obtains this metadata through source qualification. Analyzer-only timing
+and query-log counters are explicitly unavailable in this harness; response
+statistics and client wall time are retained without subtracting unrelated clocks.
 
 ## Interpreting measurements
 

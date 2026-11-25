@@ -6448,10 +6448,10 @@ index 0000000000000000000000000000000000000000..b9e99523e23960c094c90f97833f3498
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_state.rs b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d553c229bf460c2f7c8345952ee45103dcc79b8c
+index 0000000000000000000000000000000000000000..67c96150d98b89e016f5c728bbefaa53c869674a
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,109 @@
 +//! Explicit flat-column missing/null/value metadata. Never infer presence from NULL.
 +use super::{ClickHouseBackend, ConfigurationError, quote_ident, quote_literal_ident};
 +use crate::error::{ConvertError, Result};
@@ -6466,7 +6466,10 @@ index 0000000000000000000000000000000000000000..d553c229bf460c2f7c8345952ee45103
 +}
 +impl ClickHouseBackend {
 +    pub(super) fn source_ident(&self, name: &str) -> Result<String> {
-+        if self.canonical_field_refs || self.literal_select_fields || self.keyword_fields.is_some()
++        if self.canonical_field_refs
++            || self.literal_select_fields
++            || self.keyword_fields.is_some()
++            || self.numeric_schema.contains_key(name)
 +        {
 +            quote_literal_ident(name)
 +        } else {
@@ -8092,10 +8095,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c8af60d2a14b45d9e63ee38f8510d1fa793a5894
+index 0000000000000000000000000000000000000000..18e8e124f2cb6930f9ed692cf284b3bb26e41e63
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2282 @@
+@@ -0,0 +1,2359 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -8695,11 +8698,46 @@ index 0000000000000000000000000000000000000000..c8af60d2a14b45d9e63ee38f8510d1fa
 +    pub as_of_unix_micros: Option<i64>,
 +    /// Explicit opt-in to the legacy session cap approximation.
 +    pub allow_approximate_session: bool,
++    numeric_schema: BTreeMap<String, numeric::PhysicalType>,
 +    configuration_error: Option<Arc<ConfigurationError>>,
 +    emit_required_settings: bool,
 +}
 +
 +impl ClickHouseBackend {
++    /// Specialize scalar numeric predicates from observed physical metadata.
++    /// Unsupported types keep generic conversion. Call validate_schema before
++    /// execution; emitted predicates also reject physical schema drift.
++    pub fn set_numeric_schema(&mut self, columns: &BTreeMap<String, String>) {
++        self.numeric_schema = columns
++            .iter()
++            .filter_map(|(name, ty)| numeric::PhysicalType::parse(ty).map(|ty| (name.clone(), ty)))
++            .collect();
++    }
++
++    /// Check previously bound numeric metadata before a host requalifies a source.
++    pub fn validate_numeric_schema<'a>(
++        &self,
++        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
++    ) -> std::result::Result<(), ArrayProfileError> {
++        let columns: Vec<_> = columns.into_iter().collect();
++        for (field, expected) in &self.numeric_schema {
++            let actual = columns
++                .iter()
++                .find(|(name, _)| *name == field)
++                .map(|(_, ty)| *ty)
++                .ok_or_else(|| ArrayProfileError::MissingField {
++                    field: field.clone(),
++                })?;
++            if actual != expected.name {
++                return Err(ArrayProfileError::UnsupportedType {
++                    field: field.clone(),
++                    actual: actual.into(),
++                });
++            }
++        }
++        Ok(())
++    }
++
 +    /// Validate source metadata before executing converted SQL. The caller
 +    /// supplies column names and ClickHouse type names from the authorized
 +    /// source. JSON row-shape validation remains a separate host responsibility.
@@ -8715,6 +8753,7 @@ index 0000000000000000000000000000000000000000..c8af60d2a14b45d9e63ee38f8510d1fa
 +        }
 +        let columns: Vec<_> = columns.into_iter().collect();
 +        self.validate_keyword_schema(&columns)?;
++        self.validate_numeric_schema(columns.iter().copied())?;
 +        if let Some(field) = &self.correlation_event_field {
 +            let ty = columns
 +                .iter()
@@ -8835,6 +8874,7 @@ index 0000000000000000000000000000000000000000..c8af60d2a14b45d9e63ee38f8510d1fa
 +
 +    pub fn new() -> Self {
 +        Self {
++            numeric_schema: BTreeMap::new(),
 +            config: &CLICKHOUSE_CONFIG,
 +            table: DEFAULT_TABLE.to_string(),
 +            database: None,
@@ -9392,8 +9432,16 @@ index 0000000000000000000000000000000000000000..c8af60d2a14b45d9e63ee38f8510d1fa
 +
 +    /// Bind source type and integer-first coercion once per scalar. Keeping the
 +    /// integer branch separate prevents Float64 promotion above 2^53.
-+    fn match_numeric(&self, field: &str, condition: &str) -> Result<String> {
++    fn match_numeric(
++        &self,
++        field: &str,
++        condition: &str,
++        native: numeric::Condition<'_>,
++    ) -> Result<String> {
 +        self.match_scalar(field, |value_expr, dynamic| {
++            if !dynamic && let Some(ty) = self.numeric_schema.get(field) {
++                return Ok(native.qualified(value_expr, &quote_literal_ident(field)?, ty));
++            }
 +            let raw = scalar::raw_text(value_expr, dynamic);
 +            let source_float = scalar::float_value(value_expr);
 +            let parsed = numeric::parse_float("__rsigma_numeric_text");
@@ -9402,16 +9450,27 @@ index 0000000000000000000000000000000000000000..c8af60d2a14b45d9e63ee38f8510d1fa
 +            Ok(if dynamic {
 +                fallback
 +            } else {
-+                numeric::native_dispatch(value_expr, condition, &fallback)
++                native.native(value_expr, &fallback)
 +            })
 +        })
 +    }
 +
 +    fn numeric_comparison(&self, field: &str, op: &str, value: NumericLiteral) -> Result<String> {
 +        let literal = number_literal(value)?;
-+        let condition =
-+            numeric::comparison(op, &literal, matches!(value, NumericLiteral::Float(_)));
-+        self.match_numeric(field, &condition)
++        let predicate = numeric::Predicate {
++            op,
++            literal: &literal,
++            kind: if matches!(value, NumericLiteral::Float(_)) {
++                numeric::LiteralKind::Float
++            } else {
++                numeric::LiteralKind::Integer
++            },
++        };
++        self.match_numeric(
++            field,
++            &predicate.generic(),
++            numeric::Condition::Single(predicate),
++        )
 +    }
 +
 +    /// Share numeric conversion across numeric subsets of matcher lists. AnyOf commutes with
@@ -9460,29 +9519,50 @@ index 0000000000000000000000000000000000000000..c8af60d2a14b45d9e63ee38f8510d1fa
 +                .push(if matches!(value, NumericLiteral::Float(_)) {
 +                    number_literal(*value)?
 +                } else {
-+                    format!("toInt128('{}')", value)
++                    value.to_string()
 +                });
 +        }
 +        if groups.is_empty() && !others.iter().any(|m| contains_numeric(m)) {
 +            return Ok(None);
 +        }
++        let binding = numeric::literal_binding(&self.field_expr(field)?);
 +        let mut conditions = Vec::with_capacity(groups.len());
-+        for ((op, float), literals) in groups {
-+            let condition = numeric::comparison(op, "__rsigma_numeric_literal", float);
++        let native_groups = groups
++            .iter()
++            .map(|((op, float), literals)| numeric::Group {
++                op,
++                literals,
++                kind: if *float {
++                    numeric::LiteralKind::Float
++                } else {
++                    numeric::LiteralKind::Integer
++                },
++            })
++            .collect::<Vec<_>>();
++        for group in &native_groups {
++            let literals = numeric::list_literals(group.literals, group.kind);
++            let predicate = numeric::Predicate {
++                op: group.op,
++                literal: &binding,
++                kind: group.kind,
++            };
++            let condition = predicate.generic();
 +            let condition = if all {
-+                self.match_numeric(field, &condition)?
++                self.match_numeric(field, &condition, numeric::Condition::Single(predicate))?
 +            } else {
 +                condition
 +            };
 +            let quantifier = if all { "arrayAll" } else { "arrayExists" };
 +            conditions.push(format!(
-+                "{quantifier}(__rsigma_numeric_literal -> ifNull({condition}, false), [{}])",
-+                literals.join(",")
++                "{quantifier}({binding} -> ifNull({condition}, false), [{literals}])"
 +            ));
 +        }
 +        if !all && !conditions.is_empty() {
-+            conditions =
-+                vec![self.match_numeric(field, &format!("({})", conditions.join(" OR ")))?];
++            conditions = vec![self.match_numeric(
++                field,
++                &format!("({})", conditions.join(" OR ")),
++                numeric::Condition::Any(&native_groups),
++            )?];
 +        }
 +        for matcher in others {
 +            let item = IrDetectionItem {
@@ -10380,10 +10460,10 @@ index 0000000000000000000000000000000000000000..c8af60d2a14b45d9e63ee38f8510d1fa
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/numeric.rs b/crates/rsigma-convert/src/backends/clickhouse/numeric.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..458a262d5c459f70ab4d08ad98c42044635f2d6a
+index 0000000000000000000000000000000000000000..f0edc2b8908f840fa5dd99f629cd0f7f3a79ad8d
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/numeric.rs
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,358 @@
 +//! Rust-compatible decimal parsing for numeric predicates and state, including signed
 +//! underflow and overflow. Invalid syntax remains SQL NULL, distinct from NaN.
 +
@@ -10524,25 +10604,223 @@ index 0000000000000000000000000000000000000000..458a262d5c459f70ab4d08ad98c42044
 +    }
 +}
 +
-+/// Native column types are constant, so the analyzer can discard text parsing
-+/// before execution, including when conditional short-circuiting is disabled.
-+/// Casting inactive lanes to Nullable(Nothing) keeps all physical source types
-+/// valid without boxing native values in Dynamic or parsing their text.
-+pub(super) fn native_dispatch(value: &str, condition: &str, fallback: &str) -> String {
-+    let ty = format!(
-+        "replaceAll(replaceAll(replaceAll(toTypeName({value}), 'LowCardinality(', ''), 'Nullable(', ''), ')', '')"
-+    );
-+    let integers = "'Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'";
-+    let integer =
-+        format!("accurateCastOrNull({value}, if({ty} IN ({integers}), 'Int128', 'Nothing'))");
-+    let float = format!(
-+        "coalesce(accurateCastOrNull({value}, if({ty} IN ('Float32','Float64'), 'Float64', 'Nothing')), toFloat64(__rsigma_numeric_integer))"
-+    );
-+    let result = bind("__rsigma_numeric_value", &float, condition.to_owned());
-+    let result = bind("__rsigma_numeric_integer", &integer, result);
-+    // One outer IF is intentional: the pinned analyzer eliminates its constant
-+    // false arm, whereas multiIf/nested dispatch can retain parser actions.
-+    format!("if({ty} IN ({integers},'Float32','Float64'), {result}, {fallback})")
++/// Literal intent survives rendering so native predicates need only one numeric lane.
++#[derive(Clone, Copy)]
++pub(super) enum LiteralKind {
++    Integer,
++    Float,
++}
++
++#[derive(Clone, Copy)]
++pub(super) struct Predicate<'a> {
++    pub op: &'a str,
++    pub literal: &'a str,
++    pub kind: LiteralKind,
++}
++
++impl Predicate<'_> {
++    pub fn generic(self) -> String {
++        comparison(
++            self.op,
++            self.literal,
++            matches!(self.kind, LiteralKind::Float),
++        )
++    }
++
++    fn native_expression(self, value: &str) -> String {
++        let ty = format!(
++            "replaceAll(replaceAll(replaceAll(toTypeName({value}), 'LowCardinality(', ''), 'Nullable(', ''), ')', '')"
++        );
++        let integers = "'Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'";
++        let float = format!(
++            "coalesce(accurateCastOrNull({value}, if({ty} IN ('Float32','Float64'), 'Float64', 'Nothing')), toFloat64(accurateCastOrNull({value}, if({ty} IN ({integers}), 'Int128', 'Nothing'))))"
++        );
++        match self.kind {
++            LiteralKind::Float if self.op == "=" => {
++                format!("abs(({float}) - {}) < exp2(-52)", self.literal)
++            }
++            LiteralKind::Float => format!("({float}) {} {}", self.op, self.literal),
++            LiteralKind::Integer => {
++                let integer = format!(
++                    "accurateCastOrNull({value}, if({ty} IN ({integers}), 'Int128', 'Nothing'))"
++                );
++                let float = format!(
++                    "accurateCastOrNull({value}, if({ty} IN ('Float32','Float64'), 'Float64', 'Nothing'))"
++                );
++                let integer = format!("({integer}) {} {}", self.op, self.literal);
++                let float = format!("({float}) {} {}", self.op, self.literal);
++                format!("if({ty} IN ({integers}), {integer}, {float})")
++            }
++        }
++    }
++}
++
++/// Homogeneous literal groups retain integer/float identity and quantifier scope.
++pub(super) struct Group<'a> {
++    pub op: &'a str,
++    pub literals: &'a [String],
++    pub kind: LiteralKind,
++}
++
++#[derive(Clone, Copy)]
++pub(super) enum Condition<'a> {
++    Single(Predicate<'a>),
++    Any(&'a [Group<'a>]),
++}
++
++impl Condition<'_> {
++    pub fn native(self, value: &str, fallback: &str) -> String {
++        let ty = format!(
++            "replaceAll(replaceAll(replaceAll(toTypeName({value}), 'LowCardinality(', ''), 'Nullable(', ''), ')', '')"
++        );
++        let integers = "'Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'";
++        let binding = literal_binding(value);
++        let result = match self {
++            Self::Single(predicate) => predicate.native_expression(value),
++            Self::Any(groups) => groups
++                .iter()
++                .map(|group| {
++                    let predicate = Predicate {
++                        op: group.op,
++                        literal: &binding,
++                        kind: group.kind,
++                    };
++                    let condition = predicate.native_expression(value);
++                    let literals = list_literals(group.literals, group.kind);
++                    format!("arrayExists({binding} -> ifNull({condition}, false), [{literals}])")
++                })
++                .collect::<Vec<_>>()
++                .join(" OR "),
++        };
++        let general =
++            format!("if({ty} IN ({integers},'Float32','Float64'), ({result}), {fallback})");
++        // Put exact membership at the outer boundary: the analyzer can otherwise
++        // retain the unused per-literal lambda inside a constant nested IF.
++        if let Self::Any([group]) = self
++            && group.op == "="
++            && matches!(group.kind, LiteralKind::Integer)
++        {
++            let integer = format!(
++                "accurateCastOrNull({value}, if({ty} IN ({integers}), 'Int128', 'Nothing'))"
++            );
++            let literals = list_literals(group.literals, group.kind);
++            return format!(
++                "if({ty} IN ({integers}), ifNull(({integer}) IN ({literals}), false), {general})"
++            );
++        }
++        general
++    }
++}
++
++/// Exact source metadata used only for supported scalar numeric columns.
++#[derive(Clone)]
++pub(super) struct PhysicalType {
++    pub name: String,
++    float: bool,
++}
++
++impl PhysicalType {
++    pub fn parse(name: &str) -> Option<Self> {
++        let mut inner = name;
++        for _ in 0..2 {
++            if let Some(value) = inner
++                .strip_prefix("Nullable(")
++                .or_else(|| inner.strip_prefix("LowCardinality("))
++                .and_then(|s| s.strip_suffix(')'))
++            {
++                inner = value;
++            }
++        }
++        match inner {
++            "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" => {
++                Some(Self {
++                    name: name.into(),
++                    float: false,
++                })
++            }
++            "Float32" | "Float64" => Some(Self {
++                name: name.into(),
++                float: true,
++            }),
++            _ => None,
++        }
++    }
++}
++
++impl Predicate<'_> {
++    fn qualified(self, value: &str, source_float: bool) -> String {
++        let value = if !source_float && matches!(self.kind, LiteralKind::Float) {
++            format!("toFloat64({value})")
++        } else {
++            value.to_owned()
++        };
++        if self.op == "=" && matches!(self.kind, LiteralKind::Float) {
++            format!("abs(({value}) - {}) < exp2(-52)", self.literal)
++        } else {
++            format!("({value}) {} {}", self.op, self.literal)
++        }
++    }
++}
++
++impl Condition<'_> {
++    pub fn qualified(self, value: &str, original: &str, ty: &PhysicalType) -> String {
++        let matches = format!("toTypeName({original}) = {}", super::str_literal(&ty.name));
++        let target = if ty.float { "Float64" } else { "Int128" };
++        let value = format!("accurateCastOrNull({value}, if({matches}, '{target}', 'Nothing'))");
++        let binding = literal_binding(&value);
++        let result = match self {
++            Self::Single(predicate) => predicate.qualified(&value, ty.float),
++            Self::Any(groups) => groups
++                .iter()
++                .map(|group| {
++                    let literals = list_literals(group.literals, group.kind);
++                    if !ty.float && group.op == "=" && matches!(group.kind, LiteralKind::Integer) {
++                        format!("ifNull(({value}) IN ({literals}), false)")
++                    } else {
++                        let predicate = Predicate {
++                            op: group.op,
++                            literal: &binding,
++                            kind: group.kind,
++                        };
++                        let condition = predicate.qualified(&value, ty.float);
++                        format!(
++                            "arrayExists({binding} -> ifNull({condition}, false), [{literals}])"
++                        )
++                    }
++                })
++                .collect::<Vec<_>>()
++                .join(" OR "),
++        };
++        format!(
++            "if(throwIf(NOT ({matches}), 'RSigma: numeric source schema changed') = 0, ({result}), false)"
++        )
++    }
++}
++
++/// Choose a binder absent from the physical expression, including state columns.
++pub(super) fn literal_binding(value: &str) -> String {
++    let mut name = "__rsigma_numeric_literal".to_owned();
++    while value.contains(&name) {
++        name.push('_');
++    }
++    name
++}
++
++/// One Int128 anchor gives a mixed signed/unsigned integer array its exact
++/// common type without repeating a cast around every literal.
++pub(super) fn list_literals(values: &[String], kind: LiteralKind) -> String {
++    if matches!(kind, LiteralKind::Integer)
++        && let Some((first, rest)) = values.split_first()
++    {
++        let mut result = format!("toInt128('{first}')");
++        for value in rest {
++            result.push(',');
++            result.push_str(value);
++        }
++        result
++    } else {
++        values.join(",")
++    }
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/re2.rs b/crates/rsigma-convert/src/backends/clickhouse/re2.rs
 new file mode 100644
@@ -20246,10 +20524,10 @@ index 0000000000000000000000000000000000000000..2a9682162eb1a678ad8e44d0bbbb3052
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs b/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d1e8f15c862362826994404d135227771bd0c013
+index 0000000000000000000000000000000000000000..579e0688393b81e7b6ca55d9017be8b69e05e509
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,452 @@
 +use super::*;
 +
 +#[test]
@@ -20373,6 +20651,7 @@ index 0000000000000000000000000000000000000000..d1e8f15c862362826994404d13522777
 +        let mut sql = format!(
 +            "SET allow_suspicious_low_cardinality_types=1; SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(id UInt64,Value {ty}) ENGINE=Memory; INSERT INTO security_events VALUES {rows};"
 +        );
++        let mut qualified_sql = sql.clone();
 +        let mut expected = String::new();
 +        for (index, selection) in [
 +            "Value|gte: 4",
@@ -20414,8 +20693,13 @@ index 0000000000000000000000000000000000000000..d1e8f15c862362826994404d13522777
 +            sql.push_str(&format!(
 +                "SELECT {index},id FROM ({query}) ORDER BY id FORMAT TSV;"
 +            ));
++            let qualified = qualified_query(&yaml, "Value", &ty)?;
++            qualified_sql.push_str(&format!(
++                "SELECT {index},id FROM ({qualified}) ORDER BY id FORMAT TSV;"
++            ));
 +        }
 +        assert_eq!(execute(&sql)?, expected, "{ty}");
++        assert_eq!(execute(&qualified_sql)?, expected, "qualified {ty}");
 +    }
 +    Ok(())
 +}
@@ -20459,6 +20743,241 @@ index 0000000000000000000000000000000000000000..d1e8f15c862362826994404d13522777
 +        }
 +    }
 +    assert_eq!(execute(&sql)?, expected);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_integer_predicates_do_not_compute_float_lanes() -> TestResult<()> {
++    let yaml = "title: native integer plan\nlogsource: {category: test}\ndetection:\n  s: {Value|gte: 4}\n  condition: s\n";
++    let query = one_query(yaml, "default", &[])?;
++    for ty in ["Int64", "UInt64", "Nullable(Int64)"] {
++        let plan = execute(&format!(
++            "SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(Value {ty}) ENGINE=Memory; EXPLAIN actions=1 SELECT count() FROM ({query});"
++        ))?;
++        assert!(
++            !plan.contains("toFloat64(") && !plan.contains("coalesce("),
++            "integer predicate still computes a floating lane: {plan}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_scalar_predicates_do_not_build_singleton_arrays() -> TestResult<()> {
++    for literal in ["4", "4.5"] {
++        let query = one_query(
++            &format!(
++                "title: direct predicate\nlogsource: {{category: test}}\ndetection:\n  s: {{Value|gte: {literal}}}\n  condition: s\n"
++            ),
++            "default",
++            &[],
++        )?;
++        for ty in ["Int64", "Nullable(UInt64)", "Float64"] {
++            let plan = execute(&format!(
++                "SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(Value {ty}) ENGINE=Memory; EXPLAIN actions=1 SELECT count() FROM ({query});"
++            ))?;
++            assert!(
++                !plan.contains("arrayMap(") && !plan.contains("arrayElement("),
++                "native scalar {ty}/{literal} builds arrays: {plan}"
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_integer_equality_lists_use_membership_without_lambdas() -> TestResult<()> {
++    let query = one_query(
++        "title: integer membership\nlogsource: {category: test}\ndetection:\n  s: {Value: [2, 4, 18446744073709551615]}\n  condition: s\n",
++        "default",
++        &[],
++    )?;
++    let plan = execute(&format!(
++        "SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(Value Nullable(UInt64)) ENGINE=Memory; EXPLAIN actions=1 SELECT count() FROM ({query});"
++    ))?;
++    assert!(
++        !plan.contains("arrayMap(")
++            && !plan.contains("arrayExists(")
++            && !plan.contains("toFloat64("),
++        "integer membership retains per-literal work: {plan}"
++    );
++    Ok(())
++}
++
++#[test]
++fn qualified_numeric_schema_omits_parser_and_checks_metadata() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::ArrayProfileError;
++    use std::collections::BTreeMap;
++    let yaml = "title: qualified numeric\nlogsource: {category: test}\ndetection:\n  s: {Value|gte: 4}\n  condition: s\n";
++    let collection = parse_sigma_yaml(yaml)?;
++    let mut backend = ClickHouseBackend::new();
++    backend.set_numeric_schema(&BTreeMap::from([(
++        "Value".into(),
++        "Nullable(Int64)".into(),
++    )]));
++    let output = convert_collection(&backend, &collection, &[], "default")?;
++    let query = output
++        .queries
++        .first()
++        .and_then(|q| q.queries.first())
++        .ok_or(TestError::Missing("qualified query"))?;
++    assert!(
++        !query.contains("__rsigma_parse_") && !query.contains("arrayMap("),
++        "qualified scalar must omit generic parsing: {query}"
++    );
++    assert!(query.contains("throwIf("), "query must reject schema drift");
++    assert!(matches!(
++        backend.validate_schema([("Value", "Float64")]),
++        Err(ArrayProfileError::UnsupportedType { .. })
++    ));
++    assert!(matches!(
++        backend.validate_schema([]),
++        Err(ArrayProfileError::MissingField { .. })
++    ));
++    Ok(())
++}
++
++fn qualified_query(yaml: &str, field: &str, ty: &str) -> TestResult<String> {
++    let mut backend = ClickHouseBackend::new();
++    if ty.starts_with("Array(") {
++        backend.array_fields.insert(field.into());
++    }
++    backend.set_numeric_schema(&std::collections::BTreeMap::from([(
++        field.into(),
++        ty.into(),
++    )]));
++    let output = convert_collection(&backend, &parse_sigma_yaml(yaml)?, &[], "default")?;
++    output
++        .queries
++        .first()
++        .and_then(|q| q.queries.first())
++        .cloned()
++        .ok_or(TestError::Missing("qualified query"))
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_numeric_rejects_drift_and_quotes_literal_fields() -> TestResult<()> {
++    for field in ["Value", "a.b", "not(Value)"] {
++        let yaml = format!(
++            "title: qualified
++logsource: {{category: test}}
++detection:
++  s: {{'{field}|gte': 4}}
++  condition: s
++"
++        );
++        let query = qualified_query(&yaml, field, "Nullable(Int64)")?;
++        let name = rsigma_convert::backends::clickhouse::quote_literal_ident(field)?;
++        assert_eq!(
++            execute(&format!(
++                "SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(id UInt64, {name} Nullable(Int64)) ENGINE=Memory; INSERT INTO security_events VALUES (0,NULL),(1,3),(2,4); SELECT id FROM ({query}) ORDER BY id FORMAT TSV;"
++            ))?,
++            "2\n"
++        );
++        for (actual, value) in [
++            ("String", "'4'"),
++            ("UInt64", "4"),
++            ("Tuple(x Int64)", "tuple(4)"),
++            ("Int64", "4"),
++        ] {
++            let result = execute(&format!(
++                "SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events({name} {actual}) ENGINE=Memory; INSERT INTO security_events VALUES ({value}); SELECT count() FROM ({query});"
++            ));
++            assert!(
++                matches!(result, Err(TestError::Engine { ref stderr, .. }) if stderr.contains("numeric source schema changed")),
++                "schema drift must fail explicitly: {result:?}"
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_list_binders_do_not_capture_physical_columns() -> TestResult<()> {
++    for field in ["__rsigma_numeric_literal", "__rsigma_numeric_literal_"] {
++        for (selection, expected) in [
++            (format!("'{field}': [1.2, 2.4]"), "1\n2\n"),
++            (format!("'{field}|all': [1.2, 2.4]"), ""),
++        ] {
++            let yaml = format!(
++                "title: hygienic list\nlogsource: {{category: test}}\ndetection:\n  s: {{{selection}}}\n  condition: s\n"
++            );
++            for query in [
++                one_query(&yaml, "default", &[])?,
++                qualified_query(&yaml, field, "Nullable(Float64)")?,
++            ] {
++                let name = rsigma_convert::backends::clickhouse::quote_literal_ident(field)?;
++                assert_eq!(
++                    execute(&format!(
++                        "CREATE TABLE security_events(id UInt64,{name} Nullable(Float64)) ENGINE=Memory; INSERT INTO security_events VALUES (0,NULL),(1,1.2),(2,2.4),(3,10); SELECT id FROM ({query}) ORDER BY id FORMAT TSV;"
++                    ))?,
++                    expected
++                );
++            }
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_numeric_sql_literal_column_names_remain_columns() -> TestResult<()> {
++    for field in ["null", "nan", "true", "inf"] {
++        let yaml = format!(
++            "title: literal field\nlogsource: {{category: test}}\ndetection:\n  s: {{'{field}': 4}}\n  condition: s\n"
++        );
++        let query = qualified_query(&yaml, field, "Int64")?;
++        let name = rsigma_convert::backends::clickhouse::quote_literal_ident(field)?;
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE security_events(id UInt64,{name} Int64) ENGINE=Memory; INSERT INTO security_events VALUES (0,0),(1,4); SELECT id FROM ({query}) ORDER BY id FORMAT TSV;"
++            ))?,
++            "1\n"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn native_integer_list_stays_within_default_query_size() -> TestResult<()> {
++    let values = (1000..6500)
++        .map(|n| n.to_string())
++        .collect::<Vec<_>>()
++        .join(",");
++    let yaml = format!(
++        "title: large native list\nlogsource: {{category: test}}\ndetection:\n  s: {{Value: [{values}]}}\n  condition: s\n"
++    );
++    let query = one_query(&yaml, "default", &[])?;
++    assert!(
++        query.len() < 262_144,
++        "previously fitting list exceeds default query size: {}",
++        query.len()
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn large_integer_list_executes_under_default_query_size() -> TestResult<()> {
++    let values = (1000..6500)
++        .map(|n| n.to_string())
++        .collect::<Vec<_>>()
++        .join(",");
++    let yaml = format!(
++        "title: large list\nlogsource: {{category: test}}\ndetection:\n  s: {{Value: [{values}]}}\n  condition: s\n"
++    );
++    let query = one_query(&yaml, "default", &[])?;
++    assert_eq!(
++        execute(&format!(
++            "SET max_query_size=262144; CREATE TABLE security_events(id UInt64, Value Nullable(Int64)) ENGINE=Memory; INSERT INTO security_events VALUES (0,999),(1,1000),(2,6499),(3,6500),(4,NULL); SELECT id FROM ({query}) ORDER BY id FORMAT TSV;"
++        ))?,
++        "1\n2\n"
++    );
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs b/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs
@@ -24921,11 +25440,11 @@ index 0000000000000000000000000000000000000000..17f4a60f3cad93a30017073af1181b54
 +    condition: keywords
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/large_integers.sql b/crates/rsigma-convert/tests/golden/clickhouse/large_integers.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..473ededb5cf93b73772e01ebd4896e3b0ba86da6
+index 0000000000000000000000000000000000000000..2ddc1f0697b8cc2e81c7307da7834626737a9a12
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/golden/clickhouse/large_integers.sql
 @@ -0,0 +1 @@
-+SELECT * FROM security_events WHERE if(replaceAll(replaceAll(replaceAll(toTypeName(pid), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64','Float32','Float64'), arrayElement(arrayMap(__rsigma_numeric_integer -> arrayElement(arrayMap(__rsigma_numeric_value -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer = 9007199254740993, __rsigma_numeric_value = 9007199254740993), [coalesce(accurateCastOrNull(pid, if(replaceAll(replaceAll(replaceAll(toTypeName(pid), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32','Float64'), 'Float64', 'Nothing')), toFloat64(__rsigma_numeric_integer))]), 1), [accurateCastOrNull(pid, if(replaceAll(replaceAll(replaceAll(toTypeName(pid), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'), 'Int128', 'Nothing'))]), 1), arrayElement(arrayMap((__rsigma_numeric_text, __rsigma_numeric_float) -> arrayElement(arrayMap((__rsigma_numeric_integer, __rsigma_numeric_value) -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer = 9007199254740993, __rsigma_numeric_value = 9007199254740993), [if(isNull(__rsigma_numeric_float), arrayElement(arrayMap(__rsigma_int_text -> arrayElement(arrayMap(__rsigma_int_digits -> arrayElement(arrayMap(__rsigma_int_valid -> if(__rsigma_int_valid,accurateCastOrNull(if(__rsigma_int_valid,__rsigma_int_text,'0'),'Int128'),CAST(NULL,'Nullable(Int128)')), [match(__rsigma_int_text,'^[+-]?[0-9]+$') AND if(startsWith(__rsigma_int_text,'-'),length(__rsigma_int_digits)<19 OR (length(__rsigma_int_digits)=19 AND __rsigma_int_digits<='9223372036854775808'),length(__rsigma_int_digits)<20 OR (length(__rsigma_int_digits)=20 AND __rsigma_int_digits<='18446744073709551615'))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_int_text,'^[+-]',''),'^0+','')]), 1), [ifNull(__rsigma_numeric_text,'')]), 1), CAST(NULL, 'Nullable(Int128)'))], [coalesce(__rsigma_numeric_float, arrayElement(arrayMap(__rsigma_parse_raw -> arrayElement(arrayMap(__rsigma_parse_native -> arrayElement(arrayMap(__rsigma_parse_decimal -> arrayElement(arrayMap(__rsigma_parse_parts -> arrayElement(arrayMap(__rsigma_parse_mantissa -> arrayElement(arrayMap(__rsigma_parse_exponent_digits -> arrayElement(arrayMap(__rsigma_parse_exponent -> arrayElement(arrayMap(__rsigma_parse_digits -> arrayElement(arrayMap(__rsigma_parse_order -> arrayElement(arrayMap(__rsigma_parse_json -> if(__rsigma_parse_decimal OR (match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')), ifNull(__rsigma_parse_native, if(throwIf(isNull(__rsigma_parse_native) AND ((match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')) OR (__rsigma_parse_decimal AND notEmpty(__rsigma_parse_digits) AND __rsigma_parse_order >= -323 AND NOT (__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')) AND NOT isValidJSON(__rsigma_parse_json))), 'RSigma: numeric parser cannot preserve this decimal value') = 0, if(empty(__rsigma_parse_digits), if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), if((__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')), if(startsWith(__rsigma_parse_raw, '-'), toFloat64('-inf'), toFloat64('inf')), if(__rsigma_parse_order < -323, if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), JSONExtractFloat(__rsigma_parse_json)))), toFloat64(0))), CAST(NULL, 'Nullable(Float64)')), [concat(if(startsWith(__rsigma_parse_raw, '-'), '-', ''), substring(__rsigma_parse_digits, 1, 1), '.', if(length(__rsigma_parse_digits) > 1, substring(__rsigma_parse_digits, 2), '0'), 'e', toString(__rsigma_parse_order - 1))]), 1), [toInt128(length(__rsigma_parse_digits)) + __rsigma_parse_exponent - (if(position(__rsigma_parse_mantissa, '.') = 0, toInt128(0), toInt128(length(__rsigma_parse_mantissa)) - toInt128(position(__rsigma_parse_mantissa, '.'))))]), 1), [replaceRegexpOne(replaceAll(__rsigma_parse_mantissa, '.', ''), '^0+', '')]), 1), [if(startsWith(__rsigma_parse_parts[2], '-'), toInt128(-1), toInt128(1)) * least(toInt128(length(__rsigma_parse_raw)) + 1000, if(length(__rsigma_parse_exponent_digits) > 38, toInt128(length(__rsigma_parse_raw)) + 1000, toInt128OrZero(__rsigma_parse_exponent_digits)))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_parse_parts[2], '^[+-]', ''), '^0+', '')]), 1), [replaceRegexpOne(__rsigma_parse_parts[1], '^[+-]', '')]), 1), [splitByChar('e', replaceAll(__rsigma_parse_raw, 'E', 'e'))]), 1), [match(__rsigma_parse_raw, '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')]), 1), [toFloat64OrNull(__rsigma_parse_raw)]), 1), [ifNull(__rsigma_numeric_text, '')]), 1))]), 1), [toString(pid)], [arrayElement(arrayMap(__rsigma_numeric_value -> coalesce(dynamicElement(__rsigma_numeric_value, 'Float64'), toFloat64(dynamicElement(__rsigma_numeric_value, 'Float32'))), [CAST(CAST(pid, if(startsWith(toTypeName(pid), 'LowCardinality('), substring(toTypeName(pid), 16, greatest(0, toInt64(length(toTypeName(pid))) - 16)), toTypeName(pid))), 'Dynamic')]), 1)]), 1)) AND if(replaceAll(replaceAll(replaceAll(toTypeName(session_id), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64','Float32','Float64'), arrayElement(arrayMap(__rsigma_numeric_integer -> arrayElement(arrayMap(__rsigma_numeric_value -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer > 9007199254740993, __rsigma_numeric_value > 9007199254740993), [coalesce(accurateCastOrNull(session_id, if(replaceAll(replaceAll(replaceAll(toTypeName(session_id), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32','Float64'), 'Float64', 'Nothing')), toFloat64(__rsigma_numeric_integer))]), 1), [accurateCastOrNull(session_id, if(replaceAll(replaceAll(replaceAll(toTypeName(session_id), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'), 'Int128', 'Nothing'))]), 1), arrayElement(arrayMap((__rsigma_numeric_text, __rsigma_numeric_float) -> arrayElement(arrayMap((__rsigma_numeric_integer, __rsigma_numeric_value) -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer > 9007199254740993, __rsigma_numeric_value > 9007199254740993), [if(isNull(__rsigma_numeric_float), arrayElement(arrayMap(__rsigma_int_text -> arrayElement(arrayMap(__rsigma_int_digits -> arrayElement(arrayMap(__rsigma_int_valid -> if(__rsigma_int_valid,accurateCastOrNull(if(__rsigma_int_valid,__rsigma_int_text,'0'),'Int128'),CAST(NULL,'Nullable(Int128)')), [match(__rsigma_int_text,'^[+-]?[0-9]+$') AND if(startsWith(__rsigma_int_text,'-'),length(__rsigma_int_digits)<19 OR (length(__rsigma_int_digits)=19 AND __rsigma_int_digits<='9223372036854775808'),length(__rsigma_int_digits)<20 OR (length(__rsigma_int_digits)=20 AND __rsigma_int_digits<='18446744073709551615'))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_int_text,'^[+-]',''),'^0+','')]), 1), [ifNull(__rsigma_numeric_text,'')]), 1), CAST(NULL, 'Nullable(Int128)'))], [coalesce(__rsigma_numeric_float, arrayElement(arrayMap(__rsigma_parse_raw -> arrayElement(arrayMap(__rsigma_parse_native -> arrayElement(arrayMap(__rsigma_parse_decimal -> arrayElement(arrayMap(__rsigma_parse_parts -> arrayElement(arrayMap(__rsigma_parse_mantissa -> arrayElement(arrayMap(__rsigma_parse_exponent_digits -> arrayElement(arrayMap(__rsigma_parse_exponent -> arrayElement(arrayMap(__rsigma_parse_digits -> arrayElement(arrayMap(__rsigma_parse_order -> arrayElement(arrayMap(__rsigma_parse_json -> if(__rsigma_parse_decimal OR (match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')), ifNull(__rsigma_parse_native, if(throwIf(isNull(__rsigma_parse_native) AND ((match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')) OR (__rsigma_parse_decimal AND notEmpty(__rsigma_parse_digits) AND __rsigma_parse_order >= -323 AND NOT (__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')) AND NOT isValidJSON(__rsigma_parse_json))), 'RSigma: numeric parser cannot preserve this decimal value') = 0, if(empty(__rsigma_parse_digits), if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), if((__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')), if(startsWith(__rsigma_parse_raw, '-'), toFloat64('-inf'), toFloat64('inf')), if(__rsigma_parse_order < -323, if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), JSONExtractFloat(__rsigma_parse_json)))), toFloat64(0))), CAST(NULL, 'Nullable(Float64)')), [concat(if(startsWith(__rsigma_parse_raw, '-'), '-', ''), substring(__rsigma_parse_digits, 1, 1), '.', if(length(__rsigma_parse_digits) > 1, substring(__rsigma_parse_digits, 2), '0'), 'e', toString(__rsigma_parse_order - 1))]), 1), [toInt128(length(__rsigma_parse_digits)) + __rsigma_parse_exponent - (if(position(__rsigma_parse_mantissa, '.') = 0, toInt128(0), toInt128(length(__rsigma_parse_mantissa)) - toInt128(position(__rsigma_parse_mantissa, '.'))))]), 1), [replaceRegexpOne(replaceAll(__rsigma_parse_mantissa, '.', ''), '^0+', '')]), 1), [if(startsWith(__rsigma_parse_parts[2], '-'), toInt128(-1), toInt128(1)) * least(toInt128(length(__rsigma_parse_raw)) + 1000, if(length(__rsigma_parse_exponent_digits) > 38, toInt128(length(__rsigma_parse_raw)) + 1000, toInt128OrZero(__rsigma_parse_exponent_digits)))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_parse_parts[2], '^[+-]', ''), '^0+', '')]), 1), [replaceRegexpOne(__rsigma_parse_parts[1], '^[+-]', '')]), 1), [splitByChar('e', replaceAll(__rsigma_parse_raw, 'E', 'e'))]), 1), [match(__rsigma_parse_raw, '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')]), 1), [toFloat64OrNull(__rsigma_parse_raw)]), 1), [ifNull(__rsigma_numeric_text, '')]), 1))]), 1), [toString(session_id)], [arrayElement(arrayMap(__rsigma_numeric_value -> coalesce(dynamicElement(__rsigma_numeric_value, 'Float64'), toFloat64(dynamicElement(__rsigma_numeric_value, 'Float32'))), [CAST(CAST(session_id, if(startsWith(toTypeName(session_id), 'LowCardinality('), substring(toTypeName(session_id), 16, greatest(0, toInt64(length(toTypeName(session_id))) - 16)), toTypeName(session_id))), 'Dynamic')]), 1)]), 1)) AND arrayExists(v -> v ILIKE '%9007199254740993%', [* APPLY toString]) SETTINGS precise_float_parsing = 1
++SELECT * FROM security_events WHERE if(replaceAll(replaceAll(replaceAll(toTypeName(pid), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64','Float32','Float64'), (if(replaceAll(replaceAll(replaceAll(toTypeName(pid), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'), (accurateCastOrNull(pid, if(replaceAll(replaceAll(replaceAll(toTypeName(pid), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'), 'Int128', 'Nothing'))) = 9007199254740993, (accurateCastOrNull(pid, if(replaceAll(replaceAll(replaceAll(toTypeName(pid), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32','Float64'), 'Float64', 'Nothing'))) = 9007199254740993)), arrayElement(arrayMap((__rsigma_numeric_text, __rsigma_numeric_float) -> arrayElement(arrayMap((__rsigma_numeric_integer, __rsigma_numeric_value) -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer = 9007199254740993, __rsigma_numeric_value = 9007199254740993), [if(isNull(__rsigma_numeric_float), arrayElement(arrayMap(__rsigma_int_text -> arrayElement(arrayMap(__rsigma_int_digits -> arrayElement(arrayMap(__rsigma_int_valid -> if(__rsigma_int_valid,accurateCastOrNull(if(__rsigma_int_valid,__rsigma_int_text,'0'),'Int128'),CAST(NULL,'Nullable(Int128)')), [match(__rsigma_int_text,'^[+-]?[0-9]+$') AND if(startsWith(__rsigma_int_text,'-'),length(__rsigma_int_digits)<19 OR (length(__rsigma_int_digits)=19 AND __rsigma_int_digits<='9223372036854775808'),length(__rsigma_int_digits)<20 OR (length(__rsigma_int_digits)=20 AND __rsigma_int_digits<='18446744073709551615'))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_int_text,'^[+-]',''),'^0+','')]), 1), [ifNull(__rsigma_numeric_text,'')]), 1), CAST(NULL, 'Nullable(Int128)'))], [coalesce(__rsigma_numeric_float, arrayElement(arrayMap(__rsigma_parse_raw -> arrayElement(arrayMap(__rsigma_parse_native -> arrayElement(arrayMap(__rsigma_parse_decimal -> arrayElement(arrayMap(__rsigma_parse_parts -> arrayElement(arrayMap(__rsigma_parse_mantissa -> arrayElement(arrayMap(__rsigma_parse_exponent_digits -> arrayElement(arrayMap(__rsigma_parse_exponent -> arrayElement(arrayMap(__rsigma_parse_digits -> arrayElement(arrayMap(__rsigma_parse_order -> arrayElement(arrayMap(__rsigma_parse_json -> if(__rsigma_parse_decimal OR (match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')), ifNull(__rsigma_parse_native, if(throwIf(isNull(__rsigma_parse_native) AND ((match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')) OR (__rsigma_parse_decimal AND notEmpty(__rsigma_parse_digits) AND __rsigma_parse_order >= -323 AND NOT (__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')) AND NOT isValidJSON(__rsigma_parse_json))), 'RSigma: numeric parser cannot preserve this decimal value') = 0, if(empty(__rsigma_parse_digits), if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), if((__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')), if(startsWith(__rsigma_parse_raw, '-'), toFloat64('-inf'), toFloat64('inf')), if(__rsigma_parse_order < -323, if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), JSONExtractFloat(__rsigma_parse_json)))), toFloat64(0))), CAST(NULL, 'Nullable(Float64)')), [concat(if(startsWith(__rsigma_parse_raw, '-'), '-', ''), substring(__rsigma_parse_digits, 1, 1), '.', if(length(__rsigma_parse_digits) > 1, substring(__rsigma_parse_digits, 2), '0'), 'e', toString(__rsigma_parse_order - 1))]), 1), [toInt128(length(__rsigma_parse_digits)) + __rsigma_parse_exponent - (if(position(__rsigma_parse_mantissa, '.') = 0, toInt128(0), toInt128(length(__rsigma_parse_mantissa)) - toInt128(position(__rsigma_parse_mantissa, '.'))))]), 1), [replaceRegexpOne(replaceAll(__rsigma_parse_mantissa, '.', ''), '^0+', '')]), 1), [if(startsWith(__rsigma_parse_parts[2], '-'), toInt128(-1), toInt128(1)) * least(toInt128(length(__rsigma_parse_raw)) + 1000, if(length(__rsigma_parse_exponent_digits) > 38, toInt128(length(__rsigma_parse_raw)) + 1000, toInt128OrZero(__rsigma_parse_exponent_digits)))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_parse_parts[2], '^[+-]', ''), '^0+', '')]), 1), [replaceRegexpOne(__rsigma_parse_parts[1], '^[+-]', '')]), 1), [splitByChar('e', replaceAll(__rsigma_parse_raw, 'E', 'e'))]), 1), [match(__rsigma_parse_raw, '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')]), 1), [toFloat64OrNull(__rsigma_parse_raw)]), 1), [ifNull(__rsigma_numeric_text, '')]), 1))]), 1), [toString(pid)], [arrayElement(arrayMap(__rsigma_numeric_value -> coalesce(dynamicElement(__rsigma_numeric_value, 'Float64'), toFloat64(dynamicElement(__rsigma_numeric_value, 'Float32'))), [CAST(CAST(pid, if(startsWith(toTypeName(pid), 'LowCardinality('), substring(toTypeName(pid), 16, greatest(0, toInt64(length(toTypeName(pid))) - 16)), toTypeName(pid))), 'Dynamic')]), 1)]), 1)) AND if(replaceAll(replaceAll(replaceAll(toTypeName(session_id), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64','Float32','Float64'), (if(replaceAll(replaceAll(replaceAll(toTypeName(session_id), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'), (accurateCastOrNull(session_id, if(replaceAll(replaceAll(replaceAll(toTypeName(session_id), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Int8','Int16','Int32','Int64','UInt8','UInt16','UInt32','UInt64'), 'Int128', 'Nothing'))) > 9007199254740993, (accurateCastOrNull(session_id, if(replaceAll(replaceAll(replaceAll(toTypeName(session_id), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32','Float64'), 'Float64', 'Nothing'))) > 9007199254740993)), arrayElement(arrayMap((__rsigma_numeric_text, __rsigma_numeric_float) -> arrayElement(arrayMap((__rsigma_numeric_integer, __rsigma_numeric_value) -> if(isNotNull(__rsigma_numeric_integer), __rsigma_numeric_integer > 9007199254740993, __rsigma_numeric_value > 9007199254740993), [if(isNull(__rsigma_numeric_float), arrayElement(arrayMap(__rsigma_int_text -> arrayElement(arrayMap(__rsigma_int_digits -> arrayElement(arrayMap(__rsigma_int_valid -> if(__rsigma_int_valid,accurateCastOrNull(if(__rsigma_int_valid,__rsigma_int_text,'0'),'Int128'),CAST(NULL,'Nullable(Int128)')), [match(__rsigma_int_text,'^[+-]?[0-9]+$') AND if(startsWith(__rsigma_int_text,'-'),length(__rsigma_int_digits)<19 OR (length(__rsigma_int_digits)=19 AND __rsigma_int_digits<='9223372036854775808'),length(__rsigma_int_digits)<20 OR (length(__rsigma_int_digits)=20 AND __rsigma_int_digits<='18446744073709551615'))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_int_text,'^[+-]',''),'^0+','')]), 1), [ifNull(__rsigma_numeric_text,'')]), 1), CAST(NULL, 'Nullable(Int128)'))], [coalesce(__rsigma_numeric_float, arrayElement(arrayMap(__rsigma_parse_raw -> arrayElement(arrayMap(__rsigma_parse_native -> arrayElement(arrayMap(__rsigma_parse_decimal -> arrayElement(arrayMap(__rsigma_parse_parts -> arrayElement(arrayMap(__rsigma_parse_mantissa -> arrayElement(arrayMap(__rsigma_parse_exponent_digits -> arrayElement(arrayMap(__rsigma_parse_exponent -> arrayElement(arrayMap(__rsigma_parse_digits -> arrayElement(arrayMap(__rsigma_parse_order -> arrayElement(arrayMap(__rsigma_parse_json -> if(__rsigma_parse_decimal OR (match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')), ifNull(__rsigma_parse_native, if(throwIf(isNull(__rsigma_parse_native) AND ((match(__rsigma_parse_raw, '(?i)^[+-]?(inf(inity)?|nan)$')) OR (__rsigma_parse_decimal AND notEmpty(__rsigma_parse_digits) AND __rsigma_parse_order >= -323 AND NOT (__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')) AND NOT isValidJSON(__rsigma_parse_json))), 'RSigma: numeric parser cannot preserve this decimal value') = 0, if(empty(__rsigma_parse_digits), if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), if((__rsigma_parse_order > 309 OR (__rsigma_parse_order = 309 AND substring(concat(__rsigma_parse_digits, repeat('0', 309)), 1, 309) >= '179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792')), if(startsWith(__rsigma_parse_raw, '-'), toFloat64('-inf'), toFloat64('inf')), if(__rsigma_parse_order < -323, if(startsWith(__rsigma_parse_raw, '-'), reinterpretAsFloat64(toUInt64(9223372036854775808)), toFloat64(0)), JSONExtractFloat(__rsigma_parse_json)))), toFloat64(0))), CAST(NULL, 'Nullable(Float64)')), [concat(if(startsWith(__rsigma_parse_raw, '-'), '-', ''), substring(__rsigma_parse_digits, 1, 1), '.', if(length(__rsigma_parse_digits) > 1, substring(__rsigma_parse_digits, 2), '0'), 'e', toString(__rsigma_parse_order - 1))]), 1), [toInt128(length(__rsigma_parse_digits)) + __rsigma_parse_exponent - (if(position(__rsigma_parse_mantissa, '.') = 0, toInt128(0), toInt128(length(__rsigma_parse_mantissa)) - toInt128(position(__rsigma_parse_mantissa, '.'))))]), 1), [replaceRegexpOne(replaceAll(__rsigma_parse_mantissa, '.', ''), '^0+', '')]), 1), [if(startsWith(__rsigma_parse_parts[2], '-'), toInt128(-1), toInt128(1)) * least(toInt128(length(__rsigma_parse_raw)) + 1000, if(length(__rsigma_parse_exponent_digits) > 38, toInt128(length(__rsigma_parse_raw)) + 1000, toInt128OrZero(__rsigma_parse_exponent_digits)))]), 1), [replaceRegexpOne(replaceRegexpOne(__rsigma_parse_parts[2], '^[+-]', ''), '^0+', '')]), 1), [replaceRegexpOne(__rsigma_parse_parts[1], '^[+-]', '')]), 1), [splitByChar('e', replaceAll(__rsigma_parse_raw, 'E', 'e'))]), 1), [match(__rsigma_parse_raw, '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')]), 1), [toFloat64OrNull(__rsigma_parse_raw)]), 1), [ifNull(__rsigma_numeric_text, '')]), 1))]), 1), [toString(session_id)], [arrayElement(arrayMap(__rsigma_numeric_value -> coalesce(dynamicElement(__rsigma_numeric_value, 'Float64'), toFloat64(dynamicElement(__rsigma_numeric_value, 'Float32'))), [CAST(CAST(session_id, if(startsWith(toTypeName(session_id), 'LowCardinality('), substring(toTypeName(session_id), 16, greatest(0, toInt64(length(toTypeName(session_id))) - 16)), toTypeName(session_id))), 'Dynamic')]), 1)]), 1)) AND arrayExists(v -> v ILIKE '%9007199254740993%', [* APPLY toString]) SETTINGS precise_float_parsing = 1
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/large_integers.yml b/crates/rsigma-convert/tests/golden/clickhouse/large_integers.yml
 new file mode 100644
 index 0000000000000000000000000000000000000000..2234412b53ba1d0dd22150c4ed185bc79cc7160b

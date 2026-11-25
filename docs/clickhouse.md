@@ -877,3 +877,23 @@ The runner can set `session_history_start` when retaining a fixed scan origin.
 Exact sessions then require an observed quiet gap after that boundary before
 accepting session anchors. Scheduled queries publish only completed sessions;
 see the [runner](../rsigma-antalya-runner/README.md#scheduled-sessions-and-filters).
+
+
+## Numeric SQL specialization
+
+Numeric predicates keep integer and floating literal intent through SQL rendering.
+Native scalar comparisons avoid singleton array/lambda bindings. Homogeneous integer
+equality lists use exact Int128 set membership when the physical source is integer;
+floating tolerance and array `all`/`any` scopes remain unchanged. String, Dynamic and
+JSON values retain the general coercion path.
+
+Library callers can supply observed physical metadata through
+`ClickHouseBackend::set_numeric_schema`. Source qualification in `rsigma-data` does
+this for effective contract columns, rejecting conflicting prebound numeric
+metadata with a typed error that retains its schema cause. Supported scalar
+numeric fields then omit the general parser from SQL entirely. `validate_schema` rejects missing or changed
+columns, and the generated predicate also throws on physical type drift when evaluated.
+Preflight schema validation remains required, including for empty tables. Nullable
+and LowCardinality wrappers remain part of that exact type check. Unsupported types
+and arrays retain automatic dispatch; fields are never typed from their Sigma
+literal alone. CLI/MCP conversion without source metadata keeps generic behavior.

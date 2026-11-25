@@ -15,6 +15,7 @@ from conversion import ROUTES, convert, error_record
 from execution import admit, execute, SemanticMismatch
 from services import Services, ServiceError
 from storage import ingest, MAPPING, DDL
+from paired import measure as measure_paired, plans as query_plans
 
 
 def save(path, value):
@@ -59,7 +60,9 @@ def main():
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--warmups", type=int, default=2)
     parser.add_argument("--conversion-repeats", type=int, default=25)
+    parser.add_argument("--paired-baseline", type=Path, help="Prior conversions.json; pair numeric SQL on the same data/service")
     args = parser.parse_args()
+    baseline = json.loads(args.paired_baseline.read_text())["numeric"]["rsigma_ch"] if args.paired_baseline else None
     sizes = [int(s) for s in args.sizes.split(",") if s]
     if (
         any(n < 8 or n > 1_000_000 for n in sizes)
@@ -93,6 +96,8 @@ def main():
             conversion_repeats=args.conversion_repeats,
         ),
     }
+    if args.paired_baseline:
+        metadata["paired_baseline_sha256"] = hashlib.sha256(args.paired_baseline.read_bytes()).hexdigest()
     save(args.output / "metadata.json", metadata)
     records = {}
     for case in CASES:
@@ -152,6 +157,8 @@ def main():
                                 else "engine_error",
                                 "causes": error_record(e),
                             }
+                    if result["status"] == "semantic_mismatch":
+                        result.update(actual=actual, expected=oracle)
                     report["qualification"][case.name][route] = result
                 print(
                     "qualified",
@@ -183,6 +190,20 @@ def main():
                             eligible.discard((case.name, route))
             report["eligible"] = [{"case": c, "route": r} for c, r in sorted(eligible)]
             save(args.output / "report.json", report)
+            numeric = next(c for c in CASES if c.name == "numeric")
+            paired_queries = None
+            if baseline is not None:
+                # Boundary probes replace the control table; restore its oracle rows.
+                report["paired_control_ingest"] = ingest(services, len(BASE))
+                paired_queries = {
+                    "before": ("rsigma_ch", baseline),
+                    "current": ("rsigma_ch", records["numeric"]["rsigma_ch"]),
+                    "qualified": ("rsigma_ch", convert(numeric, "rsigma_ch", args.rust, 0, 1, numeric_schema={"Value": "Int64"})),
+                    "pysigma": ("pysigma_ch", records["numeric"]["pysigma_ch"]),
+                }
+                for route, compiled in paired_queries.values():
+                    admit(execute(services, numeric, route, compiled, identities=True)[0], list(numeric.ids))
+                report["paired_plans"] = {name: query_plans(services, compiled) for name, (_, compiled) in paired_queries.items()}
             for size in sizes:
                 print("ingest", size, flush=True)
                 scale = {
@@ -191,6 +212,9 @@ def main():
                     "measurements": {},
                 }
                 report["scales"].append(scale)
+                if paired_queries:
+                    scale["paired_numeric"] = measure_paired(services, numeric, paired_queries, expected(numeric, size), args.warmups, args.repeats)
+                    scale["paired_numeric"]["summaries"] = {name: summary([t["wall_ns"] for t in samples]) for name, samples in scale["paired_numeric"]["samples"].items()}
                 for case in CASES:
                     scale["measurements"][case.name] = {}
                     oracle = expected(case, size)
@@ -214,9 +238,11 @@ def main():
                             }
                         except Exception as e:
                             scale["measurements"][case.name][route] = {
-                                "status": "execution_error",
+                                "status": "semantic_mismatch" if isinstance(e, SemanticMismatch) else "engine_error",
                                 "causes": error_record(e),
                             }
+                            if isinstance(e, SemanticMismatch):
+                                scale["measurements"][case.name][route].update(actual=e.actual, expected=e.expected)
                     print("measured", size, case.name, flush=True)
                     save(args.output / "report.json", report)
             report["complete"] = all(

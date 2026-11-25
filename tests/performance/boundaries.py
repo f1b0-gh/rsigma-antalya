@@ -2,7 +2,7 @@
 
 from cases import Case, event
 from conversion import ROUTES, convert, error_record
-from execution import admit, execute
+from execution import admit, execute, SemanticMismatch
 from storage import ingest
 
 
@@ -32,8 +32,12 @@ def qualify_windows(services, binary):
     for case, oracle in cases:
         report[case.name] = {}
         for route in ROUTES:
+            stage = "conversion_error"
             try:
                 compiled = convert(case, route, binary, 0, 1)
+                if compiled.get("warnings"):
+                    raise ValueError("Conversion approximation warnings: " + str(compiled["warnings"]))
+                stage = "engine_error"
                 actual, timing = execute(services, case, route, compiled)
                 admit(actual, oracle)
                 report[case.name][route] = {
@@ -45,7 +49,9 @@ def qualify_windows(services, binary):
                 }
             except Exception as error:
                 report[case.name][route] = {
-                    "status": "unsupported_or_different",
+                    "status": "semantic_mismatch" if isinstance(error, SemanticMismatch) else stage,
                     "causes": error_record(error),
                 }
+                if isinstance(error, SemanticMismatch):
+                    report[case.name][route].update(actual=error.actual, expected=error.expected)
     return report

@@ -7,12 +7,15 @@ from services import ServiceError
 
 
 class SemanticMismatch(ValueError):
-    pass
+    def __init__(self, actual, expected):
+        self.actual = actual
+        self.expected = expected
+        super().__init__(f"Expected {expected!r}; received {actual!r}")
 
 
 def admit(actual, expected):
     if actual != expected:
-        raise SemanticMismatch(f"Expected {expected!r}; received {actual!r}")
+        raise SemanticMismatch(actual, expected)
 
 
 def bucket_micros(value):

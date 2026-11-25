@@ -2,7 +2,7 @@
 use rsigma_convert::{ConversionOutput, ConvertError, backends::clickhouse::ClickHouseBackend};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::{self, Read, Write},
     time::Instant,
 };
@@ -28,6 +28,8 @@ enum Error {
 #[serde(deny_unknown_fields)]
 struct Request {
     rules: String,
+    #[serde(default)]
+    numeric_schema: Option<BTreeMap<String, String>>,
     options: HashMap<String, String>,
     format: String,
     warmups: u32,
@@ -52,6 +54,9 @@ fn convert(input: &Request) -> Result<(ConversionOutput, Vec<(String, String)>),
         return Err(Error::Diagnostics(rules.diagnostics));
     }
     let mut backend = ClickHouseBackend::from_options(&input.options);
+    if let Some(schema) = &input.numeric_schema {
+        backend.set_numeric_schema(schema);
+    }
     let settings = if rules.correlations.is_empty() {
         backend.take_query_settings()?
     } else {
@@ -111,4 +116,25 @@ fn run() -> Result<(), Error> {
 }
 fn main() -> Result<(), Error> {
     run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn observed_numeric_schema_produces_short_guarded_sql() -> Result<(), Error> {
+        let input: Request = serde_json::from_value(serde_json::json!({
+            "rules": "title: typed\nlogsource: {category: test}\ndetection:\n  s: {Value|gte: 4}\n  condition: s\n",
+            "numeric_schema": {"Value":"Int64"}, "options": {}, "format":"default", "warmups":0, "repeats":1
+        }))?;
+        let (output, _) = convert(&input)?;
+        let sql = output
+            .queries
+            .first()
+            .and_then(|q| q.queries.first())
+            .ok_or(Error::Empty)?;
+        assert!(sql.contains("numeric source schema changed"));
+        assert!(!sql.contains("__rsigma_parse_"));
+        Ok(())
+    }
 }

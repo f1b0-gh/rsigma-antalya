@@ -799,3 +799,57 @@ fn timestamp_qualification_checks_malformed_path_presence_dependency() -> TestRe
     }
     Ok(())
 }
+
+#[test]
+fn checked_numeric_mapping_emits_guarded_specialized_sql() -> TestResult {
+    let contract = Contract::from_json(&serde_json::to_vec(
+        &json!({"version":1,"dataset":"test","logsource":{"category":"test"},"fields":{"Value":{"path":["value"],"column":"a.b","type":"int64","nullable":true}}}),
+    )?)?;
+    let rules = rsigma_parser::parse_sigma_yaml(
+        "title: numeric\nlogsource: {category: test}\ndetection:\n  s: {Value|gte: 4}\n  condition: s\n",
+    )?;
+    let columns = BTreeMap::from([("a.b".into(), "Nullable(Int64)".into())]);
+    let (mapped, backend) = qualify(&contract, &rules, &columns, ClickHouseBackend::new())?
+        .into_executable()
+        .map_err(|r| TestError::Qualification(Box::new(r)))?;
+    let output = rsigma_convert::convert_collection(&backend, &mapped, &[], "default")?;
+    let sql = output
+        .queries
+        .first()
+        .and_then(|q| q.queries.first())
+        .ok_or(TestError::Missing("numeric query"))?;
+    assert!(
+        !sql.contains("__rsigma_parse_"),
+        "qualified mapping retains generic parsing: {sql}"
+    );
+    assert!(sql.contains("numeric source schema changed") && sql.contains("`a.b`"));
+    let wrong = BTreeMap::from([("a.b".into(), "Float64".into())]);
+    assert!(
+        qualify(&contract, &rules, &wrong, ClickHouseBackend::new())?
+            .into_executable()
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn conflicting_prebound_numeric_schema_is_rejected() -> TestResult {
+    let contract = Contract::from_json(&serde_json::to_vec(
+        &json!({"version":1,"dataset":"test","logsource":{"category":"test"},"fields":{"Value":{"path":["value"],"column":"Value","type":"int64"}}}),
+    )?)?;
+    let rules = rsigma_parser::parse_sigma_yaml(
+        "title: numeric\nlogsource: {category: test}\ndetection:\n  s: {Value|gte: 4}\n  condition: s\n",
+    )?;
+    let mut backend = ClickHouseBackend::new();
+    backend.set_numeric_schema(&BTreeMap::from([("Value".into(), "Float64".into())]));
+    assert!(
+        qualify(
+            &contract,
+            &rules,
+            &BTreeMap::from([("Value".into(), "Int64".into())]),
+            backend
+        )
+        .is_err()
+    );
+    Ok(())
+}

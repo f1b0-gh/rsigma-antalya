@@ -300,6 +300,28 @@ fn qualify_output(
             .map(|f| (f.column.clone(), f.sql_type()))
             .collect()
     });
+    // Use only the effective, contract-bound scalar columns. Invalid source
+    // contracts cannot become executable; emitted SQL also guards type drift.
+    backend
+        .validate_numeric_schema(
+            columns
+                .iter()
+                .map(|(name, ty)| (name.as_str(), ty.as_str())),
+        )
+        .map_err(Error::NumericSchema)?;
+    backend.set_numeric_schema(&if json_text {
+        BTreeMap::new()
+    } else {
+        contract
+            .fields()
+            .values()
+            .filter_map(|field| {
+                columns
+                    .get(&field.column)
+                    .map(|ty| (field.column.clone(), ty.clone()))
+            })
+            .collect()
+    });
     backend.canonical_field_refs = true;
     backend.literal_select_fields = true;
     backend.required_fields = contract

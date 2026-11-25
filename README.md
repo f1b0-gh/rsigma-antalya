@@ -60,8 +60,9 @@ checkpoint gaps, durable replay and duplicate alert delivery.
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).
 - A [pinned pySigma/Elasticsearch comparison](docs/performance.md) separates
   conversion from actual query execution, with exact result admission and
-  synthetic workloads up to one million events. The paired native numeric case
-  improves from **6.76 s to 224 ms (30×)**; this does not establish production
+  19 synthetic cases up to one million events. Paired numeric execution improves
+  **2.5×**; the remaining gap to pySigma is about **3×** with generic SQL and
+  **2.1–2.4×** with a validated schema. These are fixture results, not production
   throughput.
 
 MIT — [LICENSE](LICENSE). Regular code updates; no packaged releases.

@@ -28,6 +28,20 @@ class Cases(unittest.TestCase):
             [(100_000_000, "alice-0", 2), (100_000_000, "carol-0", 1)],
         )
 
+    def test_numeric_comparison_variants_have_independent_oracles(self):
+        by_name = {case.name: case for case in CASES}
+        for name, ids in {
+            "numeric_float": (2, 6),
+            "numeric_list": (0, 1, 3),
+            "numeric_mixed_list": (0, 1, 3),
+            "numeric_negated_list": (2, 4, 5, 6, 7),
+            "numeric_all_list": (),
+        }.items():
+            with self.subTest(name=name):
+                self.assertIn(name, by_name)
+                self.assertEqual(by_name[name].ids, ids)
+                self.assertEqual(expected(by_name[name], 16), len(ids) * 2)
+
     def test_original_null_empty_and_case_survive(self):
         self.assertIsNone(BASE[0]["Optional"])
         self.assertEqual(BASE[1]["Optional"], "")
