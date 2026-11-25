@@ -82,7 +82,8 @@ the upstream lock hash, query timings and admission-to-processing timings.
 Per-case directories retain inputs, receipts, projections, generated SQL,
 outputs and daemon logs. Failures return nonzero and leave evidence; unavailable
 services never count as passing empty comparisons. Graceful restart uses the
-same SQLite state file. This campaign does not claim arbitrary crash recovery.
+same SQLite state file. This campaign does not claim arbitrary crash recovery;
+see the separate [Promise recovery experiment](../../experimental/promise-recovery/README.md).
 
 Delivery is accelerated and event clocks are offset into the near future to
 avoid wall-clock expiry during restore. This isolates the listed semantic

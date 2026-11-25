@@ -34,6 +34,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p 'test_*.py' -v
           python3 -m unittest discover -s tests/pipeline-comparison -p 'test_*.py' -v
+          python3 -m unittest discover -s experimental/promise-recovery -p 'test_*.py' -v
           python3 -m unittest discover -s scripts/clickhouse-corpus -p 'test_export.py' -v
       - name: Data contract and qualification tests
         env:
