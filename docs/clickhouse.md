@@ -241,16 +241,20 @@ Unicode classes (`\w`, `\d`, `\s`, properties and class set operations) and
 case folding become explicit ranges, avoiding RE2's different class definitions.
 Dot/newline and multiline behavior are resolved before SQL rendering.
 
-Unicode word boundaries, CRLF-specific assertions, look-around and backreferences
-are rejected. An explicit ASCII boundary such as `(?-u:\b)` is supported when
-ASCII semantics are intended. Counted repetitions, including nested products,
-are limited to 1000. Input and translated patterns each have a 128 KiB size limit;
-translation may enlarge Unicode-heavy patterns. A pretranslation budget of 64
-Unicode/Perl class atoms prevents large class-table allocations, including classes
-inside brackets. These are expression limits, not a total process-memory claim.
-The repetition checks follow
-[RE2's syntax restrictions](https://github.com/google/re2/wiki/Syntax) and its
-[nested repetition validation](https://github.com/google/re2/blob/main/re2/parse.cc).
+Unicode word boundaries and CRLF-specific assertions remain unsupported by the
+SQL translator. An explicit ASCII boundary such as `(?-u:\b)` is supported when
+ASCII semantics are intended. Look-around and backreferences are rejected by the
+shared Rust syntax parser, including during evaluator compilation.
+
+Counted repetitions above 1000, including nested products, are decomposed into
+equivalent RE2-compatible pieces. Exact counts, bounded ranges and unbounded tails
+retain Boolean match semantics, including alternatives and nullable operands.
+Each emitted quantifier and nested product stays within RE2's limit of 1000.
+Input and translated patterns each retain a 128 KiB size limit; large counts or
+Unicode-heavy patterns can exceed that budget and return a typed `PatternSize`
+error. A pretranslation budget of 64 Unicode/Perl class atoms prevents large
+class-table allocations, including classes inside brackets. These expression
+budgets do not replace the engine's memory and execution-time limits.
 
 ### NULL and absent fields
 

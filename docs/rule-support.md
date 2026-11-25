@@ -202,6 +202,11 @@ time. A large valid rule can exceed those operational limits. See the detailed
 
 ## Evidence and performance
 
+The [supplied SQL corpus](../scripts/clickhouse-corpus/README.md) is already a
+checked-in fixture derived from `sql_and_sql_mv`. Its 300 predicates and regression
+cases are the existing baseline; remaining functional limitations concern rule
+execution and data semantics, not obtaining a replacement dataset.
+
 The executable matrix compares independent expected results with the pinned Rust
 evaluator and actual Antalya SQL. Engine guard tests check explicit refusals;
 runner fixtures separately test transport, authorization and retained sources.

@@ -53,8 +53,9 @@ checkpoint gaps, durable replay and duplicate alert delivery.
   **18 SQL/daemon scenarios and 3 clock-boundary cases** using actual Normalizr
   output. Six periodic scenarios retain explicit coverage gaps. Runner tests
   cover native ECSpect Parquet and Iceberg snapshots with hot/cold overlap.
-- Support is still incomplete: raw flat/native JSON keywords, some modifiers and
-  chain shapes, incremental state and late arrivals retain restrictions. See the
+- Support is still incomplete: raw flat/native JSON keywords, Unicode/CRLF regex
+  assertions, per-event chain output, incremental state and late arrivals retain
+  restrictions. See the
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).
 - No production throughput or pySigma/Elasticsearch performance comparison has
   been established.

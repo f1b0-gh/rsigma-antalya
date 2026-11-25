@@ -8653,17 +8653,17 @@ index 0000000000000000000000000000000000000000..486d6409e9c5ff2070ef528bc3353590
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/re2.rs b/crates/rsigma-convert/src/backends/clickhouse/re2.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e7e03a2484f0609e09feb4ae666b5d7c9ece5a8e
+index 0000000000000000000000000000000000000000..b84a2a37bb2716d195a6890b610854db6cd251e4
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/re2.rs
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,354 @@
 +//! Translate the evaluator's regex syntax to a bounded RE2 subset.
 +//!
 +//! HIR resolves flags, Unicode classes and case folding before serialization.
 +//! Explicit code-point ranges avoid RE2's different Unicode/Perl class tables.
 +
 +use regex_syntax::ast::{self, Ast, ClassSetItem};
-+use regex_syntax::hir::{Class, Hir, HirKind, Look};
++use regex_syntax::hir::{Class, Hir, HirKind, Look, Repetition};
 +use std::fmt::Write;
 +
 +use crate::backend::RegexFlags;
@@ -8686,7 +8686,7 @@ index 0000000000000000000000000000000000000000..e7e03a2484f0609e09feb4ae666b5d7c
 +        "assertion {0:?} has no equivalent in ClickHouse RE2; use an explicit ASCII boundary such as (?-u:\\b) only if that matches the intended rule semantics"
 +    )]
 +    UnsupportedAssertion(Look),
-+    #[error("counted repetitions exceed ClickHouse RE2's limit of 1000, including nested counts")]
++    #[error("regex repetition has no remaining RE2 nesting budget")]
 +    RepetitionLimit,
 +    #[error(
 +        "ClickHouse regex exceeds the {MAX_PATTERN_BYTES}-byte input or translation limit; split the rule"
@@ -8805,27 +8805,7 @@ index 0000000000000000000000000000000000000000..e7e03a2484f0609e09feb4ae666b5d7c
 +            }
 +        }),
 +        HirKind::Repetition(repetition) => {
-+            // RE2 limits products of nested counted repetitions, not just
-+            // individual counts. Division avoids overflow even for u32::MAX.
-+            let factor = repetition.max.unwrap_or(repetition.min).max(1);
-+            let remaining = repeat_budget / factor;
-+            if remaining == 0 {
-+                return Err(RegexTranslationError::RepetitionLimit);
-+            }
-+            output.push_str("(?:");
-+            render(&repetition.sub, remaining, output)?;
-+            output.push(')');
-+            match (repetition.min, repetition.max) {
-+                (0, None) => output.push('*'),
-+                (1, None) => output.push('+'),
-+                (0, Some(1)) => output.push('?'),
-+                (min, Some(max)) if min == max => write!(output, "{{{min}}}")?,
-+                (min, Some(max)) => write!(output, "{{{min},{max}}}")?,
-+                (min, None) => write!(output, "{{{min},}}")?,
-+            }
-+            if !repetition.greedy {
-+                output.push('?');
-+            }
++            render_repetition(repetition, repeat_budget, output)?;
 +        }
 +        HirKind::Capture(capture) => {
 +            // Only is_match is used; capture names and numbering have no effect.
@@ -8852,6 +8832,75 @@ index 0000000000000000000000000000000000000000..e7e03a2484f0609e09feb4ae666b5d7c
 +    check_size(output)
 +}
 +
++// RE2 checks products of nested counted repetitions. Preserve compact syntax
++// when it fits; otherwise concatenate pieces, each within the caller's budget.
++// R{m,n} = R{m} R{0,n-m}, including nullable/variable-length R. This preserves
++// Boolean matching, which is the only regex result exposed by the backend.
++fn render_repetition(repetition: &Repetition, budget: u32, output: &mut String) -> Result<()> {
++    if budget == 0 {
++        return Err(RegexTranslationError::RepetitionLimit);
++    }
++    let factor = repetition.max.unwrap_or(repetition.min).max(1);
++    if factor <= budget {
++        return render_piece(repetition, repetition.min, repetition.max, budget, output);
++    }
++    render_count(repetition, repetition.min, false, budget, output)?;
++    match repetition.max {
++        Some(max) => {
++            // Validated HIR guarantees max >= min.
++            render_count(repetition, max - repetition.min, true, budget, output)?;
++        }
++        None => render_piece(repetition, 0, None, budget, output)?,
++    }
++    Ok(())
++}
++
++fn render_count(
++    repetition: &Repetition,
++    mut count: u32,
++    optional: bool,
++    budget: u32,
++    output: &mut String,
++) -> Result<()> {
++    while count != 0 {
++        let piece = count.min(budget);
++        let min = if optional { 0 } else { piece };
++        render_piece(repetition, min, Some(piece), budget, output)?;
++        count -= piece;
++    }
++    Ok(())
++}
++
++fn render_piece(
++    repetition: &Repetition,
++    min: u32,
++    max: Option<u32>,
++    budget: u32,
++    output: &mut String,
++) -> Result<()> {
++    let remaining = budget / max.unwrap_or(min).max(1);
++    if remaining == 0 {
++        return Err(RegexTranslationError::RepetitionLimit);
++    }
++    output.push_str("(?:");
++    render(&repetition.sub, remaining, output)?;
++    output.push(')');
++    match (min, max) {
++        (0, None) => output.push('*'),
++        (1, None) => output.push('+'),
++        (0, Some(1)) => output.push('?'),
++        (min, Some(max)) if min == max => write!(output, "{{{min}}}")?,
++        (min, Some(max)) => write!(output, "{{{min},{max}}}")?,
++        (min, None) => write!(output, "{{{min},}}")?,
++    }
++    if !repetition.greedy {
++        output.push('?');
++    }
++    // Every piece emits bytes and checks the same output budget. Even u32::MAX
++    // counts stop after bounded expansion; no loop iterates once per event/byte.
++    check_size(output)
++}
++
 +fn append_range(start: u32, end: u32, output: &mut String) -> Result<()> {
 +    write!(output, r"\x{{{start:x}}}")?;
 +    if start != end {
@@ -8872,6 +8921,63 @@ index 0000000000000000000000000000000000000000..e7e03a2484f0609e09feb4ae666b5d7c
 +    use super::*;
 +    use std::error::Error;
 +
++    #[derive(Debug, thiserror::Error)]
++    enum TestError {
++        #[error(transparent)]
++        Translation(#[from] RegexTranslationError),
++        #[error(transparent)]
++        Regex(#[from] regex::Error),
++    }
++
++    #[test]
++    fn small_budget_lowering_preserves_boolean_language() -> std::result::Result<(), TestError> {
++        // Force the same lowering paths at small counts so every input word can
++        // be enumerated. Expectations come from the source regex, independently
++        // of the serializer's grouping and count decomposition.
++        let patterns = [
++            r"\Aa{4}\z",
++            r"\Aa{4,5}\z",
++            r"\Aa{0,5}\z",
++            r"\Aa{4,}\z",
++            r"\A(?:a{2}){2,3}\z",
++            r"\A(?:a{0,2}){2}\z",
++            r"\A(?:ab|a){4}\z",
++            r"\A(?:a?){4}b\z",
++            r"\Aa{4,5}?b\z",
++            r"\A(?:a*){4}b\z",
++            r"\A(?:a{2}){2,}\z",
++            r"(?:^a?){4}b$",
++            r"\A(?:a|ab){4}|ba\z",
++            r"\A(?:a{4}|b){2}\z",
++        ];
++        let mut words = vec![String::new()];
++        let mut level = vec![String::new()];
++        for _ in 0..7 {
++            level = level
++                .iter()
++                .flat_map(|word| ['a', 'b'].map(|c| format!("{word}{c}")))
++                .collect();
++            words.extend(level.iter().cloned());
++        }
++        for pattern in patterns {
++            let hir = regex_syntax::Parser::new()
++                .parse(pattern)
++                .map_err(|e| RegexTranslationError::Syntax(Box::new(e)))?;
++            let mut rendered = String::new();
++            render(&hir, 3, &mut rendered)?;
++            let source = regex::Regex::new(pattern)?;
++            let target = regex::Regex::new(&rendered)?;
++            for word in &words {
++                assert_eq!(
++                    source.is_match(word),
++                    target.is_match(word),
++                    "{pattern}: {word:?}; {rendered}"
++                );
++            }
++        }
++        Ok(())
++    }
++
 +    #[test]
 +    fn unicode_expansion_has_a_pretranslation_budget() {
 +        for pattern in [r"\w".repeat(65), r"[\w]".repeat(65), r"\w".repeat(64_000)] {
@@ -8888,10 +8994,15 @@ index 0000000000000000000000000000000000000000..e7e03a2484f0609e09feb4ae666b5d7c
 +        let result = translate("(?=x)", RegexFlags::default());
 +        assert!(matches!(result, Err(RegexTranslationError::Syntax(_))));
 +        assert!(result.as_ref().err().and_then(|e| e.source()).is_some());
-+        for pattern in ["a{1001}", "a{4294967295}", "(?:a{50}){50}"] {
++        for pattern in [
++            "a{4294967295}",
++            "a{0,4294967295}",
++            "a{4294967295,}",
++            "(?:a{4294967295}){2}",
++        ] {
 +            assert!(matches!(
 +                translate(pattern, RegexFlags::default()),
-+                Err(RegexTranslationError::RepetitionLimit)
++                Err(RegexTranslationError::PatternSize)
 +            ));
 +        }
 +        assert!(matches!(
@@ -11126,10 +11237,10 @@ index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c
                  .into_iter()
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3255626da6fec9fcdf1d685d08b9589b78683c12
+index 0000000000000000000000000000000000000000..17e0682c05d79aa23a5915df3d245d99b9af1a21
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2737 @@
+@@ -0,0 +1,2732 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -11185,6 +11296,8 @@ index 0000000000000000000000000000000000000000..3255626da6fec9fcdf1d685d08b9589b
 +mod keywords;
 +#[path = "clickhouse_regressions/ordinary_numeric.rs"]
 +mod ordinary_numeric;
++#[path = "clickhouse_regressions/repetitions.rs"]
++mod repetitions;
 +#[path = "clickhouse_regressions/sessions.rs"]
 +mod sessions;
 +#[path = "clickhouse_regressions/structured.rs"]
@@ -12392,9 +12505,9 @@ index 0000000000000000000000000000000000000000..3255626da6fec9fcdf1d685d08b9589b
 +}
 +
 +#[test]
-+fn unsupported_re2_repetition_is_rejected() -> TestResult<()> {
++fn excessive_re2_expansion_is_rejected() -> TestResult<()> {
 +    let collection = parse_sigma_yaml(
-+        "title: t\nlogsource: {category: test}\ndetection:\n  sel: {Field|re: 'a{1001}'}\n  condition: sel\n",
++        "title: t\nlogsource: {category: test}\ndetection:\n  sel: {Field|re: 'a{4294967295}'}\n  condition: sel\n",
 +    )?;
 +    let output = convert_collection(&ClickHouseBackend::new(), &collection, &[], "default")?;
 +    assert_eq!(
@@ -12407,14 +12520,7 @@ index 0000000000000000000000000000000000000000..3255626da6fec9fcdf1d685d08b9589b
 +
 +#[test]
 +fn unsupported_regex_semantics_are_rejected() -> TestResult<()> {
-+    for pattern in [
-+        r"a{1001}",
-+        r"(?:a{50}){50}",
-+        r"\bfoo\b",
-+        r"(?mR)^a$",
-+        r"(?=x)",
-+        r"(.)\1",
-+    ] {
++    for pattern in [r"\bfoo\b", r"(?mR)^a$", r"(?=x)", r"(.)\1"] {
 +        let yaml = format!(
 +            "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{Field|re: '{pattern}'}}, condition: sel}}"
 +        );
@@ -15820,6 +15926,216 @@ index 0000000000000000000000000000000000000000..c70d7003c879dd0d2387ecd5840cdbc5
 +                );
 +            }
 +        }
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/repetitions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/repetitions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..07f322dce0e26954cd06cadd09e7d65e7ef62faa
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/repetitions.rs
+@@ -0,0 +1,204 @@
++use super::*;
++use rsigma_convert::backends::clickhouse::str_literal;
++
++fn rule(pattern: &str) -> String {
++    format!(
++        "title: repetition\nlogsource: {{category: test}}\ndetection: {{sel: {{Field|re: '{pattern}'}}, condition: sel}}"
++    )
++}
++
++#[test]
++fn counted_repetitions_beyond_engine_quantifier_limit_convert() -> TestResult<()> {
++    for pattern in [
++        r"\Aa{1001}\z",
++        r"\Aa{1001,1003}\z",
++        r"\Aa{0,2001}\z",
++        r"\Aa{1001,}\z",
++        r"\A(?:a{50}){50}\z",
++        r"\A(?:ab|c){1001}\z",
++        r"\A(?:a?){1001}b\z",
++    ] {
++        let output = convert_collection(
++            &ClickHouseBackend::new(),
++            &parse_sigma_yaml(&rule(pattern))?,
++            &[],
++            "default",
++        )?;
++        assert!(output.errors.is_empty(), "{pattern}: {:?}", output.errors);
++        assert_eq!(output.queries.len(), 1, "{pattern}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn counted_repetition_boundaries_execute_without_weakening_the_match() -> TestResult<()> {
++    let cases = [
++        (r"\Aa{1001}\z", vec![1000, 1001, 1002], vec![1]),
++        (
++            r"\Aa{1001,1003}\z",
++            vec![1000, 1001, 1002, 1003, 1004],
++            vec![1, 2, 3],
++        ),
++        (
++            r"\Aa{0,2001}\z",
++            vec![0, 999, 1000, 1001, 2001, 2002],
++            vec![0, 1, 2, 3, 4],
++        ),
++        (
++            r"\Aa{1001,}\z",
++            vec![0, 1000, 1001, 1002, 2001],
++            vec![2, 3, 4],
++        ),
++        (r"\A(?:a{50}){50}\z", vec![2499, 2500, 2501], vec![1]),
++        (
++            r"\A(?:a{0,50}){50}\z",
++            vec![0, 1, 2499, 2500, 2501],
++            vec![0, 1, 2, 3],
++        ),
++        (
++            r"\A(?:a{50}){50,51}\z",
++            vec![2499, 2500, 2501, 2550, 2551],
++            vec![1, 3],
++        ),
++    ];
++    for (pattern, lengths, expected) in cases {
++        let yaml = rule(pattern);
++        let events = lengths
++            .iter()
++            .map(|n| serde_json::json!({"Field": "a".repeat(*n)}))
++            .collect::<Vec<_>>();
++        assert_eq!(evaluator_matches(&yaml, &events)?, expected, "{pattern}");
++        let query = one_query(&yaml, "default", &[])?;
++        let mut sql =
++            "CREATE TABLE security_events(id UInt32, Field String) ENGINE=Memory;".to_owned();
++        for (id, n) in lengths.iter().enumerate() {
++            sql.push_str(&format!(
++                "INSERT INTO security_events VALUES ({id},{});",
++                str_literal(&"a".repeat(*n))
++            ));
++        }
++        sql.push_str(&format!("SELECT id FROM ({query}) ORDER BY id;"));
++        let wanted = expected
++            .iter()
++            .map(|id| format!("{id}\n"))
++            .collect::<String>();
++        assert_eq!(execute(&sql)?, wanted, "{pattern}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn counted_repetitions_preserve_operands_flags_and_suffixes() -> TestResult<()> {
++    let cases = [
++        (
++            r"\A(?:ab|c){1001}\z",
++            vec![
++                "ab".repeat(1001),
++                "c".repeat(1001),
++                "ab".repeat(1000) + "c",
++                "ab".repeat(1000),
++                "a".repeat(1001),
++                "c".repeat(1002),
++            ],
++            vec![0, 1, 2],
++        ),
++        (
++            r"\A(?:a?){1001}b\z",
++            vec![
++                "b".to_owned(),
++                "ab".to_owned(),
++                "a".repeat(1001) + "b",
++                "a".repeat(1002) + "b",
++                "a".repeat(1001),
++            ],
++            vec![0, 1, 2],
++        ),
++        (
++            r"\Aa{1001,1003}?b\z",
++            vec![
++                "a".repeat(1000) + "b",
++                "a".repeat(1001) + "b",
++                "a".repeat(1003) + "b",
++                "a".repeat(1004) + "b",
++                "a".repeat(1001),
++            ],
++            vec![1, 2],
++        ),
++        (
++            r"\Aa{1001,}?b\z",
++            vec![
++                "a".repeat(1000) + "b",
++                "a".repeat(1001) + "b",
++                "a".repeat(2001) + "b",
++                "a".repeat(1001),
++            ],
++            vec![1, 2],
++        ),
++        (
++            r"(?i)\A(?:é|k){1001}\z",
++            vec![
++                "É".repeat(1001),
++                "K".repeat(1001),
++                "é".repeat(1000),
++                "k".repeat(1002),
++            ],
++            vec![0, 1],
++        ),
++        (
++            r"\A(?:a{50}){51,}\z",
++            vec![
++                "a".repeat(2500),
++                "a".repeat(2550),
++                "a".repeat(2551),
++                "a".repeat(2600),
++            ],
++            vec![1, 3],
++        ),
++        (
++            r"\A(?:a{0,1001}){0,2}\z",
++            vec![
++                String::new(),
++                "a".repeat(1001),
++                "a".repeat(2002),
++                "a".repeat(2003),
++            ],
++            vec![0, 1, 2],
++        ),
++        (
++            r"\A(?:a*){1001}b\z",
++            vec![
++                "b".to_owned(),
++                "a".repeat(1001) + "b",
++                "a".repeat(2000) + "b",
++                "a".repeat(1001),
++            ],
++            vec![0, 1, 2],
++        ),
++    ];
++    for (pattern, texts, expected) in cases {
++        let yaml = rule(pattern);
++        let events = texts
++            .iter()
++            .map(|text| serde_json::json!({"Field": text}))
++            .collect::<Vec<_>>();
++        assert_eq!(evaluator_matches(&yaml, &events)?, expected, "{pattern}");
++        let query = one_query(&yaml, "default", &[])?;
++        let mut sql =
++            "CREATE TABLE security_events(id UInt32, Field String) ENGINE=Memory;".to_owned();
++        for (id, text) in texts.iter().enumerate() {
++            sql.push_str(&format!(
++                "INSERT INTO security_events VALUES ({id},{});",
++                str_literal(text)
++            ));
++        }
++        sql.push_str(&format!("SELECT id FROM ({query}) ORDER BY id;"));
++        let wanted = expected
++            .iter()
++            .map(|id| format!("{id}\n"))
++            .collect::<String>();
++        assert_eq!(execute(&sql)?, wanted, "{pattern}");
 +    }
 +    Ok(())
 +}
