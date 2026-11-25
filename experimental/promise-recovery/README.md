@@ -153,16 +153,19 @@ Recovery runs the worker again and compares two explicit policies:
 | Idempotent: stable stage/effect key with conditional PUT | One verified output object | `already_completed` |
 
 The oracle lists objects directly and compares every object's complete bytes
-with the expected stage output. No retained objects is `lost`; a changed
-payload fails the experiment. An unexecuted prefix serves as the negative
-control for the lost-effect oracle. The experiment does not induce object
-loss in RustFS.
+with the expected stage output. A pending task with no object is
+`unexecuted_or_unconfirmed`; absence alone does not establish loss. A pending
+task with a verified object is `effect_committed_completion_pending`. A
+resolved task with its verified object is `already_completed`. More than one
+retained effect is `repeated`. A resolved task whose object is absent is
+`inconsistent_lost` and recovery refuses to republish it automatically.
 
 The idempotent worker sends `If-None-Match: *` with SigV4. A 412 response alone
 is not success: HEAD/GET must establish that the existing object is the
 required output. The resumed worker then sends a real `promise.settle` request
-after verifying the supplied output digest matches the task's retained input
-binding. That binding is checked for both pending and already-resolved tasks.
+after verifying the complete expected work/effect binding and the separate
+output digest against the Promise. That binding is checked for both pending
+and already-resolved tasks.
 The worker requires a resolved response. A further Promise server restart verifies
 that a resolved stage is recognized without creating another output object.
 
@@ -180,3 +183,87 @@ workers, source cursor discovery, garbage collection, ambiguous responses,
 or atomic transactions spanning S3, detector state, and Promise. Stable S3
 effect identity is the tested sink policy; durable orchestration alone does
 not preserve detector state or make downstream effects duplicate-free.
+
+## Versioned work, effects, and receipts
+
+The standard-library-only [contracts.py](contracts.py) defines these fixture
+schemas. Unknown versions or fields are refused. Canonical identity encoding
+uses ASCII JSON with sorted keys, compact separators, and no NaN values.
+Content hashes cover exact bytes rather than semantic JSON equivalence.
+
+| Record | Bound fields |
+| --- | --- |
+| `rsigma-work/1` | Input SHA-256, stage version, rule-bundle SHA-256, canonical plan SHA-256, event-time window, replay policy |
+| `rsigma-effect/1` | Work ID, effect role (`artifact` or `alert`), logical output ID |
+| `rsigma-binding/1` | Complete work and effect records, separate expected output SHA-256 |
+| `rsigma-receipt/1` | Work/effect IDs, role, logical output ID, bucket/key, output SHA-256 |
+
+Work IDs hash the canonical work record; effect IDs hash the canonical effect
+record. A changed stage, rule bundle, plan, input, or window creates a different
+work identity. An attempt ID is deliberately absent from those identities.
+The stable S3 key includes the effect ID. The baseline fixture adds a fresh
+attempt suffix to demonstrate repeated effects; its receipt still binds the
+work/effect prefix. Changing only the output bytes keeps the effect identity
+and creates a conflict against the expected output hash.
+
+The Promise parameter contains the full binding. Its resolved value contains
+the versioned receipt, which is checked both in the settlement response and
+on later recovery. S3 metadata carries the format, work ID, effect ID, and
+output hash. HEAD metadata and GET bytes must match the expected binding;
+matching content under a different work/rule identity is refused. These
+hashes bind fixture identity; they are not an authorization mechanism.
+
+The count fixture declares event time in integer Unix seconds, using the
+`timestamp` field and the inclusive interval `[end - 3600, end]`. Both events
+are checked against those bounds before evaluation. The replay policy keeps
+input order and `source_id` values, including duplicate deliveries. That
+qualification window is part of work identity; it does not assert that a
+detector checkpoint or a source watermark exists. The SQLite/replay runner
+tests that separate boundary.
+
+Input and output hashes are exercised with different encodings: the first
+stage binds source NDJSON and produces a JSON array; publication binds the
+detector's NDJSON output and publishes one canonical alert object. The fixture
+worker is given the expected output and binding by the harness. It validates
+those records but does not implement a general transformation executor.
+
+Four additional live RustFS cases exercise refusals:
+
+- A conditional PUT encounters an existing key with conflicting bytes. The
+  actual 412 is recorded; the original object remains unchanged and the
+  Promise remains pending.
+- The same key contains the expected bytes but metadata for a different rule
+  identity. The actual 412 is followed by a binding refusal, with the object
+  unchanged and Promise pending.
+- The same key contains bytes of the expected length and the expected identity
+  metadata, but the bytes differ. HEAD succeeds; GET verification refuses
+  reuse and leaves the object unchanged and Promise pending.
+- A successfully resolved task's object is deliberately deleted. After a
+  Promise server restart, recovery reports the missing effect and refuses to
+  republish; the Promise remains resolved and the object remains absent.
+
+## Structured failures and incomplete runs
+
+Both runners and the worker use the shared
+[failure contract](../../tests/pipeline-comparison/failures.py) through
+[failure_support.py](failure_support.py). Reports contain versioned
+`pipeline-failure/1` records with a typed code, stage, object/occurrence
+reference, work/effect identity when known, operation direction, recovery
+action, and bounded source-cause records. Raw exceptions remain attached in
+process; reports omit exception messages, commands, credentials, and response
+bodies. A process failure includes its actual exit status and a separate log
+proof reference.
+
+Write timeouts and uncertain subprocess exits require checking existing
+effects before retry. Corrupt content, conflicting identity, and a missing
+effect referenced by a resolved task stop recovery. Unknown exceptions produce
+an incomplete outcome and cannot establish completion. Malformed write
+responses also require checking retained effects; a failed response decode
+does not establish that a submitted mutation was absent.
+
+Expected refusal cases retain their typed failure records and the actual S3
+412/404 causes. The containing scenario succeeds only after its additional
+state assertions pass. An unexpected worker or service failure fails or marks
+the run incomplete, preserves observations from already-finished scenarios,
+and does not mark the interrupted scenario complete. Graceful service exits
+remain checked even when all preceding worker assertions passed.

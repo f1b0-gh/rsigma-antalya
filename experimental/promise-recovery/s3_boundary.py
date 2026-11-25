@@ -1,9 +1,10 @@
 """Real S3 and Promise operations used by the disposable single-worker fixture."""
 
-import hashlib
 import os
 
-from compare import PayloadConflict, request, require
+from compare import PayloadConflict, ResponseDecodeError, request, require
+from contracts import LostEffect, metadata, recovery_state, sha256
+from failure_support import Operation, annotate, record, scope
 
 
 def private_file(path, text):
@@ -11,22 +12,15 @@ def private_file(path, text):
         output.write(text)
 
 
-def verify_task_input(retained, payload):
-    require("stage input bound to Promise", retained.get("param", {}).get("data"),
-            hashlib.sha256(payload).hexdigest())
-
-
 def verify_payload(actual, expected):
     if actual != expected:
         raise PayloadConflict("retained S3 payload differs from the required stage output")
 
 
-def classify_effects(payloads, expected):
+def classify_effects(payloads, expected, promise_state="pending"):
     for payload in payloads:
         verify_payload(payload, expected)
-    if not payloads:
-        return "lost"
-    return "already_completed" if len(payloads) == 1 else "repeated"
+    return recovery_state(promise_state, len(payloads))
 
 
 def client(config):
@@ -42,19 +36,28 @@ def client(config):
 
 
 def promise(base, kind, data):
-    status, body = request(base, "/", {
-        "kind": kind, "head": {"corrId": "s3-boundary", "version": "2026-04-01"},
-        "data": data,
-    })
-    require(f"{kind} HTTP", status, 200)
-    require(f"{kind} protocol", body["head"]["status"], 200)
-    return body["data"]["promise"]
+    operation = Operation.READ if kind == "promise.get" else Operation.WRITE
+    with scope(stage=kind, occurrence_id=data.get("id"), operation=operation):
+        status, body = request(base, "/", {
+            "kind": kind, "head": {"corrId": "s3-boundary", "version": "2026-04-01"},
+            "data": data,
+        }, operation=operation)
+        try:
+            require(f"{kind} HTTP", status, 200)
+            require(f"{kind} protocol", body["head"]["status"], 200)
+            retained = body["data"]["promise"]
+        except (KeyError, TypeError) as error:
+            raise ResponseDecodeError("invalid Promise response envelope") from error
+        if not isinstance(retained, dict):
+            raise ResponseDecodeError("invalid Promise record in response")
+        return retained
 
 
 def read_object(store, bucket, key):
-    response = store.get_object(Bucket=bucket, Key=key)
-    with response["Body"] as body:
-        return body.read()
+    with scope(stage="s3.get", object_ref=f"s3://{bucket}/{key}", operation=Operation.READ):
+        response = store.get_object(Bucket=bucket, Key=key)
+        with response["Body"] as body:
+            return body.read()
 
 
 def retained_effects(store, bucket, prefix):
@@ -64,11 +67,33 @@ def retained_effects(store, bucket, prefix):
     return [(key, read_object(store, bucket, key)) for key in sorted(keys)]
 
 
-def put_output(store, bucket, key, payload, conditional):
+def verify_object(store, bucket, key, payload, binding, resolved=False):
     from botocore.exceptions import ClientError
 
-    digest = hashlib.sha256(payload).hexdigest()
+    try:
+        with scope(stage="s3.verify.metadata", object_ref=f"s3://{bucket}/{key}", operation=Operation.READ):
+            head = store.head_object(Bucket=bucket, Key=key)
+            require("S3 retained content length", head["ContentLength"], len(payload))
+            require("S3 retained identity metadata", head["Metadata"], metadata(binding))
+        data = read_object(store, bucket, key)
+    except ClientError as error:
+        if resolved and error.response["ResponseMetadata"]["HTTPStatusCode"] == 404:
+            failure = LostEffect("resolved completion refers to a missing S3 effect")
+            annotate(failure, stage="s3.recover.completed", object_ref=f"s3://{bucket}/{key}",
+                     operation=Operation.READ)
+            raise failure from error
+        raise
+    with scope(stage="s3.verify.payload", object_ref=f"s3://{bucket}/{key}", operation=Operation.READ):
+        require("S3 retained output digest", sha256(data), binding["output_sha256"])
+        verify_payload(data, payload)
+
+
+def put_output(store, bucket, key, payload, binding, conditional):
+    from botocore.exceptions import ClientError
+
     outcome = "executed"
+    precondition_status = None
+    conditional_error = None
     # boto3 1.34.46 predates the modeled IfNoneMatch PutObject argument. This
     # before-sign hook adds the standard S3 header before SigV4 signs it.
     def condition(request, **_):
@@ -77,18 +102,28 @@ def put_output(store, bucket, key, payload, conditional):
         store.meta.events.register("before-sign.s3.PutObject", condition, unique_id="fixture-cas")
     try:
         try:
-            store.put_object(Bucket=bucket, Key=key, Body=payload,
-                             Metadata={"sha256": digest}, ContentType="application/json")
+            with scope(stage="s3.put", object_ref=f"s3://{bucket}/{key}", operation=Operation.WRITE):
+                store.put_object(Bucket=bucket, Key=key, Body=payload,
+                                 Metadata=metadata(binding), ContentType="application/json")
         except ClientError as error:
             if not conditional or error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
                 raise
             outcome = "already_completed"
+            precondition_status = 412
+            conditional_error = error
     finally:
         if conditional:
             store.meta.events.unregister("before-sign.s3.PutObject", unique_id="fixture-cas")
-    # Independent HEAD and GET confirm both persisted metadata and exact bytes.
-    head = store.head_object(Bucket=bucket, Key=key)
-    require("S3 retained content length", head["ContentLength"], len(payload))
-    require("S3 retained content digest", head["Metadata"].get("sha256"), digest)
-    verify_payload(read_object(store, bucket, key), payload)
-    return {"key": key, "sha256": digest, "outcome": outcome}
+    # Emit the actual precondition refusal before identity checks, so a failed
+    # worker's transcript proves it saw 412 rather than merely failing locally.
+    if precondition_status is not None:
+        import json
+        print(json.dumps({"event": "conditional_put_refused", "status": precondition_status,
+                          "key": key, "failure": record(conditional_error)}), flush=True)
+    try:
+        verify_object(store, bucket, key, payload, binding)
+    except BaseException as error:
+        if conditional_error is not None and error.__cause__ is None:
+            raise error from conditional_error
+        raise
+    return outcome

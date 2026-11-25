@@ -20,6 +20,8 @@ class ExperimentError(Exception):
 
 
 class ObservationMismatch(ExperimentError):
+    failure_kind = "corruption"
+
     def __init__(self, boundary, expected, actual):
         super().__init__(f"{boundary}: expected {expected!r}, observed {actual!r}")
         self.boundary, self.expected, self.actual = boundary, expected, actual
@@ -27,12 +29,27 @@ class ObservationMismatch(ExperimentError):
 
 class PayloadConflict(ExperimentError):
     """One source identifier was reused for different input."""
+    failure_kind = "identity"
 
 
 class UnexpectedProcessExit(ExperimentError):
-    def __init__(self, returncode, log):
-        super().__init__(f"process exited before requested stop (status {returncode}); inspect {log}")
-        self.returncode, self.log = returncode, log
+    failure_kind = "subprocess"
+
+    def __init__(self, returncode, log, phase="before requested stop"):
+        super().__init__(f"process exited {phase} (status {returncode}); inspect {log}")
+        self.returncode, self.log, self.phase = returncode, log, phase
+
+
+class ProcessShutdownTimeout(ExperimentError):
+    failure_kind = "timeout"
+
+    def __init__(self, log):
+        super().__init__(f"shutdown timed out; inspect {log}")
+        self.log = log
+
+
+class ResponseDecodeError(ExperimentError):
+    failure_kind = "protocol"
 
 
 def require(boundary, actual, expected):
@@ -40,17 +57,20 @@ def require(boundary, actual, expected):
         raise ObservationMismatch(boundary, expected, actual)
 
 
-def request(base, path, body=None):
+def request(base, path, body=None, operation=None):
+    from failure_support import Operation, scope
+
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(
         base + path, data=data, headers={"Content-Type": "application/json"}
     )
-    try:
+    with scope(object_ref=base + path,
+               operation=operation or (Operation.READ if body is None else Operation.WRITE)):
         with urllib.request.urlopen(req, timeout=5) as response:
-            return response.status, json.load(response)
-    except urllib.error.HTTPError as error:
-        with error:
-            return error.code, json.load(error)
+            try:
+                return response.status, json.load(response)
+            except (ValueError, UnicodeError) as error:
+                raise ResponseDecodeError("invalid JSON response") from error
 
 
 def port():
@@ -87,15 +107,17 @@ class Process:
             )
         try:
             def ready():
-                if self.child.poll() is not None:
-                    raise ExperimentError(f"process exited; inspect {self.log}")
+                result = self.child.poll()
+                if result is not None:
+                    self.raise_exit(result, "during startup")
                 try:
                     return request(self.base, self.ready)[0]
                 except (urllib.error.URLError, TimeoutError, ConnectionError):
                     return None
             wait_for("server readiness", ready, lambda status: status == 200)
         except BaseException:
-            self.stop(hard=True)
+            if self.child.poll() is None:
+                self.stop(hard=True)
             raise
         return self
 
@@ -104,16 +126,26 @@ class Process:
             return
         result = self.child.poll()
         if result is not None:
-            raise UnexpectedProcessExit(result, self.log)
+            self.raise_exit(result, "before requested stop")
         self.child.send_signal(signal.SIGKILL if hard else signal.SIGINT)
         try:
             result = self.child.wait(timeout=20)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as error:
             self.child.kill()
             self.child.wait()
-            raise ExperimentError(f"shutdown timed out; inspect {self.log}")
-        require("requested process exit", result, -signal.SIGKILL if hard else 0)
+            raise ProcessShutdownTimeout(self.log) from error
+        if result != (-signal.SIGKILL if hard else 0):
+            self.raise_exit(result, "during requested stop")
         self.stop_completed = True
+
+    def raise_exit(self, result, phase):
+        from failure_support import Operation, annotate
+
+        cause = subprocess.CalledProcessError(result, self.child.args)
+        error = UnexpectedProcessExit(result, self.log, phase)
+        annotate(error, stage="process.startup" if phase == "during startup" else "process.shutdown",
+                 object_ref=str(self.log), operation=Operation.WRITE)
+        raise error from cause
 
     def __exit__(self, kind, value, traceback):
         self.stop(hard=kind is not None)
@@ -145,7 +177,10 @@ class Rsigma:
         return sum(group["entries"] for group in state["groups"])
 
     def ingest(self, event, expected):
-        status, _ = request(self.base, "/api/v1/events", event)
+        from failure_support import Operation, scope
+
+        with scope(stage="rsigma.ingest", occurrence_id=event.get("source_id"), operation=Operation.WRITE):
+            status, _ = request(self.base, "/api/v1/events", event)
         require("HTTP input accepted", status, 200)
         # Input HTTP success is queue admission; separately wait for evaluation.
         wait_for("evaluated input", self.entries, lambda count: count == expected)
@@ -187,13 +222,23 @@ class Promise:
                        self.base, "/ready")
 
     def call(self, kind, data):
-        status, body = request(self.base, "/", {
-            "kind": kind, "head": {"corrId": "recovery", "version": "2026-04-01"},
-            "data": data,
-        })
-        require(f"{kind} HTTP", status, 200)
-        require(f"{kind} protocol", body["head"]["status"], 200)
-        return body["data"]["promise"]
+        from failure_support import Operation, scope
+
+        operation = Operation.READ if kind == "promise.get" else Operation.WRITE
+        with scope(stage=kind, occurrence_id=data.get("id"), operation=operation):
+            status, body = request(self.base, "/", {
+                "kind": kind, "head": {"corrId": "recovery", "version": "2026-04-01"},
+                "data": data,
+            }, operation=operation)
+            try:
+                require(f"{kind} HTTP", status, 200)
+                require(f"{kind} protocol", body["head"]["status"], 200)
+                retained = body["data"]["promise"]
+            except (KeyError, TypeError) as error:
+                raise ResponseDecodeError("invalid Promise response envelope") from error
+            if not isinstance(retained, dict):
+                raise ResponseDecodeError("invalid Promise record in response")
+            return retained
 
     def retain(self, event):
         payload = json.dumps(event, sort_keys=True, separators=(",", ":"))
@@ -212,11 +257,14 @@ class Promise:
         return json.loads(record["param"]["data"])
 
 
-def run(rsigma_binary, promise_binary, root):
+def run(rsigma_binary, promise_binary, root, observations=None):
+    from failure_support import set_context
+
     now = int(time.time())
     first = {"source_id": "one", "kind": "recovery", "host": "fixture", "timestamp": now}
     second = dict(first, source_id="two", timestamp=now + 1)
-    observations = {}
+    observations = {} if observations is None else observations
+    set_context(stage="sqlite.before_checkpoint", occurrence_id="one")
 
     # Acknowledged and evaluated HTTP input precedes the periodic checkpoint.
     gap = Rsigma(rsigma_binary, root, "sqlite-gap", database=True)
@@ -228,6 +276,7 @@ def run(rsigma_binary, promise_binary, root):
         observations["sqlite_before_checkpoint_after_kill"] = gap.entries()
         require("uncheckpointed input after kill", gap.entries(), 0)
 
+    set_context(stage="sqlite.after_checkpoint")
     saved = Rsigma(rsigma_binary, root, "sqlite-checkpoint", database=True, interval=1)
     with saved.process() as process:
         saved.ingest(first, 1)
@@ -237,6 +286,7 @@ def run(rsigma_binary, promise_binary, root):
         observations["sqlite_after_checkpoint_after_kill"] = saved.entries()
         require("checkpointed input after kill", saved.entries(), 1)
 
+    set_context(stage="sqlite.graceful")
     graceful = Rsigma(rsigma_binary, root, "sqlite-graceful", database=True)
     with graceful.process():
         graceful.ingest(first, 1)
@@ -246,6 +296,7 @@ def run(rsigma_binary, promise_binary, root):
         graceful.ingest(first, 2)
         observations["sqlite_duplicate_source_id_entries"] = graceful.entries()
 
+    set_context(stage="promise.input_replay")
     durable = Promise(promise_binary, root)
     replay = Rsigma(rsigma_binary, root, "promise-replay")
     with durable.process() as promise_process:
@@ -301,6 +352,9 @@ def identity(path):
 
 
 def main():
+    from failure_support import fail_report, set_context
+
+    set_context(stage="checkpoint_recovery")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rsigma-bin", type=Path, required=True)
     parser.add_argument("--promise-bin", type=Path, required=True)
@@ -309,17 +363,15 @@ def main():
     args = parser.parse_args()
     root = args.work_dir.resolve()
     root.mkdir(parents=True, exist_ok=False)
-    binaries = {"rsigma": identity(args.rsigma_bin.resolve()),
-                "lo_promise": identity(args.promise_bin.resolve())}
-    report = {"binaries": binaries, "fixture": identity(Path(__file__).with_name("rules.yml")),
-              "scope": "local process crash; two-event bounded replay"}
+    report = {"scope": "local process crash; two-event bounded replay", "observations": {}}
     try:
-        report["observations"] = run(args.rsigma_bin.resolve(), args.promise_bin.resolve(), root)
+        report["binaries"] = {"rsigma": identity(args.rsigma_bin.resolve()),
+                              "lo_promise": identity(args.promise_bin.resolve())}
+        report["fixture"] = identity(Path(__file__).with_name("rules.yml"))
+        run(args.rsigma_bin.resolve(), args.promise_bin.resolve(), root, report["observations"])
         report["status"] = "passed"
-    except (ExperimentError, OSError, urllib.error.URLError, ValueError, KeyError,
-            subprocess.SubprocessError, sqlite3.Error) as error:
-        report["status"] = "failed"
-        report["error"] = {"type": type(error).__name__, "message": str(error)}
+    except BaseException as error:
+        fail_report(report, error)
         raise
     finally:
         (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
