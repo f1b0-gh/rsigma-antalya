@@ -17,6 +17,8 @@ pub enum ScalarType {
     Object,
     /// Recursive array with an explicit member shape.
     Array,
+    /// Fixed-length heterogeneous array with positional shapes.
+    Tuple,
 }
 impl ScalarType {
     pub fn sql(self) -> &'static str {
@@ -26,7 +28,7 @@ impl ScalarType {
             Self::Int64 => "Int64",
             Self::UInt64 => "UInt64",
             Self::Float64 => "Float64",
-            Self::Object | Self::Number | Self::Array => "String",
+            Self::Object | Self::Number | Self::Array | Self::Tuple => "String",
         }
     }
 }
@@ -71,6 +73,8 @@ pub struct Field {
     pub properties: BTreeMap<String, crate::shape::Shape>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub items: Option<Box<crate::shape::Shape>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<crate::shape::Shape>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_column: Option<String>,
 }
@@ -195,10 +199,11 @@ impl Contract {
                 crate::shape::validate((&*f).into(), 0, &mut shape_nodes)?;
             } else if matches!(
                 f.kind,
-                ScalarType::Object | ScalarType::Number | ScalarType::Array
+                ScalarType::Object | ScalarType::Number | ScalarType::Array | ScalarType::Tuple
             ) || f.scalar_or_array
                 || !f.properties.is_empty()
                 || f.items.is_some()
+                || !f.elements.is_empty()
             {
                 return Err(Error::Contract);
             }

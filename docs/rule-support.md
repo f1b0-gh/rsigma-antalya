@@ -53,7 +53,11 @@ structural/output budget, including declared-but-absent nested cells. Oversized
 integer tokens, duplicate JSON keys and implicit scalar coercions are rejected.
 JSON profiles also accept `type: number` and `scalar_or_array: true`, preserving
 numeric categories and per-event cardinality. Explicit `type: array` / `items`
-shapes preserve nested arrays and their null states. Sigma 3 supports chained
+shapes preserve nested arrays and their null states. `type: tuple` / `elements`
+declares fixed-length heterogeneous arrays (up to 64 required positions, each
+with its own type and nullability). JSON-text/tagged SQL ingestion and decoding
+preserve their positions; these contracts also support implicit member paths
+and quantified scopes. Sigma 3 supports chained
 signed indices and indexed prefixes before a quantified scope. Flat storage
 remains fixed-typed. The retained `ecspect.parquet.v1` sidecar adapter also
 accepts recursive array contracts: controlled physical-row tests cover payloads,

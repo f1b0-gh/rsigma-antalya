@@ -148,9 +148,19 @@ The same depth, node, member and payload budgets apply at every level. Sigma 3
 paths accept successive signed indices (`Matrix[0][-1]`) and an indexed prefix
 before a quantifier (`Records[0][any].x`). A quantifier must end its path
 segment: forms such as `Records[any][0]` remain parser errors. SQL ingestion
-projection supports these shapes too. Flat storage and the
-retained `ecspect.parquet.v1` sidecar adapter do not yet accept this recursive
-array shape. Native SDK/Iceberg fixtures for recursive arrays remain unqualified.
+projection supports these shapes too. Flat storage rejects recursive arrays.
+The retained `ecspect.parquet.v1` sidecar adapter reconstructs them; native SDK
+fixtures also roundtrip them through opaque JSON and qualify two Iceberg snapshots
+with hot/cold overlap.
+
+Use `type: tuple` with positional `elements` for a fixed-length heterogeneous
+array, for example `{"type":"tuple","elements":[{"type":"string"},{"type":"int64","nullable":true}]}`.
+This accepts `["alpha", null]`; each position is required and has its own type.
+Empty tuples are valid, with at most 64 positions and the same recursive budgets.
+Tuples support signed indices, implicit member paths, quantified scopes and SQL
+ingestion in JSON-text/tagged profiles. They cannot combine `elements` with
+`items`, legacy array flags or optional positions. Flat storage and retained
+sidecar tuple descriptors remain unsupported.
 
 ## Version 3 tagged native JSON
 

@@ -13,6 +13,11 @@ pub(crate) fn schema(
     fn field(shape: View<'_>) -> TaggedJsonField {
         TaggedJsonField {
             items: shape.items.map(|item| Box::new(field(item.into()))),
+            elements: shape
+                .elements
+                .iter()
+                .map(|item| field(item.into()))
+                .collect(),
             kind: match shape.kind {
                 ScalarType::String => TaggedJsonKind::String,
                 ScalarType::Bool => TaggedJsonKind::Bool,
@@ -22,6 +27,7 @@ pub(crate) fn schema(
                 ScalarType::Number => TaggedJsonKind::Number,
                 ScalarType::Object => TaggedJsonKind::Object,
                 ScalarType::Array => TaggedJsonKind::Array,
+                ScalarType::Tuple => TaggedJsonKind::Tuple,
             },
             array: shape.array,
             scalar_or_array: shape.scalar_or_array,

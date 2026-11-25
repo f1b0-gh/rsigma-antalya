@@ -11409,10 +11409,10 @@ index 0000000000000000000000000000000000000000..fd63bb2a7dc9130efb68ca13ec3226f1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8dd0e9043de722e46f311e2843eecaea3078ec6a
+index 0000000000000000000000000000000000000000..05643f50a0efb74ccdb0475cc76d5a8b94cfcbb6
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,520 @@
 +//! Decode the explicit native JSON envelope in SQL. Its numeric leaves are
 +//! integer words (Float64 uses IEEE bits), so native JSON serialization cannot
 +//! erase decimal types or negative zero before the logical document is rebuilt.
@@ -11455,6 +11455,7 @@ index 0000000000000000000000000000000000000000..8dd0e9043de722e46f311e2843eecaea
 +    Number,
 +    Object,
 +    Array,
++    Tuple,
 +    Bool,
 +}
 +
@@ -11477,6 +11478,8 @@ index 0000000000000000000000000000000000000000..8dd0e9043de722e46f311e2843eecaea
 +    pub properties: BTreeMap<String, TaggedJsonField>,
 +    #[serde(default, skip_serializing_if = "Option::is_none")]
 +    pub items: Option<Box<TaggedJsonField>>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub elements: Vec<TaggedJsonField>,
 +}
 +
 +#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -11570,7 +11573,7 @@ index 0000000000000000000000000000000000000000..8dd0e9043de722e46f311e2843eecaea
 +        }
 +        fn field(value: &TaggedJsonField, depth: usize, nodes: &mut usize) -> Result<()> {
 +            *nodes = nodes.saturating_add(1);
-+            if depth > 10 || *nodes > 1024 {
++            if depth > 10 || *nodes > 1024 || value.elements.len() > 64 {
 +                return Err(TaggedJsonError::Limit);
 +            }
 +            if (!value.array && !value.scalar_or_array && value.element_nullable)
@@ -11582,6 +11585,16 @@ index 0000000000000000000000000000000000000000..8dd0e9043de722e46f311e2843eecaea
 +                || value.items.as_ref().is_some_and(|item| item.optional)
 +            {
 +                return Err(TaggedJsonError::Schema);
++            }
++            if (value.kind != TaggedJsonKind::Tuple && !value.elements.is_empty())
++                || (value.kind == TaggedJsonKind::Tuple
++                    && (value.array || value.scalar_or_array || value.element_nullable))
++                || value.elements.iter().any(|element| element.optional)
++            {
++                return Err(TaggedJsonError::Schema);
++            }
++            for element in &value.elements {
++                field(element, depth + 1, nodes)?;
 +            }
 +            if let Some(items) = &value.items {
 +                field(items, depth + 1, nodes)?;
@@ -11788,21 +11801,22 @@ index 0000000000000000000000000000000000000000..8dd0e9043de722e46f311e2843eecaea
 +        let node = format!("{cell}.1");
 +        let enabled = format!("{cell}.2");
 +        let tag = format!("JSONExtractUInt({node}, 't')");
-+        let kind_tag = if field.array || field.kind == TaggedJsonKind::Array {
-+            7
-+        } else {
-+            match field.kind {
-+                TaggedJsonKind::String => 2,
-+                TaggedJsonKind::Int64 => 3,
-+                TaggedJsonKind::UInt64 => 4,
-+                TaggedJsonKind::Float64 => 5,
-+                TaggedJsonKind::Object => 6,
-+                TaggedJsonKind::Bool => 8,
-+                TaggedJsonKind::Number | TaggedJsonKind::Array => {
-+                    return Err(TaggedJsonError::Schema);
++        let kind_tag =
++            if field.array || matches!(field.kind, TaggedJsonKind::Array | TaggedJsonKind::Tuple) {
++                7
++            } else {
++                match field.kind {
++                    TaggedJsonKind::String => 2,
++                    TaggedJsonKind::Int64 => 3,
++                    TaggedJsonKind::UInt64 => 4,
++                    TaggedJsonKind::Float64 => 5,
++                    TaggedJsonKind::Object => 6,
++                    TaggedJsonKind::Bool => 8,
++                    TaggedJsonKind::Number | TaggedJsonKind::Array | TaggedJsonKind::Tuple => {
++                        return Err(TaggedJsonError::Schema);
++                    }
 +                }
-+            }
-+        };
++            };
 +        let mut allowed = vec![format!("'{kind_tag}'")];
 +        if field.optional {
 +            allowed.push("'0'".into());
@@ -11811,7 +11825,35 @@ index 0000000000000000000000000000000000000000..8dd0e9043de722e46f311e2843eecaea
 +            allowed.push("'1'".into());
 +        }
 +        let present = format!("({enabled} AND {tag} = {kind_tag})");
-+        let (body, invalid) = if field.array || field.kind == TaggedJsonKind::Array {
++        let (body, invalid) = if field.kind == TaggedJsonKind::Tuple {
++            let items = format!("JSONExtractArrayRaw({node}, 'a')");
++            let mut children = Vec::with_capacity(field.elements.len());
++            for (position, element) in field.elements.iter().enumerate() {
++                children.push(format!(
++                    "assumeNotNull({})",
++                    self.node(
++                        element,
++                        &format!("arrayElement({items}, {})", position + 1),
++                        &present
++                    )?
++                ));
++            }
++            let body = if children.is_empty() {
++                "'[]'".into()
++            } else {
++                format!(
++                    "concat('[', arrayStringConcat([{}], ','), ']')",
++                    children.join(",")
++                )
++            };
++            (
++                body,
++                format!(
++                    "JSONType({node}, 'a') != 'Array' OR length({items}) != {}",
++                    field.elements.len()
++                ),
++            )
++        } else if field.array || field.kind == TaggedJsonKind::Array {
 +            let items = format!("JSONExtractArrayRaw({node}, 'a')");
 +            let member_name = format!("__rsigma_native_member_{index}");
 +            let member = if field.kind == TaggedJsonKind::Array {
@@ -11893,10 +11935,10 @@ index 0000000000000000000000000000000000000000..8dd0e9043de722e46f311e2843eecaea
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..56a72af7c078742741e21626c2d78b6ce85ba6ae
+index 0000000000000000000000000000000000000000..a22331f722f0ff67fc6551fb08880a0f6c981027
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,468 @@
 +//! Project original JSON tokens into the typed envelope entirely in SQL.
 +use super::super::{json_text::path, numeric};
 +use super::{
@@ -11976,7 +12018,10 @@ index 0000000000000000000000000000000000000000..56a72af7c078742741e21626c2d78b6c
 +                f.scalar_or_array
 +                    || matches!(
 +                        f.kind,
-+                        TaggedJsonKind::Object | TaggedJsonKind::Number | TaggedJsonKind::Array
++                        TaggedJsonKind::Object
++                            | TaggedJsonKind::Number
++                            | TaggedJsonKind::Array
++                            | TaggedJsonKind::Tuple
 +                    )
 +            })
 +        {
@@ -12153,12 +12198,38 @@ index 0000000000000000000000000000000000000000..56a72af7c078742741e21626c2d78b6c
 +            present.clone()
 +        };
 +        let explicit_array = shape.kind == TaggedJsonKind::Array;
-+        let scalar = if explicit_array {
++        let scalar = if explicit_array || shape.kind == TaggedJsonKind::Tuple {
 +            "('',toUInt64(0))".into()
 +        } else {
 +            self.scalar(&node, shape, &scalar_active)?
 +        };
-+        let values = if explicit_array || shape.array || shape.scalar_or_array {
++        let values = if shape.kind == TaggedJsonKind::Tuple {
++            let mut children = Vec::with_capacity(shape.elements.len());
++            for (position, element) in shape.elements.iter().enumerate() {
++                children.push(self.node(
++                    &format!(
++                        "arrayElement(JSONExtractArrayRaw({node}), {})",
++                        position + 1
++                    ),
++                    element,
++                    &format!("{present} AND JSONType({node})='Array'"),
++                )?);
++            }
++            let children = if children.is_empty() {
++                "CAST([], 'Array(Tuple(String,UInt64))')".into()
++            } else {
++                format!("[{}]", children.join(","))
++            };
++            let body = bind(
++                "__rsigma_encode_tuple",
++                &children,
++                "(concat('{\"a\":[',arrayStringConcat(arrayMap(i -> i.1,__rsigma_encode_tuple),','),'],\"t\":7}'),toUInt64(128)+arraySum(arrayMap(i -> i.2,__rsigma_encode_tuple)))",
++            );
++            format!(
++                "if(throwIf({present} AND (JSONType({node})!='Array' OR length(JSONExtractArrayRaw({node}))!={}), 'RSigma: invalid canonical tuple arity')=0,{body},('',toUInt64(0)))",
++                shape.elements.len()
++            )
++        } else if explicit_array || shape.array || shape.scalar_or_array {
 +            let member = if explicit_array {
 +                shape
 +                    .items
@@ -12177,12 +12248,14 @@ index 0000000000000000000000000000000000000000..56a72af7c078742741e21626c2d78b6c
 +            let item = format!("__rsigma_encode_item_{index}");
 +            // Recursive members enter project_cell; scalar/object members
 +            // enter project_value and omit one 128-byte cell charge.
-+            let cost =
-+                if member.kind == TaggedJsonKind::Array || member.array || member.scalar_or_array {
-+                    "i.2"
-+                } else {
-+                    "if(i.1='{\"t\":1}',i.2,toUInt64(i.2-least(i.2,toUInt64(128))))"
-+                };
++            let cost = if matches!(member.kind, TaggedJsonKind::Array | TaggedJsonKind::Tuple)
++                || member.array
++                || member.scalar_or_array
++            {
++                "i.2"
++            } else {
++                "if(i.1='{\"t\":1}',i.2,toUInt64(i.2-least(i.2,toUInt64(128))))"
++            };
 +            let child = self.node(
 +                &item,
 +                &member,
@@ -12266,7 +12339,7 @@ index 0000000000000000000000000000000000000000..56a72af7c078742741e21626c2d78b6c
 +                    "if(throwIf({active} AND JSONType({node})!='Object','RSigma: canonical object type mismatch')=0,{object},('',toUInt64(0)))"
 +                ));
 +            }
-+            TaggedJsonKind::Array => return Err(TaggedJsonError::Schema),
++            TaggedJsonKind::Array | TaggedJsonKind::Tuple => return Err(TaggedJsonError::Schema),
 +            kind @ (TaggedJsonKind::Int64
 +            | TaggedJsonKind::UInt64
 +            | TaggedJsonKind::Float64

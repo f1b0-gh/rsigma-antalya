@@ -1,6 +1,6 @@
 //! Schema checks for the evaluator's explicit object scopes and positional paths.
 use crate::{
-    Contract, ScalarType,
+    Contract,
     qualification::RuleReport,
     shape::{View, lookup},
 };
@@ -36,7 +36,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         expr: &ConditionExpr,
         named: &HashMap<String, Detection>,
-        scope: Option<View<'a>>,
+        scope: Option<&[View<'a>]>,
         prefix: &str,
         depth: usize,
     ) {
@@ -71,7 +71,12 @@ impl<'a> Checker<'a, '_> {
             }
         }
     }
-    fn resolve(&mut self, scope: Option<View<'a>>, name: &str, prefix: &str) -> Option<View<'a>> {
+    fn resolve(
+        &mut self,
+        scope: Option<&[View<'a>]>,
+        name: &str,
+        prefix: &str,
+    ) -> Option<Vec<View<'a>>> {
         let label = format!("{prefix}{name}");
         let shape = lookup(self.contract, scope, name);
         if shape.is_none() {
@@ -81,7 +86,7 @@ impl<'a> Checker<'a, '_> {
         }
         shape
     }
-    fn detection(&mut self, d: &Detection, scope: Option<View<'a>>, prefix: &str, depth: usize) {
+    fn detection(&mut self, d: &Detection, scope: Option<&[View<'a>]>, prefix: &str, depth: usize) {
         if !self.budget(depth) {
             return;
         }
@@ -96,14 +101,15 @@ impl<'a> Checker<'a, '_> {
                     let shape = if let Some(name) = field {
                         self.resolve(scope, name, prefix)
                     } else {
-                        scope
+                        scope.map(<[View<'_>]>::to_vec)
                     };
                     let Some(shape) = shape else {
                         self.report.issue("detection_shape_unsupported", None);
                         continue;
                     };
                     let field_ref = item.field.modifiers.contains(&Modifier::FieldRef);
-                    if shape.scalar_kind() == ScalarType::Object
+                    if !shape.is_empty()
+                        && shape.iter().all(|v| v.object_only())
                         && !field_ref
                         && !item.field.modifiers.contains(&Modifier::Exists)
                         && !item.values.iter().all(|v| matches!(v, SigmaValue::Null))
@@ -123,9 +129,10 @@ impl<'a> Checker<'a, '_> {
             }
             Detection::ArrayMatch { field, body, .. } => {
                 if let Some(shape) = self.resolve(scope, field, prefix) {
+                    let members: Vec<_> = shape.into_iter().flat_map(View::members).collect();
                     self.detection(
                         body,
-                        Some(shape.member()),
+                        Some(&members),
                         &format!("{prefix}{field}[member]."),
                         depth + 1,
                     );
