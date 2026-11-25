@@ -69,9 +69,12 @@ detections, correlations, restoration, nested markers, physical types and
 per-array/cumulative projection budgets. This projection budget covers selected
 canonical values; original SDK admission remains required for the whole document.
 Native SDK fixtures admit and roundtrip recursive arrays through a declared opaque
-JSON field. JSON-text and tagged projection tests compare payloads and rule results
-with the original events. The same immutable Parquet files are qualified on two
-Iceberg snapshots, with restored bindings and hot/cold overlap. This qualifies
+JSON field. Separate contracts interpret the same matrices as recursive arrays
+or declared unions of positional tuples, including absent, null and empty values.
+JSON-text and tagged projection tests compare payloads and rule results with the
+original events after restoration. Tagged projections of the same immutable
+Parquet files are qualified on two Iceberg snapshots, with restored bindings and
+hot/cold overlap. This qualifies
 the native opaque-JSON representation; it does not introduce a separate SDK
 physical encoding for typed lists of lists.
 Implicit paths preserve encounter order, duplicates and terminal array nesting:
@@ -198,7 +201,10 @@ aggregates. `rsigma.timestamp_field` also applies across the collection, includi
 chains and qualified frozen scans: extraction precedes correlation time filtering,
 with explicit skip, captured evaluation time or recorded processing time fallback.
 Logical clocks use evaluator-compatible whole seconds; physical clocks retain
-microseconds. Other runtime attributes remain restricted. See the [backend chain contract](clickhouse.md)
+microseconds. `rsigma.include_event` is accepted as evaluator detection-result
+metadata: it does not change SQL row projection (`fields`) or enable correlation
+evidence. Use `rsigma.correlation_event_mode` and an original-event carrier for
+that output. Unknown runtime attributes remain rejected during replay. See the [backend chain contract](clickhouse.md)
 for identity, source-history and evidence requirements.
 
 Exact ordinary sessions allow at most 4096 distinct timestamps per group and

@@ -6075,10 +6075,10 @@ index 0000000000000000000000000000000000000000..812281415209df5f455af13ad7fbbc09
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b88e76241305d5e6b98e4b2e36524d463a9ca192
+index 0000000000000000000000000000000000000000..731e8b4d1e716f0a3d50f0b28c87e2213715f445
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,134 @@
 +//! Effective runtime controls for deterministic bounded replay.
 +use super::chain::unsupported;
 +use crate::backend::CorrelationSources;
@@ -6145,6 +6145,10 @@ index 0000000000000000000000000000000000000000..b88e76241305d5e6b98e4b2e36524d46
 +                            .max(1),
 +                    );
 +                }
++                // This evaluator option only attaches the original event to a
++                // DetectionResult. SQL returns rows; correlation evidence is
++                // controlled independently by correlation_event_mode.
++                "rsigma.include_event" => {}
 +                // Clock extraction is resolved collection-wide before replay.
 +                "rsigma.timestamp_field" => {}
 +                // Local computational limits never configure global defaults.
@@ -16981,10 +16985,10 @@ index 0000000000000000000000000000000000000000..e725259dea18dd10f89b2a77ac0c5489
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..926674cf99eb05ec3cfd77f565587f53d00ec4b1
+index 0000000000000000000000000000000000000000..f23a463e2070ba65ca9ebdf435873b4ad59e6dec
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
-@@ -0,0 +1,778 @@
+@@ -0,0 +1,836 @@
 +use super::*;
 +
 +fn yaml() -> &'static str {
@@ -17693,7 +17697,13 @@ index 0000000000000000000000000000000000000000..926674cf99eb05ec3cfd77f565587f53
 +        };
 +        let mut previous = None;
 +        for mode in ["none", "full", "refs"] {
-+            let query = one_query(&yaml.replace("MODE", mode), "correlation_events", &options)?;
++            let source = yaml.replace("MODE", mode);
++            let query = one_query(&source, "correlation_events", &options)?;
++            let annotated = source.replace("name: a", "name: a\nrsigma.include_event: 'true'");
++            assert_eq!(
++                query,
++                one_query(&annotated, "correlation_events", &options)?
++            );
 +            let actual = execute(&format!(
 +                "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),data String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('physical',fromUnixTimestamp64Micro(1000000),'{{\"id\":\"original\"}}','a'); SELECT correlation_event_id,correlation_value,correlation_wave,correlation_order,correlation_dispatch FROM ({query}) FORMAT JSONEachRow;"
 +            ))?;
@@ -17760,6 +17770,58 @@ index 0000000000000000000000000000000000000000..926674cf99eb05ec3cfd77f565587f53
 +                "{mode} {name}: {result:?}"
 +            );
 +        }
++    }
++    Ok(())
++}
++
++#[test]
++fn include_event_metadata_does_not_configure_correlation_replay() -> TestResult<()> {
++    let unrelated = "---\ntitle: unused\nname: unused\nlogsource: {category: test}\ndetection: {s: {E: unused}, condition: s}\n";
++    for format in ["default", "view", "correlation_events"] {
++        for scope in ["name: a", "name: unused", "title: corr"] {
++            let source = format!("{}{unrelated}", yaml());
++            let baseline =
++                convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], format)?;
++            assert!(baseline.errors.is_empty(), "{baseline:?}");
++            for value in ["'true'", "'false'", "true", "null", "'TRUE'"] {
++                let annotated =
++                    source.replacen(scope, &format!("{scope}\nrsigma.include_event: {value}"), 1);
++                let actual =
++                    convert_collection(&backend(), &parse_sigma_yaml(&annotated)?, &[], format)?;
++                assert!(
++                    actual.errors.is_empty(),
++                    "{scope}={value}; {format}: {actual:?}"
++                );
++                assert_eq!(actual.queries.len(), baseline.queries.len());
++                for (actual, expected) in actual.queries.iter().zip(&baseline.queries) {
++                    assert_eq!(actual.rule_title, expected.rule_title);
++                    assert_eq!(
++                        actual.queries, expected.queries,
++                        "{scope}={value}; {format}"
++                    );
++                }
++            }
++        }
++    }
++    let source = yaml().replace("name: a", "name: a\nrsigma.unknown: 'true'");
++    let actual = convert_collection(
++        &backend(),
++        &parse_sigma_yaml(&source)?,
++        &[],
++        "correlation_events",
++    )?;
++    assert!(actual.errors.iter().any(|(title, _)| title == "corr"));
++    Ok(())
++}
++
++#[test]
++fn include_event_metadata_preserves_detection_fields_projection() -> TestResult<()> {
++    let source = "title: detection\nfields: [E]\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n";
++    let baseline = one_query(source, "default", &[])?;
++    assert!(baseline.starts_with("SELECT E FROM "));
++    for value in ["true", "false"] {
++        let source = format!("rsigma.include_event: '{value}'\n{source}");
++        assert_eq!(one_query(&source, "default", &[])?, baseline);
 +    }
 +    Ok(())
 +}

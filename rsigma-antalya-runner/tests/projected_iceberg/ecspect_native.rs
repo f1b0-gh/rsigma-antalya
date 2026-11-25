@@ -13,10 +13,18 @@ async fn qualified_native_recursive_arrays_survive_snapshots_restore_and_hot_ove
     qualify_native_snapshots(NativeCase::Recursive).await
 }
 
+#[tokio::test]
+#[ignore = "requires Antalya + Iceberg fixture with RSIGMA_ICEBERG_ECSPECT_NATIVE=1"]
+async fn qualified_native_variants_survive_snapshots_restore_and_hot_overlap() -> Result<(), Error>
+{
+    qualify_native_snapshots(NativeCase::Variants).await
+}
+
 #[derive(Clone, Copy)]
 enum NativeCase {
     Original,
     Recursive,
+    Variants,
 }
 
 async fn qualify_native_snapshots(case: NativeCase) -> Result<(), Error> {
@@ -82,6 +90,11 @@ async fn qualify_native_snapshots(case: NativeCase) -> Result<(), Error> {
             ecspect_native_fixture::RULES,
             8,
         ),
+        NativeCase::Variants => (
+            ecspect_native_fixture::VARIANT_CONTRACT,
+            ecspect_native_fixture::RECURSIVE_RULES,
+            4,
+        ),
         NativeCase::Recursive => (
             ecspect_native_fixture::RECURSIVE_CONTRACT,
             ecspect_native_fixture::RECURSIVE_RULES,
@@ -119,6 +132,7 @@ async fn qualify_native_snapshots(case: NativeCase) -> Result<(), Error> {
         let expected = match case {
             NativeCase::Original => ecspect_native_fixture::expected(appended)?,
             NativeCase::Recursive => ecspect_native_fixture::recursive_expected(appended)?,
+            NativeCase::Variants => ecspect_native_fixture::variant_expected(appended)?,
         };
         for overlap in [false, true] {
             let mut specs = vec![SourceSpec::projected(

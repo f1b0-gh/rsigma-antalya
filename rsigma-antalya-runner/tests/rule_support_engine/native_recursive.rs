@@ -8,6 +8,16 @@ use std::sync::Arc;
 #[test]
 #[ignore = "requires pinned engine with original SDK Parquet at /fixture-native"]
 fn native_recursive_payload_and_rules_survive_restoration() -> Result<(), TestError> {
+    qualify_native_payload(ecspect_native_fixture::RECURSIVE_CONTRACT)
+}
+
+#[test]
+#[ignore = "requires pinned engine with original SDK Parquet at /fixture-native"]
+fn native_variant_payload_and_rules_survive_restoration() -> Result<(), TestError> {
+    qualify_native_payload(ecspect_native_fixture::VARIANT_CONTRACT)
+}
+
+fn qualify_native_payload(contract: &[u8]) -> Result<(), TestError> {
     use super::ecspect_native_fixture as fixture;
     let setup = "CREATE DATABASE fixture; CREATE TABLE fixture.raw ENGINE=Memory AS SELECT * FROM file('/fixture-native/native.parquet',Parquet);";
     let columns: Vec<(String, String)> =
@@ -36,7 +46,7 @@ fn native_recursive_payload_and_rules_survive_restoration() -> Result<(), TestEr
     let rules = rsigma_parser::parse_sigma_yaml(fixture::RECURSIVE_RULES)?;
     let expected_hits = fixture::recursive_expected(false)?;
     for carrier in [3, 2] {
-        let mut spec: Value = serde_json::from_slice(fixture::RECURSIVE_CONTRACT)?;
+        let mut spec: Value = serde_json::from_slice(contract)?;
         if carrier == 2 {
             spec["version"] = 2.into();
             spec.as_object_mut()

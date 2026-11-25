@@ -19,6 +19,8 @@ pub enum Error {
 }
 pub const RECURSIVE_CONTRACT: &[u8] =
     include_bytes!("../fixtures/ecspect-native/recursive-contract.json");
+pub const VARIANT_CONTRACT: &[u8] =
+    include_bytes!("../fixtures/ecspect-native/variant-contract.json");
 pub const RECURSIVE_RULES: &str = include_str!("../fixtures/ecspect-native/recursive-rules.yml");
 
 pub fn expected(appended: bool) -> Result<BTreeMap<String, Vec<String>>, Error> {
@@ -26,6 +28,9 @@ pub fn expected(appended: bool) -> Result<BTreeMap<String, Vec<String>>, Error> 
 }
 pub fn recursive_expected(appended: bool) -> Result<BTreeMap<String, Vec<String>>, Error> {
     expected_for(RECURSIVE_CONTRACT, RECURSIVE_RULES, appended)
+}
+pub fn variant_expected(appended: bool) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    expected_for(VARIANT_CONTRACT, RECURSIVE_RULES, appended)
 }
 fn expected_for(
     contract: &[u8],
@@ -131,6 +136,14 @@ fn native_recursive_oracle_has_independent_expected_ids_and_counts() -> Result<(
             actual.get("40000004-2222-4222-8222-222222222222"),
             Some(&vec![count.to_owned()])
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn native_variants_preserve_independent_recursive_expectations() -> Result<(), Error> {
+    for appended in [false, true] {
+        assert_eq!(variant_expected(appended)?, recursive_expected(appended)?);
     }
     Ok(())
 }

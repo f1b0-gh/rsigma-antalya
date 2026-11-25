@@ -35,7 +35,12 @@ SDK admits, writes and reads these values inside its declared opaque JSON field.
 Both JSON-text and tagged projections compare complete payloads and rule outputs
 with the originals after source restoration. Four rules execute on both Iceberg
 snapshots with and without hot overlap; the appended event raises the count from
-one to two exactly once. This does not claim a new native typed-list encoding.
+one to two exactly once. `variant-contract.json` qualifies those same values as
+an unambiguous union of empty and populated positional tuples. It reuses the
+recursive rules and their independently asserted expected identities/counts.
+Both JSON-text and tagged payloads are checked against the original Parquet;
+the two-snapshot Iceberg/restoration/overlap scenario uses tagged payloads.
+This does not claim a new native typed-list or variant encoding.
 
 To regenerate, use an isolated checkout matching `sdk-sources.json`. Copy the
 chosen `generate.rs` into `crates/ecspect-sdk-core/examples/rsigma_native_fixture.rs`.
@@ -52,4 +57,4 @@ with the `ecspect_native` filter and `--include-ignored`.
 
 Use the `native_recursive` filter for recursive local-engine checks. With
 `RSIGMA_ICEBERG_ECSPECT_NATIVE=1`, the `qualified_native_` filter in
-`projected_iceberg` executes both original and recursive snapshot scenarios.
+`projected_iceberg` executes original, recursive-array and tuple/union snapshot scenarios.
