@@ -71,6 +71,12 @@ These functional checks do not establish production capacity, distributed owner
 fencing or compatibility with an arbitrary LO workspace. Keep run-specific
 qualification evidence in `local/`, outside the maintained documentation.
 
+Aggregate output keeps integer counts and finite Float64 values as JSON numbers.
+Nonfinite Float64 values use the strings `"Infinity"`, `"-Infinity"` and `"NaN"`;
+they are never silently converted to JSON null. Consumers of aggregate `value`
+must accept this explicit number-or-special-string representation. SQL session
+thresholds suppress NaN results, while infinite results can satisfy a threshold.
+
 ## Optional data contract gate
 
 Use `data::prepare_qualified` to check an explicit [data contract](../rsigma-data/README.md)

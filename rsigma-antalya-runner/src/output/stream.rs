@@ -279,6 +279,15 @@ struct Aggregate {
 enum Number {
     Count(u64),
     Scalar(f64),
+    Special(NonFinite),
+}
+#[derive(Serialize)]
+enum NonFinite {
+    #[serde(rename = "Infinity")]
+    PositiveInfinity,
+    #[serde(rename = "-Infinity")]
+    NegativeInfinity,
+    NaN,
 }
 
 fn metric_column(metric: CorrelationType) -> (&'static str, DataType) {
@@ -369,10 +378,15 @@ fn read_aggregate(
             .downcast_ref::<Float64Array>()
             .ok_or(AlertError::FieldType)?
             .value(row);
-        if !value.is_finite() {
-            return Err(OutputError::Aggregate);
+        if value.is_nan() {
+            Number::Special(NonFinite::NaN)
+        } else if value == f64::INFINITY {
+            Number::Special(NonFinite::PositiveInfinity)
+        } else if value == f64::NEG_INFINITY {
+            Number::Special(NonFinite::NegativeInfinity)
+        } else {
+            Number::Scalar(value)
         }
-        Number::Scalar(value)
     };
     let (first_seen_micros, last_seen_micros) = if temporal(metric) {
         let first = timestamp(batch, row, "first_seen")?;

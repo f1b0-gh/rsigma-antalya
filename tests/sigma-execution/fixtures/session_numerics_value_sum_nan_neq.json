@@ -1,0 +1,32 @@
+{
+  "id": "session_numerics_value_sum_nan_neq",
+  "description": "NaN aggregate satisfies no evaluator threshold, including neq",
+  "family": "session",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: session\ncorrelation:\n  type: value_sum\n  rules: [hit]\n  group-by: [User]\n  timespan: 5s\n  window: session\n  gap: 3s\n  condition: {field: V, neq: 0}\n",
+  "events": [
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 0,
+      "t": 0,
+      "V": "Inf"
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 1,
+      "t": 1,
+      "V": "-Inf"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 1,
+  "evaluation": "last",
+  "target": "session",
+  "select": "User, value_sum AS value, session_id, toUnixTimestamp64Micro(first_seen) AS first, toUnixTimestamp64Micro(last_seen) AS last",
+  "expected": [],
+  "expected_eval": []
+}

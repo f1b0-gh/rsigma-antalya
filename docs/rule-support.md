@@ -111,9 +111,13 @@ Exact ordinary sessions allow at most 4096 distinct timestamps per group and
 aggregate values advance session anchors. Missing/container distinct keys and
 invalid numeric inputs remain evidence and state-reset triggers; empty
 count/sum/average epochs have zero value and NULL anchors, and empty
-median/percentile epochs emit nothing. Nonfinite numeric inputs and results remain
-explicit refusals, as does numeric text outside the engine parser range (including
-extreme underflow to zero). Scheduled publication excludes unanchored epochs; anchored
+median/percentile epochs emit nothing. Numeric parsing preserves signed underflow
+and overflow. Parsed nonfinite values anchor sessions; median/percentile calculations
+exclude them, while sum/average retain them. NaN results satisfy no threshold,
+and infinite results retain their comparison meaning. The runner encodes nonfinite
+aggregate values explicitly as strings. These parser guarantees currently apply
+to exact ordinary sessions; sliding/tumbling and chain numeric parsing still have
+separate limits. Scheduled publication excludes unanchored epochs; anchored
 sessions close at `min(last + gap, first + timespan) + 1 microsecond`. A scan whose
 first matching event could connect to an unseen predecessor is refused. Events
 arriving beyond the allowed-lateness policy need explicit host reconciliation.

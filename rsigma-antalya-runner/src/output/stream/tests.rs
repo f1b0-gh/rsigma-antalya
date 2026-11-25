@@ -12,8 +12,7 @@ enum TestError {
 }
 
 #[test]
-fn aggregate_numbers_preserve_integer_precision_and_refuse_nonfinite_or_null()
--> Result<(), TestError> {
+fn aggregate_numbers_preserve_integer_precision_and_refuse_null() -> Result<(), TestError> {
     let large = (1_u64 << 53) + 1;
     let batch = RecordBatch::try_from_iter(vec![(
         "event_count",
@@ -25,25 +24,31 @@ fn aggregate_numbers_preserve_integer_precision_and_refuse_nonfinite_or_null()
         read_aggregate(&batch, 1, CorrelationType::EventCount),
         Err(OutputError::Hit(AlertError::Bounds))
     ));
-    for value in [
-        Some(f64::NAN),
-        Some(f64::INFINITY),
-        Some(f64::NEG_INFINITY),
-        None,
+    let batch = RecordBatch::try_from_iter(vec![(
+        "value_sum",
+        Arc::new(Float64Array::from(vec![None])) as ArrayRef,
+    )])?;
+    assert!(matches!(
+        read_aggregate(&batch, 0, CorrelationType::ValueSum),
+        Err(OutputError::Hit(AlertError::NullField))
+    ));
+    Ok(())
+}
+
+#[test]
+fn aggregate_nonfinite_numbers_have_explicit_json_values() -> Result<(), TestError> {
+    for (value, encoded) in [
+        (f64::INFINITY, "Infinity"),
+        (f64::NEG_INFINITY, "-Infinity"),
+        (f64::NAN, "NaN"),
     ] {
         let batch = RecordBatch::try_from_iter(vec![(
             "value_sum",
             Arc::new(Float64Array::from(vec![value])) as ArrayRef,
         )])?;
-        let error = read_aggregate(&batch, 0, CorrelationType::ValueSum);
-        if value.is_none() {
-            assert!(matches!(
-                error,
-                Err(OutputError::Hit(AlertError::NullField))
-            ));
-        } else {
-            assert!(matches!(error, Err(OutputError::Aggregate)));
-        }
+        let aggregate = read_aggregate(&batch, 0, CorrelationType::ValueSum)?;
+        let json = serde_json::to_value(aggregate)?;
+        assert_eq!(json["value"], encoded);
     }
     Ok(())
 }

@@ -14,7 +14,7 @@ pub(super) async fn qualify(
     database: &str,
     admin: &AntalyaClient,
 ) -> TestResult {
-    assert_eq!(admin.execute_command(query(format!("CREATE TABLE {database}.output_events ENGINE=MergeTree ORDER BY event_id AS SELECT *, toFloat64(2.5) AS n FROM {database}.events"))?).await?.outcome, Outcome::Succeeded);
+    assert_eq!(admin.execute_command(query(format!("CREATE TABLE {database}.output_events ENGINE=MergeTree ORDER BY event_id AS SELECT *, toFloat64(2.5) AS n, toFloat64('inf') AS n_inf, toFloat64('-inf') AS n_neg, '-1e-999' AS n_tiny FROM {database}.events"))?).await?.outcome, Outcome::Succeeded);
     let columns = metadata(reader, endpoint, database, "output_events").await?;
     let input = query("SELECT toString(uuid) AS identity FROM system.tables WHERE database={db:String} AND name='output_events'".into())?
         .parameter("db", Parameter::String(database.into()))?;
@@ -73,6 +73,16 @@ pub(super) async fn qualify(
         ("value_count", "gte: 1, field: n", serde_json::json!(1)),
         ("value_sum", "gte: 5, field: n", serde_json::json!(5.0)),
         ("value_avg", "gte: 2, field: n", serde_json::json!(2.5)),
+        (
+            "value_sum",
+            "gte: 0, field: n_inf",
+            serde_json::json!("Infinity"),
+        ),
+        (
+            "value_avg",
+            "lt: 0, field: n_neg",
+            serde_json::json!("-Infinity"),
+        ),
         ("value_median", "gte: 2, field: n", serde_json::json!(2.5)),
         (
             "value_percentile",
@@ -94,7 +104,27 @@ pub(super) async fn qualify(
         };
         cases.push((format!("{prefix}\n---\ntitle: correlation\nid: fefb414c-fd05-45ab-9008-71fd0530f12a\ncorrelation:\n  type: {kind}\n  rules: [{rules}]\n  timespan: 1s\n  group-by: [User]\n  condition: {{{condition}}}\n"), "fefb414c-fd05-45ab-9008-71fd0530f12a", 1, Some((kind, value))));
     }
+    for (kind, condition, value) in [
+        (
+            "value_sum",
+            "gte: 0, field: n_inf",
+            serde_json::json!("Infinity"),
+        ),
+        (
+            "value_avg",
+            "lt: 0, field: n_neg",
+            serde_json::json!("-Infinity"),
+        ),
+        (
+            "value_median",
+            "eq: 0, field: n_tiny",
+            serde_json::json!(0.0),
+        ),
+    ] {
+        cases.push((format!("{detection}\n---\ntitle: session\nid: fefb414c-fd05-45ab-9008-71fd0530f12a\ncorrelation:\n  type: {kind}\n  rules: [selected]\n  timespan: 1s\n  window: session\n  gap: 1s\n  group-by: [User]\n  condition: {{{condition}}}\n"), "fefb414c-fd05-45ab-9008-71fd0530f12a", 1, Some((kind, value))));
+    }
     for (yaml, selected, expected, aggregate) in cases {
+        let session = yaml.contains("window: session");
         let deployment = Deployment::compile(
             DeploymentConfig {
                 tenant: "alice".into(),
@@ -106,13 +136,16 @@ pub(super) async fn qualify(
                 cadence: 1_000_000,
                 allowed_lateness: 0,
                 page_limit: 1,
-                session_history: None,
+                session_history: session.then_some(1_794_311_998_000_000),
             },
             &yaml,
         )?;
         let interval = deployment
             .schedule()
-            .due(1_794_312_000_000_000, 1_794_312_001_000_000)?
+            .due(
+                1_794_312_000_000_000 + if session { 1_000_000 } else { 0 },
+                1_794_312_001_000_000 + if session { 1_000_000 } else { 0 },
+            )?
             .next()
             .ok_or(TestError::Fixture)??;
         let approved = deployment

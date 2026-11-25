@@ -29,7 +29,7 @@ pub enum OutputError {
     Incomplete,
     #[error("evidence reference does not match this occurrence or required evidence kind")]
     Evidence,
-    #[error("correlation output has an invalid or non-finite aggregate")]
+    #[error("correlation output has invalid aggregate bounds")]
     Aggregate,
     #[error("contribution manifest encoding failed")]
     Encoding(#[from] serde_json::Error),

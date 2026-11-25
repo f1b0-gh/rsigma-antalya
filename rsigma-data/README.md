@@ -169,8 +169,9 @@ the actual source field. Displayed names are always literal in qualified queries
 `length(x)`, `x as y` or `*`; they must resolve to declared fields.
 The ordinary converter/evaluator APIs retain their existing capabilities.
 Exact sessions are qualified, subject to the backend's runtime limit of 4096 distinct
-timestamps per group, 16,384 original hits per numeric session and nonfinite/order
-guards. Numeric containers are qualified and excluded from the accumulator, while
+timestamps per group, 16,384 original hits per numeric session and event-order
+guards. Numeric strings support signed underflow/overflow and nonfinite spellings
+in exact sessions; raw JSON numeric tokens must still satisfy the data contract. Numeric containers are qualified and excluded from the accumulator, while
 their detections remain evidence and state-reset triggers; see the
 [session contract](../docs/clickhouse.md#correlations).
 Compatibility is not a guarantee of matches, performance, complete Sigma

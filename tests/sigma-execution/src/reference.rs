@@ -79,7 +79,13 @@ pub fn verify_reference(case: &Case) -> Result<Vec<Value>> {
                     let v = c.aggregated_value;
                     row.insert(
                         "value".into(),
-                        if v.fract() == 0.0 && v.abs() < (1u64 << 53) as f64 {
+                        if v.is_nan() {
+                            json!("NaN")
+                        } else if v == f64::INFINITY {
+                            json!("Infinity")
+                        } else if v == f64::NEG_INFINITY {
+                            json!("-Infinity")
+                        } else if v.fract() == 0.0 && v.abs() < (1u64 << 53) as f64 {
                             json!(v as i64)
                         } else {
                             json!(v)
