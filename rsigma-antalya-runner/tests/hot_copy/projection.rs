@@ -155,16 +155,30 @@ fn projected_input_requires_the_physical_publication_envelope() -> Result<(), Te
 #[tokio::test]
 #[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
 async fn live_projected_copy_checks_original_schema_receipt_and_release() -> Result<(), TestError> {
-    live_copy(false).await
+    live_copy(CopyFixture::Legacy).await
 }
 
 #[tokio::test]
 #[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
 async fn live_contract_copy_preserves_states_through_receipt_recovery() -> Result<(), TestError> {
-    live_copy(true).await
+    live_copy(CopyFixture::Scalars).await
 }
 
-async fn live_copy(states: bool) -> Result<(), TestError> {
+#[tokio::test]
+#[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
+async fn live_array_copy_preserves_states_elements_and_receipt_recovery() -> Result<(), TestError> {
+    live_copy(CopyFixture::Arrays).await
+}
+
+enum CopyFixture {
+    Legacy,
+    Scalars,
+    Arrays,
+}
+
+async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
+    let states = !matches!(fixture, CopyFixture::Legacy);
+    let arrays = matches!(fixture, CopyFixture::Arrays);
     use antalya_rs::{
         AntalyaClient, AuthorizationContext, AuthorizedRequest, Config, Credentials, Endpoint,
         Format, JwtReceiverProfile, Outcome, Query, RemoteTermination,
@@ -204,7 +218,9 @@ async fn live_copy(states: bool) -> Result<(), TestError> {
     let client = AntalyaClient::new(config)?;
     let database = format!("rsigma_projected_{}", Uuid::new_v4().simple());
     let filename = format!("{database}.parquet");
-    let parquet = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(if states {
+    let parquet = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(if arrays {
+        "tests/fixtures/ecspect-arrays/native.parquet"
+    } else if states {
         "tests/fixtures/ecspect-states/native.parquet"
     } else {
         "tests/fixtures/ecspect-scalar/native.parquet"
@@ -273,7 +289,13 @@ async fn live_copy(states: bool) -> Result<(), TestError> {
         }
     }
     assert_eq!(read.outcome(), Outcome::Succeeded);
-    let selected = if states {
+    let selected = if arrays {
+        let descriptor = include_bytes!("../fixtures/ecspect-arrays/descriptor.json");
+        let contract = rsigma_data::Contract::from_json(include_bytes!(
+            "../fixtures/ecspect-arrays/contract.json"
+        ))?;
+        Projection::compile_contract(descriptor, Sha256::digest(descriptor).into(), &contract)?
+    } else if states {
         let descriptor = include_bytes!("../fixtures/ecspect-states/descriptor.json");
         let contract=rsigma_data::Contract::from_json(br#"{"version":2,"dataset":"identity.events","fields":{"E":{"path":["optional","name"],"column":"E","type":"string","optional":true,"nullable":true,"state_column":"E_state"}}}"#)?;
         Projection::compile_contract(descriptor, Sha256::digest(descriptor).into(), &contract)?
@@ -333,10 +355,15 @@ async fn live_copy(states: bool) -> Result<(), TestError> {
     } else {
         ""
     };
+    let matches = if arrays {
+        "has(E,'alice')"
+    } else {
+        "E='alice'"
+    };
     let request = AuthorizedRequest::new(
         Query::new(
             format!(
-                "SELECT toString(count()) AS rows,toString(uniqExact(event_id)) AS occurrences,toString(countIf(E='alice')) AS matches{extra} FROM {database}.{}",
+                "SELECT toString(count()) AS rows,toString(uniqExact(event_id)) AS occurrences,toString(countIf({matches})) AS matches{extra} FROM {database}.{}",
                 restored.table_name()
             ),
             Uuid::new_v4().to_string(),
@@ -347,7 +374,16 @@ async fn live_copy(states: bool) -> Result<(), TestError> {
     )?;
     let mut result = client.fetch_authorized_arrow(request).await?;
     let batch = result.next_batch().await?.ok_or(TestError::Fixture)?;
-    let expected = if states {
+    let expected = if arrays {
+        vec![
+            ("rows", "8"),
+            ("occurrences", "8"),
+            ("matches", "2"),
+            ("missing", "3"),
+            ("nulls", "1"),
+            ("present", "4"),
+        ]
+    } else if states {
         vec![
             ("rows", "6"),
             ("occurrences", "6"),

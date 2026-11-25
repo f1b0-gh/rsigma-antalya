@@ -12,12 +12,19 @@ use std::{
 };
 #[path = "rule_support_engine/ecspect.rs"]
 mod ecspect;
+#[path = "rule_support_engine/ecspect_arrays.rs"]
+mod ecspect_arrays;
+#[path = "support/ecspect_arrays.rs"]
+mod ecspect_arrays_fixture;
 #[path = "rule_support_engine/mapping.rs"]
 mod mapping;
 #[path = "rule_support_engine/tagged.rs"]
 mod tagged;
+
 #[derive(Debug, thiserror::Error)]
 enum TestError {
+    #[error(transparent)]
+    ArrayOracle(#[from] ecspect_arrays_fixture::Error),
     #[error(transparent)]
     Projection(#[from] rsigma_antalya_runner::source::ecspect::ProjectionError),
     #[error(transparent)]

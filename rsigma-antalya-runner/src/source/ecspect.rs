@@ -1,4 +1,4 @@
-//! Explicit scalar projection of retained ECSpect analytical rows.
+//! Explicit scalar and scalar-array projections of retained ECSpect analytical rows.
 //!
 //! The SELECT can project an immutable source or feed host-governed
 //! materialization. It supplies no authorization or retention. Bind the original
@@ -26,7 +26,7 @@ pub enum ProjectionError {
     Identity,
     #[error("unsupported ECSpect descriptor or storage recipe")]
     Descriptor,
-    #[error("ECSpect field has no qualified scalar projection")]
+    #[error("ECSpect field has no supported projection")]
     Field,
     #[error("ambiguous ECSpect projection column")]
     Column,

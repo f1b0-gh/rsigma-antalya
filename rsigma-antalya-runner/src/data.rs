@@ -46,7 +46,7 @@ pub fn prepare_qualified(
 /// immutable source/snapshot binding as ordinary scans. JSON payloads must be
 /// required String or tagged JSON in every input, according to the contract;
 /// ECSpect-derived payloads require a separate adapter. Literal per-source
-/// column mappings are applied before these checks. Bound scalar ECSpect
+/// column mappings are applied before these checks. Bound scalar/array ECSpect
 /// projections compiled against this contract preserve explicit presence states.
 pub fn prepare_qualified_scan(
     contract: &Contract,

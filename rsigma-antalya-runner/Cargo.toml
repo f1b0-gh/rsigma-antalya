@@ -40,6 +40,8 @@ rustls = { path = "../../lo-boundaries/vendor/rustls" }
 slh-dsa = { path = "../../lo-boundaries/vendor/slh-dsa" }
 
 [dev-dependencies]
+# Differential oracle only; production execution remains SQL.
+rsigma-eval = { path = "../local/upstream/rsigma/crates/rsigma-eval" }
 # Reuse already-resolved LO packages to qualify the existing signed request API.
 # These test dependencies reuse existing package versions and feature selections.
 lo-gnap-core = { path = "../../lo-boundaries/crates/lo-gnap/core" }

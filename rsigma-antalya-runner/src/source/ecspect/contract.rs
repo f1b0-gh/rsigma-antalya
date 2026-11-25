@@ -1,4 +1,4 @@
-//! Scalar values and presence decoded from the retained ECSpect storage recipe.
+//! Scalar and homogeneous array values with presence decoded from the retained ECSpect storage recipe.
 use super::{MAX_SQL, Projection, ProjectionError, kind, resolve, timestamp_value};
 use rsigma_convert::backends::clickhouse::{quote_ident, str_literal};
 use rsigma_data::{Contract, ScalarType};
@@ -42,7 +42,7 @@ fn list(values: &[String]) -> String {
 }
 
 impl Projection {
-    /// Compile scalar contract fields with exact physical types and presence
+    /// Compile scalar and scalar-array fields with exact physical types and presence
     /// sidecars. The host must retain validated SDK publication provenance.
     ///
     /// # Errors
@@ -108,11 +108,19 @@ impl Projection {
         let mut names: BTreeSet<String> =
             projection.columns.iter().map(|(n, _)| n.clone()).collect();
         for field in contract.fields().values() {
-            if field.array || field.kind == ScalarType::Object {
+            if field.kind == ScalarType::Object {
                 return Err(ProjectionError::Field);
             }
             let path: Vec<_> = field.path.iter().map(String::as_str).collect();
-            let physical = kind(resolve(layout, &path)?)?;
+            let node = resolve(layout, &path)?;
+            let physical = if field.array {
+                if kind(node)? != "list" {
+                    return Err(ProjectionError::Field);
+                }
+                kind(node.get("items").ok_or(ProjectionError::Field)?)?
+            } else {
+                kind(node)?
+            };
             let sql_type = match (physical, field.kind) {
                 ("string", ScalarType::String) => "String",
                 ("bool", ScalarType::Bool) => "Bool",
@@ -135,13 +143,33 @@ impl Projection {
             let state = format!(
                 "toUInt8(multiIf({ancestor_absent} OR has({absents},{leaf_sql}),0,has({nulls},{leaf_sql}),1,2))"
             );
-            invalid.push(format!(
-                "toTypeName({value}) NOT IN ({}, {})",
-                str_literal(sql_type),
-                str_literal(&format!("Nullable({sql_type})"))
-            ));
-            invalid.push(format!("isNull({value}) != ({state} != 2)"));
-            invalid.push(format!("hasAny({scalars},{}) OR arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{}), arrayConcat({nulls},{absents},{scalars}))",list(&pointers),str_literal(&format!("{leaf}/"))));
+            if field.array {
+                // Like Contract::native_row, a flat array without a state
+                // column cannot represent absent/null as []. Required,
+                // nonnullable arrays already reject both states below.
+                if field.state_column.is_none() && (field.optional || field.nullable) {
+                    invalid.push(format!("{state} != 2"));
+                }
+                array_guards(
+                    &mut invalid,
+                    &value,
+                    &state,
+                    leaf,
+                    sql_type,
+                    field.element_nullable,
+                );
+                // A scalar-or-list storage descriptor may also carry logical
+                // scalars. Those rows cannot satisfy a pure array contract.
+                invalid.push(format!("hasAny({scalars},{})", list(&pointers)));
+            } else {
+                invalid.push(format!(
+                    "toTypeName({value}) NOT IN ({}, {})",
+                    str_literal(sql_type),
+                    str_literal(&format!("Nullable({sql_type})"))
+                ));
+                invalid.push(format!("isNull({value}) != ({state} != 2)"));
+                invalid.push(format!("hasAny({scalars},{}) OR arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{}), arrayConcat({nulls},{absents},{scalars}))",list(&pointers),str_literal(&format!("{leaf}/"))));
+            }
             // A marker at an ancestor excludes every marker below that ancestor.
             for ancestor in ancestors.iter().filter(|p| !p.is_empty()) {
                 let ancestor_sql = str_literal(ancestor);
@@ -153,13 +181,22 @@ impl Projection {
             if !field.nullable {
                 invalid.push(format!("{state} = 1"));
             }
-            if field.kind == ScalarType::Float64 {
-                invalid.push(format!("ifNull(NOT isFinite({value}),false)"));
-            }
-            if physical == "uint64_decimal" {
-                invalid.push(format!(
-                    "ifNull({value} < 0 OR {value} > toDecimal128('18446744073709551615',0),false)"
-                ));
+            let scalar = if field.array { "__rsigma_item" } else { &value };
+            let numeric_guard = if field.kind == ScalarType::Float64 {
+                Some(format!("ifNull(NOT isFinite({scalar}),false)"))
+            } else if physical == "uint64_decimal" {
+                Some(format!(
+                    "ifNull({scalar} < 0 OR {scalar} > toDecimal128('18446744073709551615',0),false)"
+                ))
+            } else {
+                None
+            };
+            if let Some(guard) = numeric_guard {
+                invalid.push(if field.array {
+                    format!("arrayExists(__rsigma_item -> {guard}, {value})")
+                } else {
+                    guard
+                });
             }
             projection
                 .columns
@@ -232,5 +269,40 @@ impl ContractProjection {
             return Err(ProjectionError::Limit);
         }
         Ok(sql)
+    }
+}
+
+// List null bitmaps may be flattened to [] by Parquet/Iceberg readers. Root
+// markers retain that distinction; element null bitmaps and indexed markers
+// must still agree. Compare canonical pointer strings, never parse/coerce an
+// arbitrary marker index ("00", overflow and child paths are invalid).
+fn array_guards(
+    invalid: &mut Vec<String>,
+    value: &str,
+    state: &str,
+    leaf: &str,
+    sql_type: &str,
+    nullable_elements: bool,
+) {
+    let nulls = raw("null_paths");
+    let absents = raw("absent_paths");
+    let scalars = raw("scalar_paths");
+    let prefix = str_literal(&format!("{leaf}/"));
+    let indices = format!("arrayEnumerate({value})");
+    let path = format!("concat({prefix},toString(__rsigma_index-1))");
+    let paths = format!("arrayMap(__rsigma_index -> {path},{indices})");
+    invalid.push(format!(
+        "toTypeName({value}) NOT IN ({}, {})",
+        str_literal(&format!("Array({sql_type})")),
+        str_literal(&format!("Array(Nullable({sql_type}))"))
+    ));
+    invalid.push(format!("({state} != 2) AND notEmpty({value})"));
+    invalid.push(format!("arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{prefix}),arrayConcat({absents},{scalars}))"));
+    invalid.push(format!("arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{prefix}) AND NOT has({paths},__rsigma_marker),{nulls})"));
+    invalid.push(format!("arrayExists((__rsigma_item,__rsigma_index) -> isNull(__rsigma_item) != has({nulls},{path}),{value},{indices})"));
+    if !nullable_elements {
+        invalid.push(format!(
+            "arrayExists(__rsigma_item -> isNull(__rsigma_item),{value})"
+        ));
     }
 }

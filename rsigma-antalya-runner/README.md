@@ -117,7 +117,7 @@ Set `RSIGMA_ICEBERG_MAPPING=1` alongside the fixture flags above to include the
 live test with distinct hot/cold column names and restored mappings. The mapping
 API alone does not add ECSpect state or nested-shape decoding.
 
-For scalar ECSpect data, use `Projection::compile_contract(descriptor, schema_id,
+For scalar or homogeneous scalar-array ECSpect data, use `Projection::compile_contract(descriptor, schema_id,
 &contract)` with a flat data contract. The projection reads `null_paths`,
 `absent_paths` and `scalar_paths`, distinguishes absent/null ancestors, checks
 selected physical scalar types and rejects inconsistent rows. It preserves
@@ -131,9 +131,16 @@ redirect the contract's value/state columns to other fields. SDK publication
 validation and retained provenance remain host responsibilities. The older
 `Projection::compile` API remains an unqualified scalar projection.
 
-`RSIGMA_ICEBERG_ECSPECT_STATES=1` enables the snapshot fixture for scalar presence,
-detection, counts and hot overlap. Fields containing arrays or objects, variants
-and shared tree fragments remain unsupported by this contract-aware adapter.
+`RSIGMA_ICEBERG_ECSPECT_STATES=1` enables the scalar snapshot fixture;
+`RSIGMA_ICEBERG_ECSPECT_ARRAYS=1` enables the array fixture. Array projections keep
+missing/null/empty lists distinct and validate indexed null markers against
+physical elements. Duplicate elements, exact integers and Float64 bits are
+preserved. Without a state column, absent/null arrays are rejected instead of
+being materialized as empty lists. A logical scalar wrapped by an SDK scalar-or-list descriptor is
+rejected when the contract requires an array. The tests compare detection,
+field references and count correlations with Rust evaluation of SDK events.
+Nested arrays, object-valued fields, variants and shared tree fragments remain
+unsupported by this contract-aware adapter.
 The existing limits of 16 path components, 64 columns and 128 KiB of projection
 SQL still apply. Source preflight ignores formatting whitespace between type
 tokens, while preserving quoted names, type parameters and column ordering

@@ -20,13 +20,20 @@ use std::{io::Read, process::Command, sync::Arc, time::Duration};
 use uuid::Uuid;
 #[path = "projected_iceberg/contributions.rs"]
 mod contributions;
+#[path = "projected_iceberg/ecspect_arrays.rs"]
+mod ecspect_arrays;
 #[path = "projected_iceberg/ecspect_states.rs"]
 mod ecspect_states;
 #[path = "projected_iceberg/native_json.rs"]
 mod native_json;
 
+#[path = "support/ecspect_arrays.rs"]
+mod ecspect_arrays_fixture;
+
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[error(transparent)]
+    ArrayOracle(#[from] ecspect_arrays_fixture::Error),
     #[error(transparent)]
     Data(#[from] rsigma_data::Error),
     #[error(transparent)]

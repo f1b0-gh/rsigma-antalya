@@ -4109,6 +4109,7 @@ dependencies = [
  "reqwest",
  "rsigma-convert",
  "rsigma-data",
+ "rsigma-eval",
  "rsigma-parser",
  "rustls",
  "serde",
