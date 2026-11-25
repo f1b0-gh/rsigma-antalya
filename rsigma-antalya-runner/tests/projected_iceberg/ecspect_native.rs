@@ -3,6 +3,23 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires Antalya + Iceberg fixture with RSIGMA_ICEBERG_ECSPECT_NATIVE=1"]
 async fn qualified_native_sdk_survives_snapshots_restore_and_hot_overlap() -> Result<(), Error> {
+    qualify_native_snapshots(NativeCase::Original).await
+}
+
+#[tokio::test]
+#[ignore = "requires Antalya + Iceberg fixture with RSIGMA_ICEBERG_ECSPECT_NATIVE=1"]
+async fn qualified_native_recursive_arrays_survive_snapshots_restore_and_hot_overlap()
+-> Result<(), Error> {
+    qualify_native_snapshots(NativeCase::Recursive).await
+}
+
+#[derive(Clone, Copy)]
+enum NativeCase {
+    Original,
+    Recursive,
+}
+
+async fn qualify_native_snapshots(case: NativeCase) -> Result<(), Error> {
     let mut bytes = Vec::new();
     std::fs::File::open(std::env::var("RSIGMA_ICEBERG_METADATA")?)?
         .take(524289)
@@ -59,7 +76,19 @@ async fn qualified_native_sdk_survives_snapshots_restore_and_hot_overlap() -> Re
         "native physical schemas identical: {}",
         cold_columns == hot_columns
     );
-    let contract = rsigma_data::Contract::from_json(ecspect_native_fixture::CONTRACT)?;
+    let (contract_bytes, yaml, query_count) = match case {
+        NativeCase::Original => (
+            ecspect_native_fixture::CONTRACT,
+            ecspect_native_fixture::RULES,
+            8,
+        ),
+        NativeCase::Recursive => (
+            ecspect_native_fixture::RECURSIVE_CONTRACT,
+            ecspect_native_fixture::RECURSIVE_RULES,
+            4,
+        ),
+    };
+    let contract = rsigma_data::Contract::from_json(contract_bytes)?;
     let descriptor = ecspect_native_fixture::DESCRIPTOR;
     use rsigma_antalya_runner::source::ecspect::native::DocumentMetadata;
     let metadata = DocumentMetadata {
@@ -84,10 +113,13 @@ async fn qualified_native_sdk_survives_snapshots_restore_and_hot_overlap() -> Re
         metadata,
         &contract,
     )?);
-    let rules = rsigma_parser::parse_sigma_yaml(ecspect_native_fixture::RULES)?;
+    let rules = rsigma_parser::parse_sigma_yaml(yaml)?;
     let window = ScanWindow::new(0, 10_000_000, 10_000_000)?;
     for (snapshot, appended) in [(initial, false), (current, true)] {
-        let expected = ecspect_native_fixture::expected(appended)?;
+        let expected = match case {
+            NativeCase::Original => ecspect_native_fixture::expected(appended)?,
+            NativeCase::Recursive => ecspect_native_fixture::recursive_expected(appended)?,
+        };
         for overlap in [false, true] {
             let mut specs = vec![SourceSpec::projected(
                 "rsigma_ice".into(),
@@ -149,7 +181,7 @@ async fn qualified_native_sdk_survives_snapshots_restore_and_hot_overlap() -> Re
                 first.sql(),
                 replay.queries.first().ok_or(Error::Fixture)?.sql()
             );
-            assert_eq!(replay.queries.len(), 8);
+            assert_eq!(replay.queries.len(), query_count);
             for query in replay.queries {
                 eprintln!(
                     "checking native snapshot={snapshot} overlap={overlap} rule={} ({} SQL bytes)",
@@ -159,8 +191,9 @@ async fn qualified_native_sdk_survives_snapshots_restore_and_hot_overlap() -> Re
                 let oracle = expected.get(query.rule_id()).ok_or(Error::Fixture)?;
                 if query.rule_id().starts_with("10000007")
                     || query.rule_id().starts_with("10000008")
+                    || query.rule_id().starts_with("40000004")
                 {
-                    let column = if query.rule_id().starts_with("10000007") {
+                    let column = if !query.rule_id().starts_with("10000008") {
                         "event_count"
                     } else {
                         "value_count"
@@ -195,25 +228,27 @@ async fn qualified_native_sdk_survives_snapshots_restore_and_hot_overlap() -> Re
                     );
                 }
             }
-            qualify_event_trace(
-                &mut runner,
-                &client,
-                &endpoint,
-                &contract,
-                &restored,
-                appended,
-            )
-            .await?;
-            qualify_chained_originals(
-                &mut runner,
-                &client,
-                &endpoint,
-                &contract,
-                &restored,
-                restored_window,
-                appended,
-            )
-            .await?;
+            if matches!(case, NativeCase::Original) {
+                qualify_event_trace(
+                    &mut runner,
+                    &client,
+                    &endpoint,
+                    &contract,
+                    &restored,
+                    appended,
+                )
+                .await?;
+                qualify_chained_originals(
+                    &mut runner,
+                    &client,
+                    &endpoint,
+                    &contract,
+                    &restored,
+                    restored_window,
+                    appended,
+                )
+                .await?;
+            }
         }
     }
     Ok(())

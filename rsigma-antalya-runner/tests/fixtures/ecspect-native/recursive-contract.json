@@ -1,0 +1,56 @@
+{
+  "version": 3,
+  "dataset": "test.raw",
+  "tagged_json_column": "payload",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "Matrix": {
+      "path": [
+        "entity",
+        "raw",
+        "evidence",
+        "matrix"
+      ],
+      "type": "array",
+      "optional": true,
+      "nullable": true,
+      "items": {
+        "type": "array",
+        "nullable": true,
+        "items": {
+          "type": "int64",
+          "nullable": true
+        }
+      }
+    },
+    "Records": {
+      "path": [
+        "entity",
+        "raw",
+        "evidence",
+        "records"
+      ],
+      "type": "array",
+      "optional": true,
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "nullable": true,
+          "properties": {
+            "x": {
+              "type": "int64"
+            },
+            "name": {
+              "type": "string",
+              "optional": true,
+              "nullable": true
+            }
+          }
+        }
+      }
+    }
+  }
+}

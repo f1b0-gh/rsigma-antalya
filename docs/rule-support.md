@@ -60,7 +60,12 @@ accepts recursive array contracts: controlled physical-row tests cover payloads,
 detections, correlations, restoration, nested markers, physical types and
 per-array/cumulative projection budgets. This projection budget covers selected
 canonical values; original SDK admission remains required for the whole document.
-Native SDK/Iceberg recursive-array fixtures remain unqualified.
+Native SDK fixtures admit and roundtrip recursive arrays through a declared opaque
+JSON field. JSON-text and tagged projection tests compare payloads and rule results
+with the original events. The same immutable Parquet files are qualified on two
+Iceberg snapshots, with restored bindings and hot/cold overlap. This qualifies
+the native opaque-JSON representation; it does not introduce a separate SDK
+physical encoding for typed lists of lists.
 Implicit paths preserve encounter order, duplicates and terminal array nesting:
 zero hits mean missing, one hit retains its value, several hits form an array.
 Within a member scope, lookup returns the first hit, matching the evaluator.

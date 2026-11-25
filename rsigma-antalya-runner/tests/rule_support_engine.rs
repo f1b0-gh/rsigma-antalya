@@ -24,6 +24,8 @@ mod ecspect_maps;
 mod ecspect_maps_fixture;
 #[path = "rule_support_engine/ecspect_native.rs"]
 mod ecspect_native;
+#[path = "support/ecspect_native.rs"]
+mod ecspect_native_fixture;
 #[path = "rule_support_engine/ecspect_nested.rs"]
 mod ecspect_nested;
 #[path = "support/ecspect_nested.rs"]
@@ -32,11 +34,15 @@ mod ecspect_nested_fixture;
 mod ecspect_recursive;
 #[path = "rule_support_engine/mapping.rs"]
 mod mapping;
+#[path = "rule_support_engine/native_recursive.rs"]
+mod native_recursive;
 #[path = "rule_support_engine/tagged.rs"]
 mod tagged;
 
 #[derive(Debug, thiserror::Error)]
 enum TestError {
+    #[error(transparent)]
+    NativeOracle(#[from] ecspect_native_fixture::Error),
     #[error(transparent)]
     Eval(#[from] rsigma_eval::EvalError),
     #[error(transparent)]
