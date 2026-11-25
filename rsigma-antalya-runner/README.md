@@ -175,6 +175,10 @@ original physical schemas remain bound and checked. Required backend settings
 and correlation planning defaults are kept in `PreparedSelect::settings` and
 forwarded by the runner. Explicit host options can override implicit planning
 defaults; conflicting explicit backend/host options remain errors.
+Preparation also forwards its SQL byte ceiling to the HTTP parser, reserving the
+client's fixed format suffix. The local SQL ceiling remains at most 1 MiB;
+a smaller explicit parser limit is enforced before authorization, including
+source prefixes. Invalid parser limits retain typed errors.
 
 The native Iceberg fixture exercises detection and count correlation on an original
 snapshot and an appended snapshot, both alone and with an overlapping hot source.
@@ -286,10 +290,17 @@ values before canonical union selection. Arm hashes, inactive payloads and
 presence markers are checked; ambiguous unions are refused even when the SDK
 selected one physical arm. This path also handles dictionaries, mixed objects,
 scalar/list wrappers and positional tuples. It reconstructs the whole retained
-document, so every layout in that document must be supported. Timestamp wrappers
-and shared tree fragments remain unsupported on this path.
+document, so every layout in that document must be supported. Typed trees can
+be stored directly or in pools shared by unsigned policy. Reconstruction validates
+physical types, node ownership, contiguous array positions, unused payloads and
+exact fragment occurrence pointers. Sparse and reordered node IDs are supported.
+Every pooled fragment must be used exactly once. Timestamp wrappers remain
+unsupported. Whole-document canonical validation is limited to depth 32, even
+when the SDK admits a deeper tree; those values are refused explicitly.
 Use `RSIGMA_ICEBERG_ECSPECT_VARIANTS=1` and `qualified_variants_survive_` for the
-variant snapshot fixture. Original SDK publication admission remains required.
+variant snapshot fixture. `RSIGMA_ICEBERG_ECSPECT_TREES=1` with
+`qualified_trees_survive_` selects the shared tree snapshot fixture.
+Original SDK publication admission remains required.
 The existing limits of 16 path components, 64 columns and 128 KiB of projection
 SQL still apply. Large presence sidecars can reach engine memory limits before
 the canonical row limits. Source preflight ignores formatting whitespace between type

@@ -9,6 +9,8 @@ mod object;
 mod original;
 mod physical;
 mod sequence;
+mod storage;
+mod tree;
 mod tuple;
 
 fn bind(name: &str, value: &str, body: &str) -> String {
@@ -172,12 +174,25 @@ fn type_guards(
 // A projected object null bitmap is flattened by analytical tuple readers.
 // Every declared child must still have its physical null/empty placeholder.
 fn physical_empty(layout: &Value, value: &str, depth: usize) -> Result<String, ProjectionError> {
+    physical_empty_with(layout, value, depth, &storage::Storage::default())
+}
+fn physical_empty_with(
+    layout: &Value,
+    value: &str,
+    depth: usize,
+    storage: &storage::Storage,
+) -> Result<String, ProjectionError> {
     if depth > 16 {
         return Err(ProjectionError::Limit);
     }
     match kind(layout)? {
         "list" | "map" => Ok(format!("empty({value})")),
-        "tuple" => tuple::empty(layout, value, depth),
+        "tree" => Ok(if storage.policy(layout)?.is_some() {
+            format!("isNull({value})")
+        } else {
+            format!("empty({value})")
+        }),
+        "tuple" => tuple::empty_with(layout, value, depth, storage),
         "object" | "mixed_object" => {
             let properties = layout
                 .get("properties")
@@ -187,7 +202,7 @@ fn physical_empty(layout: &Value, value: &str, depth: usize) -> Result<String, P
                 .iter()
                 .map(|(key, node)| {
                     let property = object::property(layout, value, key)?;
-                    physical_empty(node, &property.value, depth + 1)
+                    physical_empty_with(node, &property.value, depth + 1, storage)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             if kind(layout)? == "mixed_object" {
@@ -209,7 +224,12 @@ fn physical_empty(layout: &Value, value: &str, depth: usize) -> Result<String, P
             }
             for (name, arm) in arms {
                 let key = if compact { kind(arm)? } else { name };
-                checks.push(physical_empty(arm, &tuple::field(value, key), depth + 1)?);
+                checks.push(physical_empty_with(
+                    arm,
+                    &tuple::field(value, key),
+                    depth + 1,
+                    storage,
+                )?);
             }
             Ok(joined(&checks, " AND ", "true"))
         }

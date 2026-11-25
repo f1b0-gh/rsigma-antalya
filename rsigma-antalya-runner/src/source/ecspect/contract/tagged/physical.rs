@@ -1,5 +1,8 @@
 //! Type validation when an empty logical tuple selects no physical members.
-use super::{ProjectionError, Value, kind, list, object, original, sql_budget, str_literal, tuple};
+use super::{
+    ProjectionError, Value, kind, list, object, original, sql_budget, storage::Storage,
+    str_literal, tree, tuple,
+};
 
 pub(super) fn types(
     layout: &Value,
@@ -7,31 +10,42 @@ pub(super) fn types(
     out: &mut Vec<String>,
     depth: usize,
 ) -> Result<(), ProjectionError> {
+    types_with(layout, value, out, depth, &Storage::default())
+}
+pub(super) fn types_with(
+    layout: &Value,
+    value: &str,
+    out: &mut Vec<String>,
+    depth: usize,
+    storage: &Storage,
+) -> Result<(), ProjectionError> {
     if depth > 16 {
         return Err(ProjectionError::Limit);
     }
     match kind(layout)? {
         "list" => {
             out.extend(tuple::types(layout, value)?);
-            types(
+            types_with(
                 layout.get("items").ok_or(ProjectionError::Field)?,
                 &format!("arrayElement({value},1)"),
                 out,
                 depth + 1,
+                storage,
             )?;
         }
         "tuple" => {
             out.extend(tuple::types(layout, value)?);
             for index in 0..tuple::slots(layout)?.len() {
                 let (child, value) = tuple::element(layout, value, index)?;
-                types(child, &value, out, depth + 1)?;
+                types_with(child, &value, out, depth + 1, storage)?;
             }
             if let Some(tail) = layout.get("tail") {
-                types(
+                types_with(
                     tail,
                     &format!("arrayElement({},1)", tuple::field(value, "tail")),
                     out,
                     depth + 1,
+                    storage,
                 )?;
             }
         }
@@ -53,7 +67,7 @@ pub(super) fn types(
                 ));
                 for (key, child) in properties {
                     let property = object::property(layout, value, key)?;
-                    types(child, &property.value, out, depth + 1)?;
+                    types_with(child, &property.value, out, depth + 1, storage)?;
                 }
             }
             if kind(layout)? != "object" {
@@ -62,11 +76,12 @@ pub(super) fn types(
                 } else {
                     tuple::field(value, "extras")
                 };
-                types(
+                types_with(
                     layout.get("values").ok_or(ProjectionError::Field)?,
                     &format!("tupleElement(arrayElement({entries},1),'value')"),
                     out,
                     depth + 1,
+                    storage,
                 )?;
             }
         }
@@ -83,12 +98,21 @@ pub(super) fn types(
             for (name, arm) in arms {
                 let key = if compact { kind(arm)? } else { name };
                 names.push(key.to_owned());
-                types(arm, &tuple::field(value, key), out, depth + 1)?;
+                types_with(arm, &tuple::field(value, key), out, depth + 1, storage)?;
             }
             out.push(format!(
                 "arraySort(tupleNames({value}))!=arraySort({})",
                 list(&names)
             ));
+        }
+        "tree" => {
+            if storage.policy(layout)?.is_some() {
+                out.push(format!(
+                    "toTypeName({value}) NOT IN ('Int64','Nullable(Int64)')"
+                ));
+            } else {
+                tree::types(layout, value, out)?;
+            }
         }
         scalar => {
             let ty = match scalar {

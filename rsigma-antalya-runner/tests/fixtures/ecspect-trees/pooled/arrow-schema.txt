@@ -1,0 +1,49 @@
+tenant: string not null
+producer: string not null
+occurrence_id: string not null
+finding_ref: string
+document: struct<@timestamp: string, aux: int64, ecs: struct<version: string>, ecspect: struct<activity: strin (... 192 chars omitted) not null
+  child 0, @timestamp: string
+  child 1, aux: int64
+  child 2, ecs: struct<version: string>
+      child 0, version: string
+  child 3, ecspect: struct<activity: string, class: string>
+      child 0, activity: string
+      child 1, class: string
+  child 4, event: struct<dataset: string, id: string, kind: string>
+      child 0, dataset: string
+      child 1, id: string
+      child 2, kind: string
+  child 5, many: list<element: struct<branch: int64>>
+      child 0, element: struct<branch: int64>
+          child 0, branch: int64
+  child 6, payload: int64
+  child 7, user: struct<domain: string, id: string, name: string>
+      child 0, domain: string
+      child 1, id: string
+      child 2, name: string
+null_paths: list<element: string not null> not null
+  child 0, element: string not null
+scalar_paths: list<element: string not null> not null
+  child 0, element: string not null
+absent_paths: list<element: string not null> not null
+  child 0, element: string not null
+fragments_uint64_decimal: list<element: struct<path: string not null, nodes: list<element: struct<id: int64 not null, parent:  (... 187 chars omitted) not null
+  child 0, element: struct<path: string not null, nodes: list<element: struct<id: int64 not null, parent: int64, key: st (... 163 chars omitted) not null
+      child 0, path: string not null
+      child 1, nodes: list<element: struct<id: int64 not null, parent: int64, key: string, index: int64, kind: string not  (... 116 chars omitted) not null
+          child 0, element: struct<id: int64 not null, parent: int64, key: string, index: int64, kind: string not null, string_v (... 101 chars omitted)
+              child 0, id: int64 not null
+              child 1, parent: int64
+              child 2, key: string
+              child 3, index: int64
+              child 4, kind: string not null
+              child 5, string_value: string
+              child 6, bool_value: bool
+              child 7, int_value: int64
+              child 8, uint_value: decimal128(20, 0)
+              child 9, float_value: double
+-- schema metadata --
+ecspect.selection: '{"dataset":"identity.events","finding":false,"layout"' + 8067
+ecspect.schema_id: 'ee4c697c11d9c2bf7d8bbe95b24ef30cadc4a4f890564523c49fb' + 11
+ecspect.writer: 'ecspect-sdk/0.1.0;pyarrow/26.0.1'

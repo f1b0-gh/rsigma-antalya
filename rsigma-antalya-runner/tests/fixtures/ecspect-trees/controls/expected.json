@@ -1,0 +1,88 @@
+{
+  "array_gap": {
+    "accepted": false,
+    "value": null
+  },
+  "duplicate_id": {
+    "accepted": false,
+    "value": null
+  },
+  "duplicate_key": {
+    "accepted": false,
+    "value": null
+  },
+  "empty": {
+    "accepted": false,
+    "value": null
+  },
+  "hidden_payload": {
+    "accepted": false,
+    "value": null
+  },
+  "missing_parent": {
+    "accepted": false,
+    "value": null
+  },
+  "missing_payload": {
+    "accepted": false,
+    "value": null
+  },
+  "nan": {
+    "accepted": false,
+    "value": null
+  },
+  "negative_id": {
+    "accepted": false,
+    "value": null
+  },
+  "orphan": {
+    "accepted": false,
+    "value": null
+  },
+  "reordered": {
+    "accepted": true,
+    "value": {
+      "a/b~c": [
+        null,
+        true,
+        -1,
+        18446744073709551615,
+        -0.0,
+        {
+          "name": "A"
+        }
+      ]
+    }
+  },
+  "root_index": {
+    "accepted": false,
+    "value": null
+  },
+  "scalar_parent": {
+    "accepted": false,
+    "value": null
+  },
+  "self_cycle": {
+    "accepted": false,
+    "value": null
+  },
+  "sparse": {
+    "accepted": true,
+    "value": {
+      "a/b~c": [
+        null,
+        true,
+        -1,
+        18446744073709551615,
+        -0.0,
+        {
+          "name": "A"
+        }
+      ]
+    }
+  },
+  "unknown_kind": {
+    "accepted": false,
+    "value": null
+  }
+}

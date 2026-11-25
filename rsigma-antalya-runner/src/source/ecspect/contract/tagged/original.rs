@@ -1,7 +1,9 @@
 //! Reconstruct original JSON before canonical union probing.
 use super::{
     Contract, MAX_SQL, ProjectionError, Value, bind, joined, json_string, kind, object, physical,
-    physical_empty, pointer_part, raw, str_literal, tuple,
+    physical_empty_with, pointer_part, raw,
+    storage::{NO_USES, Storage},
+    str_literal, tree, tuple,
 };
 use sha2::{Digest, Sha256};
 
@@ -9,8 +11,10 @@ pub(super) fn required(layout: &Value, contract: &Contract) -> bool {
     fn variant(value: &Value) -> bool {
         match value {
             Value::Object(map) => {
-                map.get("type").and_then(Value::as_str) == Some("variant")
-                    || map.values().any(variant)
+                matches!(
+                    map.get("type").and_then(Value::as_str),
+                    Some("variant" | "tree")
+                ) || map.values().any(variant)
             }
             Value::Array(values) => values.iter().any(variant),
             _ => false,
@@ -24,7 +28,10 @@ pub(super) fn required(layout: &Value, contract: &Contract) -> bool {
     }
     fn selected(mut layout: &Value, path: &[String]) -> bool {
         for key in path {
-            if layout.get("type").and_then(Value::as_str) == Some("variant") {
+            if matches!(
+                layout.get("type").and_then(Value::as_str),
+                Some("variant" | "tree")
+            ) {
                 return true;
             }
             let next = layout
@@ -102,10 +109,25 @@ pub(super) fn arms(
 }
 
 pub(super) fn payload(layout: &Value, contract: &Contract) -> Result<String, ProjectionError> {
-    let original =
-        Compiler { next: 0 }.node(layout, &raw("document"), "''", "true", "false", false, 0)?;
+    let storage = Storage::new(layout)?;
+    let original = Compiler {
+        next: 0,
+        storage: &storage,
+    }
+    .node(
+        layout,
+        &raw("document"),
+        "''",
+        "true",
+        "false",
+        false,
+        0,
+        "toInt64(0)",
+    )?;
     let mut types = Vec::new();
-    physical::types(layout, &raw("document"), &mut types, 0)?;
+    physical::types_with(layout, &raw("document"), &mut types, 0, &storage)?;
+    let pool_guards = storage.guards("__rsigma_original.3", &mut types)?;
+    types.extend(pool_guards);
     let projection = contract.sql_projection("__rsigma_original_json")?;
     let json = format!(
         "arrayElement([tupleElement(__rsigma_original,1)],1+throwIf(tupleElement(__rsigma_original,2) OR ({}),'RSigma: invalid retained ECSpect value'))",
@@ -119,6 +141,10 @@ pub(super) fn payload(layout: &Value, contract: &Contract) -> Result<String, Pro
             projection.expression()
         ),
     );
+    // Close fragment bindings before canonical projection. Carrying the large
+    // physical pool through every canonical lambda needlessly expands analyzer
+    // work, even when the input has no rows.
+    let original = storage.bind_pools(original)?;
     let result = bind("__rsigma_original", &original, &output);
     if result.len() > MAX_SQL {
         return Err(ProjectionError::Limit);
@@ -126,10 +152,11 @@ pub(super) fn payload(layout: &Value, contract: &Contract) -> Result<String, Pro
     Ok(result)
 }
 
-struct Compiler {
+struct Compiler<'a> {
     next: usize,
+    storage: &'a Storage,
 }
-impl Compiler {
+impl Compiler<'_> {
     #[allow(clippy::too_many_arguments)]
     fn node(
         &mut self,
@@ -140,6 +167,7 @@ impl Compiler {
         scalar_consumed: &str,
         in_list: bool,
         depth: usize,
+        raw_depth: &str,
     ) -> Result<String, ProjectionError> {
         if depth > 16 {
             return Err(ProjectionError::Limit);
@@ -151,6 +179,7 @@ impl Compiler {
         let path = format!("{name}.2");
         let enabled = format!("{name}.3");
         let consumed = format!("{name}.4");
+        let logical_depth = format!("{name}.5");
         let state = format!("__rs_os{id}");
         let child = format!("__rs_oc{id}");
         let nulls = raw("null_paths");
@@ -160,7 +189,7 @@ impl Compiler {
         let descendant = format!("arrayExists(m -> startsWith(m,{prefix}),{})", markers());
         let mut invalid = vec![format!(
             "{enabled} AND {state}!=2 AND ({descendant} OR NOT ({}))",
-            physical_empty(layout, &value, depth)?
+            physical_empty_with(layout, &value, depth, self.storage)?
         )];
         if in_list {
             invalid.push(format!("{enabled} AND {state}=0"));
@@ -172,6 +201,7 @@ impl Compiler {
         if kind(layout)? != "list" && kind(layout)? != "variant" {
             invalid.push(format!("{enabled} AND ({scalar})"));
         }
+        let mut uses = NO_USES.to_owned();
         let (text, binding) = match kind(layout)? {
             "object" | "mixed_object" | "map" => {
                 let empty = serde_json::Map::new();
@@ -187,6 +217,7 @@ impl Compiler {
                 ));
                 let mut nodes = Vec::new();
                 let mut entries = Vec::new();
+                let mut ledgers = Vec::new();
                 for (index, (key, node)) in props.iter().enumerate() {
                     nodes.push(self.node(
                         node,
@@ -196,6 +227,7 @@ impl Compiler {
                         "false",
                         false,
                         depth + 1,
+                        &format!("({logical_depth}+1)"),
                     )?);
                     let cell = format!("{child}.{}", index + 1);
                     let prefix = serde_json::to_string(key)? + ":";
@@ -204,6 +236,7 @@ impl Compiler {
                         str_literal(&prefix)
                     ));
                     invalid.push(format!("tupleElement({cell},2)"));
+                    ledgers.push(format!("{cell}.3"));
                 }
                 if kind(layout)? != "object" {
                     let raw_entries = if kind(layout)? == "map" {
@@ -223,13 +256,14 @@ impl Compiler {
                         "false",
                         true,
                         depth + 1,
+                        &format!("({logical_depth}+1)"),
                     )?;
                     let cell = format!("__rs_om{id}");
                     let entry = bind(
                         &cell,
                         &node,
                         &format!(
-                            "tuple(concat({},':',{cell}.1),{cell}.2)",
+                            "tuple(concat({},':',{cell}.1),{cell}.2,{cell}.3)",
                             json_string(&format!("ifNull({key},'')"))
                         ),
                     );
@@ -237,12 +271,18 @@ impl Compiler {
                     nodes.push(bind(
                         &cell,
                         &decoded,
-                        &format!("tuple(arrayStringConcat(arrayMap(x -> x.1,{cell}),','),toUInt8(arrayExists(x -> x.2,{cell})))"),
+                        &format!("tuple(arrayStringConcat(arrayMap(x -> x.1,{cell}),','),toUInt8(arrayExists(x -> x.2,{cell})),arrayFlatten(arrayMap(x -> x.3,{cell})))"),
                     ));
                     let position = nodes.len();
                     entries.push(format!("{child}.{position}.1"));
                     invalid.push(format!("{child}.{position}.2"));
+                    ledgers.push(format!("{child}.{position}.3"));
                 }
+                uses = if ledgers.is_empty() {
+                    NO_USES.to_owned()
+                } else {
+                    format!("arrayConcat({})", ledgers.join(","))
+                };
                 let text = format!(
                     "concat('{{',arrayStringConcat(arrayFilter(x -> notEmpty(x),[{}]),','),'}}')",
                     entries.join(",")
@@ -269,11 +309,13 @@ impl Compiler {
                     &format!("({scalar}) OR {consumed}"),
                     true,
                     depth + 1,
+                    &format!("({logical_depth}+if({scalar},0,1))"),
                 )?;
                 let nodes = format!(
                     "arrayMap((v,i) -> {node},if({state}=2,{value},[]),arrayEnumerate(if({state}=2,{value},[])))"
                 );
                 invalid.push(format!("arrayExists(x -> tupleElement(x,2),{child})"));
+                uses = format!("arrayFlatten(arrayMap(x -> x.3,{child}))");
                 invalid.push(format!("{state}=2 AND NOT ({scalar}) AND arrayExists(m -> startsWith(m,{prefix}) AND NOT has(arrayMap(i -> toString(i-1),arrayEnumerate({value})),arrayElement(splitByChar('/',substring(m,length({path})+2)),1)),{})",markers()));
                 let text = format!(
                     "if({scalar},tupleElement(arrayElement({child},1),1),{})",
@@ -284,7 +326,11 @@ impl Compiler {
             "tuple" => {
                 invalid.push(format!(
                     "{state}=2 AND ({})",
-                    joined(&tuple::variable_guards(layout, &value)?, " OR ", "false")
+                    joined(
+                        &tuple::variable_guards_with(layout, &value, self.storage)?,
+                        " OR ",
+                        "false"
+                    )
                 ));
                 let length = field(&value, "length");
                 let slots = tuple::slots(layout)?;
@@ -298,10 +344,12 @@ impl Compiler {
                         "false",
                         true,
                         depth + 1,
+                        &format!("({logical_depth}+1)"),
                     )?);
                 }
                 let fixed = if nodes.is_empty() {
-                    "CAST([] AS Array(Tuple(String,UInt8)))".into()
+                    "CAST([] AS Array(Tuple(String,UInt8,Array(Tuple(String,Int64,String)))))"
+                        .into()
                 } else {
                     format!(
                         "arraySlice([{}],1,greatest(ifNull({length},0),0))",
@@ -318,6 +366,7 @@ impl Compiler {
                         "false",
                         true,
                         depth + 1,
+                        &format!("({logical_depth}+1)"),
                     )?;
                     format!(
                         "arrayConcat({fixed},arrayMap((v,i) -> {node},{source},arrayEnumerate({source})))"
@@ -326,6 +375,7 @@ impl Compiler {
                     fixed
                 };
                 invalid.push(format!("arrayExists(x -> tupleElement(x,2),{child})"));
+                uses = format!("arrayFlatten(arrayMap(x -> x.3,{child}))");
                 invalid.push(format!("{state}=2 AND arrayExists(m -> startsWith(m,{prefix}) AND NOT has(arrayMap(i -> toString(i-1),arrayEnumerate({child})),arrayElement(splitByChar('/',substring(m,length({path})+2)),1)),{})",markers()));
                 (array(&child), Some(nodes))
             }
@@ -347,7 +397,7 @@ impl Compiler {
                     };
                     invalid.push(format!(
                         "{state}=2 AND NOT ({selected}) AND NOT ({})",
-                        physical_empty(arm, &value, depth + 1)?
+                        physical_empty_with(arm, &value, depth + 1, self.storage)?
                     ));
                     nodes.push(self.node(
                         arm,
@@ -357,6 +407,7 @@ impl Compiler {
                         &consumed,
                         true,
                         depth + 1,
+                        &logical_depth,
                     )?);
                     conditions.push(selected);
                 }
@@ -364,6 +415,13 @@ impl Compiler {
                     "{state}=2 AND arrayCount(x -> x,[{}])!=1",
                     conditions.join(",")
                 ));
+                uses = format!(
+                    "arrayConcat({})",
+                    (1..=nodes.len())
+                        .map(|i| format!("{child}.{i}.3"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
                 for i in 0..nodes.len() {
                     invalid.push(format!("tupleElement(tupleElement({child},{}),2)", i + 1));
                 }
@@ -378,6 +436,30 @@ impl Compiler {
                     format!("multiIf({},'null')", branches.join(",")),
                     Some(format!("tuple({})", nodes.join(","))),
                 )
+            }
+            "tree" => {
+                invalid.push(format!("{state}=2 AND ({descendant})"));
+                let decoded = if let Some(policy) = self.storage.policy(layout)? {
+                    let pool = Storage::decoded_pool(policy);
+                    let index = format!("ifNull({value},toInt64(-1))");
+                    // Clamp before indexing: eager evaluation must not overflow
+                    // for a corrupt Int64::MAX reference or expose a last item.
+                    let entry = format!(
+                        "arrayElement({pool},greatest(toInt64(0),least({index},toInt64(length({pool}))))+1)"
+                    );
+                    invalid.push(format!("{state}=2 AND ({index}<0 OR {index}>=length({pool}) OR ifNull({entry}.1,'')!={path})"));
+                    uses = format!(
+                        "if({state}=2,[tuple({},{index},{path})],{NO_USES})",
+                        str_literal(policy.name())
+                    );
+                    format!("{entry}.2")
+                } else {
+                    tree::decode(layout, &format!("if({state}=2,{value},[])"), 0)?
+                };
+                invalid.push(format!(
+                    "{state}=2 AND ({child}.2 OR toInt64({child}.3)>65-{logical_depth})"
+                ));
+                (format!("{child}.1"), Some(decoded))
             }
             scalar => {
                 if !matches!(
@@ -415,7 +497,7 @@ impl Compiler {
             }
         };
         let mut body = format!(
-            "tuple(multiIf({state}=0,'',{state}=1,'null',{text}),toUInt8(ifNull({},true)))",
+            "tuple(multiIf({state}=0,'',{state}=1,'null',{text}),toUInt8(ifNull({},true)),{uses})",
             joined(&invalid, " OR ", "false")
         );
         if let Some(binding) = binding {
@@ -430,7 +512,7 @@ impl Compiler {
         );
         let result = bind(
             &name,
-            &format!("tuple({raw_value},{raw_path},{active},{scalar_consumed})"),
+            &format!("tuple({raw_value},{raw_path},{active},{scalar_consumed},{raw_depth})"),
             &body,
         );
         if result.len() > MAX_SQL {

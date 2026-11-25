@@ -1,0 +1,11 @@
+[
+  "reused_reference",
+  "wrong_path",
+  "negative_reference",
+  "largest_reference",
+  "outside_reference",
+  "unused_entry",
+  "empty_nodes",
+  "descendant_sidecar",
+  "indexed_scalar_path"
+]

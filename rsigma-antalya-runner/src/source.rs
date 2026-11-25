@@ -1256,7 +1256,9 @@ pub(crate) fn prepare_scan_backend_with_output(
             .and_then(|v| v.checked_add(suffix.len()))
             .ok_or(SourceError::Limit)?;
         total = total.checked_add(size).ok_or(SourceError::Limit)?;
-        if size > limits.max_query_bytes || total > limits.max_total_sql_bytes {
+        if size > crate::effective_query_limit(&draft.settings, limits.max_query_bytes)?
+            || total > limits.max_total_sql_bytes
+        {
             return Err(SourceError::Limit);
         }
         let mut sql = String::with_capacity(size);

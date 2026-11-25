@@ -1,6 +1,7 @@
 //! The retained SDK stores positional values in fixed slots and an optional tail.
 use super::{
-    MAX_SQL, ProjectionError, Value, joined, kind, list, physical_empty, sql_budget, str_literal,
+    MAX_SQL, ProjectionError, Value, joined, kind, list, physical_empty, physical_empty_with,
+    sql_budget, storage::Storage, str_literal,
 };
 
 pub(super) fn slots(layout: &Value) -> Result<&[Value], ProjectionError> {
@@ -77,14 +78,20 @@ pub(super) fn types(layout: &Value, value: &str) -> Result<Vec<String>, Projecti
     sql_budget(&checks)?;
     Ok(checks)
 }
-pub(super) fn empty(layout: &Value, value: &str, depth: usize) -> Result<String, ProjectionError> {
+pub(super) fn empty_with(
+    layout: &Value,
+    value: &str,
+    depth: usize,
+    storage: &Storage,
+) -> Result<String, ProjectionError> {
     // A flattened nullable parent can expose the nonnullable length leaf as zero.
     let mut checks = vec![format!("ifNull({},0)=0", field(value, "length"))];
     for (index, slot) in slots(layout)?.iter().enumerate() {
-        checks.push(physical_empty(
+        checks.push(physical_empty_with(
             slot,
             &field(value, &format!("slot_{index}")),
             depth + 1,
+            storage,
         )?);
     }
     if layout.get("tail").is_some() {
@@ -125,6 +132,13 @@ pub(super) fn guards(
 
 /// Validate variable logical lengths without allocating a range from that length.
 pub(super) fn variable_guards(layout: &Value, value: &str) -> Result<Vec<String>, ProjectionError> {
+    variable_guards_with(layout, value, &Storage::default())
+}
+pub(super) fn variable_guards_with(
+    layout: &Value,
+    value: &str,
+    storage: &Storage,
+) -> Result<Vec<String>, ProjectionError> {
     let slots = slots(layout)?;
     let raw_size = field(value, "length");
     // A nullable guard would make the checked row's array index nullable,
@@ -134,7 +148,7 @@ pub(super) fn variable_guards(layout: &Value, value: &str) -> Result<Vec<String>
     for (index, slot) in slots.iter().enumerate() {
         checks.push(format!(
             "{size}<={index} AND NOT ({})",
-            physical_empty(slot, &field(value, &format!("slot_{index}")), 0)?
+            physical_empty_with(slot, &field(value, &format!("slot_{index}")), 0, storage)?
         ));
         sql_budget(&checks)?;
     }

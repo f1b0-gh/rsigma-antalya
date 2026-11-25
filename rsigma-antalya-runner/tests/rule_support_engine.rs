@@ -38,6 +38,8 @@ mod ecspect_numeric;
 mod ecspect_recursive;
 #[path = "rule_support_engine/ecspect_sequences.rs"]
 mod ecspect_sequences;
+#[path = "rule_support_engine/ecspect_trees.rs"]
+mod ecspect_trees;
 #[path = "rule_support_engine/ecspect_tuples.rs"]
 mod ecspect_tuples;
 #[path = "rule_support_engine/ecspect_variants.rs"]

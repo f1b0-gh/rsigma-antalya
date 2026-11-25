@@ -36,6 +36,8 @@ mod ecspect_numeric;
 mod ecspect_sequences;
 #[path = "projected_iceberg/ecspect_states.rs"]
 mod ecspect_states;
+#[path = "projected_iceberg/ecspect_trees.rs"]
+mod ecspect_trees;
 #[path = "projected_iceberg/ecspect_tuples.rs"]
 mod ecspect_tuples;
 #[path = "projected_iceberg/ecspect_variants.rs"]

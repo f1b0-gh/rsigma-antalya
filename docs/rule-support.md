@@ -67,8 +67,13 @@ Compact and tagged variants reconstruct original values before union probing.
 Arm hashes, inactive payloads and sidecars are validated. An ambiguous original
 value is refused even if the SDK chose one physical arm. This reconstruction
 also supports dictionaries and mixed objects; it requires supported layouts
-throughout the retained document. Timestamp wrappers and shared tree fragments
-remain restrictions for this reconstruction path.
+throughout the retained document. Typed trees support direct storage and shared
+fragment pools, with exact scalar types, reordered/sparse node IDs, validated
+ownership and contiguous array positions. Each pooled fragment must be referenced
+once at its original occurrence pointer; unused fragments and hidden payloads
+are refused. Canonical validation of the reconstructed whole document has a
+depth-32 limit, independently of the SDK's depth-64 tree admission.
+Timestamp wrappers remain a restriction for this reconstruction path.
 
 Version 2 JSON text requires a physical nonnullable `String` payload. Recursive
 contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,

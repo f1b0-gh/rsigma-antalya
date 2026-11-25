@@ -101,9 +101,11 @@ fn correlation_planning_defaults_are_included_in_setting_byte_limits() -> Result
         + "optimize_group_by_function_keys".len()
         + 1
         + "optimize_and_compare_chain".len()
-        + 1;
+        + 1
+        + "max_query_size".len()
+        + "1048595".len();
     let limits = PreparationLimits {
-        max_settings: 3,
+        max_settings: 4,
         max_setting_bytes: bytes,
         ..Default::default()
     };
@@ -209,9 +211,9 @@ fn required_numeric_setting_is_bounded_and_cannot_be_disabled() -> Result<(), Te
         ),
         Err(Error::SettingConflict)
     ));
-    let bytes = "precise_float_parsing".len() + 1;
+    let bytes = "precise_float_parsing".len() + 1 + "max_query_size".len() + "1048595".len();
     let exact = PreparationLimits {
-        max_settings: 1,
+        max_settings: 2,
         max_setting_bytes: bytes,
         ..Default::default()
     };
@@ -490,5 +492,63 @@ fn correlation_event_preparation_retains_dispatch_identity_and_limits() -> Resul
         ),
         Err(Error::Limit(Resource::QueryBytes))
     ));
+    Ok(())
+}
+
+#[test]
+fn query_parser_bound_is_frozen_with_the_preparation_limit() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    for bound in [4096, 1_048_576] {
+        let limits = PreparationLimits {
+            max_query_bytes: bound,
+            ..Default::default()
+        };
+        let prepared = prepare_with_limits(&rules, backend(), BTreeMap::new(), limits)?;
+        let query = prepared.first().ok_or(TestError::Missing)?;
+        assert_eq!(
+            query.settings().get("max_query_size"),
+            Some(&(bound + "\nFORMAT ArrowStream".len()).to_string())
+        );
+        assert!(!query.sql().contains(" SETTINGS "));
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_query_parser_bound_is_enforced_before_authorization() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    let host = |value: &str| BTreeMap::from([("max_query_size".into(), value.into())]);
+    let prepared = prepare(&rules, backend(), host("4096"))?;
+    let exact =
+        prepared.first().ok_or(TestError::Missing)?.sql().len() + "\nFORMAT ArrowStream".len();
+    assert!(prepare(&rules, backend(), host(&exact.to_string())).is_ok());
+    assert!(matches!(
+        prepare(&rules, backend(), host(&(exact - 1).to_string())),
+        Err(Error::Limit(Resource::QueryBytes))
+    ));
+    assert_eq!(
+        prepared
+            .first()
+            .ok_or(TestError::Missing)?
+            .settings()
+            .get("max_query_size")
+            .map(String::as_str),
+        Some("4096")
+    );
+    assert!(matches!(
+        prepare(&rules, backend(), host("1")),
+        Err(Error::Limit(Resource::QueryBytes))
+    ));
+    assert!(matches!(
+        prepare(&rules, backend(), host("0")),
+        Err(Error::InvalidLimits)
+    ));
+    let error = prepare(&rules, backend(), host("invalid"))
+        .err()
+        .ok_or(TestError::Missing)?;
+    assert!(
+        std::error::Error::source(&error)
+            .is_some_and(|cause| cause.downcast_ref::<std::num::ParseIntError>().is_some())
+    );
     Ok(())
 }

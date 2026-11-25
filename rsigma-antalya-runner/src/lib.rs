@@ -61,6 +61,8 @@ pub enum Error {
     Serialization(#[from] serde_json::Error),
     #[error("invalid preparation limits")]
     InvalidLimits,
+    #[error("invalid query parser byte limit")]
+    QueryParserLimit(#[source] std::num::ParseIntError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,6 +451,27 @@ pub fn prepare_with_output(
             Entry::Occupied(_) => {}
         }
     }
+    // The HTTP parser reads this setting before SQL, including source prefixes.
+    // Match the already-enforced preparation ceiling and reserve the client's
+    // fixed format suffix; do not rely on the smaller server default.
+    if let Entry::Vacant(slot) = host_settings.entry("max_query_size".into()) {
+        let value = limits
+            .max_query_bytes
+            .checked_add(FORMAT_SUFFIX_BYTES)
+            .ok_or(Error::Limit(Resource::QueryBytes))?
+            .to_string();
+        setting_bytes = setting_bytes
+            .checked_add(slot.key().len())
+            .and_then(|bytes| bytes.checked_add(value.len()))
+            .ok_or(Error::Limit(Resource::SettingBytes))?;
+        check_limit(
+            setting_bytes,
+            limits.max_setting_bytes,
+            Resource::SettingBytes,
+        )?;
+        slot.insert(value);
+    }
+    let query_byte_limit = effective_query_limit(&host_settings, limits.max_query_bytes)?;
     check_limit(host_settings.len(), limits.max_settings, Resource::Settings)?;
     // Delegate reserved-setting checks to the client, before exposing a draft
     // to host authorization. The real SQL is moved into Query only at freeze.
@@ -476,7 +499,7 @@ pub fn prepare_with_output(
             return Err(Error::QueryCount);
         }
         let sql = result.queries.pop().ok_or(Error::QueryCount)?;
-        check_limit(sql.len(), limits.max_query_bytes, Resource::QueryBytes)?;
+        check_limit(sql.len(), query_byte_limit, Resource::QueryBytes)?;
         total_sql_bytes = total_sql_bytes
             .checked_add(sql.len())
             .ok_or(Error::Limit(Resource::TotalSqlBytes))?;
@@ -500,6 +523,26 @@ pub fn prepare_with_output(
         });
     }
     Ok(prepared)
+}
+
+// ApprovedSelect fixes ArrowStream; the HTTP client may append this suffix.
+const FORMAT_SUFFIX_BYTES: usize = "\nFORMAT ".len() + Format::ArrowStream.as_str().len();
+
+fn effective_query_limit(
+    settings: &BTreeMap<String, String>,
+    requested: usize,
+) -> Result<usize, Error> {
+    let Some(value) = settings.get("max_query_size") else {
+        return Ok(requested);
+    };
+    let parser = value.parse::<usize>().map_err(Error::QueryParserLimit)?;
+    if parser == 0 {
+        return Err(Error::InvalidLimits);
+    }
+    let sql = parser
+        .checked_sub(FORMAT_SUFFIX_BYTES)
+        .ok_or(Error::Limit(Resource::QueryBytes))?;
+    Ok(requested.min(sql))
 }
 
 fn check_limit(actual: usize, limit: usize, resource: Resource) -> Result<(), Error> {
