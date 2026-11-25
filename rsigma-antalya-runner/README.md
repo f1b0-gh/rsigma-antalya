@@ -277,8 +277,12 @@ Scalar-only and array-only contracts reject the other cardinality, including
 singleton lists. Compatible physical scalars, lists and tuples also work with
 `scalar_or_array`. Use `RSIGMA_ICEBERG_ECSPECT_CARDINALITY=1` with
 `qualified_cardinality_survive_` for the corresponding snapshot fixture.
-Variants, shared tree fragments and broader typed normalization remain
-unsupported. Complete validation of unrelated paths
+Numeric fields support `number` and checked Int64/UInt64 mappings.
+Number normalizes unsigned values in signed range to Int64, preserves larger
+UInt64 values, and retains Float64 bits. Range violations and float/string
+coercions are refused. This storage support does not change the upstream
+Float64 treatment of rule constants beyond Int64.
+Variants and shared tree fragments remain unsupported. Complete validation of unrelated paths
 still belongs to the host SDK publication gate.
 The existing limits of 16 path components, 64 columns and 128 KiB of projection
 SQL still apply. Large presence sidecars can reach engine memory limits before

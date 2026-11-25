@@ -81,10 +81,12 @@ fn scalar_type(layout: &Value, shape: &Shape) -> Result<&'static str, Projection
     Ok(match (kind(layout)?, shape.kind) {
         ("string", ScalarType::String) => "String",
         ("bool", ScalarType::Bool) => "Bool",
-        ("int64", ScalarType::Int64) => "Int64",
-        ("uint64", ScalarType::UInt64) => "UInt64",
-        ("uint64_decimal", ScalarType::UInt64) => "Decimal(20, 0)",
-        ("float64", ScalarType::Float64) => "Float64",
+        ("int64", ScalarType::Int64 | ScalarType::UInt64 | ScalarType::Number) => "Int64",
+        ("uint64", ScalarType::Int64 | ScalarType::UInt64 | ScalarType::Number) => "UInt64",
+        ("uint64_decimal", ScalarType::Int64 | ScalarType::UInt64 | ScalarType::Number) => {
+            "Decimal(20, 0)"
+        }
+        ("float64", ScalarType::Float64 | ScalarType::Number) => "Float64",
         _ => return Err(ProjectionError::Field),
     })
 }
@@ -418,7 +420,44 @@ impl Compiler {
             )
         } else {
             invalid.push(format!("{state}=2 AND (isNull({value}) OR {descendant})"));
-            let (tag, key, encoded) = match shape.kind {
+            let physical = kind(layout)?;
+            let logical = if shape.kind == ScalarType::Number {
+                match physical {
+                    "int64" => ScalarType::Int64,
+                    "uint64" | "uint64_decimal" => ScalarType::UInt64,
+                    "float64" => ScalarType::Float64,
+                    _ => return Err(ProjectionError::Field),
+                }
+            } else {
+                shape.kind
+            };
+            if physical == "uint64_decimal" {
+                invalid.push(format!("{state}=2 AND ifNull({value}<0 OR {value}>toDecimal128('18446744073709551615',0),false)"));
+            }
+            if logical == ScalarType::Int64 && matches!(physical, "uint64" | "uint64_decimal") {
+                invalid.push(format!(
+                    "{state}=2 AND ifNull({value}>toUInt64('9223372036854775807'),false)"
+                ));
+            }
+            if logical == ScalarType::UInt64 && physical == "int64" {
+                invalid.push(format!("{state}=2 AND ifNull({value}<0,false)"));
+            }
+            // Antalya eagerly evaluates decimal casts, and accurateCastOrNull
+            // can still throw DECIMAL_OVERFLOW. Clamp only the output operand;
+            // guards above always validate the original, unclamped value.
+            let integer_value = if physical == "uint64_decimal" {
+                let maximum = if logical == ScalarType::Int64 {
+                    "9223372036854775807"
+                } else {
+                    "18446744073709551615"
+                };
+                format!(
+                    "greatest(toDecimal128(0,0),least(toDecimal128('{maximum}',0),ifNull({value},0)))"
+                )
+            } else {
+                format!("ifNull({value},0)")
+            };
+            let (tag, key, encoded) = match logical {
                 ScalarType::String => {
                     invalid.push(format!(
                         "{state}=2 AND NOT ifNull(isValidUTF8({value}),true)"
@@ -430,13 +469,8 @@ impl Compiler {
                     )
                 }
                 ScalarType::Bool => (8, "b", format!("if(ifNull({value},false),'true','false')")),
-                ScalarType::Int64 => (3, "i", format!("toString(ifNull({value},0))")),
-                ScalarType::UInt64 => {
-                    if kind(layout)? == "uint64_decimal" {
-                        invalid.push(format!("{state}=2 AND ifNull({value}<0 OR {value}>toDecimal128('18446744073709551615',0),false)"));
-                    }
-                    (4, "u", format!("toString(toUInt64(ifNull({value},0)))"))
-                }
+                ScalarType::Int64 => (3, "i", format!("toString(toInt64({integer_value}))")),
+                ScalarType::UInt64 => (4, "u", format!("toString(toUInt64({integer_value}))")),
                 ScalarType::Float64 => {
                     invalid.push(format!("{state}=2 AND NOT ifNull(isFinite({value}),true)"));
                     (
@@ -453,8 +487,18 @@ impl Compiler {
                     return Err(ProjectionError::Field);
                 }
             };
+            let payload = format!("concat('{{\"t\":{tag},\"{key}\":',{encoded},'}}')");
+            // Canonical JSON Number first selects i64 for nonnegative integers
+            // in its domain; the physical unsigned storage does not choose the tag.
+            let payload = if shape.kind == ScalarType::Number && logical == ScalarType::UInt64 {
+                format!(
+                    "if(ifNull({value},0)<=toUInt64('9223372036854775807'),concat('{{\"t\":3,\"i\":',{encoded},'}}'),{payload})"
+                )
+            } else {
+                payload
+            };
             (
-                format!("concat('{{\"t\":{tag},\"{key}\":',{encoded},'}}')"),
+                payload,
                 None,
                 if shape.kind == ScalarType::String {
                     format!("toUInt64(272)+length(ifNull({value},''))")

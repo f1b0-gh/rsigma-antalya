@@ -58,8 +58,12 @@ pointers remain distinct; contradictory markers and invalid wrapper lengths
 are rejected.
 The retained SDK fixtures cover Parquet payload equality, rules, counts, source
 restoration, corrupt input and budget/type guards, plus Iceberg snapshots
-with hot/cold overlap and independent appended occurrences. Variants, shared tree fragments and broader typed normalization
-remain separate restrictions.
+with hot/cold overlap and independent appended occurrences. Retained numeric
+fields support `number` and checked signed/unsigned integer contracts.
+Unsigned values within Int64 range use the canonical signed Number tag; larger
+values retain UInt64. Float64 retains its bits, including negative zero.
+Out-of-range integer mappings and implicit string/float coercions are refused.
+Variants and shared tree fragments remain separate restrictions.
 
 Version 2 JSON text requires a physical nonnullable `String` payload. Recursive
 contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,
@@ -120,6 +124,9 @@ signed underflow and overflow; invalid strings do not match, and NaN satisfies
 no comparison. Floating rule literals use the evaluator's epsilon equality and
 are rendered by their bits, including parsed infinities/NaN. Numeric lists keep
 integer and float literals separate; `all` may match distinct array members.
+Unsigned rule constants beyond Int64 currently become Float64 in the upstream
+parser. Exact retained UInt64 storage does not remove that rule-literal limit;
+nearby large values can compare equal after floating conversion.
 JSON-text and declared-native whole-event keywords separately preserve serde JSON
 numeric spelling; raw flat-column and native-JSON keyword parity remains unqualified.
 

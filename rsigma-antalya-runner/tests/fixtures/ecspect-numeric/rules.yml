@@ -1,0 +1,16 @@
+title: negative
+name: negative
+id: 63000001-3333-4333-8333-333333333333
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {'Signed|lt': 0}, condition: s}
+---
+title: unsigned boundary
+id: 63000002-3333-4333-8333-333333333333
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {'Unsigned|gt': 9223372036854775807}, condition: s}
+---
+title: count
+id: 63000003-3333-4333-8333-333333333333
+correlation: {type: event_count, rules: [negative], timespan: 10s, window: tumbling, condition: {gte: 1}}
