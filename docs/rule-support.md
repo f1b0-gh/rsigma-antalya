@@ -7,7 +7,7 @@ checks succeed. Unsupported or ambiguous cases are refused rather than approxima
 | Area | Supported behavior | Conditions and limits |
 | --- | --- | --- |
 | Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier/regex subset; field references support nullable scalars and declared native scalar arrays when presence is preserved |
-| Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String or version 3 tagged JSON contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar/structured `fieldref` inside scopes; no implicit array traversal |
+| Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String or version 3 tagged JSON contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar/structured `fieldref` inside scopes; implicit key traversal through arrays |
 | Whole-event keywords | Recursive string/numeric leaves, independent values, Unicode casing, wildcard search, lists and negation | JSON-text, tagged JSON or declared native scalar/array columns; qualified search excludes undeclared fields and physical metadata; raw flat/native JSON semantics remain restricted |
 | Displayed fields | Literal mapped columns or canonical paths | Names resembling SQL expressions, aliases or `*` are treated literally; each displayed field must be declared |
 | Presence | Missing, explicit null, empty string and empty array remain distinguishable | JSON-text/tagged payload or explicit UInt8 state column; legacy SQL NULL cannot recover a lost distinction |
@@ -43,6 +43,14 @@ contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,
 4096 members per array and a 1 MiB payload. Projection has a cumulative 4 MiB
 structural/output budget, including declared-but-absent nested cells. Oversized
 integer tokens, duplicate JSON keys and implicit scalar coercions are rejected.
+JSON profiles also accept `type: number` and `scalar_or_array: true`, preserving
+numeric categories and per-event cardinality. Flat storage remains fixed-typed.
+Implicit paths preserve encounter order, duplicates and terminal array nesting:
+zero hits mean missing, one hit retains its value, several hits form an array.
+Within a member scope, lookup returns the first hit, matching the evaluator.
+Scalar predicates recurse through arrays; exact field references preserve their
+structure. Path and scalar walks enforce 64 steps, 65,536 visited nodes and
+4096 members per array. Exceeding these budgets fails the query explicitly.
 
 Flat state columns encode 0=missing, 1=null, 2=value and must all have exact UInt8
 metadata, including unused declared state columns. Invalid codes and inconsistent

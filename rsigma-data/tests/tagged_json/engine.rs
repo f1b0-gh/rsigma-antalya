@@ -2,7 +2,7 @@ use super::*;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-fn execute(sql: &str) -> TestResult<String> {
+pub(super) fn execute(sql: &str) -> TestResult<String> {
     let command = std::env::var("RSIGMA_CLICKHOUSE_LOCAL")?;
     let mut child = Command::new("sh")
         .args(["-c", &command])
@@ -35,7 +35,7 @@ fn engine_query(
     engine_query_storage(c, rule, rows, select, target, "JSON")
 }
 
-fn engine_query_storage(
+pub(super) fn engine_query_storage(
     c: &Contract,
     rule: &str,
     rows: &[Value],

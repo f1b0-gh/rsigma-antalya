@@ -86,6 +86,9 @@ fn scoped_and_positional_rules_are_qualified_against_member_shapes() -> TestResu
     for selection in [
         "    Connections[any]:\n      port: 443\n      label|exists: true",
         "    Connections[-1].port: 443",
+        "    Connections.port: 443",
+        "    Connections.metrics.ratio|gte: 0",
+        "    Connections.metrics[any]:\n      ratio|gte: 0",
         "    Connections[any]:\n      port|fieldref: User",
         "    Connections[any]:\n      metrics.ratio|fieldref|cased: User",
         "    Tags[all]: admin",
@@ -108,7 +111,7 @@ fn scoped_and_positional_rules_are_qualified_against_member_shapes() -> TestResu
     }
     for selection in [
         "    Connections[any]:\n      secret: x",
-        "    Connections.port: 443",
+        "    Connections.port[0]: 443",
         "    Connections[any]:\n      metrics[any]:\n        secret: x",
     ] {
         assert!(

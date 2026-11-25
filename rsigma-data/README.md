@@ -104,7 +104,8 @@ A version 2 contract selects exactly one of these profiles:
   predicates are qualified against member shapes. Exact field references support scalar and structured values, including scoped
   left operands. They resolve their right side at the event root; nested values
   retain types, array order and string case, independently of `cased`;
-  implicit array traversal is refused. Distinct counts exclude missing and
+  implicit paths collect terminal values in encounter order; scoped paths retain
+  the evaluator’s first-hit lookup. Distinct counts exclude missing and
   structured fields and include explicit null as the string key `null`; the literal string
   `"null"` has the same key, following evaluator semantics. Composite counts
   exclude rows with any missing/structured component and preserve component boundaries.
@@ -123,6 +124,16 @@ See [nested JSON](examples/nested-contract.json) and
 rejected during byte ingestion. `-0` is retained as floating negative zero and
 encoded as `-0.0`. Both guarded profiles require
 `short_circuit_function_evaluation=disable`; conflicting host settings fail.
+
+JSON text and tagged JSON also accept `type: number`, preserving each value as
+Int64, UInt64 or Float64. Integer tokens use Int64 when representable, then
+UInt64; floating tokens keep their binary64 value, including negative zero.
+`scalar_or_array: true` permits either a scalar/object or an array of that
+declared type, without wrapping scalars or flattening arrays. It is mutually
+exclusive with `array: true`. `nullable` still controls the whole field;
+`element_nullable` controls array members independently. These options work in
+nested properties too. Flat column profiles reject them. Existing contracts
+retain their identities and strict fixed-type/fixed-cardinality behavior.
 
 ## Version 3 tagged native JSON
 

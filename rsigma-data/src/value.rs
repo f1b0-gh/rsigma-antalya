@@ -172,6 +172,11 @@ impl Contract {
 }
 pub(crate) fn scalar(v: &Value, t: ScalarType) -> Option<TypedValue> {
     match t {
+        ScalarType::Number => v
+            .as_i64()
+            .map(TypedValue::Int64)
+            .or_else(|| v.as_u64().map(TypedValue::UInt64))
+            .or_else(|| scalar(v, ScalarType::Float64)),
         ScalarType::String => v.as_str().map(|v| TypedValue::String(v.into())),
         ScalarType::Bool => v.as_bool().map(TypedValue::Bool),
         ScalarType::Int64 => v.as_i64().map(TypedValue::Int64),

@@ -12,6 +12,8 @@ pub enum ScalarType {
     #[serde(rename = "uint64")]
     UInt64,
     Float64,
+    /// Preserve the original JSON integer or floating-point category.
+    Number,
     Object,
 }
 impl ScalarType {
@@ -22,7 +24,7 @@ impl ScalarType {
             Self::Int64 => "Int64",
             Self::UInt64 => "UInt64",
             Self::Float64 => "Float64",
-            Self::Object => "String",
+            Self::Object | Self::Number => "String",
         }
     }
 }
@@ -55,6 +57,8 @@ pub struct Field {
     pub kind: ScalarType,
     #[serde(default)]
     pub array: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scalar_or_array: bool,
     #[serde(default)]
     pub optional: bool,
     #[serde(default)]
@@ -170,7 +174,8 @@ impl Contract {
                 || f.path.is_empty()
                 || f.path.len() > 16
                 || f.path.iter().any(|s| !identifier(s))
-                || (!f.array && f.element_nullable)
+                || (!f.array && !f.scalar_or_array && f.element_nullable)
+                || (f.array && f.scalar_or_array)
             {
                 return Err(Error::Contract);
             }
@@ -184,7 +189,10 @@ impl Contract {
                     return Err(Error::Contract);
                 }
                 crate::shape::validate((&*f).into(), 0, &mut shape_nodes)?;
-            } else if f.kind == ScalarType::Object || !f.properties.is_empty() {
+            } else if matches!(f.kind, ScalarType::Object | ScalarType::Number)
+                || f.scalar_or_array
+                || !f.properties.is_empty()
+            {
                 return Err(Error::Contract);
             }
         }

@@ -204,6 +204,8 @@ fn qualification_refuses_a_conflicting_explicit_text_carrier() -> TestResult {
 
 #[path = "tagged_json/engine.rs"]
 mod engine;
+#[path = "tagged_json/variants.rs"]
+mod variants;
 
 #[test]
 fn native_shape_keeps_the_declared_maximum_object_depth() -> TestResult {
@@ -228,3 +230,6 @@ fn native_shape_keeps_the_declared_maximum_object_depth() -> TestResult {
     assert!(q.report().is_compatible(), "{:?}", q.report());
     Ok(())
 }
+
+#[path = "tagged_json/paths.rs"]
+mod paths;

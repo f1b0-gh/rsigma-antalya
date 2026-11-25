@@ -11,6 +11,7 @@ fn bind(name: &str, value: &str, body: &str) -> String {
 fn member(shape: &Shape) -> Shape {
     Shape {
         array: false,
+        scalar_or_array: false,
         optional: false,
         nullable: shape.element_nullable,
         element_nullable: false,
@@ -90,6 +91,9 @@ fn type_guards(
     value: &str,
     out: &mut Vec<String>,
 ) -> Result<(), ProjectionError> {
+    if shape.scalar_or_array {
+        return Err(ProjectionError::Field);
+    }
     if shape.array {
         if kind(layout)? != "list" {
             return Err(ProjectionError::Field);
@@ -272,7 +276,7 @@ impl Compiler {
                         format!("toString(reinterpretAsUInt64(ifNull({value},toFloat64(0))))"),
                     )
                 }
-                ScalarType::Object => return Err(ProjectionError::Field),
+                ScalarType::Object | ScalarType::Number => return Err(ProjectionError::Field),
             };
             (
                 format!("concat('{{\"t\":{tag},\"{key}\":',{encoded},'}}')"),
@@ -382,6 +386,7 @@ pub(super) fn payload(layout: &Value, contract: &Contract) -> Result<String, Pro
         let shape = Shape {
             kind: field.kind,
             array: field.array,
+            scalar_or_array: field.scalar_or_array,
             optional: field.optional,
             nullable: field.nullable,
             element_nullable: field.element_nullable,

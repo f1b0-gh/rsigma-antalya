@@ -11,6 +11,8 @@ pub struct Shape {
     pub kind: ScalarType,
     #[serde(default)]
     pub array: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scalar_or_array: bool,
     #[serde(default)]
     pub optional: bool,
     #[serde(default)]
@@ -22,8 +24,11 @@ pub struct Shape {
 }
 #[derive(Clone, Copy)]
 pub(crate) struct View<'a> {
+    // A path can collect several terminal values without changing their shape.
+    collected: bool,
     pub kind: ScalarType,
     pub array: bool,
+    pub scalar_or_array: bool,
     pub optional: bool,
     pub nullable: bool,
     pub element_nullable: bool,
@@ -32,8 +37,10 @@ pub(crate) struct View<'a> {
 impl<'a> From<&'a Field> for View<'a> {
     fn from(f: &'a Field) -> Self {
         Self {
+            collected: false,
             kind: f.kind,
             array: f.array,
+            scalar_or_array: f.scalar_or_array,
             optional: f.optional,
             nullable: f.nullable,
             element_nullable: f.element_nullable,
@@ -44,8 +51,10 @@ impl<'a> From<&'a Field> for View<'a> {
 impl<'a> From<&'a Shape> for View<'a> {
     fn from(f: &'a Shape) -> Self {
         Self {
+            collected: false,
             kind: f.kind,
             array: f.array,
+            scalar_or_array: f.scalar_or_array,
             optional: f.optional,
             nullable: f.nullable,
             element_nullable: f.element_nullable,
@@ -55,10 +64,21 @@ impl<'a> From<&'a Shape> for View<'a> {
 }
 impl View<'_> {
     pub(crate) fn member(mut self) -> Self {
-        if self.array {
+        if self.collected {
+            // With one hit, a terminal array supplies its elements; with several
+            // hits, each terminal array itself is a member of the collected value.
+            self.collected = false;
+            self.scalar_or_array |= self.array;
+            self.array = false;
+            self.nullable |= self.element_nullable;
+            self.optional = false;
+            return self;
+        }
+        if self.array || self.scalar_or_array {
             self.nullable = self.element_nullable;
         }
         self.array = false;
+        self.scalar_or_array = false;
         self.optional = false;
         self.element_nullable = false;
         self
@@ -69,7 +89,8 @@ pub(crate) fn validate(shape: View<'_>, depth: usize, nodes: &mut usize) -> Resu
     if depth > 10 || *nodes > 1024 || shape.properties.len() > 64 {
         return Err(Error::Limit);
     }
-    if (!shape.array && shape.element_nullable)
+    if (!shape.array && !shape.scalar_or_array && shape.element_nullable)
+        || (shape.array && shape.scalar_or_array)
         || (shape.kind != ScalarType::Object && !shape.properties.is_empty())
     {
         return Err(Error::Contract);
@@ -96,7 +117,7 @@ pub(crate) fn project_cell(
         None if shape.optional => Ok(Cell::Missing),
         Some(Value::Null) if shape.nullable => Ok(Cell::Null),
         None | Some(Value::Null) => Err(bad()),
-        Some(v) if shape.array => {
+        Some(v) if shape.array || (shape.scalar_or_array && v.is_array()) => {
             let items = v.as_array().ok_or_else(bad)?;
             if items.len() > 4096 {
                 return Err(Error::Limit);
@@ -180,8 +201,8 @@ fn path_ops(path: &str) -> Option<Vec<Op>> {
     }
     (ops.len() <= 32).then_some(ops)
 }
-/// Resolve the same explicit key/index paths as the JSON-text backend. A
-/// nullable/optional ancestor makes a descendant potentially absent. No fan-out.
+/// Resolve key/index paths, including implicit key traversal through arrays.
+/// Keep terminal cardinality separate from multiplicity collected along the path.
 pub(crate) fn lookup<'a>(
     contract: &'a Contract,
     scope: Option<View<'a>>,
@@ -201,25 +222,27 @@ pub(crate) fn lookup<'a>(
     let mut current = scope;
     let mut first = true;
     let mut absent = false;
+    let mut collected = false;
     let navigated = (|| {
         for op in ops {
             match op {
                 Op::Key(key) => {
-                    let next = if first {
+                    let next = if first && scope.is_none() {
                         get(&key)
                     } else {
                         let parent = current?;
-                        if parent.array || parent.kind != ScalarType::Object {
+                        if parent.kind != ScalarType::Object {
                             return None;
                         }
-                        absent |= parent.optional || parent.nullable;
+                        collected |= parent.array || parent.scalar_or_array || parent.collected;
+                        absent |= parent.optional || parent.nullable || collected;
                         parent.properties.get(&key).map(Into::into)
                     }?;
                     current = Some(next);
                 }
                 Op::Index => {
                     let array = current?;
-                    if !array.array {
+                    if !array.array && !array.scalar_or_array {
                         return None;
                     }
                     current = Some(array.member());
@@ -230,6 +253,8 @@ pub(crate) fn lookup<'a>(
         }
         let mut result = current?;
         result.optional |= absent;
+        // Scoped member lookup returns the first hit; root lookup collects all.
+        result.collected |= collected && scope.is_none();
         Some(result)
     })();
     match exact {
