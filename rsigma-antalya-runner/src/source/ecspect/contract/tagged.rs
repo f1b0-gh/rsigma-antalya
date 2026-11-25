@@ -4,6 +4,7 @@ use super::{kind, list, pointers, raw, str_literal};
 use crate::source::ecspect::{MAX_SQL, ProjectionError};
 use rsigma_data::{Contract, ScalarType, Shape};
 use serde_json::Value;
+mod cardinality;
 mod object;
 mod physical;
 mod sequence;
@@ -95,8 +96,21 @@ fn type_guards(
     value: &str,
     out: &mut Vec<String>,
 ) -> Result<(), ProjectionError> {
+    let wrapped = cardinality::wrapped(layout, shape)?;
     if shape.scalar_or_array {
-        return Err(ProjectionError::Field);
+        let mut normalized = shape.clone();
+        normalized.scalar_or_array = false;
+        normalized.array = cardinality::sequence(layout)?;
+        return type_guards(layout, &normalized, value, out);
+    }
+    if wrapped {
+        out.extend(tuple::types(layout, value)?);
+        return type_guards(
+            layout.get("items").ok_or(ProjectionError::Field)?,
+            &member(shape)?,
+            &format!("arrayElement({value},1)"),
+            out,
+        );
     }
     if shape.array || shape.kind == ScalarType::Array {
         let member = member(shape)?;
@@ -202,6 +216,38 @@ impl Compiler {
         ancestor_missing: &str,
         physical_present: &str,
     ) -> Result<String, ProjectionError> {
+        self.node_with_presence(
+            layout,
+            shape,
+            raw_value,
+            path,
+            cardinality::Presence {
+                ancestor_missing,
+                physical_present,
+                scalar_consumed: "false",
+            },
+        )
+    }
+
+    fn node_with_presence(
+        &mut self,
+        layout: &Value,
+        shape: &Shape,
+        raw_value: &str,
+        path: &str,
+        presence: cardinality::Presence<'_>,
+    ) -> Result<String, ProjectionError> {
+        let wrapped = cardinality::wrapped(layout, shape)?;
+        if shape.scalar_or_array && !cardinality::sequence(layout)? {
+            let mut normalized = shape.clone();
+            normalized.scalar_or_array = false;
+            return self.node_with_presence(layout, &normalized, raw_value, path, presence);
+        }
+        let cardinality::Presence {
+            ancestor_missing,
+            physical_present,
+            scalar_consumed,
+        } = presence;
         let id = self.next;
         self.next += 1;
         let input = format!("__rsigma_n{id}");
@@ -217,8 +263,17 @@ impl Compiler {
         let descendant = format!(
             "arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{prefix}),{markers})"
         );
+        let scalar = if wrapped {
+            format!("has({scalars},{path_value})")
+        } else {
+            "false".into()
+        };
         let mut invalid = vec![
-            format!("has({scalars},{path_value})"),
+            if wrapped {
+                format!("{scalar} AND ({state}!=2 OR length({value})!=1)")
+            } else {
+                format!("has({scalars},{path_value}) AND NOT ({scalar_consumed})")
+            },
             format!(
                 "{state} != 2 AND (NOT ({}) OR {descendant})",
                 physical_empty(layout, &value, 0)?
@@ -230,9 +285,26 @@ impl Compiler {
         if !shape.nullable {
             invalid.push(format!("{state}=1"));
         }
-        let (payload, child_binding, cost) = if shape.array || shape.kind == ScalarType::Array {
+        let (payload, child_binding, cost) = if shape.array
+            || shape.kind == ScalarType::Array
+            || shape.scalar_or_array
+            || wrapped
+        {
+            if wrapped && !shape.scalar_or_array {
+                invalid.push(format!("{state}=2 AND NOT ({scalar})"));
+            }
             let member = member(shape)?;
-            let (nodes, guards) = self.array_nodes(layout, &member, &value, &prefix, id)?;
+            let (nodes, guards) = self.array_nodes(
+                layout,
+                &member,
+                &value,
+                cardinality::Path {
+                    parent: &path_value,
+                    prefix: &prefix,
+                    scalar: &scalar,
+                },
+                id,
+            )?;
             invalid.push(format!(
                 "{state}=2 AND ({})",
                 joined(&guards, " OR ", "false")
@@ -243,25 +315,32 @@ impl Compiler {
             let component = format!(
                 "arrayElement(splitByChar('/',substring(__rsigma_marker,length({path_value})+2)),1)"
             );
-            invalid.push(format!("{state}=2 AND (arrayExists(__rsigma_child -> tupleElement(__rsigma_child,2),{children}) OR arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{prefix}) AND NOT has({indices},{component}),{markers}))"));
+            invalid.push(format!("{state}=2 AND (arrayExists(__rsigma_child -> tupleElement(__rsigma_child,2),{children}) OR (NOT ({scalar}) AND arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{prefix}) AND NOT has({indices},{component}),{markers})))"));
             let item_cost = if matches!(
                 member.kind,
                 ScalarType::Array | ScalarType::Tuple | ScalarType::Union
             ) || member.array
+                || member.scalar_or_array
             {
                 "tupleElement(__rsigma_child,3)"
             } else {
                 "if(tupleElement(__rsigma_child,1)='{\"t\":1}',tupleElement(__rsigma_child,3),toUInt64(tupleElement(__rsigma_child,3)-least(tupleElement(__rsigma_child,3),toUInt64(128))))"
             };
-            (
-                format!(
-                    "concat('{{\"t\":7,\"a\":[',arrayStringConcat(arrayMap(__rsigma_child -> tupleElement(__rsigma_child,1),{children}),','),']}}')"
-                ),
-                Some(nodes),
-                format!(
-                    "toUInt64(144)+arraySum(arrayMap(__rsigma_child -> {item_cost},{children}))"
-                ),
-            )
+            let array = format!(
+                "concat('{{\"t\":7,\"a\":[',arrayStringConcat(arrayMap(__rsigma_child -> tupleElement(__rsigma_child,1),{children}),','),']}}')"
+            );
+            let cost = format!(
+                "toUInt64(144)+arraySum(arrayMap(__rsigma_child -> {item_cost},{children}))"
+            );
+            let (payload, cost) = if wrapped {
+                (
+                    format!("if({scalar},tupleElement(arrayElement({children},1),1),{array})"),
+                    format!("if({scalar},tupleElement(arrayElement({children},1),3),{cost})"),
+                )
+            } else {
+                (array, cost)
+            };
+            (payload, Some(nodes), cost)
         } else if shape.kind == ScalarType::Tuple {
             let mut nodes = Vec::new();
             let mut bad = tuple::guards(layout, &value, shape.elements.len())?;

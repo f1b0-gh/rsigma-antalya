@@ -1,5 +1,7 @@
 //! Convert physical sequences into homogeneous tagged-node arrays.
-use super::{Compiler, ProjectionError, Shape, Value, kind, sql_budget, str_literal, tuple};
+use super::{
+    Compiler, ProjectionError, Shape, Value, cardinality, kind, sql_budget, str_literal, tuple,
+};
 
 impl Compiler {
     pub(super) fn array_nodes(
@@ -7,7 +9,7 @@ impl Compiler {
         layout: &Value,
         member: &Shape,
         value: &str,
-        prefix: &str,
+        path: cardinality::Path<'_>,
         id: usize,
     ) -> Result<(String, Vec<String>), ProjectionError> {
         if kind(layout)? == "list" {
@@ -16,7 +18,7 @@ impl Compiler {
                     layout.get("items").ok_or(ProjectionError::Field)?,
                     member,
                     value,
-                    prefix,
+                    path,
                     (id, 0),
                 )?,
                 vec![format!("length({value})>4096")],
@@ -31,7 +33,11 @@ impl Compiler {
                 item,
                 member,
                 &raw,
-                &format!("concat({prefix},{})", str_literal(&index.to_string())),
+                &format!(
+                    "concat({},{})",
+                    path.prefix,
+                    str_literal(&index.to_string())
+                ),
                 "false",
                 "true",
             )?);
@@ -51,7 +57,7 @@ impl Compiler {
                 tail,
                 member,
                 &tuple::field(value, "tail"),
-                prefix,
+                path,
                 (id, slots.len()),
             )?;
             format!("arrayConcat({fixed},{tail})")
@@ -66,19 +72,28 @@ impl Compiler {
         item: &Value,
         member: &Shape,
         value: &str,
-        prefix: &str,
+        path: cardinality::Path<'_>,
         position: (usize, usize),
     ) -> Result<String, ProjectionError> {
         let (id, offset) = position;
         let raw = format!("__rsigma_item{id}");
         let index = format!("__rsigma_index{id}");
-        let child = self.node(
+        let indexed = format!("concat({},toString({index}-1+{offset}))", path.prefix);
+        let pointer = if path.scalar == "false" {
+            indexed
+        } else {
+            format!("if({},{},{indexed})", path.scalar, path.parent)
+        };
+        let child = self.node_with_presence(
             item,
             member,
             &raw,
-            &format!("concat({prefix},toString({index}-1+{offset}))"),
-            "false",
-            "true",
+            &pointer,
+            cardinality::Presence {
+                ancestor_missing: "false",
+                physical_present: "true",
+                scalar_consumed: path.scalar,
+            },
         )?;
         Ok(format!(
             "arrayMap(({raw},{index}) -> {child},{value},arrayEnumerate({value}))"

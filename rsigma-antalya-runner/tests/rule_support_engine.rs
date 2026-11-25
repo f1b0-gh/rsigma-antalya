@@ -18,6 +18,8 @@ mod ecspect;
 mod ecspect_arrays;
 #[path = "support/ecspect_arrays.rs"]
 mod ecspect_arrays_fixture;
+#[path = "rule_support_engine/ecspect_cardinality.rs"]
+mod ecspect_cardinality;
 #[path = "rule_support_engine/ecspect_maps.rs"]
 mod ecspect_maps;
 #[path = "support/ecspect_maps.rs"]

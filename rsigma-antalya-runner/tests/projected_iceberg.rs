@@ -22,6 +22,8 @@ use uuid::Uuid;
 mod contributions;
 #[path = "projected_iceberg/ecspect_arrays.rs"]
 mod ecspect_arrays;
+#[path = "projected_iceberg/ecspect_cardinality.rs"]
+mod ecspect_cardinality;
 #[path = "projected_iceberg/ecspect_maps.rs"]
 mod ecspect_maps;
 #[path = "projected_iceberg/ecspect_native.rs"]

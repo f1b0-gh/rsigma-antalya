@@ -49,6 +49,13 @@ canonical tuple contract or a compatible homogeneous array contract. Physical
 lists can also supply canonical tuples when their length matches exactly.
 Conversions preserve nested lists and null positions, reject hidden payload in
 unused slots, and enforce physical types even when values are absent.
+Retained scalar/list wrappers preserve per-event cardinality under
+`scalar_or_array` contracts, including nested objects and lists. Scalar-only
+and array-only contracts refuse values with the other cardinality; singleton
+lists are not collapsed. Physical scalars, lists and tuples can also supply a
+compatible `scalar_or_array` field. Original scalar pointers and indexed list
+pointers remain distinct; contradictory markers and invalid wrapper lengths
+are rejected.
 The retained SDK fixtures cover Parquet payload equality, rules, counts, source
 restoration, corrupt input and budget/type guards, plus Iceberg snapshots
 with hot/cold overlap and independent appended occurrences. Variants, shared tree fragments and broader typed normalization

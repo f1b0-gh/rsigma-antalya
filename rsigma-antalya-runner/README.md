@@ -270,10 +270,19 @@ The `ecspect_tuples` test target includes a wide-descriptor budget regression.
 After building it with `cargo test --test ecspect_tuples --no-run`, Linux hosts
 can run `python3 scripts/check_projection_budget.py --test-binary /path/to/test-binary`
 to verify its typed refusal under a child-only 256 MiB address-space limit.
-Variants, shared tree fragments and logical scalar/list unions remain unsupported. Complete validation of unrelated paths
+Version 3 `scalar_or_array` fields preserve the cardinality of retained
+`scalar_or_list` wrappers, including nested objects and lists. Scalar values
+use their original sidecar pointer; list elements use indexed pointers.
+Scalar-only and array-only contracts reject the other cardinality, including
+singleton lists. Compatible physical scalars, lists and tuples also work with
+`scalar_or_array`. Use `RSIGMA_ICEBERG_ECSPECT_CARDINALITY=1` with
+`qualified_cardinality_survive_` for the corresponding snapshot fixture.
+Variants, shared tree fragments and broader typed normalization remain
+unsupported. Complete validation of unrelated paths
 still belongs to the host SDK publication gate.
 The existing limits of 16 path components, 64 columns and 128 KiB of projection
-SQL still apply. Source preflight ignores formatting whitespace between type
+SQL still apply. Large presence sidecars can reach engine memory limits before
+the canonical row limits. Source preflight ignores formatting whitespace between type
 tokens, while preserving quoted names, type parameters and column ordering
 inside nested types.
 

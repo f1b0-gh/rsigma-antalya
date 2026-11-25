@@ -9,6 +9,7 @@ async fn qualified_tuples_survive_snapshots_restore_and_hot_overlap() -> Result<
         descriptor: ecspect_tuples_fixture::DESCRIPTOR,
         rules: ecspect_tuples_fixture::RULES,
         expected: ecspect_tuples_fixture::expected,
+        counts: ["1", "2"],
         count_id: "60000003-3333-4333-8333-333333333333",
     })
     .await
@@ -26,6 +27,7 @@ pub(super) struct Fixture {
     pub descriptor: &'static [u8],
     pub rules: &'static str,
     pub expected: Expected,
+    pub counts: [&'static str; 2],
     pub count_id: &'static str,
 }
 
@@ -99,7 +101,7 @@ async fn run(fixture: &Fixture) -> Result<(), Error> {
         let expected = (fixture.expected)(appended)?;
         assert_eq!(
             expected.get(fixture.count_id),
-            Some(&vec![if appended { "2".into() } else { "1".into() }])
+            Some(&vec![fixture.counts[usize::from(appended)].to_owned()])
         );
         for overlap in [false, true] {
             let mut specs = vec![SourceSpec::projected(

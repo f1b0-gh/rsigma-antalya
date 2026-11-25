@@ -1,0 +1,16 @@
+title: named
+name: named
+id: 62000001-3333-4333-8333-333333333333
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {Name: alpha}, condition: s}
+---
+title: position
+id: 62000002-3333-4333-8333-333333333333
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {'Name[0]': alpha, 'Object.name': alpha}, condition: s}
+---
+title: count
+id: 62000003-3333-4333-8333-333333333333
+correlation: {type: event_count, rules: [named], timespan: 10s, window: tumbling, condition: {gte: 1}}
