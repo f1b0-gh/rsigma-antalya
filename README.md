@@ -50,7 +50,7 @@ checkpoint gaps, durable replay and duplicate alert delivery.
 - Detection predicates, nested events, count/numeric/temporal correlations,
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
 - Local validation: **1,713 SQL executions and 2 expected refusals**, plus
-  **21 Unicode/CRLF regex profiles**, **18 SQL/daemon scenarios and 3 clock-boundary
+  **21 Unicode/CRLF regex profiles**, **36 signed-clock profiles**, **18 SQL/daemon scenarios and 3 clock-boundary
   cases** using actual Normalizr output. Six periodic scenarios retain explicit coverage gaps. Runner tests
   cover native ECSpect Parquet and Iceberg snapshots with hot/cold overlap.
 - Support is still incomplete: raw flat/native JSON keywords, per-event chain

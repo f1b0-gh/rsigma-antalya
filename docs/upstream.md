@@ -91,11 +91,19 @@ before publishing, and keep local backups of work in progress.
 
 ## Evaluator state compatibility
 
-The patched evaluator exports correlation snapshot schema version 6. It retains
+The patched evaluator exports correlation snapshot schema version 7. It retains
 the monotone evaluation clock, computational contributions and original event
 evidence. Source, input-decoder, effective rule, routing and field-access semantics
 are bound to the state. Strict import validates the complete snapshot before
 mutation; duplicate wire keys and conflicting identities are refused.
+
+Event and evaluation clocks preserve signed Unix seconds, including dates before
+1970. Evaluator inputs are clamped symmetrically to half the Int64 range; window
+arithmetic uses wider integers. Numeric and ISO timestamp fields retain pre-epoch
+dates; numeric magnitudes above 10^12 are interpreted as milliseconds, and
+fractional times floor to the earlier integer second. Schema 7 binds this clock
+behavior: schema 6 clamped explicit negative times to zero and rejected negative
+event timestamp fields. Its retained state cannot recover those original clocks.
 
 Older or unversioned snapshots are rejected. Rebuild state by replaying retained
 events; do not relabel an old snapshot. Compatible live reload can retain

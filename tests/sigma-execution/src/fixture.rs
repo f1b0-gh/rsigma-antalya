@@ -84,11 +84,11 @@ pub fn load_cases() -> Result<Vec<Case>> {
         }
         for (index, event) in case.events.iter().enumerate() {
             if event.get("id").and_then(Value::as_u64) != Some(index as u64)
-                || event.get("t").and_then(Value::as_i64).is_none_or(|t| t < 0)
+                || event.get("t").and_then(Value::as_i64).is_none()
             {
                 return Err(Error::EventField {
                     case: case.id.clone(),
-                    field: "sequential id and nonnegative integer seconds t",
+                    field: "sequential id and signed integer seconds t",
                 });
             }
         }
@@ -143,13 +143,10 @@ impl Rejection {
 }
 
 pub fn timestamp(case: &Case, event: &Value) -> Result<i64> {
-    event["t"]
-        .as_i64()
-        .filter(|t| *t >= 0)
-        .ok_or_else(|| Error::EventField {
-            case: case.id.clone(),
-            field: "nonnegative integer timestamp",
-        })
+    event["t"].as_i64().ok_or_else(|| Error::EventField {
+        case: case.id.clone(),
+        field: "signed integer timestamp",
+    })
 }
 pub fn event_id(case: &Case, event: &Value) -> Result<u64> {
     event["id"].as_u64().ok_or_else(|| Error::EventField {

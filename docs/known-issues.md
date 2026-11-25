@@ -12,7 +12,7 @@ Sliding expiry uses a monotone watermark: the maximum timestamp admitted to
 correlation evaluation or supplied by explicit eviction. Decoder/filter/routing
 drops and errors do not enter that clock domain. It removes expired entries from every position while
 preserving arrival order and original evidence timestamps. Expired late input
-does not update correlation state. Snapshot schema 6 retains the watermark,
+does not update correlation state. Snapshot schema 7 retains the watermark,
 including when the retained correlation state is empty.
 
 Reproduction: the `late-outside-window` case in
@@ -23,11 +23,13 @@ contribution identities. The same campaign checks the inclusive cutoff and
 historical snapshot restore. The expired occurrence at time 0 remains missing
 SQL evaluation coverage; agreeing alert outputs do not establish completeness.
 
-General late-event parity remains unqualified: signed/fractional daemon clocks,
-tumbling/session late policies, chained emission clocks and replay corrections
-need separate contracts and tests. The finite whole-second sliding witness does
-not settle them. Do not rewrite timestamps or drop duplicate evidence to make
-outputs match.
+Signed whole-second clocks are covered by evaluator restart/eviction tests and
+the `signed_clock` SQL matrix, including epoch-crossing windows and chained
+contribution evidence. Fractional chain clocks remain refused. General late-event
+parity remains unqualified: tumbling/session late policies, per-trigger chained
+outputs and replay corrections need separate contracts and tests. These finite
+witnesses do not settle them. Do not rewrite timestamps or drop duplicate
+evidence to make outputs match.
 
 ## PIPELINE-COVERAGE-001: gaps between periodic evaluation windows
 

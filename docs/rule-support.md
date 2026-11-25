@@ -149,7 +149,7 @@ describes the standard correlation model.
 ## Correlation boundaries
 
 Chained replay requires fixed `as_of_unix_micros`, stable event IDs (1–1024 bytes),
-nonnegative whole-second timestamps, at most 4096 occurrences per intermediate
+signed whole-second timestamps (including dates before 1970), at most 4096 occurrences per intermediate
 group, ten correlation levels including the root and 64 intermediate nodes.
 Two detections may match one event, but their observations of its time and value
 must agree. Child emissions are deduplicated per emitted group, physical event and propagation

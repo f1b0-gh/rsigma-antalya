@@ -113,3 +113,7 @@ The fixture set is finite regression coverage, not a claim that every Sigma rule
 modifier, stateful combination, or input distribution is supported. These local
 table checks establish expression semantics; runner transport, Iceberg
 snapshots, authorization, performance and durable scheduling have separate tests.
+
+Signed-clock fixtures cover pre-epoch chains, epoch-aligned tumbling boundaries,
+sliding/session windows, nested child metrics and original-event evidence. Fixture
+`t` values are signed integer Unix seconds; subsecond chain parity is not claimed.

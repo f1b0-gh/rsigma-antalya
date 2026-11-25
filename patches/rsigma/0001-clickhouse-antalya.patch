@@ -1158,10 +1158,10 @@ index 0000000000000000000000000000000000000000..dc97274d66143d90189f5a107b53bcf1
 +}
 diff --git a/crates/rsigma-cli/tests/cli_snapshot_source.rs b/crates/rsigma-cli/tests/cli_snapshot_source.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..abda1d6ff157d5d0f958b799794804d6ee0c7aa3
+index 0000000000000000000000000000000000000000..193ea840d07ed6ec1433b7e2a4b4f88e22c01fa1
 --- /dev/null
 +++ b/crates/rsigma-cli/tests/cli_snapshot_source.rs
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,230 @@
 +//! Real daemon restarts retain only explicitly identified source state.
 +#![cfg(feature = "daemon")]
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
@@ -1342,6 +1342,52 @@ index 0000000000000000000000000000000000000000..abda1d6ff157d5d0f958b799794804d6
 +        assert_eq!(hit, explicit);
 +        if !explicit {
 +            assert!(String::from_utf8_lossy(&output.stderr).contains("daemon.state.source"));
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn signed_event_clocks_survive_real_direct_and_routed_restarts() -> Result<(), Error> {
++    for routed in [false, true] {
++        for timestamp_strings in [false, true] {
++            let dir = fixture()?;
++            std::fs::write(
++                dir.path().join("rules.yml"),
++                RULES.replace("timespan: 1h", "timespan: 5s"),
++            )?;
++            let mut flags = SOURCE.to_vec();
++            if routed {
++                flags.push("--schema-routing");
++            }
++            let times = if timestamp_strings {
++                [
++                    "\"1969-12-31T23:59:50Z\"",
++                    "\"1969-12-31T23:59:59Z\"",
++                    "\"1970-01-01T00:00:00Z\"",
++                ]
++            } else {
++                ["-10", "-1", "0"]
++            };
++            for (index, time) in times.iter().enumerate() {
++                let output = run(
++                    dir.path(),
++                    &flags,
++                    &format!("{{\"E\":\"match\",\"User\":\"alice\",\"timestamp\":{time}}}\n"),
++                )?;
++                successful(&output);
++                if index < 2 {
++                    assert!(
++                        output.stdout.is_empty(),
++                        "expired pre-epoch hit must not survive"
++                    );
++                } else {
++                    assert!(
++                        String::from_utf8_lossy(&output.stdout)
++                            .contains("\"aggregated_value\":2.0")
++                    );
++                }
++            }
 +        }
 +    }
 +    Ok(())
@@ -3687,7 +3733,7 @@ index 0000000000000000000000000000000000000000..ad9e178bfaa49908329e89dcaa7223a3
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..10bb58f799d67a7eccc5f726efa66a8a59f2929b
+index 0000000000000000000000000000000000000000..6f893532e7c71df24302ae0d562111c1054ab8f8
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
 @@ -0,0 +1,530 @@
@@ -4214,7 +4260,7 @@ index 0000000000000000000000000000000000000000..10bb58f799d67a7eccc5f726efa66a8a
 +    let entries = format!(
 +        "groupArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''){values}{origins}{evidence}))"
 +    );
-+    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR toUnixTimestamp64Micro(__rsigma_timestamp) < 0 OR modulo(toUnixTimestamp64Micro(__rsigma_timestamp), 1000000) != 0) > 0";
++    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR modulo(toUnixTimestamp64Micro(__rsigma_timestamp), 1000000) != 0) > 0";
 +    format!(
 +        "SELECT {}if(throwIf(count() > 4096 OR {invalid} OR length(groupUniqArray(4097)(ifNull(__rsigma_event_id, ''))) != count(), 'RSigma: chain input exceeds capacity or has invalid replay identity/time') = 0, arraySort({entries}), CAST([] AS Array(Tuple(Int64, String{types})))) AS __chain_entries FROM ({input}){}",
 +        columns_prefix(groups),
@@ -4223,7 +4269,7 @@ index 0000000000000000000000000000000000000000..10bb58f799d67a7eccc5f726efa66a8a
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c976c681bcadad7eb284178403b3e2c0edfb9850
+index 0000000000000000000000000000000000000000..a584110e32831651212d78b149d453b622f44350
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs
 @@ -0,0 +1,119 @@
@@ -4343,15 +4389,15 @@ index 0000000000000000000000000000000000000000..c976c681bcadad7eb284178403b3e2c0
 +
 +pub(super) fn checked_evidence(entries: &str, limit: u32) -> String {
 +    format!(
-+        "if(throwIf(length({entries}) > {limit} OR arrayExists(e -> length(e.1) NOT BETWEEN 1 AND 256 OR length(e.2) NOT BETWEEN 1 AND 1024 OR e.3 < 0 OR modulo(e.3,1000000) != 0, {entries}) OR length(arrayDistinct(arrayMap(e -> (e.1,e.2), {entries}))) != length({entries}) OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != length(arrayDistinct(arrayMap(e -> (e.2,e.3), {entries}))), 'RSigma: invalid chain contribution identities or contribution limit exceeded') = 0, arraySort({entries}), CAST([] AS {EVIDENCE_TYPE}))"
++        "if(throwIf(length({entries}) > {limit} OR arrayExists(e -> length(e.1) NOT BETWEEN 1 AND 256 OR length(e.2) NOT BETWEEN 1 AND 1024 OR modulo(e.3,1000000) != 0, {entries}) OR length(arrayDistinct(arrayMap(e -> (e.1,e.2), {entries}))) != length({entries}) OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != length(arrayDistinct(arrayMap(e -> (e.2,e.3), {entries}))), 'RSigma: invalid chain contribution identities or contribution limit exceeded') = 0, arraySort({entries}), CAST([] AS {EVIDENCE_TYPE}))"
 +    )
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..074164e87ba69d091be7f51d35fad09ef934ec27
+index 0000000000000000000000000000000000000000..e6345921d8c425ab0e1dd0dc9a5cacb315de3edb
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,317 @@
 +//! Replay intermediate count/distinct/numeric state before emitting child occurrences.
 +use super::chain_payload::Layout;
 +use super::{
@@ -4461,7 +4507,7 @@ index 0000000000000000000000000000000000000000..074164e87ba69d091be7f51d35fad09e
 +    let entries = format!(
 +        "groupArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), __chain_wave, rule_name, __chain_occurrence, ifNull({key}, ''), ifNull({number}, toFloat64(0)), toUInt8({valid}), __chain_order{extra}{evidence_input}))"
 +    );
-+    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR toUnixTimestamp64Micro(__rsigma_timestamp) < 0 OR modulo(toUnixTimestamp64Micro(__rsigma_timestamp), 1000000) != 0) > 0";
++    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR modulo(toUnixTimestamp64Micro(__rsigma_timestamp), 1000000) != 0) > 0";
 +    // Every occurrence of a physical event shares its timestamp. Raw detection
 +    // inputs must additionally agree on that event's value; child occurrences
 +    // can carry different metrics or groups for that same triggering event.
@@ -4516,9 +4562,18 @@ index 0000000000000000000000000000000000000000..074164e87ba69d091be7f51d35fad09e
 +        WindowMode::Sliding => {
 +            format!("arrayFilter(t -> toInt128(t.1) >= toInt128(e.1) - {window}, a.1)")
 +        }
-+        WindowMode::Tumbling => format!(
-+            "if(empty(a.1) OR intDiv(e.1, {window}) != intDiv(a.1[1].1, {window}), {empty}, a.1)"
-+        ),
++        WindowMode::Tumbling => {
++            // Integer division rounds toward zero; use signed epoch-aligned
++            // buckets so [-window, 0) never merges with [0, window).
++            let bucket = |time: &str| {
++                format!("toInt128({time}) - positiveModulo(toInt128({time}), toInt128({window}))")
++            };
++            format!(
++                "if(empty(a.1) OR ({}) != ({}), {empty}, a.1)",
++                bucket("e.1"),
++                bucket("a.1[1].1")
++            )
++        }
 +        WindowMode::Session => {
 +            let gap = backend.session_gap(rule)?;
 +            format!(
@@ -14709,10 +14764,10 @@ index 0000000000000000000000000000000000000000..e725259dea18dd10f89b2a77ac0c5489
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d10af27ea3a7803e34329cb7703ced7cee55643a
+index 0000000000000000000000000000000000000000..5638c78fd6f8f2176c0a3dcf43faa8650a3f6a4c
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
-@@ -0,0 +1,419 @@
+@@ -0,0 +1,424 @@
 +use super::*;
 +
 +fn yaml() -> &'static str {
@@ -14809,7 +14864,7 @@ index 0000000000000000000000000000000000000000..d10af27ea3a7803e34329cb7703ced7c
 +        "('same',fromUnixTimestamp64Micro(1000000),'alice','a'),('same',fromUnixTimestamp64Micro(2000000),'alice','a')",
 +        "(NULL,fromUnixTimestamp64Micro(1000000),'alice','a')",
 +        "('',fromUnixTimestamp64Micro(1000000),'alice','a')",
-+        "('one',fromUnixTimestamp64Micro(-1000000),'alice','a')",
++        "('one',fromUnixTimestamp64Micro(-1000001),'alice','a')",
 +        "('one',fromUnixTimestamp64Micro(1000001),'alice','a')",
 +    ] {
 +        let err = execute(&format!(
@@ -15012,7 +15067,7 @@ index 0000000000000000000000000000000000000000..d10af27ea3a7803e34329cb7703ced7c
 +    for (id, time) in [
 +        ("NULL", 1_000_000),
 +        ("''", 1_000_000),
-+        ("'one'", -1_000_000),
++        ("'one'", -1_000_001),
 +        ("'one'", 1_000_001),
 +    ] {
 +        let sql = format!(
@@ -15026,6 +15081,11 @@ index 0000000000000000000000000000000000000000..d10af27ea3a7803e34329cb7703ced7c
 +            "{id}/{time}: {error}"
 +        );
 +    }
++    // Whole signed seconds are valid, including direct inputs mixed with children.
++    let sql = format!(
++        "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String,sigma_metric String) ENGINE=Memory; INSERT INTO security_events VALUES ('one',fromUnixTimestamp64Micro(-1000000),'alice','a','2'); SELECT User,value_sum FROM ({query});"
++    );
++    assert_eq!(execute(&sql)?, "alice\t2\n");
 +    Ok(())
 +}
 +
@@ -21136,6 +21196,19 @@ index ccaa6afbf39335d13658dc5297c356a97319333a..9d90c20a832fe35f7fc324713e9fd3c7
  yaml_serde = "0.10"
  regex = "1"
  regex-syntax = "0.8"
+diff --git a/crates/rsigma-eval/README.md b/crates/rsigma-eval/README.md
+index 66f2b1ff549799d170518375523f05436563eb51..c2418e55a7a7bd06a0a7161073d11dcdadd9a8de 100644
+--- a/crates/rsigma-eval/README.md
++++ b/crates/rsigma-eval/README.md
+@@ -290,7 +290,7 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
+ ### Timestamp Extraction
+ 
+ - **Field priority list**: configurable ordered list of fields to try (default: `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`)
+-- **Format support**: RFC 3339, `%Y-%m-%dT%H:%M:%S` and `%Y-%m-%d %H:%M:%S` with an optional fractional second (read as UTC), epoch seconds, epoch milliseconds (auto-detected if value > 10^12). The time-part modifiers (`|hour`, `|day`, and the others) accept the same formats. For correlation, a value before 1970, a non-finite number, or a date past the representable range does not count as a timestamp, so the next timestamp field and then `timestamp_fallback` apply.
++- **Format support**: RFC 3339, `%Y-%m-%dT%H:%M:%S` and `%Y-%m-%d %H:%M:%S` with an optional fractional second (read as UTC), epoch seconds, epoch milliseconds (auto-detected if magnitude > 10^12). The time-part modifiers (`|hour`, `|day`, and the others) accept the same formats. Pre-epoch dates are retained and fractional epochs floor to the earlier second. Non-finite numbers and dates outside the representable range do not count as timestamps, so the next timestamp field and then `timestamp_fallback` apply.
+ - **Fallback policy**: `WallClock` (use `Utc::now()`, good for real-time streaming) or `Skip` (skip event from correlation, recommended for batch/replay)
+ 
+ ### Value Percentile
 diff --git a/crates/rsigma-eval/src/correlation/buffers.rs b/crates/rsigma-eval/src/correlation/buffers.rs
 index 6683cf771029b16bfdc7f440f5ccd58e3f75dbd3..c80743003820a38eb91b64e429ee4d802bb8c5cd 100644
 --- a/crates/rsigma-eval/src/correlation/buffers.rs
@@ -21652,7 +21725,7 @@ index c6e3f53a691b4ab2d007c63aa1981ab6915af8c5..2d154e3540f1a5f51aa7f70f190a8b3c
      pub generate: bool,
      /// Per-correlation suppression window in seconds, resolved from the
 diff --git a/crates/rsigma-eval/src/correlation/window.rs b/crates/rsigma-eval/src/correlation/window.rs
-index db421176eca7d619906f81939c5eb800f53de293..c9fe8b3ec7f9cc60c69f2a3bd55b759d94906287 100644
+index db421176eca7d619906f81939c5eb800f53de293..5ab19d9bee7e6e89870e1a579974a6b6f7e8c3fa 100644
 --- a/crates/rsigma-eval/src/correlation/window.rs
 +++ b/crates/rsigma-eval/src/correlation/window.rs
 @@ -1,6 +1,6 @@
@@ -21790,8 +21863,24 @@ index db421176eca7d619906f81939c5eb800f53de293..c9fe8b3ec7f9cc60c69f2a3bd55b759d
                  {
                      return None;
                  }
-@@ -394,7 +400,7 @@ pub fn apply_window_open(
-     let timespan = timespan_secs as i64;
+@@ -352,8 +358,10 @@ impl WindowState {
+ ///
+ /// Uses `rem_euclid` so negative timestamps align to the bucket below them
+ /// rather than toward zero.
+-fn bucket_start(ts: i64, timespan: i64) -> i64 {
+-    ts - ts.rem_euclid(timespan)
++fn bucket_start(ts: i64, timespan: u64) -> i128 {
++    // A bucket can start below i64::MIN even when its event is in range.
++    let ts = i128::from(ts);
++    ts - ts.rem_euclid(i128::from(timespan))
+ }
+ 
+ /// Outcome of a window's pre-insert maintenance for a new event.
+@@ -391,22 +399,25 @@ pub fn apply_window_open(
+     window: WindowMode,
+     gap_secs: Option<u64>,
+ ) -> WindowDecision {
+-    let timespan = timespan_secs as i64;
      match window {
          WindowMode::Sliding => {
 -            state.evict(ts - timespan);
@@ -21799,7 +21888,41 @@ index db421176eca7d619906f81939c5eb800f53de293..c9fe8b3ec7f9cc60c69f2a3bd55b759d
              WindowDecision::Extend
          }
          WindowMode::Tumbling => {
-@@ -478,20 +484,57 @@ pub(super) fn check_temporal_ordered(
+-            if timespan <= 0 {
++            if timespan_secs == 0 {
+                 return WindowDecision::Extend;
+             }
+             match state.latest_timestamp() {
+-                Some(last) if bucket_start(ts, timespan) > bucket_start(last, timespan) => {
++                Some(last)
++                    if bucket_start(ts, timespan_secs) > bucket_start(last, timespan_secs) =>
++                {
+                     state.clear();
+                     WindowDecision::Reset
+                 }
+-                Some(last) if bucket_start(ts, timespan) < bucket_start(last, timespan) => {
++                Some(last)
++                    if bucket_start(ts, timespan_secs) < bucket_start(last, timespan_secs) =>
++                {
+                     WindowDecision::Discard
+                 }
+                 _ => WindowDecision::Extend,
+@@ -415,10 +426,12 @@ pub fn apply_window_open(
+         WindowMode::Session => {
+             // `gap` is required for session windows; fall back to `timespan` if
+             // it is somehow absent so the window still has a bound.
+-            let gap = gap_secs.map(|g| g as i64).unwrap_or(timespan);
++            let gap = i128::from(gap_secs.unwrap_or(timespan_secs));
+             let reset = match (state.earliest_timestamp(), state.latest_timestamp()) {
+                 (Some(start), Some(last)) => {
+-                    (ts - last) > gap || (timespan > 0 && (ts - start) > timespan)
++                    i128::from(ts) - i128::from(last) > gap
++                        || (timespan_secs > 0
++                            && i128::from(ts) - i128::from(start) > i128::from(timespan_secs))
+                 }
+                 _ => false,
+             };
+@@ -478,20 +491,57 @@ pub(super) fn check_temporal_ordered(
  ///
  /// Each `Identifier` in the expression is treated as a rule reference — it's
  /// `true` if that rule has at least one hit in `rule_hits`.
@@ -22445,6 +22568,56 @@ index 0000000000000000000000000000000000000000..51cc8753113660ff4a99c779ca0db253
 +        Ok(())
 +    }
 +}
+diff --git a/crates/rsigma-eval/src/correlation_engine/introspect.rs b/crates/rsigma-eval/src/correlation_engine/introspect.rs
+index a32e1c5215cfbed02dfd99125c9d779267a0fa91..98787a37e6fe5a78432b045efb82f7cdcdf28c56 100644
+--- a/crates/rsigma-eval/src/correlation_engine/introspect.rs
++++ b/crates/rsigma-eval/src/correlation_engine/introspect.rs
+@@ -87,7 +87,7 @@ pub struct GroupStateInfo {
+     pub timespan_secs: u64,
+     /// Seconds until the oldest entry leaves the window, relative to the
+     /// latest observed event time (`earliest + timespan - latest`, clamped at
+-    /// zero).
++    /// zero and saturated at `i64::MAX`).
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub seconds_to_eviction: Option<i64>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+@@ -95,13 +95,19 @@ pub struct GroupStateInfo {
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub suppress_secs: Option<u64>,
+     /// Seconds remaining in the suppression window after the last alert,
+-    /// relative to the latest observed event time.
++    /// relative to the latest observed event time, saturated at `i64::MAX`.
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub suppression_remaining: Option<i64>,
+     /// The raw window state (timestamps / values), serialized as-is.
+     pub window: WindowState,
+ }
+ 
++// Keep the existing i64 output contract, saturating durations it cannot express.
++fn remaining_seconds(start: i64, duration: u64, now: i64) -> i64 {
++    (i128::from(start) + i128::from(duration) - i128::from(now)).clamp(0, i128::from(i64::MAX))
++        as i64
++}
++
+ impl<L> CorrelationEngine<L> {
+     /// Snapshot every compiled correlation and its live per-group window state.
+     pub fn introspect(&self) -> CorrelationStateSnapshot {
+@@ -170,13 +176,13 @@ impl<L> CorrelationEngine<L> {
+             let earliest = ws.earliest_timestamp();
+             let latest = ws.latest_timestamp();
+             let seconds_to_eviction = match (earliest, latest) {
+-                (Some(e), Some(l)) => Some((e + corr.timespan_secs as i64 - l).max(0)),
++                (Some(e), Some(l)) => Some(remaining_seconds(e, corr.timespan_secs, l)),
+                 _ => None,
+             };
+             let last_alert = self.last_alert.get(&(*ci, gk.clone())).copied();
+             let suppress_secs = corr.suppress_secs.or(self.config.suppress);
+             let suppression_remaining = match (last_alert, suppress_secs, latest) {
+-                (Some(la), Some(s), Some(l)) => Some((la + s as i64 - l).max(0)),
++                (Some(la), Some(s), Some(l)) => Some(remaining_seconds(la, s, l)),
+                 _ => None,
+             };
+ 
 diff --git a/crates/rsigma-eval/src/correlation_engine/migration.rs b/crates/rsigma-eval/src/correlation_engine/migration.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..5056ad307781a635c3770110633b1800c1862a56
@@ -22680,7 +22853,7 @@ index 0000000000000000000000000000000000000000..5056ad307781a635c3770110633b1800
 +    }
 +}
 diff --git a/crates/rsigma-eval/src/correlation_engine/mod.rs b/crates/rsigma-eval/src/correlation_engine/mod.rs
-index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b702039c7aed72 100644
+index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..cf1b932551e3d36a9f84031c511af69831ec60a8 100644
 --- a/crates/rsigma-eval/src/correlation_engine/mod.rs
 +++ b/crates/rsigma-eval/src/correlation_engine/mod.rs
 @@ -12,16 +12,35 @@
@@ -22728,20 +22901,25 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
  
  type RuleIdentity = (Option<String>, Option<String>);
  
-@@ -47,7 +68,11 @@ type RuleIdentity = (Option<String>, Option<String>);
+@@ -47,7 +68,16 @@ type RuleIdentity = (Option<String>, Option<String>);
  // =============================================================================
  
  /// Current snapshot schema version. Bump when the serialized format changes.
 -const SNAPSHOT_VERSION: u32 = 1;
++// Version 7 preserves signed pre-epoch event, window and evaluation times.
 +// Version 6 retains a monotone evaluation clock, even with no windows.
 +// Version 5 also binds state to effective rule and runtime definitions.
 +// Version 4 retained typed original contributions and child metric payloads.
 +// Earlier snapshots cannot reconstruct the computational provenance.
-+const SNAPSHOT_VERSION: u32 = 6;
++const SNAPSHOT_VERSION: u32 = 7;
++
++// Symmetric bounds keep any difference between admitted timestamps in i64.
++const MAX_TIMESTAMP: i64 = i64::MAX / 2;
++const MIN_TIMESTAMP: i64 = -MAX_TIMESTAMP;
  
  /// Parent hops evaluated after a first-level correlation fire in one event.
  /// The first-level result is produced by `feed_detections`; each loop
-@@ -73,6 +98,8 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
+@@ -73,6 +103,8 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
      engine: Engine<L>,
      /// Compiled correlation rules.
      correlations: Vec<CompiledCorrelation>,
@@ -22750,7 +22928,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      /// Maps rule ID/name -> indices into `correlations` that reference it.
      /// This allows quick lookup: "which correlations care about rule X?"
      rule_index: HashMap<String, Vec<usize>>,
-@@ -81,6 +108,15 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
+@@ -81,6 +113,15 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
      rule_ids: Vec<(Option<String>, Option<String>, String)>,
      /// Per-(correlation_index, group_key) window state.
      state: HashMap<(usize, GroupKey), WindowState>,
@@ -22766,7 +22944,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      /// Last alert timestamp per (correlation_index, group_key) for suppression.
      last_alert: HashMap<(usize, GroupKey), i64>,
      /// Per-(correlation_index, group_key) compressed event buffer (`Full` mode).
-@@ -103,13 +139,17 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
+@@ -103,13 +144,17 @@ pub struct CorrelationEngine<L = LogSourceExtractor> {
  impl CorrelationEngine {
      /// Create a new correlation engine with the given configuration.
      pub fn new(config: CorrelationConfig) -> Self {
@@ -22785,7 +22963,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      pub fn with_logsource_extractor(config: CorrelationConfig, extractor: L) -> Self {
          Self::with_engine(config, Engine::with_logsource_extractor(extractor))
      }
-@@ -118,9 +158,19 @@ impl<L> CorrelationEngine<L> {
+@@ -118,9 +163,19 @@ impl<L> CorrelationEngine<L> {
          CorrelationEngine {
              engine,
              correlations: Vec::new(),
@@ -22805,7 +22983,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
              last_alert: HashMap::new(),
              event_buffers: HashMap::new(),
              event_ref_buffers: HashMap::new(),
-@@ -131,6 +181,125 @@ impl<L> CorrelationEngine<L> {
+@@ -131,6 +186,125 @@ impl<L> CorrelationEngine<L> {
          }
      }
  
@@ -22931,7 +23109,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      /// Add a pipeline to the engine.
      ///
      /// Pipelines are applied to rules during `add_rule` / `add_collection`.
-@@ -161,6 +330,7 @@ impl<L> CorrelationEngine<L> {
+@@ -161,6 +335,7 @@ impl<L> CorrelationEngine<L> {
      /// detection engine. Correlation inherits logsource pruning, since
      /// `process_event` evaluates through this engine.
      pub fn set_logsource_extractor(&mut self, extractor: Option<L>) {
@@ -22939,7 +23117,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          self.engine.set_logsource_extractor(extractor);
      }
  
-@@ -190,44 +360,53 @@ impl<L> CorrelationEngine<L> {
+@@ -190,44 +365,53 @@ impl<L> CorrelationEngine<L> {
  
      /// Set the global correlation event mode.
      ///
@@ -23013,7 +23191,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      }
  
      /// Read `rsigma.*` custom attributes from a rule and apply them to the
-@@ -273,6 +452,23 @@ impl<L> CorrelationEngine<L> {
+@@ -273,6 +457,23 @@ impl<L> CorrelationEngine<L> {
  
      /// Add a single correlation rule.
      pub fn add_correlation(&mut self, corr: &CorrelationRule) -> Result<()> {
@@ -23037,7 +23215,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          let owned;
          let effective = if self.pipelines.is_empty() {
              corr
-@@ -285,11 +481,13 @@ impl<L> CorrelationEngine<L> {
+@@ -285,11 +486,13 @@ impl<L> CorrelationEngine<L> {
              &owned
          };
  
@@ -23055,7 +23233,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          if self.has_unbounded_long_window(&compiled) {
              log::warn!(
                  "Correlation '{}' has a {}s timespan and no per-group entry cap; \
-@@ -343,35 +541,53 @@ impl<L> CorrelationEngine<L> {
+@@ -343,35 +546,53 @@ impl<L> CorrelationEngine<L> {
      /// the whole collection. Without this batching, large rule sets
      /// (multi-thousand rules) hit an O(N²) rebuild cost on load.
      pub fn add_collection(&mut self, collection: &SigmaCollection) -> Result<()> {
@@ -23131,7 +23309,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          }
          self.validate_rule_refs()?;
          self.detect_correlation_cycles()?;
-@@ -518,7 +734,8 @@ impl<L> CorrelationEngine<L> {
+@@ -518,7 +739,8 @@ impl<L> CorrelationEngine<L> {
      /// per-schema engine and still feed every detection into one shared
      /// correlation store. Timestamp extraction and the `timestamp_fallback`
      /// policy match `process_event`. Rule identity is recovered as in
@@ -23141,7 +23319,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      pub fn correlate_detections(
          &mut self,
          event: &impl Event,
-@@ -528,7 +745,7 @@ impl<L> CorrelationEngine<L> {
+@@ -528,7 +750,7 @@ impl<L> CorrelationEngine<L> {
              .iter()
              .map(|detection| self.find_rule_identity(detection))
              .collect();
@@ -23150,7 +23328,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      }
  
      pub(crate) fn correlate_identified_detections(
-@@ -537,7 +754,7 @@ impl<L> CorrelationEngine<L> {
+@@ -537,7 +759,7 @@ impl<L> CorrelationEngine<L> {
          detections: Vec<IdentifiedEvaluation>,
      ) -> ProcessResult {
          let (all_detections, identities) = split_identified(detections);
@@ -23159,7 +23337,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      }
  
      fn correlate_with_identities(
-@@ -545,6 +762,7 @@ impl<L> CorrelationEngine<L> {
+@@ -545,6 +767,7 @@ impl<L> CorrelationEngine<L> {
          event: &impl Event,
          all_detections: Vec<EvaluationResult>,
          identities: Vec<RuleIdentity>,
@@ -23167,7 +23345,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      ) -> ProcessResult {
          let ts = match self.extract_event_timestamp(event) {
              Some(ts) => ts,
-@@ -556,10 +774,13 @@ impl<L> CorrelationEngine<L> {
+@@ -556,24 +779,38 @@ impl<L> CorrelationEngine<L> {
                  }
              },
          };
@@ -23180,9 +23358,13 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
 +    /// correlations admit the inclusive trailing interval at that clock;
 +    /// out-of-window inputs still receive stateless detection evaluation.
      ///
-     /// The timestamp is clamped to `[0, i64::MAX / 2]` to prevent overflow
-     /// when adding timespan durations internally.
-@@ -569,11 +790,22 @@ impl<L> CorrelationEngine<L> {
+-    /// The timestamp is clamped to `[0, i64::MAX / 2]` to prevent overflow
+-    /// when adding timespan durations internally.
++    /// Signed seconds preserve dates before 1970. The timestamp is clamped to
++    /// `[-i64::MAX / 2, i64::MAX / 2]`, keeping timestamp differences in range.
+     pub fn process_event_at<E: Event>(&mut self, event: &E, timestamp_secs: i64) -> ProcessResult
+     where
+         L: ExtractLogSource<E>,
      {
          let detections = self.engine.evaluate_identified(event);
          let (all_detections, identities) = split_identified(detections);
@@ -23206,7 +23388,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      /// Enables external parallelism: callers can run detection (via
      /// [`evaluate`](Self::evaluate)) in parallel, then feed results here
      /// sequentially for stateful correlation.
-@@ -593,7 +825,13 @@ impl<L> CorrelationEngine<L> {
+@@ -593,7 +830,13 @@ impl<L> CorrelationEngine<L> {
              .iter()
              .map(|detection| self.find_rule_identity(detection))
              .collect();
@@ -23221,12 +23403,13 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      }
  
      fn process_with_detection_identities(
-@@ -602,14 +840,25 @@ impl<L> CorrelationEngine<L> {
+@@ -602,14 +845,25 @@ impl<L> CorrelationEngine<L> {
          all_detections: Vec<EvaluationResult>,
          identities: Vec<RuleIdentity>,
          timestamp_secs: i64,
 +        origin: DetectionOrigin,
      ) -> ProcessResult {
+-        let timestamp_secs = timestamp_secs.clamp(0, i64::MAX / 2);
 +        let retained = self.has_snapshot_state();
 +        self.producer_binding.observe(origin, retained);
 +        self.source_binding.observe(retained);
@@ -23234,7 +23417,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
 +        self.event_binding.observe(event, retained);
 +        self.logsource_binding
 +            .observe(self.engine.logsource_extractor(), retained);
-         let timestamp_secs = timestamp_secs.clamp(0, i64::MAX / 2);
++        let timestamp_secs = timestamp_secs.clamp(MIN_TIMESTAMP, MAX_TIMESTAMP);
 +        let evaluation_time = self.clock.advance(timestamp_secs);
  
          // Memory management — evict before adding new state to enforce limit
@@ -23248,7 +23431,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          // Feed detection matches into correlations
          let mut correlations: Vec<EvaluationResult> = Vec::new();
          let mut fired_indices = Vec::new();
-@@ -619,6 +868,7 @@ impl<L> CorrelationEngine<L> {
+@@ -619,6 +873,7 @@ impl<L> CorrelationEngine<L> {
              timestamp_secs,
              &mut correlations,
              &mut fired_indices,
@@ -23256,7 +23439,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          );
  
          // Chain — parent firings go into a separate vec so we do not
-@@ -626,9 +876,8 @@ impl<L> CorrelationEngine<L> {
+@@ -626,9 +881,8 @@ impl<L> CorrelationEngine<L> {
          let mut chained = Vec::new();
          let mut chained_indices = Vec::new();
          self.chain_correlations(
@@ -23268,7 +23451,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
              &mut chained,
              &mut chained_indices,
          );
-@@ -722,7 +971,13 @@ impl<L> CorrelationEngine<L> {
+@@ -722,7 +976,13 @@ impl<L> CorrelationEngine<L> {
                      }
                  },
              };
@@ -23283,7 +23466,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          }
          results
      }
-@@ -772,6 +1027,7 @@ impl<L> CorrelationEngine<L> {
+@@ -772,6 +1032,7 @@ impl<L> CorrelationEngine<L> {
          ts: i64,
          out: &mut Vec<EvaluationResult>,
          fired_indices: &mut Vec<usize>,
@@ -23291,7 +23474,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      ) {
          // Collect all (corr_idx, rule_id, rule_name) tuples upfront to avoid
          // borrow conflicts between self.rule_ids and self.update_correlation.
-@@ -799,11 +1055,35 @@ impl<L> CorrelationEngine<L> {
+@@ -799,11 +1060,35 @@ impl<L> CorrelationEngine<L> {
              }
          }
  
@@ -23330,7 +23513,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
              }
          }
      }
-@@ -862,10 +1142,11 @@ impl<L> CorrelationEngine<L> {
+@@ -862,10 +1147,11 @@ impl<L> CorrelationEngine<L> {
          corr_idx: usize,
          event: &impl Event,
          ts: i64,
@@ -23345,7 +23528,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          // Borrow the correlation by reference — no cloning needed.  Rust allows
          // simultaneous &self.correlations and &mut self.state / &mut self.last_alert
          // because they are disjoint struct fields.
-@@ -878,6 +1159,7 @@ impl<L> CorrelationEngine<L> {
+@@ -878,6 +1164,7 @@ impl<L> CorrelationEngine<L> {
          let suppress_secs = corr.suppress_secs.or(self.config.suppress);
          let action = corr.action.unwrap_or(self.config.action_on_match);
          let event_mode = self.resolve_event_mode(corr_idx);
@@ -23353,7 +23536,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          let max_events = self.resolve_max_events(corr_idx);
          let max_group_entries = self.resolve_max_group_entries(corr_idx);
  
-@@ -895,11 +1177,15 @@ impl<L> CorrelationEngine<L> {
+@@ -895,11 +1182,15 @@ impl<L> CorrelationEngine<L> {
              .find(|identity| corr.rule_refs.iter().any(|rule_ref| rule_ref == identity))
              .unwrap_or("");
  
@@ -23372,7 +23555,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
  
          // Get or create window state
          let state_key = (corr_idx, group_key.clone());
-@@ -913,13 +1199,26 @@ impl<L> CorrelationEngine<L> {
+@@ -913,13 +1204,26 @@ impl<L> CorrelationEngine<L> {
          // `Reset` the event buffers below are cleared in sync; on `Discard`
          // (a late arrival in an earlier tumbling bucket) the event is dropped
          // without touching the state or buffers.
@@ -23402,7 +23585,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          // Push the new event into the state
          match corr_type {
              CorrelationType::EventCount => {
-@@ -930,6 +1229,8 @@ impl<L> CorrelationEngine<L> {
+@@ -930,6 +1234,8 @@ impl<L> CorrelationEngine<L> {
                      && let Some(key) = composite_value_count_key(event, fields)
                  {
                      state.push_value_count(ts, key);
@@ -23411,7 +23594,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                  }
              }
              CorrelationType::Temporal | CorrelationType::TemporalOrdered => {
-@@ -945,22 +1246,36 @@ impl<L> CorrelationEngine<L> {
+@@ -945,22 +1251,36 @@ impl<L> CorrelationEngine<L> {
                      && let Some(n) = value_to_f64_ev(&val)
                  {
                      state.push_numeric(ts, n);
@@ -23449,7 +23632,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                  let buf = self
                      .event_buffers
                      .entry(state_key.clone())
-@@ -970,10 +1285,9 @@ impl<L> CorrelationEngine<L> {
+@@ -970,10 +1290,9 @@ impl<L> CorrelationEngine<L> {
                  } else if reset {
                      buf.clear();
                  }
@@ -23462,7 +23645,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                  let buf = self
                      .event_ref_buffers
                      .entry(state_key.clone())
-@@ -983,18 +1297,18 @@ impl<L> CorrelationEngine<L> {
+@@ -983,18 +1302,18 @@ impl<L> CorrelationEngine<L> {
                  } else if reset {
                      buf.clear();
                  }
@@ -23485,7 +23668,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          );
  
          if let Some(agg_value) = fired {
-@@ -1003,7 +1317,7 @@ impl<L> CorrelationEngine<L> {
+@@ -1003,7 +1322,7 @@ impl<L> CorrelationEngine<L> {
              // Suppression check: skip if we've already alerted within the suppress window
              let suppressed = if let Some(suppress) = suppress_secs {
                  if let Some(&last_ts) = self.last_alert.get(&alert_key) {
@@ -23494,7 +23677,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                  } else {
                      false
                  }
-@@ -1013,24 +1327,28 @@ impl<L> CorrelationEngine<L> {
+@@ -1013,24 +1332,28 @@ impl<L> CorrelationEngine<L> {
  
              if !suppressed {
                  // Retrieve stored events / refs based on mode
@@ -23540,7 +23723,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                  };
  
                  // Only clone title/id/tags when we actually produce output
-@@ -1053,13 +1371,20 @@ impl<L> CorrelationEngine<L> {
+@@ -1053,13 +1376,20 @@ impl<L> CorrelationEngine<L> {
                          event_refs,
                      }),
                  };
@@ -23562,7 +23745,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                      if let Some(state) = self.state.get_mut(&alert_key) {
                          state.clear();
                      }
-@@ -1070,8 +1395,10 @@ impl<L> CorrelationEngine<L> {
+@@ -1070,8 +1400,10 @@ impl<L> CorrelationEngine<L> {
                          buf.clear();
                      }
                  }
@@ -23573,7 +23756,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      }
  
      /// IDs and names a fired correlation can be referenced by.
-@@ -1097,36 +1424,31 @@ impl<L> CorrelationEngine<L> {
+@@ -1097,36 +1429,31 @@ impl<L> CorrelationEngine<L> {
      /// set. Limits chain depth to 10 to prevent infinite loops.
      fn chain_correlations(
          &mut self,
@@ -23625,7 +23808,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                              }
                          }
                      }
-@@ -1134,7 +1456,8 @@ impl<L> CorrelationEngine<L> {
+@@ -1134,7 +1461,8 @@ impl<L> CorrelationEngine<L> {
              }
  
              let mut next_pending = Vec::new();
@@ -23635,7 +23818,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                  let corr = &self.correlations[corr_idx];
                  let corr_type = corr.correlation_type;
                  let timespan = corr.timespan_secs;
-@@ -1143,56 +1466,65 @@ impl<L> CorrelationEngine<L> {
+@@ -1143,56 +1471,65 @@ impl<L> CorrelationEngine<L> {
                  let level = corr.level;
                  let suppress_secs = corr.suppress_secs.or(self.config.suppress);
                  let action = corr.action.unwrap_or(self.config.action_on_match);
@@ -23724,7 +23907,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                      } else {
                          false
                      };
-@@ -1202,6 +1534,7 @@ impl<L> CorrelationEngine<L> {
+@@ -1202,6 +1539,7 @@ impl<L> CorrelationEngine<L> {
  
                      let corr = &self.correlations[corr_idx];
                      let fired_group_key = group_key.to_pairs(&corr.group_by);
@@ -23732,7 +23915,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                      let result = EvaluationResult {
                          header: RuleHeader {
                              rule_title: corr.title.clone(),
-@@ -1216,22 +1549,28 @@ impl<L> CorrelationEngine<L> {
+@@ -1216,22 +1554,28 @@ impl<L> CorrelationEngine<L> {
                              group_key: fired_group_key.clone(),
                              aggregated_value: agg_value,
                              timespan_secs: timespan,
@@ -23771,7 +23954,22 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                      }
                  }
              }
-@@ -1276,9 +1615,12 @@ impl<L> CorrelationEngine<L> {
+@@ -1256,11 +1600,11 @@ impl<L> CorrelationEngine<L> {
+     /// Extract a Unix epoch timestamp (seconds) from an event.
+     ///
+     /// Tries each configured timestamp field in order. Supports:
+-    /// - Numeric values (epoch seconds, or epoch millis if > 1e12)
++    /// - Numeric values (epoch seconds, or epoch millis if magnitude > 1e12)
+     /// - ISO 8601 strings (e.g., "2024-07-10T12:30:00Z")
+     ///
+-    /// Returns `None` if no field yields a valid timestamp; a value before
+-    /// 1970 or past the representable range does not count as one.
++    /// Returns `None` if no field yields a representable timestamp. Signed
++    /// dates before 1970 are valid; non-finite numbers are not.
+     fn extract_event_timestamp(&self, event: &impl Event) -> Option<i64> {
+         for field_name in &self.config.timestamp_fields {
+             if let Some(val) = event.get_field(field_name)
+@@ -1276,9 +1620,12 @@ impl<L> CorrelationEngine<L> {
      // State management
      // =========================================================================
  
@@ -23786,7 +23984,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      }
  
      /// Evict expired entries and remove empty states.
-@@ -1303,7 +1645,7 @@ impl<L> CorrelationEngine<L> {
+@@ -1303,18 +1650,17 @@ impl<L> CorrelationEngine<L> {
              if let Some(&(timespan, mode, gap)) = specs.get(corr_idx) {
                  match mode {
                      WindowMode::Sliding => {
@@ -23795,7 +23993,22 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                      }
                      WindowMode::Tumbling | WindowMode::Session => {
                          let staleness = if mode == WindowMode::Session {
-@@ -1330,7 +1672,7 @@ impl<L> CorrelationEngine<L> {
+                             gap.unwrap_or(timespan)
+                         } else {
+                             timespan
+-                        } as i64;
+-                        if state
+-                            .latest_timestamp()
+-                            .is_some_and(|last| now_secs - last > staleness)
+-                        {
++                        };
++                        if state.latest_timestamp().is_some_and(|last| {
++                            i128::from(now_secs) - i128::from(last) > i128::from(staleness)
++                        }) {
+                             state.clear();
+                         }
+                     }
+@@ -1330,7 +1676,7 @@ impl<L> CorrelationEngine<L> {
          self.event_buffers.retain(|key, buf| {
              if let Some(&(timespan, mode, _)) = specs.get(key.0) {
                  match mode {
@@ -23804,7 +24017,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                      WindowMode::Tumbling | WindowMode::Session => {
                          if !state.contains_key(key) {
                              return false;
-@@ -1343,7 +1685,7 @@ impl<L> CorrelationEngine<L> {
+@@ -1343,7 +1689,7 @@ impl<L> CorrelationEngine<L> {
          self.event_ref_buffers.retain(|key, buf| {
              if let Some(&(timespan, mode, _)) = specs.get(key.0) {
                  match mode {
@@ -23813,7 +24026,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                      WindowMode::Tumbling | WindowMode::Session => {
                          if !state.contains_key(key) {
                              return false;
-@@ -1354,6 +1696,16 @@ impl<L> CorrelationEngine<L> {
+@@ -1354,6 +1700,16 @@ impl<L> CorrelationEngine<L> {
              !buf.is_empty()
          });
  
@@ -23830,7 +24043,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          // Phase 2: Hard cap — if still over limit after time-based eviction (e.g.
          // high-cardinality traffic with long windows), drop the stalest entries
          // until we're at 90% capacity to avoid evicting on every single event.
-@@ -1391,6 +1743,7 @@ impl<L> CorrelationEngine<L> {
+@@ -1391,6 +1747,7 @@ impl<L> CorrelationEngine<L> {
              // Drop the stalest entries (and their associated event buffers)
              for key in stalest {
                  self.state.remove(&key);
@@ -23838,7 +24051,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
                  self.last_alert.remove(&key);
                  self.event_buffers.remove(&key);
                  self.event_ref_buffers.remove(&key);
-@@ -1408,7 +1761,7 @@ impl<L> CorrelationEngine<L> {
+@@ -1408,7 +1765,7 @@ impl<L> CorrelationEngine<L> {
              } else {
                  0
              };
@@ -23847,7 +24060,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
          });
      }
  
-@@ -1467,8 +1820,10 @@ impl<L> CorrelationEngine<L> {
+@@ -1467,8 +1824,10 @@ impl<L> CorrelationEngine<L> {
      /// Export all mutable correlation state as a serializable snapshot.
      ///
      /// The snapshot uses stable correlation identifiers (id > name > title)
@@ -23860,7 +24073,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      pub fn export_state(&self) -> CorrelationSnapshot {
          let mut windows: HashMap<String, Vec<(GroupKey, WindowState)>> = HashMap::new();
          for ((idx, gk), ws) in &self.state {
-@@ -1507,8 +1862,20 @@ impl<L> CorrelationEngine<L> {
+@@ -1507,8 +1866,20 @@ impl<L> CorrelationEngine<L> {
                  .push((gk.clone(), buf.clone()));
          }
  
@@ -23881,7 +24094,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
              windows,
              last_alert,
              event_buffers,
-@@ -1516,17 +1883,67 @@ impl<L> CorrelationEngine<L> {
+@@ -1516,17 +1887,67 @@ impl<L> CorrelationEngine<L> {
          }
      }
  
@@ -23956,7 +24169,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
  
          for (corr_id, groups) in snapshot.windows {
              if let Some(&idx) = id_to_idx.get(&corr_id) {
-@@ -1560,7 +1977,7 @@ impl<L> CorrelationEngine<L> {
+@@ -1560,7 +1981,7 @@ impl<L> CorrelationEngine<L> {
              }
          }
  
@@ -23965,7 +24178,7 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
      }
  
      /// Stable identifier for a correlation rule: prefers id, then name, then title.
-@@ -1571,15 +1988,6 @@ impl<L> CorrelationEngine<L> {
+@@ -1571,15 +1992,6 @@ impl<L> CorrelationEngine<L> {
              .or_else(|| corr.name.clone())
              .unwrap_or_else(|| corr.title.clone())
      }
@@ -23981,7 +24194,26 @@ index 2ab284eed5dd94277b4beeb5d84ec1df6acf36d2..2925072bc5729ce9cc71f6c732b70203
  }
  
  impl Default for CorrelationEngine {
-@@ -1647,26 +2055,31 @@ fn value_to_string_for_count(v: &EventValue) -> Option<String> {
+@@ -1623,15 +2035,13 @@ fn extract_event_ts(event: &impl Event, timestamp_fields: &[String]) -> Option<i
+ 
+ /// Parse an [`EventValue`] as a Unix epoch timestamp in seconds.
+ ///
+-/// Values before 1970, non-finite floats, and dates past the representable
+-/// range are `None`, so the next timestamp field or the fallback applies.
++/// Non-finite floats and dates outside the representable range are `None`,
++/// so the next timestamp field or the fallback applies. Signed dates are retained.
+ fn parse_timestamp_value(val: &EventValue) -> Option<i64> {
+     match val {
+         EventValue::Int(i) => epoch_seconds_from_int(*i),
+         EventValue::Float(f) => epoch_seconds_from_float(*f),
+-        EventValue::Str(s) => parse_timestamp_str(s)
+-            .map(|dt| dt.timestamp())
+-            .filter(|ts| *ts >= 0),
++        EventValue::Str(s) => parse_timestamp_str(s).map(|dt| dt.timestamp()),
+         _ => None,
+     }
+ }
+@@ -1647,26 +2057,31 @@ fn value_to_string_for_count(v: &EventValue) -> Option<String> {
  
  /// Build a composite distinct-key for `value_count` over one or more fields.
  ///
@@ -24095,7 +24327,7 @@ index 0000000000000000000000000000000000000000..30d459caebc1030e237a2700ac321719
 +}
 diff --git a/crates/rsigma-eval/src/correlation_engine/snapshot.rs b/crates/rsigma-eval/src/correlation_engine/snapshot.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a0d8ae64e463ab8578c8208ffde9fcd5ca3787c7
+index 0000000000000000000000000000000000000000..d8186bd2c3efe04fdd8c6343e98bd3dd1a784aa0
 --- /dev/null
 +++ b/crates/rsigma-eval/src/correlation_engine/snapshot.rs
 @@ -0,0 +1,487 @@
@@ -24347,7 +24579,7 @@ index 0000000000000000000000000000000000000000..a0d8ae64e463ab8578c8208ffde9fcd5
 +            });
 +        }
 +        if let Some(watermark) = snapshot.clock.watermark()
-+            && !(0..=i64::MAX / 2).contains(&watermark)
++            && !(super::MIN_TIMESTAMP..=super::MAX_TIMESTAMP).contains(&watermark)
 +        {
 +            return Err(SnapshotImportError::InvalidWatermark { watermark });
 +        }
@@ -24504,7 +24736,7 @@ index 0000000000000000000000000000000000000000..a0d8ae64e463ab8578c8208ffde9fcd5
 +        let watermark = snapshot.clock.watermark();
 +        let validate_time = |rule_id: &str, group: &GroupKey, timestamp: Option<i64>| {
 +            if let Some(timestamp) = timestamp
-+                && !(0..=i64::MAX / 2).contains(&timestamp)
++                && !(super::MIN_TIMESTAMP..=super::MAX_TIMESTAMP).contains(&timestamp)
 +            {
 +                return Err(state_error(
 +                    rule_id,
@@ -25372,10 +25604,60 @@ index 0000000000000000000000000000000000000000..a4304ce00f927e3b835de2fc34942b88
 +    }
 +}
 diff --git a/crates/rsigma-eval/src/correlation_engine/tests.rs b/crates/rsigma-eval/src/correlation_engine/tests.rs
-index 849cfb2ec0e3c715949aa380a6d485bb43f8454e..e795652ce91d5c074c9ee3be2accfe9c4bb7e7f6 100644
+index 849cfb2ec0e3c715949aa380a6d485bb43f8454e..84f37b56834ecfc613296572bf9a722405e8ba92 100644
 --- a/crates/rsigma-eval/src/correlation_engine/tests.rs
 +++ b/crates/rsigma-eval/src/correlation_engine/tests.rs
-@@ -3127,7 +3127,7 @@ level: high
+@@ -62,18 +62,21 @@ fn test_parse_timestamp_every_form() {
+         (json!(1720614600500_i64), Some(1720614600)),
+         (json!(1720614600.5), Some(1720614600)),
+         (json!("garbage"), None),
+-        (json!(-1), None),
+-        (json!(-1720614600500_i64), None),
+-        (json!(-0.5), None),
++        (json!(-1), Some(-1)),
++        (json!(-1720614600500_i64), Some(-1720614601)),
++        (json!(-0.5), Some(-1)),
+         (json!(1e300), None),
+         (json!(u64::MAX), None),
+         (json!(i64::MAX), None),
+-        (json!("1969-12-31T23:59:59Z"), None),
++        (json!("1969-12-31T23:59:59Z"), Some(-1)),
+     ] {
+         let event = json!({ "ts": val });
+         let event = JsonEvent::borrow(&event);
+-        let field = event.get_field("ts").unwrap();
+-        assert_eq!(parse_timestamp_value(&field), expected, "{val}");
++        assert_eq!(
++            event.get_field("ts").as_ref().map(parse_timestamp_value),
++            Some(expected),
++            "{val}"
++        );
+     }
+ }
+ 
+@@ -121,10 +124,10 @@ fn test_extract_timestamp_skips_out_of_range_fields() {
+     let engine = CorrelationEngine::new(config);
+ 
+     for bad in [
+-        json!(-5),
++        json!(i64::MIN),
+         json!(1e300),
+         json!(i64::MAX),
+-        json!("1900-01-01T00:00:00Z"),
++        json!("999999-01-01T00:00:00Z"),
+     ] {
+         let v = json!({"@timestamp": bad, "timestamp": 1720613400});
+         let event = JsonEvent::borrow(&v);
+@@ -173,7 +176,7 @@ level: high
+     });
+     engine.add_collection(&collection).unwrap();
+ 
+-    for ts in [json!(-100), json!(-200), json!(1e300), json!(1e301)] {
++    for ts in [json!(i64::MIN), json!(i64::MAX), json!(1e300), json!(1e301)] {
+         let v = json!({"action": "click", "User": "alice", "@timestamp": ts});
+         let event = JsonEvent::borrow(&v);
+         let r = engine.process_event(&event);
+@@ -3127,7 +3130,7 @@ level: high
  #[test]
  fn test_chaining_in_full_event_mode() {
      // Child results carry retained events in full mode; the chained parent
@@ -25384,7 +25666,7 @@ index 849cfb2ec0e3c715949aa380a6d485bb43f8454e..e795652ce91d5c074c9ee3be2accfe9c
      let yaml = r#"
  title: click
  id: det-rule
-@@ -3186,7 +3186,7 @@ level: high
+@@ -3186,7 +3189,7 @@ level: high
          panic!("expected A then chained B, got {bodies:?}");
      };
      assert_eq!(a.events.as_ref().map(Vec::len), Some(3));
@@ -25393,7 +25675,7 @@ index 849cfb2ec0e3c715949aa380a6d485bb43f8454e..e795652ce91d5c074c9ee3be2accfe9c
      assert_eq!(b.group_key, [("User".to_string(), "alice".to_string())]);
      assert_eq!(b.aggregated_value, 2.0);
  }
-@@ -4351,3 +4351,33 @@ score: 42
+@@ -4351,3 +4354,33 @@ score: 42
      );
      assert!(!det.header.custom_attributes.contains_key("title"));
  }
@@ -25428,7 +25710,7 @@ index 849cfb2ec0e3c715949aa380a6d485bb43f8454e..e795652ce91d5c074c9ee3be2accfe9c
 +    Ok(())
 +}
 diff --git a/crates/rsigma-eval/src/correlation_engine/types.rs b/crates/rsigma-eval/src/correlation_engine/types.rs
-index 395142153a4f7b9553473faf2b1f6abf41c94387..9a7771d032f047cf6e9f1e12e26f4f9b33232a48 100644
+index 395142153a4f7b9553473faf2b1f6abf41c94387..2f72724fad515c190633105fb798ff9b6dff890a 100644
 --- a/crates/rsigma-eval/src/correlation_engine/types.rs
 +++ b/crates/rsigma-eval/src/correlation_engine/types.rs
 @@ -2,6 +2,7 @@ use std::collections::HashMap;
@@ -25538,7 +25820,7 @@ index 395142153a4f7b9553473faf2b1f6abf41c94387..9a7771d032f047cf6e9f1e12e26f4f9b
 +        }
 +    }
 +    pub(super) fn advance(&mut self, time: i64) -> i64 {
-+        let time = time.clamp(0, i64::MAX / 2);
++        let time = time.clamp(super::MIN_TIMESTAMP, super::MAX_TIMESTAMP);
 +        let watermark = self.watermark().map_or(time, |previous| previous.max(time));
 +        *self = Self::Watermark(watermark);
 +        watermark
@@ -26800,6 +27082,30 @@ index 0000000000000000000000000000000000000000..4c0e04188c8144912932c4296d770b2e
 +        self.mixed = false;
 +    }
 +}
+diff --git a/crates/rsigma-eval/src/matcher/helpers.rs b/crates/rsigma-eval/src/matcher/helpers.rs
+index ae7fe61af5064ff024f63bfe176accef044ccd58..5a78b2afbfa0b9247380ac09c8a0ef34a44cd517 100644
+--- a/crates/rsigma-eval/src/matcher/helpers.rs
++++ b/crates/rsigma-eval/src/matcher/helpers.rs
+@@ -8,7 +8,7 @@ use rsigma_ir::NumericLiteral;
+ 
+ use super::{ExpandPart, TimePart};
+ use crate::event::{Event, EventValue};
+-use crate::timestamp::{normalize_epoch, parse_timestamp_str};
++use crate::timestamp::{epoch_seconds_from_float, epoch_seconds_from_int, parse_timestamp_str};
+ 
+ /// Lowercase a `&str` with minimal allocation, falling back to full Unicode case
+ /// folding only when the input contains non-ASCII bytes.
+@@ -222,8 +222,8 @@ pub fn parse_expand_template(s: &str) -> Vec<ExpandPart> {
+ pub(super) fn extract_timestamp_part(value: &EventValue, part: TimePart) -> Option<i64> {
+     let dt = match value {
+         EventValue::Str(s) => parse_timestamp_str(s)?,
+-        EventValue::Int(n) => chrono::DateTime::from_timestamp(normalize_epoch(*n), 0)?,
+-        EventValue::Float(f) => chrono::DateTime::from_timestamp(normalize_epoch(*f as i64), 0)?,
++        EventValue::Int(n) => chrono::DateTime::from_timestamp(epoch_seconds_from_int(*n)?, 0)?,
++        EventValue::Float(f) => chrono::DateTime::from_timestamp(epoch_seconds_from_float(*f)?, 0)?,
+         _ => return None,
+     };
+     Some(extract_part_from_datetime(&dt, part))
 diff --git a/crates/rsigma-eval/src/matcher/mod.rs b/crates/rsigma-eval/src/matcher/mod.rs
 index 6cdf4f01e2527f846f1efa20c9bc839316600dc6..74b16741f8d6f70473d7bdf0f3105cf2572a6b7e 100644
 --- a/crates/rsigma-eval/src/matcher/mod.rs
@@ -27750,6 +28056,81 @@ index 0000000000000000000000000000000000000000..40ee5a9c18e70a21cbb3c7124f20f4d8
 +{
 +    T::deserialize(Checked(d))
 +}
+diff --git a/crates/rsigma-eval/src/timestamp.rs b/crates/rsigma-eval/src/timestamp.rs
+index 9abbd4a4451991c026ad5a70f576384c9a2b1919..41bd1e1243e8a607468a4ed0dbeff5c735604852 100644
+--- a/crates/rsigma-eval/src/timestamp.rs
++++ b/crates/rsigma-eval/src/timestamp.rs
+@@ -3,25 +3,22 @@
+ 
+ use chrono::{DateTime, NaiveDateTime, Utc};
+ 
+-/// Epoch values above this are milliseconds rather than seconds.
++/// Epoch magnitudes above this are milliseconds rather than seconds.
+ const EPOCH_MILLIS_THRESHOLD: i64 = 1_000_000_000_000;
+ 
+-/// Normalize an epoch value to seconds, treating values above 10^12 as
+-/// milliseconds.
++/// Normalize an epoch value to seconds, treating magnitudes above 10^12 as
++/// milliseconds. Floor toward the earlier second, including before 1970.
+ pub(crate) fn normalize_epoch(v: i64) -> i64 {
+-    if v > EPOCH_MILLIS_THRESHOLD {
+-        v / 1000
++    if !(-EPOCH_MILLIS_THRESHOLD..=EPOCH_MILLIS_THRESHOLD).contains(&v) {
++        v.div_euclid(1000)
+     } else {
+         v
+     }
+ }
+ 
+-/// An integer epoch (seconds, or milliseconds above 10^12) in seconds, or
+-/// `None` when it is negative or later than the latest representable date.
++/// An integer epoch (seconds, or milliseconds when magnitude exceeds 10^12),
++/// or `None` outside the representable date range.
+ pub(crate) fn epoch_seconds_from_int(v: i64) -> Option<i64> {
+-    if v < 0 {
+-        return None;
+-    }
+     let secs = normalize_epoch(v);
+     DateTime::from_timestamp(secs, 0).map(|_| secs)
+ }
+@@ -29,10 +26,17 @@ pub(crate) fn epoch_seconds_from_int(v: i64) -> Option<i64> {
+ /// A float epoch like [`epoch_seconds_from_int`], also rejecting NaN and
+ /// infinities.
+ pub(crate) fn epoch_seconds_from_float(v: f64) -> Option<i64> {
+-    if !v.is_finite() || v < 0.0 || v >= i64::MAX as f64 {
++    // Choose the unit before rounding: 10^12 + 0.5 is already milliseconds.
++    let seconds = if v.abs() > EPOCH_MILLIS_THRESHOLD as f64 {
++        v / 1000.0
++    } else {
++        v
++    };
++    if !seconds.is_finite() || seconds < i64::MIN as f64 || seconds >= i64::MAX as f64 {
+         return None;
+     }
+-    epoch_seconds_from_int(v as i64)
++    let seconds = seconds.floor() as i64;
++    DateTime::from_timestamp(seconds, 0).map(|_| seconds)
+ }
+ 
+ /// Parse a timestamp string: RFC 3339, or `YYYY-MM-DD` followed by `T` or a
+@@ -92,14 +96,14 @@ mod tests {
+     fn epoch_values_outside_the_representable_range_are_rejected() {
+         assert_eq!(epoch_seconds_from_int(0), Some(0));
+         assert_eq!(epoch_seconds_from_int(1720614600500), Some(1720614600));
+-        assert_eq!(epoch_seconds_from_int(-1), None);
++        assert_eq!(epoch_seconds_from_int(-1), Some(-1));
+         assert_eq!(epoch_seconds_from_int(i64::MIN), None);
+         assert_eq!(epoch_seconds_from_int(i64::MAX), None);
+ 
+         assert_eq!(epoch_seconds_from_float(1720614600.5), Some(1720614600));
+         for v in [
+-            -0.5,
+-            -1e12,
++            -1e19,
++            -1e300,
+             f64::NAN,
+             f64::INFINITY,
+             f64::NEG_INFINITY,
 diff --git a/crates/rsigma-eval/tests/chained_contributions.rs b/crates/rsigma-eval/tests/chained_contributions.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..b84fc32f71f8c3b4a554055eeaba58be227f69ec
@@ -31718,7 +32099,7 @@ index 0000000000000000000000000000000000000000..ebcec8b0c14b4a3bc1b116bba47575b6
 +}
 diff --git a/crates/rsigma-eval/tests/snapshot_validation.rs b/crates/rsigma-eval/tests/snapshot_validation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cfe9e6575b49785100e686f9242ddbb9ea42b1e1
+index 0000000000000000000000000000000000000000..4547543a2463a8d2f707bb502db410d6f0dd5573
 --- /dev/null
 +++ b/crates/rsigma-eval/tests/snapshot_validation.rs
 @@ -0,0 +1,499 @@
@@ -32128,7 +32509,7 @@ index 0000000000000000000000000000000000000000..cfe9e6575b49785100e686f9242ddbb9
 +}
 +
 +#[test]
-+fn restored_clock_domain_rejects_negative_interior_window_entries() -> Result<(), Error> {
++fn restored_clock_domain_rejects_out_of_range_interior_window_entries() -> Result<(), Error> {
 +    for (kind, window_path, condition) in [
 +        (
 +            "event_count",
@@ -32155,7 +32536,7 @@ index 0000000000000000000000000000000000000000..cfe9e6575b49785100e686f9242ddbb9
 +            .replace("type: event_count", &format!("type: {kind}"))
 +            .replace("timespan: 10s", "timespan: 10s, window: session, gap: 5s")
 +            .replace("gte: 1", condition);
-+        for invalid in [i64::MIN, -1, i64::MAX / 2 + 1, i64::MAX] {
++        for invalid in [i64::MIN, -i64::MAX / 2 - 1, i64::MAX / 2 + 1, i64::MAX] {
 +            let mut original = engine(&yaml, CorrelationEventMode::None)?;
 +            feed(&mut original, "alice", 2, 100);
 +            feed(&mut original, "alice", 3, 101);
@@ -32199,7 +32580,7 @@ index 0000000000000000000000000000000000000000..cfe9e6575b49785100e686f9242ddbb9
 +        ),
 +        (CorrelationEventMode::None, "/last_alert/root/0/1"),
 +    ] {
-+        for invalid in [i64::MIN, -1, i64::MAX / 2 + 1, i64::MAX] {
++        for invalid in [i64::MIN, -i64::MAX / 2 - 1, i64::MAX / 2 + 1, i64::MAX] {
 +            let mut state = snapshot(mode)?;
 +            *at(&mut state, path)? = json!(invalid);
 +            reject_unchanged(engine(COUNT, mode)?, state)?;
@@ -32980,10 +33361,10 @@ index 0000000000000000000000000000000000000000..1bf4938f15c55b29a675340f89d303b6
 +}
 diff --git a/crates/rsigma-eval/tests/window_clock.rs b/crates/rsigma-eval/tests/window_clock.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..260d46124b7837366da64a40e60eaef21ce0ac85
+index 0000000000000000000000000000000000000000..7a938ae59a78f237c10fd90752a9db00099671ef
 --- /dev/null
 +++ b/crates/rsigma-eval/tests/window_clock.rs
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,522 @@
 +//! Event-time expiry preserves arrival order and an independent evaluation clock.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use rsigma_eval::{
@@ -33270,7 +33651,7 @@ index 0000000000000000000000000000000000000000..260d46124b7837366da64a40e60eaef2
 +    for clock in [
 +        EvaluationClock::Unstarted,
 +        EvaluationClock::Watermark(9),
-+        EvaluationClock::Watermark(-1),
++        EvaluationClock::Watermark(-i64::MAX / 2 - 1),
 +        EvaluationClock::Watermark(i64::MAX),
 +    ] {
 +        let mut invalid = good.clone();
@@ -33300,6 +33681,210 @@ index 0000000000000000000000000000000000000000..260d46124b7837366da64a40e60eaef2
 +        vec![vec![10, 11]],
 +        "import replaces the state and its clock atomically"
 +    );
++    Ok(())
++}
++
++#[test]
++fn signed_clock_keeps_pre_epoch_hits_and_late_cutoffs_across_restart() -> Result<(), Error> {
++    for restart in [false, true] {
++        let mut e = engine()?;
++        assert!(feed(&mut e, -10, true).is_empty());
++        assert_eq!(e.export_state().clock.watermark(), Some(-10));
++        if restart {
++            e = restore(&e)?;
++        }
++        assert!(feed(&mut e, -20, true).is_empty());
++        assert_eq!(feed(&mut e, -9, true), vec![vec![-10, -9]]);
++    }
++    Ok(())
++}
++
++#[test]
++fn signed_clock_eviction_and_epoch_crossing_preserve_evidence() -> Result<(), Error> {
++    for explicit in [false, true] {
++        let mut e = engine()?;
++        assert!(feed(&mut e, -10, true).is_empty());
++        if explicit {
++            e.evict_expired(-2);
++        } else {
++            feed(&mut e, -2, false);
++        }
++        e = restore(&e)?;
++        assert_eq!(e.export_state().clock.watermark(), Some(-2));
++        assert!(feed(&mut e, -10, true).is_empty());
++        assert!(feed(&mut e, -1, true).is_empty());
++        assert_eq!(feed(&mut e, 0, true), vec![vec![-1, 0]]);
++    }
++    Ok(())
++}
++
++#[test]
++fn signed_clock_rejects_legacy_snapshot_without_mutating_state() -> Result<(), Error> {
++    let mut e = engine()?;
++    feed(&mut e, -10, true);
++    let before = serde_json::to_value(e.export_state())?;
++    let mut old = e.export_state();
++    old.version = 6;
++    assert!(matches!(
++        e.try_import_state(old),
++        Err(rsigma_eval::SnapshotImportError::Version { actual: 6, .. })
++    ));
++    assert_eq!(serde_json::to_value(e.export_state())?, before);
++    Ok(())
++}
++
++#[test]
++fn signed_clock_windows_use_wide_arithmetic_at_integer_limits() {
++    use rsigma_eval::correlation::{WindowDecision, WindowState, apply_window_open};
++    use rsigma_parser::{CorrelationType, WindowMode};
++    let mut tumbling = WindowState::new_for(CorrelationType::EventCount);
++    tumbling.push_event_count(i64::MIN);
++    assert_eq!(
++        apply_window_open(&mut tumbling, i64::MIN + 1, 10, WindowMode::Tumbling, None),
++        WindowDecision::Extend
++    );
++    assert_eq!(
++        apply_window_open(&mut tumbling, -9, 10, WindowMode::Tumbling, None),
++        WindowDecision::Reset
++    );
++    tumbling.push_event_count(-9);
++    assert_eq!(
++        apply_window_open(&mut tumbling, -10, 10, WindowMode::Tumbling, None),
++        WindowDecision::Extend
++    );
++    assert_eq!(
++        apply_window_open(&mut tumbling, 0, 10, WindowMode::Tumbling, None),
++        WindowDecision::Reset
++    );
++    let mut session = WindowState::new_for(CorrelationType::EventCount);
++    session.push_event_count(i64::MIN);
++    assert_eq!(
++        apply_window_open(
++            &mut session,
++            i64::MAX,
++            u64::MAX,
++            WindowMode::Session,
++            Some(u64::MAX)
++        ),
++        WindowDecision::Extend
++    );
++}
++
++#[test]
++fn signed_clock_introspection_saturates_unrepresentable_remaining_duration() -> Result<(), Error> {
++    let rules = RULES
++        .replace("timespan: 5s", "timespan: 18446744073709551615s")
++        .replace("eq: 2", "gte: 1");
++    let mut e = engine_with(&rules, CorrelationEventMode::Refs)?;
++    feed(&mut e, -2, true);
++    let state = e.introspect();
++    assert_eq!(state.groups.len(), 1);
++    assert_eq!(state.groups[0].earliest, Some(-2));
++    assert_eq!(state.groups[0].seconds_to_eviction, Some(i64::MAX));
++    Ok(())
++}
++
++#[test]
++fn signed_clock_large_session_gap_survives_explicit_eviction() -> Result<(), Error> {
++    let rules = RULES.replace(
++        "timespan: 5s",
++        "timespan: 18446744073709551615s, window: session, gap: 18446744073709551615s",
++    );
++    let mut e = engine_with(&rules, CorrelationEventMode::Refs)?;
++    assert!(feed(&mut e, -2, true).is_empty());
++    e.evict_expired(-1);
++    assert_eq!(feed(&mut e, 0, true), vec![vec![-2, 0]]);
++    Ok(())
++}
++
++#[test]
++fn signed_clock_event_timestamp_formats_do_not_fall_back_to_wall_time() -> Result<(), Error> {
++    for (value, expected) in [
++        (json!(-10), -10),
++        (json!(-0.5), -1),
++        (json!(-1_000_000_000_001_i64), -1_000_000_001),
++        (json!(-1_000_000_000_001.5_f64), -1_000_000_001),
++        (json!("1969-12-31T23:59:50Z"), -10),
++    ] {
++        let mut e = engine()?;
++        e.process_event(&JsonEvent::borrow(&json!({"E":"match", "timestamp":value})));
++        assert_eq!(
++            e.export_state().clock.watermark(),
++            Some(expected),
++            "{value}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn signed_clock_calendar_selection_uses_the_same_fractional_instant() -> Result<(), Error> {
++    for (value, year, expected) in [
++        (json!(-0.5), 1969, -1),
++        (json!(-1_262_304_000_000.5_f64), 1929, -1_262_304_001),
++        (json!("1969-12-31T23:59:59.500Z"), 1969, -1),
++    ] {
++        let rules = RULES
++            .replace(
++                "{E: match}",
++                &format!("{{timestamp|year: {year}, timestamp|minute: 59}}"),
++            )
++            .replace("eq: 2", "gte: 1");
++        let mut e = engine_with(&rules, CorrelationEventMode::Refs)?;
++        let results = e.process_event(&JsonEvent::borrow(&json!({"timestamp":value})));
++        let correlations = results
++            .iter()
++            .filter_map(|r| r.as_correlation())
++            .collect::<Vec<_>>();
++        assert_eq!(correlations.len(), 1, "calendar predicate lost {value}");
++        assert_eq!(
++            correlations[0]
++                .event_refs
++                .iter()
++                .flatten()
++                .map(|r| r.timestamp)
++                .collect::<Vec<_>>(),
++            vec![expected]
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn signed_clock_fractional_milliseconds_classify_before_rounding() -> Result<(), Error> {
++    for (value, expected) in [
++        (1_000_000_000_000.5_f64, 1_000_000_000),
++        (-1_000_000_000_000.5_f64, -1_000_000_001),
++    ] {
++        let mut e = engine()?;
++        e.process_event(&JsonEvent::borrow(&json!({"E":"match", "timestamp":value})));
++        assert_eq!(
++            e.export_state().clock.watermark(),
++            Some(expected),
++            "{value}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn signed_clock_first_valid_field_wins_with_skip_fallback() -> Result<(), Error> {
++    let mut e = CorrelationEngine::new(CorrelationConfig {
++        timestamp_fallback: rsigma_eval::TimestampFallback::Skip,
++        correlation_event_mode: CorrelationEventMode::Refs,
++        ..Default::default()
++    });
++    e.add_collection(&rsigma_parser::parse_sigma_yaml(RULES)?)?;
++    for time in [-10, -9] {
++        e.process_event(&JsonEvent::borrow(
++            &json!({"E":"match", "@timestamp":time, "timestamp":100}),
++        ));
++        assert_eq!(e.export_state().clock.watermark(), Some(time));
++    }
++    e.process_event(&JsonEvent::borrow(
++        &json!({"E":"match", "@timestamp":1e300, "timestamp":-8}),
++    ));
++    assert_eq!(e.export_state().clock.watermark(), Some(-8));
 +    Ok(())
 +}
 diff --git a/crates/rsigma-mcp/src/tools/convert_rules.rs b/crates/rsigma-mcp/src/tools/convert_rules.rs
@@ -35871,6 +36456,24 @@ index d4067a8f9f3df4146f96188d12def5258d622f18..f70d80a521d0045d9b05cf6e4aa8bb00
  For continuous correlation, see [streaming detection](streaming-detection.md).
  
  ## Detection output
+diff --git a/docs/content/guide/input-formats.md b/docs/content/guide/input-formats.md
+index 6966117fe43560d4a47d754e7ea5b98741c976b8..f30f48845fb9ff1cd3d281ba568a1406ab074455 100644
+--- a/docs/content/guide/input-formats.md
++++ b/docs/content/guide/input-formats.md
+@@ -267,11 +267,11 @@ transformations:
+ | ISO 8601 without zone | `2026-05-15T14:30:00`, `2026-05-15T14:30:00.123` |
+ | Space-separated | `2026-05-15 14:30:00`, `2026-05-15 14:30:00.123` |
+ | Epoch seconds | `1747315800` |
+-| Epoch milliseconds | `1747315800000` (auto-detected when value > 10^12) |
++| Epoch milliseconds | `1747315800000` (auto-detected when magnitude > 10^12) |
+ 
+ The time-part modifiers (`|minute`, `|hour`, `|day`, `|week`, `|month`, `|year`) read a field value with the same formats. {{ added "0.25.0" }}
+ 
+-When an event has no parseable timestamp, the correlation engine falls back to the wall clock by default. A value before 1970, a non-finite number, or a date past the representable range is not parseable; the engine tries the next timestamp field instead. {{ added "0.25.0" }} Pass `--timestamp-fallback skip` to instead drop the event from correlation state updates (detections still fire). The `skip` mode is the right choice for forensic replay of historical data, where wall-clock substitution would corrupt the temporal windows.
++When an event has no parseable timestamp, the correlation engine falls back to the wall clock by default. Pre-epoch dates are retained; fractional epochs floor to the earlier second. Non-finite numbers and dates outside the representable range are not parseable; the engine tries the next timestamp field instead. {{ added "0.25.0" }} Pass `--timestamp-fallback skip` to instead drop the event from correlation state updates (detections still fire). The `skip` mode is the right choice for forensic replay of historical data, where wall-clock substitution would corrupt the temporal windows.
+ 
+ ## When to use which format
+ 
 diff --git a/docs/content/guide/performance-tuning.md b/docs/content/guide/performance-tuning.md
 index 4b6c9927810ede597b9ba1af9d0e5b5333e6a2b0..b15b4d4d7ee53f0cac724764a435a80149a03ec6 100644
 --- a/docs/content/guide/performance-tuning.md

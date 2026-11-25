@@ -662,8 +662,10 @@ This bounded profile requires:
   merge into one parent still contribute separately. Missing group values exclude
   that projection. Detection field mappings remain supported.
 - Unique detection/event pairs, nonempty event IDs of at most 1024 bytes, and
-  nonnegative whole-second event times. One event ID must have one timestamp
-  within a group. Duplicate copies and subsecond times fail execution.
+  signed whole-second event times. Pre-epoch tumbling windows align downward
+  to epoch multiples, including across zero. Fractional-second chain times remain
+  refused because the evaluator clock uses integer seconds. One event ID must have
+  one timestamp within a group. Duplicate copies and subsecond times fail execution.
 - At most 4096 hits per intermediate input group or directly referenced root
   detection group, ten correlation levels including the root, and 64 intermediate
   nodes per root. Overflow raises an error instead of truncating data. Host query
