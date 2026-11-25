@@ -2205,12 +2205,814 @@ index 5148846dc4116833aab86989d55b07590eaa2a4a..c2a74328a08237b1a2aee8331657ffb8
      /// Convert a correlation rule, appending any non-fatal diagnostics to
      /// `warnings`.
      ///
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/clock.rs b/crates/rsigma-convert/src/backends/clickhouse/clock.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ce2d3ec75bcec40e15c70dacebac9d65bbf47ab
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/clock.rs
+@@ -0,0 +1,201 @@
++//! Scalar event-clock extraction matching the pinned RSigma/chrono reader.
++use super::{ClickHouseBackend, CorrelationError, scalar, str_literal};
++use crate::error::Result;
++
++mod flat;
++mod policy;
++pub use policy::{CorrelationClock, TimestampFallback};
++
++const MIN_SECONDS: i64 = -8_334_601_228_800;
++const END_SECONDS: i64 = 8_210_266_876_800;
++
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]),1)")
++}
++fn floor_div(value: &str, divisor: i64) -> String {
++    format!("(intDiv({value},{divisor}) - toInt64({value} < 0 AND modulo({value},{divisor}) != 0))")
++}
++
++/// Validate physical clocks before precision conversion can hide schema drift.
++pub(super) fn physical_time(field: &str, nullable: bool) -> String {
++    let actual = format!("toTypeName({field})");
++    let ty = if nullable {
++        format!("replaceRegexpOne({actual}, '^Nullable\\((.*)\\)$', '\\1')")
++    } else {
++        actual
++    };
++    let supported = format!(
++        "{ty} = 'DateTime' OR startsWith({ty}, 'DateTime(') OR (startsWith({ty}, 'DateTime64(') AND substring({ty}, 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))"
++    );
++    format!(
++        "if(throwIf(NOT ({supported}), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64({field}, 6, 'UTC'), toDateTime64(0, 6, 'UTC'))"
++    )
++}
++
++fn bounded_seconds(micros: &str) -> String {
++    let seconds = floor_div("__clock_micros", 1_000_000);
++    let valid = format!("__clock_seconds >= {MIN_SECONDS} AND __clock_seconds < {END_SECONDS}");
++    let body = format!("if({valid},toNullable(__clock_seconds),CAST(NULL,'Nullable(Int64)'))");
++    bind(
++        "__clock_micros",
++        micros,
++        &bind("__clock_seconds", &seconds, &body),
++    )
++}
++
++impl ClickHouseBackend {
++    /// Read one logical timestamp candidate as nullable signed Unix seconds.
++    /// Numeric strings are date strings, not numeric epochs. Unsupported scalar
++    /// types, invalid dates and out-of-range epochs return NULL for priority fallback.
++    ///
++    /// # Errors
++    /// Returns the field/profile conversion error when the logical read cannot
++    /// be represented. Execution refuses strings beyond the 1 MiB input budget.
++    pub fn timestamp_value_seconds(
++        &self,
++        field: &str,
++        source_alias: Option<&str>,
++    ) -> Result<String> {
++        if !self.has_json_storage() && self.timestamp_schema.is_some() {
++            return Ok(self
++                .flat_timestamp_candidate(field, source_alias, None)?
++                .unwrap_or_else(|| "CAST(NULL,'Nullable(Int64)')".into()));
++        }
++        self.literal_timestamp_value_seconds(field, source_alias)
++    }
++
++    fn literal_timestamp_value_seconds(
++        &self,
++        field: &str,
++        source_alias: Option<&str>,
++    ) -> Result<String> {
++        if self.json_field.is_some() {
++            return Err(CorrelationError::TimestampNativeJson.into());
++        }
++        let value = if self.json_string_field.is_some() {
++            self.text_json_value(field, source_alias)?
++        } else {
++            let mut literal = self.clone();
++            literal.literal_select_fields = true;
++            literal.state_value(field, source_alias)?
++        };
++        if !self.has_json_storage()
++            && self
++                .timestamp_schema
++                .as_ref()
++                .and_then(|schema| schema.get(field))
++                .is_some_and(|ty| ty.trim_start_matches("Nullable(").starts_with("DateTime"))
++        {
++            return Ok(bounded_seconds(&format!(
++                "toUnixTimestamp64Micro({})",
++                physical_time(&value, true)
++            )));
++        }
++        Ok(seconds(&scalar::dynamic(&value)))
++    }
++}
++
++fn seconds(value: &str) -> String {
++    let text = "ifNull(dynamicElement(__clock_value,'String'),'')";
++    let integer = "toInt128OrZero(if(match(dynamicType(__clock_value),'^(U?Int(8|16|32|64))$'),toString(__clock_value),'0'))";
++    let signed = "match(dynamicType(__clock_value),'^(U?Int(8|16|32|64))$') AND __clock_integer <= toInt128('9223372036854775807')";
++    let float = format!(
++        "coalesce({},if(__clock_integer > toInt128('9223372036854775807'),toFloat64(__clock_integer),NULL))",
++        scalar::float_value("__clock_value")
++    );
++    let integer_seconds = format!(
++        "if(abs(__clock_integer)>toInt128(1000000000000),{},__clock_integer)",
++        floor_div("__clock_integer", 1000)
++    );
++    let float_seconds =
++        "floor(if(abs(__clock_float)>1000000000000.,__clock_float/1000.,__clock_float))";
++    let range = |name: &str| {
++        format!(
++            "isNotNull({name}) AND isFinite({name}) AND {name}>={MIN_SECONDS} AND {name}<{END_SECONDS}"
++        )
++    };
++    let int_valid =
++        format!("__clock_int_seconds>={MIN_SECONDS} AND __clock_int_seconds<{END_SECONDS}");
++    let float_valid = range("__clock_float_seconds");
++    let numeric = format!(
++        "if({signed},if({int_valid},toNullable(toInt64(if({int_valid},__clock_int_seconds,0))),NULL),if({float_valid},toNullable(toInt64(if({float_valid},__clock_float_seconds,0))),NULL))"
++    );
++    let result = format!(
++        "if(dynamicType(__clock_value)='String',{}, {numeric})",
++        date_seconds("__clock_text")
++    );
++    let result = bind("__clock_float_seconds", float_seconds, &result);
++    let result = bind("__clock_int_seconds", &integer_seconds, &result);
++    let result = bind("__clock_float", &float, &result);
++    let result = bind("__clock_integer", integer, &result);
++    let bounded = format!(
++        "if(throwIf(length({text})>1048576,'RSigma: timestamp string exceeds 1 MiB')=0,substring({text},1,1048576),'')"
++    );
++    let result = bind("__clock_text", &bounded, &result);
++    bind("__clock_value", value, &result)
++}
++
++fn date_seconds(text: &str) -> String {
++    let ws = r"[\x{0009}-\x{000d}\x{0085}\p{Z}]";
++    let year = r"([+-][0-9]+|[0-9]{1,4})";
++    let prefix = format!(r"\A{ws}*{year}-{ws}*([0-9]{{1,2}})-{ws}*");
++    let suffix = format!(r":{ws}*([0-9]{{1,2}}):{ws}*([0-9]{{1,2}})(?:\.[0-9]+)?\z");
++    // Chrono consumes the day greedily. Without separating whitespace, a third
++    // digit is required for the hour: do not let regex backtracking split "12".
++    let t = format!(r"{prefix}([0-9]{{1,2}})T{ws}*([0-9]{{1,2}}){suffix}");
++    let gap = format!(r"{prefix}([0-9]{{1,2}}){ws}+([0-9]{{1,2}}){suffix}");
++    let adjacent = format!(r"{prefix}([0-9]{{2}})([0-9]{{1,2}}){suffix}");
++    let rfc = r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?(?:[Zz]|([+−-])([0-9]{2}):([0-9]{2}))\z";
++    let candidates = [rfc.to_owned(), t, gap, adjacent]
++        .iter()
++        .map(|pattern| format!("extractGroups({text},{})", str_literal(pattern)))
++        .collect::<Vec<_>>()
++        .join(",");
++    let parts = format!("arrayResize(arrayFirst(a -> notEmpty(a),[{candidates}]),9,'')");
++    let digits = "replaceRegexpOne(replaceRegexpOne(__clock_parts[1],'^[+-]',''),'^0+','')";
++    // Bounded before conversion: chrono's signed year lexer accepts leading
++    // zeroes, while huge nonzero years cannot fit the supported calendar.
++    let year = format!(
++        "if(length({digits})<=6,toInt64OrZero(concat(if(startsWith(__clock_parts[1],'-'),'-',''),{digits})),toInt64(1000000))"
++    );
++    let leap = "(modulo(__clock_year,4)=0 AND (modulo(__clock_year,100)!=0 OR modulo(__clock_year,400)=0))";
++    let prior = format!(
++        "365*(__clock_year-1)+{}-{}+{}",
++        floor_div("(__clock_year-1)", 4),
++        floor_div("(__clock_year-1)", 100),
++        floor_div("(__clock_year-1)", 400)
++    );
++    let days = format!(
++        "({prior}-719162+toInt64([0,31,59,90,120,151,181,212,243,273,304,334][toUInt64(__clock_month)])+toInt64(__clock_month>2 AND {leap})+__clock_day-1)"
++    );
++    let offset = "if(__clock_parts[7] IN ('-','−'),-1,1)*(__clock_offset_hour*3600+__clock_offset_minute*60)";
++    let seconds = format!(
++        "{days}*86400+__clock_hour*3600+__clock_minute*60+least(__clock_second,toInt64(59))-({offset})"
++    );
++    let last = format!(
++        "toInt64([31,28,31,30,31,30,31,31,30,31,30,31][toUInt64(__clock_month)])+toInt64(__clock_month=2 AND {leap})"
++    );
++    let valid = format!(
++        "notEmpty(__clock_parts[1]) AND __clock_year BETWEEN -262143 AND 262142 AND __clock_month BETWEEN 1 AND 12 AND __clock_day BETWEEN 1 AND ({last}) AND __clock_hour BETWEEN 0 AND 23 AND __clock_minute BETWEEN 0 AND 59 AND __clock_second BETWEEN 0 AND 60 AND __clock_offset_hour BETWEEN 0 AND 23 AND __clock_offset_minute BETWEEN 0 AND 59 AND __clock_date_seconds>={MIN_SECONDS} AND __clock_date_seconds<{END_SECONDS}"
++    );
++    let result =
++        format!("if({valid},toNullable(__clock_date_seconds),CAST(NULL,'Nullable(Int64)'))");
++    let mut result = bind("__clock_date_seconds", &seconds, &result);
++    for (name, index) in [
++        ("offset_minute", 9),
++        ("offset_hour", 8),
++        ("second", 6),
++        ("minute", 5),
++        ("hour", 4),
++        ("day", 3),
++        ("month", 2),
++    ] {
++        result = bind(
++            &format!("__clock_{name}"),
++            &format!("toInt64OrZero(__clock_parts[{index}])"),
++            &result,
++        );
++    }
++    result = bind("__clock_year", &year, &result);
++    bind("__clock_parts", &parts, &result)
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/clock/flat.rs b/crates/rsigma-convert/src/backends/clickhouse/clock/flat.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd7fce0dd2481391e6d2526d983fa9deb753741a
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/clock/flat.rs
+@@ -0,0 +1,275 @@
++//! Exact-key-first timestamp reads from retained flat scalar/array columns.
++use super::{ClickHouseBackend, CorrelationError, bounded_seconds, physical_time, scalar, seconds};
++use crate::error::Result;
++use rsigma_parser::fieldpath::{first_unescaped, unescape_brackets};
++use std::collections::{BTreeMap, BTreeSet};
++
++pub(super) struct Path {
++    pub root: String,
++    pub indices: Vec<i64>,
++    pub presence_root: Option<String>,
++}
++
++pub(super) fn path(field: &str) -> Option<Path> {
++    // A literal dotted key is checked separately. It is not a traversable
++    // object prefix in a flat event: {"a.b": [1]} has no path a.b[0].
++    if field.contains('.') {
++        return None;
++    }
++    let Some(start) = first_unescaped(field, b'[') else {
++        return Some(Path {
++            root: unescape_brackets(field).into_owned(),
++            indices: Vec::new(),
++            presence_root: None,
++        });
++    };
++    let indices = (|| {
++        let mut rest = &field[start..];
++        let mut indices = Vec::new();
++        while !rest.is_empty() {
++            rest = rest.strip_prefix('[')?;
++            let end = rest.find(']')?;
++            indices.push(rest[..end].parse::<i64>().ok()?);
++            rest = &rest[end + 1..];
++        }
++        Some(indices)
++    })();
++    match indices {
++        Some(indices) if start > 0 => Some(Path {
++            root: unescape_brackets(&field[..start]).into_owned(),
++            indices,
++            presence_root: None,
++        }),
++        Some(_) => None,
++        // As in JsonEvent, malformed groups are literal keys.
++        None => Some(Path {
++            root: unescape_brackets(field).into_owned(),
++            indices: Vec::new(),
++            // JsonEvent checks this prefix before treating malformed index
++            // groups as a literal key. Presence includes explicit null.
++            presence_root: (start > 0).then(|| unescape_brackets(&field[..start]).into_owned()),
++        }),
++    }
++}
++
++fn read(
++    backend: &ClickHouseBackend,
++    field: &str,
++    value: &str,
++    ty: &str,
++    indices: &[i64],
++    depth: usize,
++) -> Result<String> {
++    let Some((&index, rest)) = indices.split_first() else {
++        let inner = ty
++            .strip_prefix("Nullable(")
++            .and_then(|s| s.strip_suffix(')'))
++            .unwrap_or(ty);
++        if inner.starts_with("DateTime") {
++            let mut validation = backend.clone();
++            validation.timestamp_field = field.into();
++            validation.validate_correlation_timestamp([(field, inner)])?;
++            return Ok(bounded_seconds(&format!(
++                "toUnixTimestamp64Micro({})",
++                physical_time(value, true)
++            )));
++        }
++        return Ok(seconds(&scalar::dynamic(value)));
++    };
++    let Some(inner) = ty.strip_prefix("Array(").and_then(|s| s.strip_suffix(')')) else {
++        // Indexing a scalar has no hit in the event path interpreter.
++        return Ok("CAST(NULL,'Nullable(Int64)')".into());
++    };
++    let array = format!("__clock_path_{depth}");
++    // Every indexed array is bounded before access. Extreme signed indices
++    // cannot overflow index+1 or negate i64::MIN, even under eager evaluation.
++    let (slot, valid) = if !(-4096..4096).contains(&index) {
++        (1, "false".to_owned())
++    } else if index >= 0 {
++        (index + 1, format!("length({array}) > {index}"))
++    } else {
++        (
++            index,
++            format!("length({array}) >= {}", index.unsigned_abs()),
++        )
++    };
++    let selected = format!("arrayElement({array},{slot})");
++    let child = read(backend, field, &selected, inner, rest, depth + 1)?;
++    let body = format!(
++        "if(throwIf(length({array}) > 4096,'RSigma: timestamp array exceeds 4096 members') = 0,if({valid},{child},CAST(NULL,'Nullable(Int64)')),CAST(NULL,'Nullable(Int64)'))"
++    );
++    Ok(super::bind(&array, value, &body))
++}
++
++fn physical<'a>(field: &'a str, mapping: Option<&'a BTreeMap<String, String>>) -> Option<&'a str> {
++    match mapping {
++        Some(mapping) => mapping.get(field).map(String::as_str),
++        None => Some(field),
++    }
++}
++
++impl ClickHouseBackend {
++    /// Physical inputs needed by the resolved flat clock, including indexed roots.
++    /// JSON clocks read their payload instead.
++    ///
++    /// # Errors
++    /// Returns a typed schema error when flat metadata is unavailable.
++    pub fn timestamp_source_fields(
++        &self,
++        clock: &super::CorrelationClock,
++    ) -> Result<BTreeSet<String>> {
++        if self.has_json_storage() || clock.fields().is_empty() {
++            return Ok(BTreeSet::new());
++        }
++        let schema = self
++            .timestamp_schema
++            .as_ref()
++            .ok_or(CorrelationError::TimestampSchema)?;
++        let declared = match &clock.flat_mapping {
++            Some(mapping) => mapping
++                .iter()
++                .filter(|(_, column)| schema.contains_key(*column))
++                .map(|(name, column)| (name.clone(), column.clone()))
++                .collect(),
++            None => schema.clone(),
++        };
++        let mut fields = BTreeSet::new();
++        for field in clock.fields() {
++            let exact = physical(field, clock.flat_mapping.as_ref())
++                .filter(|column| schema.contains_key(*column));
++            if let Some(column) = exact {
++                fields.insert(column.to_owned());
++            }
++            if exact.is_none_or(|column| self.optional_clock_field(column)) {
++                for logical in super::CorrelationClock::flat_path_fields(field, &declared) {
++                    if let Some(column) = physical(&logical, clock.flat_mapping.as_ref()) {
++                        fields.insert(column.to_owned());
++                    }
++                }
++            }
++        }
++        Ok(fields)
++    }
++    fn optional_clock_field(&self, column: &str) -> bool {
++        self.state_fields.get(column).is_some_and(|s| s.optional)
++            || self.optional_fields.contains(column)
++    }
++
++    pub(super) fn flat_timestamp_candidate(
++        &self,
++        field: &str,
++        source_alias: Option<&str>,
++        mapping: Option<&BTreeMap<String, String>>,
++    ) -> Result<Option<String>> {
++        let schema = self
++            .timestamp_schema
++            .as_ref()
++            .ok_or(CorrelationError::TimestampSchema)?;
++        let mut literal = self.clone();
++        literal.literal_select_fields = true;
++        let exact = physical(field, mapping).filter(|column| schema.contains_key(*column));
++        let optional = exact.is_some_and(|column| self.optional_clock_field(column));
++        // Preserve the established SQL for ordinary literal reads. Null is a
++        // present literal value, so it does not trigger path traversal.
++        if let Some(column) = exact
++            && !optional
++        {
++            return self
++                .literal_timestamp_value_seconds(column, source_alias)
++                .map(Some);
++        }
++        let derived = match path(field) {
++            Some(path) if path.root != field => {
++                let Path {
++                    root,
++                    indices,
++                    presence_root,
++                } = path;
++                if indices.len() >= 32 {
++                    return Err(CorrelationError::TimestampPath {
++                        field: field.into(),
++                    }
++                    .into());
++                }
++                let column = physical(&root, mapping).filter(|column| schema.contains_key(*column));
++                let presence_column = presence_root
++                    .as_deref()
++                    .and_then(|root| physical(root, mapping))
++                    .filter(|column| schema.contains_key(*column));
++                if let Some(column) = column
++                    && (presence_root.is_none() || presence_column.is_some())
++                {
++                    let ty = schema
++                        .get(column)
++                        .ok_or(CorrelationError::TimestampSchema)?;
++                    let value = literal.state_value(column, source_alias)?;
++                    let result = read(self, column, &value, ty, &indices, 0)?;
++                    let result = checked_type(&result, &value, ty);
++                    let result = if let Some(parent) = presence_column {
++                        let result = if self.optional_clock_field(parent) {
++                            let absent = literal.flat_timestamp_absent(parent, source_alias)?;
++                            format!("if({absent},CAST(NULL,'Nullable(Int64)'),{result})")
++                        } else {
++                            result
++                        };
++                        let value = literal.state_value(parent, source_alias)?;
++                        checked_type(
++                            &result,
++                            &value,
++                            schema
++                                .get(parent)
++                                .ok_or(CorrelationError::TimestampSchema)?,
++                        )
++                    } else {
++                        result
++                    };
++                    Some(result)
++                } else {
++                    None
++                }
++            }
++            _ => None,
++        };
++        let Some(column) = exact else {
++            return Ok(derived);
++        };
++        let direct = self.literal_timestamp_value_seconds(column, source_alias)?;
++        let Some(derived) = derived else {
++            return Ok(Some(direct));
++        };
++        let absent = literal.flat_timestamp_absent(column, source_alias)?;
++        Ok(Some(format!("if({absent},{derived},{direct})")))
++    }
++
++    fn flat_timestamp_absent(&self, column: &str, source_alias: Option<&str>) -> Result<String> {
++        let schema = self
++            .timestamp_schema
++            .as_ref()
++            .ok_or(CorrelationError::TimestampSchema)?;
++        if let Some((state, _)) = self.state_guard(column, source_alias)? {
++            Ok(format!("{state} = 0"))
++        } else if schema
++            .get(column)
++            .is_some_and(|ty| ty.starts_with("Array("))
++        {
++            Err(CorrelationError::TimestampPathState {
++                field: column.into(),
++            }
++            .into())
++        } else {
++            // Qualification permits NULL-as-absence only when explicit null is
++            // excluded by the logical contract.
++            Ok(format!(
++                "isNull({})",
++                self.state_value(column, source_alias)?
++            ))
++        }
++    }
++}
++
++fn checked_type(result: &str, value: &str, ty: &str) -> String {
++    format!(
++        "tupleElement(({result},throwIf(toTypeName({value}) != {},'RSigma: timestamp column type mismatch')),1)",
++        super::str_literal(ty)
++    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/clock/policy.rs b/crates/rsigma-convert/src/backends/clickhouse/clock/policy.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..48fbe9aba5ada04ef5f8d17e00344ee112386892
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/clock/policy.rs
+@@ -0,0 +1,308 @@
++//! Collection-wide timestamp priority and reproducible missing-clock policies.
++use super::{ClickHouseBackend, END_SECONDS, MIN_SECONDS, bind, floor_div, physical_time};
++use crate::backends::clickhouse::{CorrelationError, quote_ident, quote_literal_ident};
++use crate::error::Result;
++use rsigma_parser::SigmaCollection;
++use std::collections::{BTreeMap, HashMap};
++
++/// Fallback when no logical timestamp field is parseable.
++#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum TimestampFallback {
++    /// Skip correlation state updates; detection predicates still apply.
++    Skip,
++    /// Use the captured query evaluation time, rounded down to whole seconds.
++    #[default]
++    Evaluation,
++    /// Replay a retained per-event processing clock from a physical time column.
++    Recorded(String),
++}
++
++/// Resolved priority list. Field order is part of the replay semantics.
++#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct CorrelationClock {
++    fields: Vec<String>,
++    fallback: TimestampFallback,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub(super) flat_mapping: Option<BTreeMap<String, String>>,
++}
++impl CorrelationClock {
++    /// Resolve collection metadata in evaluator declaration order. An absent or
++    /// non-string attribute does not activate logical-clock extraction.
++    pub fn from_collection(
++        collection: &SigmaCollection,
++        fallback: TimestampFallback,
++    ) -> Result<Option<Self>> {
++        Self::from_attributes(
++            collection
++                .rules
++                .iter()
++                .map(|r| &r.custom_attributes)
++                .chain(collection.correlations.iter().map(|r| &r.custom_attributes)),
++            fallback,
++        )
++    }
++    pub(crate) fn from_attributes<'a>(
++        attributes: impl IntoIterator<Item = &'a HashMap<String, yaml_serde::Value>>,
++        fallback: TimestampFallback,
++    ) -> Result<Option<Self>> {
++        let mut fields = [
++            "@timestamp",
++            "timestamp",
++            "EventTime",
++            "TimeCreated",
++            "eventTime",
++        ]
++        .map(str::to_owned)
++        .to_vec();
++        let mut active = false;
++        for attrs in attributes {
++            if let Some(field) = attrs
++                .get("rsigma.timestamp_field")
++                .and_then(yaml_serde::Value::as_str)
++            {
++                active = true;
++                if field.is_empty() || field.len() > 256 {
++                    return Err(CorrelationError::TimestampPriority.into());
++                }
++                if !fields.iter().any(|f| f == field) {
++                    if fields.len() >= 64 {
++                        return Err(CorrelationError::TimestampPriority.into());
++                    }
++                    fields.insert(0, field.to_owned());
++                }
++            }
++        }
++        let clock = Self {
++            fields,
++            fallback,
++            flat_mapping: None,
++        };
++        clock.validate()?;
++        Ok(active.then_some(clock))
++    }
++    pub fn fields(&self) -> &[String] {
++        &self.fields
++    }
++    pub fn fallback(&self) -> &TimestampFallback {
++        &self.fallback
++    }
++    pub fn validate(&self) -> Result<()> {
++        if self.fields.len() > 64
++            || self.fields.iter().any(|s| s.is_empty() || s.len() > 256)
++            || self
++                .fields
++                .iter()
++                .collect::<std::collections::BTreeSet<_>>()
++                .len()
++                != self.fields.len()
++        {
++            return Err(CorrelationError::TimestampPriority.into());
++        }
++        if let Some(mapping) = &self.flat_mapping {
++            if mapping.is_empty() || mapping.len() > 64 {
++                return Err(CorrelationError::TimestampPriority.into());
++            }
++            for (logical, physical) in mapping {
++                if logical.is_empty()
++                    || logical.len() > 256
++                    || physical.is_empty()
++                    || physical.len() > 256
++                {
++                    return Err(CorrelationError::TimestampPriority.into());
++                }
++                quote_literal_ident(physical)?;
++            }
++        }
++        if let TimestampFallback::Recorded(field) = &self.fallback {
++            if field.is_empty() || field.len() > 256 {
++                return Err(CorrelationError::TimestampPriority.into());
++            }
++            quote_ident(field)?;
++        }
++        Ok(())
++    }
++    /// Top-level key read by navigation after an exact literal-key miss.
++    /// A dotted flat key never acts as a nested object prefix.
++    pub fn flat_path_root(field: &str) -> Option<String> {
++        super::flat::path(field)
++            .map(|path| path.root)
++            .filter(|root| root != field)
++    }
++    /// Extra presence dependency imposed by the evaluator for malformed paths.
++    pub fn flat_path_presence_root(field: &str) -> Option<String> {
++        super::flat::path(field).and_then(|path| path.presence_root)
++    }
++    /// Declared logical inputs reachable after an exact-key miss. An absent
++    /// prerequisite makes the navigation unreachable, even if its value exists.
++    pub fn flat_path_fields(
++        field: &str,
++        declared: &BTreeMap<String, String>,
++    ) -> std::collections::BTreeSet<String> {
++        let Some(path) = super::flat::path(field) else {
++            return Default::default();
++        };
++        if path.root == field
++            || !declared.contains_key(&path.root)
++            || path
++                .presence_root
++                .as_ref()
++                .is_some_and(|root| !declared.contains_key(root))
++        {
++            return Default::default();
++        }
++        std::iter::once(path.root)
++            .chain(path.presence_root)
++            .collect()
++    }
++    /// Map the complete flat logical schema. Undeclared defaults are absent;
++    /// they must never accidentally address a host metadata column.
++    pub fn map_flat_fields(&mut self, mapping: &BTreeMap<String, String>) {
++        self.flat_mapping = None;
++        self.fields = self
++            .fields
++            .iter()
++            .filter_map(|field| mapping.get(field).cloned())
++            .collect();
++        let mut seen = std::collections::BTreeSet::new();
++        self.fields.retain(|field| seen.insert(field.clone()));
++    }
++    /// Preserve logical navigation when a declared root can be reached after
++    /// an absent exact key. Required exact keys retain legacy serialization.
++    pub fn map_flat_fields_with_paths(
++        &mut self,
++        mapping: &BTreeMap<String, String>,
++        optional: &std::collections::BTreeSet<String>,
++    ) {
++        let needs_paths = self.fields.iter().any(|field| {
++            let logical_path = (!mapping.contains_key(field) || optional.contains(field))
++                && !Self::flat_path_fields(field, mapping).is_empty();
++            // A physical alias containing brackets is still one literal column.
++            // Keep logical names if a legacy rewrite could navigate another column.
++            let alias_path = optional.contains(field)
++                && mapping
++                    .get(field)
++                    .and_then(|column| Self::flat_path_root(column))
++                    .is_some_and(|root| mapping.values().any(|column| column == &root));
++            logical_path || alias_path
++        });
++        if needs_paths {
++            let mut used = std::collections::BTreeSet::new();
++            for field in &self.fields {
++                used.insert(field.clone());
++                if !mapping.contains_key(field) || optional.contains(field) {
++                    used.extend(Self::flat_path_fields(field, mapping));
++                }
++            }
++            self.flat_mapping = Some(
++                mapping
++                    .iter()
++                    .filter(|(name, _)| used.contains(*name))
++                    .map(|(name, column)| (name.clone(), column.clone()))
++                    .collect(),
++            );
++            return;
++        }
++        self.map_flat_fields(mapping);
++    }
++}
++impl ClickHouseBackend {
++    pub(in crate::backends::clickhouse) fn validate_clock_options(&self) -> Result<()> {
++        if let Some(clock) = &self.timestamp_clock {
++            clock.validate()?;
++        }
++        if let TimestampFallback::Recorded(field) = &self.timestamp_fallback {
++            if field.is_empty() || field.len() > 256 {
++                return Err(CorrelationError::TimestampPriority.into());
++            }
++            quote_ident(field)?;
++        }
++        if let Some(schema) = &self.timestamp_schema {
++            if schema.len() > 64
++                || schema.iter().any(|(name, ty)| {
++                    name.is_empty() || name.len() > 256 || ty.is_empty() || ty.len() > 8192
++                })
++            {
++                return Err(crate::error::ConvertError::ClickHouseConfiguration(
++                    std::sync::Arc::new(super::super::ConfigurationError::TimestampSchemaLimit),
++                ));
++            }
++            for (field, ty) in schema {
++                self.source_ident(field)?;
++                let ty = ty
++                    .strip_prefix("Nullable(")
++                    .and_then(|s| s.strip_suffix(')'))
++                    .unwrap_or(ty);
++                if ty.starts_with("DateTime") {
++                    let mut backend = self.clone();
++                    backend.timestamp_field = field.clone();
++                    backend.validate_correlation_timestamp([(field.as_str(), ty)])?;
++                }
++            }
++        }
++        if let Some(column) = &self.timestamp_clock_column {
++            quote_ident(column)?;
++        }
++        Ok(())
++    }
++    /// Emit the resolved logical clock as nullable seconds. Flat storage needs
++    /// complete field metadata so absent fallback fields do not become SQL identifiers.
++    pub fn timestamp_clock_seconds(
++        &self,
++        clock: &CorrelationClock,
++        source_alias: Option<&str>,
++    ) -> Result<String> {
++        clock.validate()?;
++        if self.has_json_storage() && clock.flat_mapping.is_some() {
++            return Err(CorrelationError::TimestampPolicy.into());
++        }
++        // Bind only logical reads inside the JSON document scope. Physical
++        // fallback columns must remain outside every generated lambda scope.
++        let preferred = if self.json_string_field.is_some() && self.json_scope.is_none() {
++            let mut logical = clock.clone();
++            logical.fallback = TimestampFallback::Skip;
++            self.bind_document(source_alias, |bound| {
++                bound.timestamp_clock_seconds(&logical, source_alias)
++            })?
++        } else {
++            let mut candidates = Vec::new();
++            for field in clock.fields() {
++                if !self.has_json_storage() {
++                    if let Some(value) = self.flat_timestamp_candidate(
++                        field,
++                        source_alias,
++                        clock.flat_mapping.as_ref(),
++                    )? {
++                        candidates.push(value);
++                    }
++                    continue;
++                }
++                candidates.push(self.timestamp_value_seconds(field, source_alias)?);
++            }
++            candidates.push("CAST(NULL,'Nullable(Int64)')".into());
++            format!("coalesce({})", candidates.join(","))
++        };
++        let micros = match clock.fallback() {
++            TimestampFallback::Skip => return Ok(preferred),
++            TimestampFallback::Evaluation => format!("toInt64({})", self.evaluation_time_expr()),
++            TimestampFallback::Recorded(field) => {
++                let prefix = source_alias
++                    .map(quote_ident)
++                    .transpose()?
++                    .map(|s| format!("{s}."))
++                    .unwrap_or_default();
++                let column = format!("{prefix}{}", quote_literal_ident(field)?);
++                format!("toUnixTimestamp64Micro({})", physical_time(&column, false))
++            }
++        };
++        let seconds = floor_div(&micros, 1_000_000);
++        let inputs = format!("tuple({preferred},{seconds})");
++        let preferred = "tupleElement(__clock_inputs,1)";
++        let fallback = "tupleElement(__clock_inputs,2)";
++        let body = format!(
++            "if(throwIf(isNull({preferred}) AND ({fallback} < {MIN_SECONDS} OR {fallback} >= {END_SECONDS}), 'RSigma: fallback clock outside supported calendar')=0,coalesce({preferred},{fallback}),toInt64(0))"
++        );
++        Ok(bind("__clock_inputs", &inputs, &body))
++    }
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0c05a49bde8ed2951fda55f612793acb7f65aa2c
+index 0000000000000000000000000000000000000000..40cae4435cd21dd2ff7fc410de468943d64003b7
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1601 @@
+@@ -0,0 +1,1663 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -2256,6 +3058,22 @@ index 0000000000000000000000000000000000000000..0c05a49bde8ed2951fda55f612793acb
 +#[derive(Debug, thiserror::Error)]
 +#[non_exhaustive]
 +pub enum CorrelationError {
++    #[error(
++        "timestamp priority must contain at most 64 unique nonempty fields, at most 256 bytes each"
++    )]
++    TimestampPriority,
++    #[error("logical timestamp extraction on flat storage requires complete field metadata")]
++    TimestampSchema,
++    #[error("preconfigured timestamp clock differs from the qualified collection")]
++    TimestampPolicy,
++    #[error(
++        "native JSON timestamp inference is lossy; use retained JSON text or a tagged data contract"
++    )]
++    TimestampNativeJson,
++    #[error("flat timestamp path {field} exceeds 32 navigation steps")]
++    TimestampPath { field: String },
++    #[error("flat timestamp path {field} requires retained missing/null state")]
++    TimestampPathState { field: String },
 +    #[error("invalid correlation display mode: {value}")]
 +    DisplayMode { value: String },
 +    #[error("correlation display requires an original JSON-text event column")]
@@ -2449,6 +3267,16 @@ index 0000000000000000000000000000000000000000..0c05a49bde8ed2951fda55f612793acb
 +        pipeline_state: &PipelineState,
 +        warnings: &mut Vec<String>,
 +    ) -> Result<Vec<String>> {
++        if self.timestamp_clock.is_none()
++            && let Some(clock) = super::CorrelationClock::from_attributes(
++                [&rule.custom_attributes],
++                self.timestamp_fallback.clone(),
++            )?
++        {
++            let mut backend = self.clone();
++            backend.timestamp_clock = Some(clock);
++            return backend.convert_correlation(rule, output_format, pipeline_state, warnings);
++        }
 +        if output_format == "correlation_events" {
 +            return Err(chain::unsupported(
 +                "correlation_events requires collection conversion",
@@ -2870,17 +3698,17 @@ index 0000000000000000000000000000000000000000..0c05a49bde8ed2951fda55f612793acb
 +    }
 +
 +    fn correlation_timestamp(&self) -> Result<String> {
-+        let field = format!("__rsigma_source.{}", self.timestamp_expr()?);
-+        let ty = format!("toTypeName({field})");
-+        let supported = format!(
-+            "{ty} = 'DateTime' OR startsWith({ty}, 'DateTime(') OR (startsWith({ty}, 'DateTime64(') AND substring({ty}, 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))"
++        if self.timestamp_clock.is_some() && self.timestamp_clock_column.is_none() {
++            return Ok("fromUnixTimestamp64Micro(assumeNotNull(__rsigma_clock_seconds) * toInt64(1000000))".into());
++        }
++        let field = format!(
++            "__rsigma_source.{}",
++            match &self.timestamp_clock_column {
++                Some(field) => quote_ident(field)?,
++                None => self.timestamp_expr()?,
++            }
 +        );
-+        // Metadata validation is the host's first gate. This query guard also
-+        // catches a type change between authorization and execution, before a
-+        // higher-precision input could be silently rounded to microseconds.
-+        Ok(format!(
-+            "if(throwIf(NOT ({supported}), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64({field}, 6, 'UTC'), toDateTime64(0, 6, 'UTC'))"
-+        ))
++        Ok(super::clock::physical_time(&field, false))
 +    }
 +
 +    fn correlation_value(&self, field: &str, distinct: bool) -> Result<String> {
@@ -2920,6 +3748,21 @@ index 0000000000000000000000000000000000000000..0c05a49bde8ed2951fda55f612793acb
 +        display: bool,
 +    ) -> Result<String> {
 +        let fields = self.value_fields(rule)?;
++        // ARRAY JOIN of one element establishes one admitted String per source
++        // row. Repeating the full numeric parser for each projected key causes
++        // expensive analyzer expansion in nested correlation chains.
++        let reads_document = !rule.group_by.is_empty()
++            || !fields.is_empty()
++            || !originals.is_empty()
++            || (self.timestamp_clock.is_some() && self.timestamp_clock_column.is_none());
++        let document = self
++            .json_string_field
++            .as_ref()
++            .filter(|_| reads_document)
++            .map(|_| self.original_document(Some("__rsigma_source")))
++            .transpose()?;
++        let projected = self.with_json_document("__rsigma_json_normalized");
++        let input = if document.is_some() { &projected } else { self };
 +        let mut sql = String::new();
 +        let mut seen = HashSet::new();
 +        for (name, query) in self.referenced_queries(rule, state)? {
@@ -2942,10 +3785,21 @@ index 0000000000000000000000000000000000000000..0c05a49bde8ed2951fda55f612793acb
 +            if !sql.is_empty() {
 +                sql.push_str(" UNION ALL ");
 +            }
-+            let mut columns = vec![format!(
++            let mut columns = Vec::new();
++            if let Some(clock) = self
++                .timestamp_clock
++                .as_ref()
++                .filter(|_| self.timestamp_clock_column.is_none())
++            {
++                columns.push(format!(
++                    "{} AS __rsigma_clock_seconds",
++                    input.timestamp_clock_seconds(clock, Some("__rsigma_source"))?
++                ));
++            }
++            columns.push(format!(
 +                "{} AS __rsigma_timestamp",
 +                self.correlation_timestamp()?
-+            )];
++            ));
 +            for (index, group) in rule.group_by.iter().enumerate() {
 +                let field = rule
 +                    .aliases
@@ -2960,11 +3814,11 @@ index 0000000000000000000000000000000000000000..0c05a49bde8ed2951fda55f612793acb
 +                    .unwrap_or(group);
 +                columns.push(format!(
 +                    "{} AS __rsigma_group_{index}",
-+                    self.correlation_scalar(field)?
++                    input.correlation_scalar(field)?
 +                ));
 +            }
 +            for (index, field) in fields.iter().enumerate() {
-+                let value = self.correlation_value(
++                let value = input.correlation_value(
 +                    field,
 +                    rule.correlation_type == CorrelationType::ValueCount,
 +                )?;
@@ -2982,7 +3836,8 @@ index 0000000000000000000000000000000000000000..0c05a49bde8ed2951fda55f612793acb
 +                let values = originals
 +                    .iter()
 +                    .map(|(field, distinct)| {
-+                        self.correlation_value(field, *distinct)
++                        input
++                            .correlation_value(field, *distinct)
 +                            .map(|value| format!("CAST({value} AS Nullable(String))"))
 +                    })
 +                    .collect::<Result<Vec<_>>>()?
@@ -3009,9 +3864,18 @@ index 0000000000000000000000000000000000000000..0c05a49bde8ed2951fda55f612793acb
 +            sql.push_str(&columns.join(", "));
 +            sql.push_str(" FROM (");
 +            sql.push_str(query);
-+            sql.push_str(") AS __rsigma_source)");
++            sql.push_str(") AS __rsigma_source");
++            if let Some(document) = &document {
++                sql.push_str(&format!(
++                    " ARRAY JOIN [{document}] AS __rsigma_json_normalized"
++                ));
++            }
++            sql.push(')');
 +            sql.push_str(" WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= ");
 +            sql.push_str(&self.evaluation_time_expr());
++            if self.timestamp_clock.is_some() && self.timestamp_clock_column.is_none() {
++                sql.push_str(" AND isNotNull(__rsigma_clock_seconds)");
++            }
 +            if !rule.group_by.is_empty() {
 +                sql.push_str(" AND ");
 +                sql.push_str(
@@ -3814,10 +4678,10 @@ index 0000000000000000000000000000000000000000..0c05a49bde8ed2951fda55f612793acb
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3bb38c03654d5e0b71922044a091194dd16151bd
+index 0000000000000000000000000000000000000000..6850be2b1d71e93e2fe9d0244306a4819430ef49
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,605 @@
 +//! Bounded, deterministic count-alert replay for correlation dependencies.
 +//! Final root aggregates still use the ordinary ClickHouse window strategies.
 +use std::collections::{HashMap, HashSet};
@@ -3846,6 +4710,24 @@ index 0000000000000000000000000000000000000000..3bb38c03654d5e0b71922044a091194d
 +        warnings: &mut Vec<String>,
 +        sources: &CorrelationSources<'_>,
 +    ) -> Result<Vec<String>> {
++        if self.timestamp_clock.is_none() {
++            let mut clock_correlations = sources.correlations.to_vec();
++            for correlation in &mut clock_correlations {
++                apply_pipelines_to_correlation(sources.pipelines, correlation)?;
++            }
++            if let Some(clock) = super::super::CorrelationClock::from_attributes(
++                sources
++                    .detections
++                    .iter()
++                    .map(|d| &d.custom_attributes)
++                    .chain(clock_correlations.iter().map(|c| &c.custom_attributes)),
++                self.timestamp_fallback.clone(),
++            )? {
++                let mut backend = self.clone();
++                backend.timestamp_clock = Some(clock);
++                return backend.convert_chained_correlation(rule, format, state, warnings, sources);
++            }
++        }
 +        let chained = rule.rules.iter().any(|reference| {
 +            sources
 +                .correlations
@@ -5193,10 +6075,10 @@ index 0000000000000000000000000000000000000000..812281415209df5f455af13ad7fbbc09
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..278e40b8da00784b624bdadc418b05c3471f0070
+index 0000000000000000000000000000000000000000..b88e76241305d5e6b98e4b2e36524d463a9ca192
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,130 @@
 +//! Effective runtime controls for deterministic bounded replay.
 +use super::chain::unsupported;
 +use crate::backend::CorrelationSources;
@@ -5263,6 +6145,8 @@ index 0000000000000000000000000000000000000000..278e40b8da00784b624bdadc418b05c3
 +                            .max(1),
 +                    );
 +                }
++                // Clock extraction is resolved collection-wide before replay.
++                "rsigma.timestamp_field" => {}
 +                // Local computational limits never configure global defaults.
 +                "rsigma.max_group_entries"
 +                | "rsigma.correlation_event_mode"
@@ -5672,10 +6556,10 @@ index 0000000000000000000000000000000000000000..d553c229bf460c2f7c8345952ee45103
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..dd16dc0b7d59feb4e9c538bb642ce52f502a8992
+index 0000000000000000000000000000000000000000..3167352fb9f815792f17779f3f9c91249007d957
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,465 @@
 +//! Read typed leaves from the logical JSON document. Native-incompatible numbers
 +//! follow serde admission; traversed fragments protect lexemes with reversible tags.
 +mod document;
@@ -5856,7 +6740,7 @@ index 0000000000000000000000000000000000000000..dd16dc0b7d59feb4e9c538bb642ce52f
 +        self.json_field.is_some() || self.json_string_field.is_some()
 +    }
 +
-+    fn original_document(&self, source_alias: Option<&str>) -> Result<String> {
++    pub(super) fn original_document(&self, source_alias: Option<&str>) -> Result<String> {
 +        let column = self
 +            .json_string_field
 +            .as_ref()
@@ -5867,22 +6751,18 @@ index 0000000000000000000000000000000000000000..dd16dc0b7d59feb4e9c538bb642ce52f
 +        };
 +        Ok(document::logical(&column))
 +    }
-+    fn bind_document(
++    pub(super) fn bind_document(
 +        &self,
 +        source_alias: Option<&str>,
 +        read: impl FnOnce(&Self) -> Result<String>,
 +    ) -> Result<String> {
 +        self.bind_document_kind(source_alias, false, read)
 +    }
-+    fn bind_document_kind(
-+        &self,
-+        source_alias: Option<&str>,
-+        structured: bool,
-+        read: impl FnOnce(&Self) -> Result<String>,
-+    ) -> Result<String> {
++    /// Reuse an already admitted document without repeating numeric validation.
++    pub(super) fn with_json_document(&self, document: &str) -> Self {
 +        let mut bound = self.clone();
 +        bound.json_scope = Some(vec![Location {
-+            document: "__rsigma_original".into(),
++            document: document.into(),
 +            structured_document: "__rsigma_structured_original".into(),
 +            resolved: None,
 +            level: 0,
@@ -5891,6 +6771,15 @@ index 0000000000000000000000000000000000000000..dd16dc0b7d59feb4e9c538bb642ce52f
 +            present: "true".into(),
 +            guards: vec![],
 +        }]);
++        bound
++    }
++    fn bind_document_kind(
++        &self,
++        source_alias: Option<&str>,
++        structured: bool,
++        read: impl FnOnce(&Self) -> Result<String>,
++    ) -> Result<String> {
++        let bound = self.with_json_document("__rsigma_original");
 +        let expression = read(&bound)?;
 +        let expression = if structured {
 +            format!(
@@ -6138,7 +7027,7 @@ index 0000000000000000000000000000000000000000..dd16dc0b7d59feb4e9c538bb642ce52f
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/document.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/document.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b16d19e09973adbcfce2575b44f38949ed5ed40
+index 0000000000000000000000000000000000000000..42028de1768ccd41a3f8eac08a734095a4cb1023
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/document.rs
 @@ -0,0 +1,51 @@
@@ -6159,7 +7048,7 @@ index 0000000000000000000000000000000000000000..5b16d19e09973adbcfce2575b44f3894
 +        number::native_integer(token)
 +    );
 +    // Eager conditional evaluation must not parse arbitrary keys/strings.
-+    let promoted = number::render_float(&format!("if({promote},{token},'0')"));
++    let promoted = number::roundtrip_float(&format!("if({promote},{token},'0')"));
 +    let normalized = format!(
 +        "if(__rsigma_json_fallback,arrayStringConcat(arrayMap({token} -> if({promote},{promoted},{token}),__rsigma_json_tokens)),__rsigma_json_document)"
 +    );
@@ -6260,10 +7149,10 @@ index 0000000000000000000000000000000000000000..11465b4b3382405c7a77a1bc351b06d4
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/number.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/number.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..bdcce41967c70de4684cb550bf3c21c876fa1718
+index 0000000000000000000000000000000000000000..3c44dc6d5b498338db79fafb810cb72af51111a8
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/number.rs
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,84 @@
 +//! JSON numeric representation shared by logical-document admission and display IDs.
 +fn bind(name: &str, value: &str, body: &str) -> String {
 +    format!("arrayElement(arrayMap({name} -> {body}, [{value}]),1)")
@@ -6272,6 +7161,27 @@ index 0000000000000000000000000000000000000000..bdcce41967c70de4684cb550bf3c21c8
 +pub(super) fn native_integer(value: &str) -> String {
 +    format!(
 +        "match({value},'^-?(0|[1-9][0-9]*)$') AND {value} != '-0' AND if(startsWith({value},'-'),length({value}) < 20 OR (length({value}) = 20 AND substring({value},2) <= '9223372036854775808'),length({value}) < 20 OR (length({value}) = 20 AND {value} <= '18446744073709551615'))"
++    )
++}
++
++/// Preserve Float64 bits and category while making a token native-JSON readable.
++/// Logical admission does not expose this intermediate spelling: scalar text
++/// and display IDs apply their own serde-compatible rendering. Avoid expanding
++/// that full renderer into every document read in a correlation chain.
++pub(super) fn roundtrip_float(raw: &str) -> String {
++    let text = "toString(ifNull(__rsigma_json_value,toFloat64(0)))";
++    let rendered = bind(
++        "__rsigma_json_float",
++        text,
++        "if(position(__rsigma_json_float,'.') > 0 OR position(__rsigma_json_float,'e') > 0,__rsigma_json_float,concat(__rsigma_json_float,'.0'))",
++    );
++    let checked = format!(
++        "if(throwIf(isNull(__rsigma_json_value) OR NOT isFinite(__rsigma_json_value),'RSigma: value is outside finite JSON numbers') = 0,{rendered},'')"
++    );
++    bind(
++        "__rsigma_json_value",
++        &super::super::numeric::parse_float(raw),
++        &checked,
 +    )
 +}
 +
@@ -7169,10 +8079,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc9d136f5c
+index 0000000000000000000000000000000000000000..590edb772dc2d1e5c4f50849af00557f9ee7729f
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2184 @@
+@@ -0,0 +1,2249 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -7206,6 +8116,8 @@ index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc
 +    deny(clippy::panic, clippy::unreachable, clippy::unimplemented)
 +)]
 +
++mod clock;
++pub use clock::{CorrelationClock, TimestampFallback};
 +mod correlation;
 +mod field_ref;
 +pub use correlation::{CorrelationDisplayMode, CorrelationDisplayPolicy, CorrelationError};
@@ -7652,6 +8564,12 @@ index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc
 +#[derive(Debug, thiserror::Error)]
 +#[non_exhaustive]
 +pub enum ConfigurationError {
++    #[error("timestamp_fallback must be skip, evaluation or recorded:<column>")]
++    TimestampFallback,
++    #[error("invalid timestamp_schema JSON map")]
++    TimestampSchema(#[source] serde_json::Error),
++    #[error("timestamp schema exceeds field, name or type limits")]
++    TimestampSchemaLimit,
 +    #[error("invalid tagged_json_schema backend option")]
 +    TaggedJson(#[source] Box<TaggedJsonError>),
 +    #[error("tagged JSON requires output_format_json_quote_64bit_integers=0")]
@@ -7713,6 +8631,14 @@ index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc
 +    pub database: Option<String>,
 +    /// Timestamp column for correlation windows.
 +    pub timestamp_field: String,
++    /// Resolved logical event-clock policy, shared with frozen-source preparation.
++    pub timestamp_clock: Option<CorrelationClock>,
++    /// Complete logical/physical field metadata for flat timestamp candidates.
++    pub timestamp_schema: Option<BTreeMap<String, String>>,
++    /// Explicit missing-clock behavior when rule metadata activates extraction.
++    pub timestamp_fallback: TimestampFallback,
++    /// Effective clock already projected by the source adapter.
++    pub timestamp_clock_column: Option<String>,
 +    /// Physical stable event identity column for deterministic tied row windows.
 +    pub event_id_field: Option<String>,
 +    /// Emit complete bounded contribution tuples alongside aggregate results.
@@ -7899,6 +8825,10 @@ index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc
 +            table: DEFAULT_TABLE.to_string(),
 +            database: None,
 +            timestamp_field: DEFAULT_TIMESTAMP_FIELD.to_string(),
++            timestamp_clock: None,
++            timestamp_schema: None,
++            timestamp_fallback: TimestampFallback::default(),
++            timestamp_clock_column: None,
 +            event_id_field: None,
 +            correlation_evidence_limit: None,
 +            correlation_event_field: None,
@@ -7953,6 +8883,40 @@ index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc
 +        }
 +        if let Some(v) = options.get("timestamp_field") {
 +            backend.timestamp_field = v.clone();
++        }
++        if let Some(value) = options.get("timestamp_fallback") {
++            let fallback = match value.as_str() {
++                "skip" => Some(TimestampFallback::Skip),
++                "evaluation" => Some(TimestampFallback::Evaluation),
++                value => value
++                    .strip_prefix("recorded:")
++                    .filter(|s| !s.is_empty())
++                    .map(|s| TimestampFallback::Recorded(s.into())),
++            };
++            match fallback {
++                Some(fallback) => backend.timestamp_fallback = fallback,
++                None => {
++                    backend
++                        .configuration_error
++                        .get_or_insert_with(|| Arc::new(ConfigurationError::TimestampFallback));
++                }
++            }
++        }
++        if let Some(value) = options.get("timestamp_schema") {
++            if value.len() > 65536 {
++                backend
++                    .configuration_error
++                    .get_or_insert_with(|| Arc::new(ConfigurationError::TimestampSchemaLimit));
++            } else {
++                match serde_json::from_str(value) {
++                    Ok(schema) => backend.timestamp_schema = Some(schema),
++                    Err(source) => {
++                        backend.configuration_error.get_or_insert_with(|| {
++                            Arc::new(ConfigurationError::TimestampSchema(source))
++                        });
++                    }
++                }
++            }
 +        }
 +        if let Some(value) = options.get("event_id_field") {
 +            backend.event_id_field = Some(value.clone());
@@ -8083,6 +9047,7 @@ index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc
 +        if let Some(error) = &self.configuration_error {
 +            return Err(ConvertError::ClickHouseConfiguration(Arc::clone(error)));
 +        }
++        self.validate_clock_options()?;
 +        self.validate_states()?;
 +        if self.tagged_json.is_none() && self.tagged_json_storage != TaggedJsonStorage::Json {
 +            return Err(TaggedJsonError::Schema.into());
@@ -8128,7 +9093,8 @@ index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc
 +        }
 +        if (self.json_string_field.is_some()
 +            || !self.state_fields.is_empty()
-+            || self.keyword_fields.is_some())
++            || self.keyword_fields.is_some()
++            || self.timestamp_clock.is_some())
 +            && self
 +                .settings
 +                .iter()
@@ -8177,6 +9143,7 @@ index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc
 +        if self.json_string_field.is_some()
 +            || !self.state_fields.is_empty()
 +            || self.keyword_fields.is_some()
++            || self.timestamp_clock.is_some()
 +        {
 +            settings.retain(|(k, _)| k != "short_circuit_function_evaluation");
 +            settings.push(("short_circuit_function_evaluation".into(), "disable".into()));
@@ -8248,7 +9215,8 @@ index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc
 +                        && key == "output_format_json_quote_64bit_integers")
 +                    && !((self.json_string_field.is_some()
 +                        || !self.state_fields.is_empty()
-+                        || self.keyword_fields.is_some())
++                        || self.keyword_fields.is_some()
++                        || self.timestamp_clock.is_some())
 +                        && key == "short_circuit_function_evaluation")
 +            })
 +            .map(|(k, v)| {
@@ -8267,6 +9235,7 @@ index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc
 +            if self.json_string_field.is_some()
 +                || !self.state_fields.is_empty()
 +                || self.keyword_fields.is_some()
++                || self.timestamp_clock.is_some()
 +            {
 +                parts.push("short_circuit_function_evaluation = 'disable'".into());
 +            }
@@ -8528,10 +9497,16 @@ index 0000000000000000000000000000000000000000..58a96c82f1828ba0ba33dfeb74984cbc
 +                quote_ident(k)?,
 +                like_body(pattern)
 +            )),
-+            (None, None) => Ok(format!(
-+                "arrayExists(v -> v ILIKE '%{}%', [* APPLY toString])",
-+                like_body(pattern)
-+            )),
++            (None, None) => {
++                let columns = match &self.timestamp_clock_column {
++                    Some(column) => format!("* EXCEPT ({})", quote_literal_ident(column)?),
++                    None => "*".into(),
++                };
++                Ok(format!(
++                    "arrayExists(v -> v ILIKE '%{}%', [{columns} APPLY toString])",
++                    like_body(pattern)
++                ))
++            }
 +            (None, Some(j)) => {
 +                let encoded = IrPattern {
 +                    parts: pattern
@@ -12560,10 +13535,10 @@ index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c
                  .into_iter()
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ed0bfb882b323525c51e2de20f4dd3a72fb3254d
+index 0000000000000000000000000000000000000000..a9c2cb39c8aeafe03832007ee15cf78bec829fdb
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2735 @@
+@@ -0,0 +1,2737 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -12609,6 +13584,8 @@ index 0000000000000000000000000000000000000000..ed0bfb882b323525c51e2de20f4dd3a7
 +mod assertions;
 +#[path = "clickhouse_regressions/chains.rs"]
 +mod chains;
++#[path = "clickhouse_regressions/clocks.rs"]
++mod clocks;
 +#[path = "clickhouse_regressions/contributions.rs"]
 +mod contributions;
 +#[path = "clickhouse_regressions/correlation_planning.rs"]
@@ -16352,6 +17329,774 @@ index 0000000000000000000000000000000000000000..926674cf99eb05ec3cfd77f565587f53
 +    }
 +    Ok(())
 +}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/clocks.rs b/crates/rsigma-convert/tests/clickhouse_regressions/clocks.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbc3567327b165e56dc5661d8a09ce5c34540c99
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/clocks.rs
+@@ -0,0 +1,762 @@
++use super::*;
++
++fn extracted_timestamp(value: &serde_json::Value) -> TestResult<Option<i64>> {
++    let mut engine = rsigma_eval::CorrelationEngine::new(rsigma_eval::CorrelationConfig {
++        timestamp_fields: vec!["T".into()],
++        timestamp_fallback: rsigma_eval::TimestampFallback::Skip,
++        ..Default::default()
++    });
++    engine.add_collection(&parse_sigma_yaml("title: hit\nname: hit\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: clock\nrsigma.correlation_event_mode: refs\ncorrelation: {type: event_count, rules: [hit], timespan: 1s, condition: {gte: 1}}")?)?;
++    let event = serde_json::json!({"E":"a", "T":value});
++    let results = engine.process_event(&rsigma_eval::JsonEvent::borrow(&event));
++    Ok(results
++        .iter()
++        .filter_map(|r| r.as_correlation())
++        .filter_map(|r| r.event_refs.as_ref())
++        .flat_map(|refs| refs.iter())
++        .next()
++        .map(|r| r.timestamp))
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_scalar_extraction_matches_evaluator() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++    use serde_json::json;
++    let mut values = vec![
++        json!(null),
++        json!(true),
++        json!([]),
++        json!({}),
++        json!([1]),
++        json!(0),
++        json!(-1),
++        json!(1.5),
++        json!(-0.5),
++        json!(-0.0),
++        json!(1_000_000_000_000_i64),
++        json!(1_000_000_000_001_i64),
++        json!(-1_000_000_000_001_i64),
++        json!(1_000_000_000_000.5_f64),
++        json!(-1_000_000_000_000.5_f64),
++        json!(i64::MIN),
++        json!(i64::MAX),
++        json!(u64::MAX),
++        json!(1e300),
++        json!(-1e300),
++        json!(8210266876799999_i64),
++        json!(8210266876800000_i64),
++        json!(-8334601228800000_i64),
++        json!(-8334601228800001_i64),
++    ];
++    for text in [
++        "",
++        "123",
++        "-1",
++        "1969-12-31T23:59:59.999Z",
++        "1970-01-01T01:00:00+01:00",
++        "1970-01-01T00:00:00−00:01",
++        "2024-07-10T12:30:00Z",
++        "2024-07-10t12:30:00z",
++        "2024-07-10 12:30:00Z",
++        "2024-07-10T12:30:00.123456789123Z",
++        "2024-07-10T12:30:60Z",
++        "2024-07-10T12:30:61Z",
++        "2024-07-10T24:00:00Z",
++        "2024-07-10T23:60:00Z",
++        "2024-07-10T12:30:00+24:00",
++        "2024-07-10T12:30:00+23:59",
++        "2024-07-10T12:30:00+01:60",
++        "2024-02-29T00:00:00",
++        "2023-02-29T00:00:00",
++        "1900-02-29T00:00:00",
++        "2000-02-29T00:00:00",
++        "0000-02-29T00:00:00",
++        "0001-01-01T00:00:00",
++        "-0001-01-01T00:00:00",
++        "+10000-01-01T00:00:00",
++        "-262143-01-01T00:00:00",
++        "+262142-12-31T23:59:59",
++        "-262144-12-31T23:59:59",
++        "+262143-01-01T00:00:00",
++        "2024-7-1T2:3:4",
++        "2024-7-1 2:3:4",
++        "2024-7-12:3:4",
++        "1-1-1T1:1:1",
++        "+000000000001-1-1T1:1:1",
++        "+999999999999999999999999-1-1T1:1:1",
++        "\u{2003}2024-\t7-\n1T\r2:\u{0085}3:4",
++        "2024-07-10\u{00a0}12:30:00",
++        "2024-07-10T12:30:00 ",
++        "2024-07-10t12:30:00",
++        "2024-07-10T12:30:00.",
++        "2024-07-10T12:30:00.000000000000001",
++        "2024-07-10",
++        "2024-00-01T00:00:00",
++        "2024-13-01T00:00:00",
++        "2024-04-31T00:00:00",
++        "2024-01-00T00:00:00",
++        "2024-01-32T00:00:00",
++        "2024-01-01T00:00:00+0000",
++    ] {
++        values.push(json!(text));
++    }
++    let mut backend = ClickHouseBackend::new();
++    backend.json_string_field = Some("data".into());
++    let expression = backend.timestamp_value_seconds("T", None)?;
++    let mut sql = String::from(
++        "SET short_circuit_function_evaluation='disable'; SET precise_float_parsing=1; CREATE TABLE clock_events(id UInt32,data String) ENGINE=Memory; INSERT INTO clock_events VALUES ",
++    );
++    let mut expected = String::new();
++    for (index, value) in values.iter().enumerate() {
++        if index > 0 {
++            sql.push(',');
++        }
++        sql.push_str(&format!(
++            "({index},{})",
++            str_literal(&serde_json::to_string(&json!({"T":value}))?)
++        ));
++        let seconds = extracted_timestamp(value)?
++            .map(|t| t.to_string())
++            .unwrap_or_else(|| "\\N".into());
++        expected.push_str(&format!("{index}\t{seconds}\n"));
++    }
++    sql.push_str(&format!(
++        ";SELECT id,{expression} FROM clock_events ORDER BY id;"
++    ));
++    assert_eq!(execute(&sql)?, expected);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_metadata_orders_unreferenced_fields_and_preserves_fallback() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{CorrelationClock, TimestampFallback, str_literal};
++    let yaml = "title: hit\nname: hit\nrsigma.timestamp_field: first\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: unrelated\nname: unrelated\nrsigma.timestamp_field: second\nlogsource: {category: test}\ndetection: {s: {E: other}, condition: s}\n---\ntitle: clock\nrsigma.timestamp_field: first\ncorrelation: {type: event_count, rules: [hit], timespan: 10s, condition: {gte: 1}}\n";
++    let collection = parse_sigma_yaml(yaml)?;
++    let resolved = CorrelationClock::from_collection(&collection, TimestampFallback::Skip)?
++        .ok_or(TestError::Missing("clock policy"))?;
++    assert_eq!(&resolved.fields()[..3], &["second", "first", "@timestamp"]);
++    let rows = [
++        serde_json::json!({"id":"a","E":"a","first":3,"second":2,"@timestamp":1}),
++        serde_json::json!({"id":"b","E":"a","first":3,"second":"no","@timestamp":1}),
++        serde_json::json!({"id":"c","E":"a","first":null,"second":{},"@timestamp":"1970-01-01T00:00:04Z"}),
++        serde_json::json!({"id":"d","E":"a"}),
++    ];
++    for (fallback, expected) in [
++        (
++            TimestampFallback::Skip,
++            "a\t2000000\nb\t3000000\nc\t4000000\n",
++        ),
++        (
++            TimestampFallback::Evaluation,
++            "a\t2000000\nb\t3000000\nc\t4000000\nd\t100000000\n",
++        ),
++    ] {
++        let mut backend = ClickHouseBackend::new();
++        backend.json_string_field = Some("data".into());
++        backend.event_id_field = Some("id".into());
++        backend.as_of_unix_micros = Some(100_000_000);
++        backend.timestamp_fallback = fallback;
++        let output = convert_collection(&backend, &collection, &[], "correlation_events")?;
++        assert!(output.errors.is_empty(), "{:?}", output.errors);
++        let query = output
++            .queries
++            .iter()
++            .find(|q| q.rule_title == "clock")
++            .ok_or(TestError::Missing("clock query"))?;
++        let mut sql = String::from(
++            "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),data String) ENGINE=Memory; INSERT INTO security_events VALUES ",
++        );
++        for (index, row) in rows.iter().enumerate() {
++            if index > 0 {
++                sql.push(',');
++            }
++            let id = row["id"].as_str().ok_or(TestError::Missing("id"))?;
++            sql.push_str(&format!(
++                "({},fromUnixTimestamp64Micro(150000000),{})",
++                str_literal(id),
++                str_literal(&serde_json::to_string(row)?)
++            ));
++        }
++        sql.push_str(&format!(";SELECT correlation_event_id,toUnixTimestamp64Micro(correlation_timestamp) FROM ({}) ORDER BY correlation_event_id;",query.queries.first().ok_or(TestError::Missing("clock SQL"))?));
++        assert_eq!(execute(&sql)?, expected);
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_native_clock_candidates_preserve_pre_epoch_seconds() -> TestResult<()> {
++    let mut backend = ClickHouseBackend::new();
++    backend.timestamp_schema = Some(std::collections::BTreeMap::from([(
++        "stamp".into(),
++        "DateTime64(6,'UTC')".into(),
++    )]));
++    let value = backend.timestamp_value_seconds("stamp", None)?;
++    let sql = format!(
++        "CREATE TABLE clock_events(stamp DateTime64(6,'UTC')) ENGINE=Memory; INSERT INTO clock_events VALUES (fromUnixTimestamp64Micro(-500000)),(fromUnixTimestamp64Micro(1500000)); SELECT {value} FROM clock_events ORDER BY stamp;"
++    );
++    assert_eq!(execute(&sql)?, "-1\n1\n");
++    let nullable = format!(
++        "CREATE TABLE clock_events(stamp Nullable(DateTime64(6,'UTC'))) ENGINE=Memory; INSERT INTO clock_events VALUES (NULL),(fromUnixTimestamp64Micro(-500000)); SELECT {value} FROM clock_events ORDER BY stamp NULLS LAST;"
++    );
++    assert_eq!(execute(&nullable)?, "-1\n\\N\n");
++    let drift = format!(
++        "CREATE TABLE clock_events(stamp String) ENGINE=Memory; INSERT INTO clock_events VALUES ('1970-01-01T00:00:01Z'); SELECT {value} FROM clock_events;"
++    );
++    assert!(matches!(execute(&drift), Err(TestError::Engine { .. })));
++    Ok(())
++}
++
++#[test]
++fn timestamp_options_are_parsed_and_checked() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::TimestampFallback;
++    let schema = r#"{"stamp":"DateTime64(6,'UTC')"}"#;
++    let backend = ClickHouseBackend::from_options(&HashMap::from([
++        ("timestamp_fallback".into(), "recorded:captured".into()),
++        ("timestamp_schema".into(), schema.into()),
++    ]));
++    backend.validate_options()?;
++    assert_eq!(
++        backend.timestamp_fallback,
++        TimestampFallback::Recorded("captured".into())
++    );
++    assert_eq!(
++        backend
++            .timestamp_schema
++            .as_ref()
++            .and_then(|s| s.get("stamp"))
++            .map(String::as_str),
++        Some("DateTime64(6,'UTC')")
++    );
++    for (key, value) in [
++        ("timestamp_fallback", "wall_clock"),
++        ("timestamp_fallback", "recorded:"),
++        ("timestamp_schema", "[]"),
++        ("timestamp_schema", r#"{"stamp":1}"#),
++        ("timestamp_schema", r#"{"stamp":"DateTime64(9)"}"#),
++    ] {
++        let backend = ClickHouseBackend::from_options(&HashMap::from([(key.into(), value.into())]));
++        assert!(
++            backend.validate_options().is_err(),
++            "accepted {key}={value}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_nested_clock_drives_chains_and_keeps_originals() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::TimestampFallback;
++    let yaml = "title: hit\nname: hit\nrsigma.timestamp_field: nested.time\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [hit], timespan: 10s, condition: {gte: 2}}\n---\ntitle: clock\nrsigma.correlation_event_mode: full\ncorrelation: {type: event_count, rules: [child], timespan: 10s, condition: {gte: 1}}";
++    let collection = parse_sigma_yaml(yaml)?;
++    let mut backend = ClickHouseBackend::new();
++    backend.json_string_field = Some("data".into());
++    backend.event_id_field = Some("id".into());
++    backend.as_of_unix_micros = Some(5_000_000);
++    backend.timestamp_fallback = TimestampFallback::Skip;
++    let setup = r#"CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),data String) ENGINE=Memory; INSERT INTO security_events VALUES ('a',fromUnixTimestamp64Micro(100000000),' {"id":"original-a","E":"a","nested":{"time":1}} '),('b',fromUnixTimestamp64Micro(100000000),'{"id":"original-b","E":"a","nested":{"time":2}}'),('c',fromUnixTimestamp64Micro(100000000),'{"id":"original-c","E":"a","nested":{"time":3}}'),('d',fromUnixTimestamp64Micro(100000000),'{"E":"a"}');"#;
++    for format in ["correlation_events", "default"] {
++        let mut collection = collection.clone();
++        if format == "default" {
++            for correlation in &mut collection.correlations {
++                correlation
++                    .custom_attributes
++                    .remove("rsigma.correlation_event_mode");
++            }
++        }
++        let output = convert_collection(&backend, &collection, &[], format)?;
++        assert!(output.errors.is_empty(), "{:?}", output.errors);
++        let query = output
++            .queries
++            .iter()
++            .find(|q| q.rule_title == "clock")
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("clock chain query"))?;
++        if format == "default" {
++            assert_eq!(
++                execute(&format!("{setup}SELECT event_count FROM ({query});"))?,
++                "2\n"
++            );
++        } else {
++            assert_eq!(
++                execute(&format!(
++                    "{setup}SELECT correlation_event_id,toUnixTimestamp64Micro(correlation_timestamp),correlation_value FROM ({query}) ORDER BY correlation_timestamp;"
++                ))?,
++                "b\t2000000\t1\nc\t3000000\t2\n"
++            );
++            let originals = execute(&format!(
++                "{setup}SELECT correlation_events FROM ({query}) ORDER BY correlation_timestamp;"
++            ))?;
++            assert!(originals.contains("original-a"), "{originals}");
++            assert!(originals.contains("original-c"), "{originals}");
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn timestamp_review_native_json_requires_retained_types() -> TestResult<()> {
++    let mut b = ClickHouseBackend::new();
++    b.json_field = Some("data".into());
++    for field in ["time", "T[0]"] {
++        assert!(
++            b.timestamp_value_seconds(field, None).is_err(),
++            "lossy native clock accepted"
++        );
++    }
++    Ok(())
++}
++#[test]
++fn timestamp_review_clock_does_not_change_keyword_dispatch() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{CorrelationClock, TimestampFallback};
++    let rules = parse_sigma_yaml(
++        "title: hit\nrsigma.timestamp_field: T\nlogsource: {category: test}\ndetection: {s: [needle], condition: s}",
++    )?;
++    let mut b = ClickHouseBackend::new();
++    b.timestamp_clock = CorrelationClock::from_collection(&rules, TimestampFallback::Skip)?;
++    let output = convert_collection(&b, &rules, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    Ok(())
++}
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_review_unused_fallback_does_not_reject_valid_clock() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{CorrelationClock, TimestampFallback};
++    let rules = parse_sigma_yaml(
++        "title: hit\nrsigma.timestamp_field: T\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}",
++    )?;
++    for fallback in [
++        TimestampFallback::Evaluation,
++        TimestampFallback::Recorded("arrival".into()),
++    ] {
++        let mut b = ClickHouseBackend::new();
++        b.json_string_field = Some("data".into());
++        b.as_of_unix_micros = Some(i64::MAX);
++        let clock = CorrelationClock::from_collection(&rules, fallback)?
++            .ok_or(TestError::Missing("clock"))?;
++        let value = b.timestamp_clock_seconds(&clock, None)?;
++        let setup = "CREATE TABLE events(data String,arrival DateTime64(6,'UTC')) ENGINE=Memory; INSERT INTO events SELECT '{\"T\":12}',fromUnixTimestamp64Micro(9223372036854775807); SET short_circuit_function_evaluation='disable';";
++        assert_eq!(
++            execute(&format!("{setup} SELECT {value} FROM events;"))?,
++            "12\n"
++        );
++        let invalid = setup.replace("{\"T\":12}", "{}");
++        assert!(matches!(
++            execute(&format!("{invalid} SELECT {value} FROM events;")),
++            Err(TestError::Engine { .. })
++        ));
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_review_literal_physical_columns() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{CorrelationClock, TimestampFallback};
++    let rules = parse_sigma_yaml(
++        "title: hit\nrsigma.timestamp_field: T\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}",
++    )?;
++    let mut b = ClickHouseBackend::new();
++    b.json_string_field = Some("data".into());
++    for field in [
++        "true",
++        "null",
++        "__clock_preferred",
++        "__clock_fallback",
++        "__clock_inputs",
++        "__rsigma_document",
++    ] {
++        let clock =
++            CorrelationClock::from_collection(&rules, TimestampFallback::Recorded(field.into()))?
++                .ok_or(TestError::Missing("clock"))?;
++        let value = b.timestamp_clock_seconds(&clock, None)?;
++        let column = rsigma_convert::backends::clickhouse::quote_literal_ident(field)?;
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE events(data String,{column} DateTime64(6,'UTC')) ENGINE=Memory; INSERT INTO events VALUES ('{{}}',fromUnixTimestamp64Micro(1200000));SELECT {value} FROM events;"
++            ))?,
++            "1\n",
++            "{field}"
++        );
++    }
++    let b = ClickHouseBackend::new();
++    let value = b.timestamp_value_seconds("null", None)?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE events(`null` Int64) ENGINE=Memory; INSERT INTO events VALUES (12);SELECT {value} FROM events;"
++        ))?,
++        "12\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_review_synthetic_clock_is_not_a_keyword() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{CorrelationClock, TimestampFallback};
++    let rules = parse_sigma_yaml(
++        "title: hit\nrsigma.timestamp_field: T\nlogsource: {category: test}\ndetection: {s: ['1970'], condition: s}",
++    )?;
++    let mut b = ClickHouseBackend::new();
++    b.timestamp_clock = CorrelationClock::from_collection(&rules, TimestampFallback::Skip)?;
++    b.timestamp_clock_column = Some("__rsigma_effective_timestamp".into());
++    let output = convert_collection(&b, &rules, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    let query = output
++        .queries
++        .first()
++        .and_then(|q| q.queries.first())
++        .ok_or(TestError::Missing("keyword query"))?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(E String,__rsigma_effective_timestamp DateTime64(6,'UTC')) ENGINE=Memory; INSERT INTO security_events VALUES ('a',fromUnixTimestamp64Micro(12000000)); SELECT count() FROM ({query});"
++        ))?,
++        "0\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_flat_paths_preserve_literal_absence_null_and_index_order() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{CorrelationClock, FieldState, TimestampFallback};
++    let rules = parse_sigma_yaml(
++        "title: hit\nrsigma.timestamp_field: T[0]\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}",
++    )?;
++    let clock = CorrelationClock::from_collection(&rules, TimestampFallback::Skip)?
++        .ok_or(TestError::Missing("clock"))?;
++    let mut b = ClickHouseBackend::new();
++    b.timestamp_schema = Some(std::collections::BTreeMap::from([
++        ("T[0]".into(), "Nullable(Int64)".into()),
++        ("T".into(), "Array(Int64)".into()),
++    ]));
++    b.array_fields.insert("T".into());
++    b.state_fields.insert(
++        "T[0]".into(),
++        FieldState {
++            column: "T_state".into(),
++            optional: true,
++            nullable: true,
++            array: false,
++        },
++    );
++    let value = b.timestamp_clock_seconds(&clock, None)?;
++    let sql = format!(
++        "CREATE TABLE events(id UInt8, `T[0]` Nullable(Int64),T Array(Int64),T_state UInt8) ENGINE=Memory; INSERT INTO events VALUES (0,NULL,[12],0),(1,NULL,[13],1),(2,14,[15],2); SET short_circuit_function_evaluation='disable'; SELECT ifNull(toString({value}),'missing') FROM events ORDER BY id;"
++    );
++    assert_eq!(execute(&sql)?, "12\nmissing\n14\n");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_flat_paths_handle_signed_extreme_and_nested_indices() -> TestResult<()> {
++    let mut sql = "SET short_circuit_function_evaluation='disable'; CREATE TABLE events(T Array(Nullable(Int64))) ENGINE=Memory; INSERT INTO events VALUES ([12,NULL,14]);".to_owned();
++    for field in [
++        "T[0]",
++        "T[-1]",
++        "T[1]",
++        "T[9223372036854775807]",
++        "T[-9223372036854775808]",
++    ] {
++        let mut b = ClickHouseBackend::new();
++        b.timestamp_schema = Some(std::collections::BTreeMap::from([(
++            "T".into(),
++            "Array(Nullable(Int64))".into(),
++        )]));
++        let value = b.timestamp_value_seconds(field, None)?;
++        sql.push_str(&format!(
++            "SELECT ifNull(toString({value}),'missing') FROM events;"
++        ));
++    }
++    assert_eq!(execute(&sql)?, "12\n14\nmissing\nmissing\nmissing\n");
++    let mut sql = "SET short_circuit_function_evaluation='disable'; CREATE TABLE events(T Array(Array(Int64))) ENGINE=Memory; INSERT INTO events VALUES ([[12],[],[14]]);".to_owned();
++    for field in ["T[0][0]", "T[-1][-1]", "T[1][0]"] {
++        let mut b = ClickHouseBackend::new();
++        b.timestamp_schema = Some(std::collections::BTreeMap::from([(
++            "T".into(),
++            "Array(Array(Int64))".into(),
++        )]));
++        let value = b.timestamp_value_seconds(field, None)?;
++        sql.push_str(&format!(
++            "SELECT ifNull(toString({value}),'missing') FROM events;"
++        ));
++    }
++    assert_eq!(execute(&sql)?, "12\n14\nmissing\n");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_flat_paths_handle_escaped_keys_and_native_date_leaves() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{CorrelationClock, TimestampFallback};
++    for (field, column, ty, value, expected) in [
++        (r"T\[0\][0]", "`T[0]`", "Array(Int64)", "[12]", "12\n"),
++        (
++            "T[-1]",
++            "T",
++            "Array(Nullable(DateTime64(6, 'UTC')))",
++            "[NULL,fromUnixTimestamp64Micro(toInt64(-1))]",
++            "-1\n",
++        ),
++        ("T.part[0]", "`T.part`", "Array(Int64)", "[12]", "missing\n"),
++    ] {
++        let rules = parse_sigma_yaml(&format!(
++            "title: hit\nrsigma.timestamp_field: {field}\nlogsource: {{category: test}}\ndetection: {{s: {{E: a}}, condition: s}}"
++        ))?;
++        let clock = CorrelationClock::from_collection(&rules, TimestampFallback::Skip)?
++            .ok_or(TestError::Missing("clock"))?;
++        let mut b = ClickHouseBackend::new();
++        b.timestamp_schema = Some(std::collections::BTreeMap::from([(
++            column.trim_matches('`').into(),
++            ty.into(),
++        )]));
++        let result = b.timestamp_clock_seconds(&clock, None)?;
++        assert_eq!(
++            execute(&format!(
++                "SET short_circuit_function_evaluation='disable'; CREATE TABLE events({column} {ty}) ENGINE=Memory; INSERT INTO events SELECT {value}; SELECT ifNull(toString({result}),'missing') FROM events;"
++            ))?,
++            expected,
++            "{field}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn timestamp_flat_required_literal_does_not_read_navigation_root() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{CorrelationClock, TimestampFallback};
++    let rules = parse_sigma_yaml(
++        "title: hit\nrsigma.timestamp_field: T[0]\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}",
++    )?;
++    let clock = CorrelationClock::from_collection(&rules, TimestampFallback::Skip)?
++        .ok_or(TestError::Missing("clock"))?;
++    let mut b = ClickHouseBackend::new();
++    b.timestamp_schema = Some(std::collections::BTreeMap::from([
++        ("T[0]".into(), "Int64".into()),
++        ("T".into(), "Array(Int64)".into()),
++    ]));
++    assert_eq!(
++        b.timestamp_source_fields(&clock)?,
++        std::collections::BTreeSet::from(["T[0]".to_owned()])
++    );
++    let mut mapped = clock.clone();
++    mapped.map_flat_fields(&std::collections::BTreeMap::from([
++        ("T[0]".into(), "literal".into()),
++        ("T".into(), "ticks".into()),
++    ]));
++    assert_eq!(
++        serde_json::to_value(mapped)?,
++        serde_json::json!({"fields":["literal"],"fallback":"skip"})
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_flat_paths_validate_scalar_root_type_even_when_index_cannot_match() -> TestResult<()> {
++    let mut b = ClickHouseBackend::new();
++    b.timestamp_schema = Some(std::collections::BTreeMap::from([(
++        "T".into(),
++        "String".into(),
++    )]));
++    let value = b.timestamp_value_seconds("T[0]", None)?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE events(T String) ENGINE=Memory; INSERT INTO events VALUES ('text'); SELECT ifNull(toString({value}),'missing') FROM events;"
++        ))?,
++        "missing\n"
++    );
++    assert!(
++        matches!(
++            execute(&format!(
++                "CREATE TABLE events(T Array(Int64)) ENGINE=Memory; INSERT INTO events VALUES ([12]); SELECT {value} FROM events;"
++            )),
++            Err(TestError::Engine { .. })
++        ),
++        "scalar root drift must be refused"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_flat_paths_do_not_interpret_physical_alias_as_logical_navigation() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{CorrelationClock, TimestampFallback};
++    use std::collections::{BTreeMap, BTreeSet};
++    let rules = parse_sigma_yaml(
++        "title: hit\nrsigma.timestamp_field: T\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}",
++    )?;
++    let mut clock = CorrelationClock::from_collection(&rules, TimestampFallback::Skip)?
++        .ok_or(TestError::Missing("clock"))?;
++    clock.map_flat_fields_with_paths(
++        &BTreeMap::from([
++            ("T".into(), "ticks[0]".into()),
++            ("Unrelated".into(), "ticks".into()),
++        ]),
++        &BTreeSet::from(["T".to_owned()]),
++    );
++    let mut b = ClickHouseBackend::new();
++    b.timestamp_schema = Some(BTreeMap::from([
++        ("ticks[0]".into(), "Nullable(Int64)".into()),
++        ("ticks".into(), "Array(Int64)".into()),
++    ]));
++    b.optional_fields.insert("ticks[0]".into());
++    let value = b.timestamp_clock_seconds(&clock, None)?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE events(`ticks[0]` Nullable(Int64),ticks Array(Int64)) ENGINE=Memory; INSERT INTO events VALUES (NULL,[12]); SELECT ifNull(toString({value}),'missing') FROM events;"
++        ))?,
++        "missing\n"
++    );
++    assert_eq!(
++        b.timestamp_source_fields(&clock)?,
++        BTreeSet::from(["ticks[0]".to_owned()])
++    );
++    Ok(())
++}
++
++#[test]
++fn timestamp_flat_paths_report_typed_depth_and_erased_state_errors() -> TestResult<()> {
++    use rsigma_convert::{backends::clickhouse::CorrelationError, error::ConvertError};
++    let mut b = ClickHouseBackend::new();
++    b.timestamp_schema = Some(std::collections::BTreeMap::from([(
++        "T".into(),
++        "Array(Int64)".into(),
++    )]));
++    let deep = format!("T{}", "[0]".repeat(32));
++    assert!(matches!(
++        b.timestamp_value_seconds(&deep, None),
++        Err(ConvertError::ClickHouseCorrelation(
++            CorrelationError::TimestampPath { .. }
++        ))
++    ));
++    b.timestamp_schema
++        .as_mut()
++        .ok_or(TestError::Missing("schema"))?
++        .insert("T[0]".into(), "Array(Int64)".into());
++    b.optional_fields.insert("T[0]".into());
++    assert!(matches!(
++        b.timestamp_value_seconds("T[0]", None),
++        Err(ConvertError::ClickHouseCorrelation(
++            CorrelationError::TimestampPathState { .. }
++        ))
++    ));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_flat_paths_enforce_array_budget_and_parent_states() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::FieldState;
++    let mut b = ClickHouseBackend::new();
++    b.timestamp_schema = Some(std::collections::BTreeMap::from([(
++        "T".into(),
++        "Array(Int64)".into(),
++    )]));
++    b.array_fields.insert("T".into());
++    b.state_fields.insert(
++        "T".into(),
++        FieldState {
++            column: "state".into(),
++            optional: true,
++            nullable: true,
++            array: true,
++        },
++    );
++    let value = b.timestamp_value_seconds("T[-1]", None)?;
++    let setup = "SET short_circuit_function_evaluation='disable'; CREATE TABLE events(id UInt8,T Array(Int64),state UInt8) ENGINE=Memory;";
++    assert_eq!(
++        execute(&format!(
++            "{setup} INSERT INTO events VALUES (0,[],0),(1,[],1),(2,[12],2); SELECT ifNull(toString({value}),'missing') FROM events ORDER BY id;"
++        ))?,
++        "missing\nmissing\n12\n"
++    );
++    assert_eq!(
++        execute(&format!(
++            "{setup} INSERT INTO events SELECT 0,arrayMap(x -> toInt64(x),range(4096)),2; SELECT {value} FROM events;"
++        ))?,
++        "4095\n"
++    );
++    for input in [
++        "INSERT INTO events SELECT 0,arrayMap(x -> toInt64(x),range(4097)),2;",
++        "INSERT INTO events VALUES (0,[12],0);",
++        "INSERT INTO events VALUES (0,[],3);",
++    ] {
++        assert!(
++            matches!(
++                execute(&format!("{setup} {input} SELECT {value} FROM events;")),
++                Err(TestError::Engine { .. })
++            ),
++            "invalid clock source accepted: {input}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
++fn timestamp_flat_paths_match_malformed_escaped_root_presence() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{CorrelationClock, FieldState, TimestampFallback};
++    use rsigma_eval::Event;
++    use std::collections::{BTreeMap, BTreeSet};
++    let field = r"T[bad]\[0\]";
++    for (event, expected) in [
++        (serde_json::json!({"T[bad][0]":12}), None),
++        (serde_json::json!({"T[bad][0]":12,"T":null}), Some(12)),
++        (serde_json::json!({"T[bad][0]":12,"T":7}), Some(12)),
++    ] {
++        let event = rsigma_eval::JsonEvent::borrow(&event);
++        let found = event.get_field(field);
++        assert_eq!(found, expected.map(rsigma_eval::EventValue::Int));
++    }
++    let mut b = ClickHouseBackend::new();
++    b.timestamp_schema = Some(BTreeMap::from([("T[bad][0]".into(), "Int64".into())]));
++    let result = b.timestamp_value_seconds(field, None)?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE events(`T[bad][0]` Int64) ENGINE=Memory; INSERT INTO events VALUES (12); SELECT ifNull(toString({result}),'missing') FROM events;"
++        ))?,
++        "missing\n"
++    );
++    let rules = parse_sigma_yaml(&format!(
++        "title: hit\nrsigma.timestamp_field: '{field}'\nlogsource: {{category: test}}\ndetection: {{s: {{E: a}}, condition: s}}"
++    ))?;
++    let mut clock = CorrelationClock::from_collection(&rules, TimestampFallback::Skip)?
++        .ok_or(TestError::Missing("clock"))?;
++    clock.map_flat_fields_with_paths(
++        &BTreeMap::from([
++            ("T[bad][0]".into(), "literal".into()),
++            ("T".into(), "parent".into()),
++        ]),
++        &BTreeSet::from(["T".into()]),
++    );
++    b.timestamp_schema = Some(BTreeMap::from([
++        ("literal".into(), "Int64".into()),
++        ("parent".into(), "Nullable(Int64)".into()),
++    ]));
++    b.state_fields.insert(
++        "parent".into(),
++        FieldState {
++            column: "state".into(),
++            optional: true,
++            nullable: true,
++            array: false,
++        },
++    );
++    let result = b.timestamp_clock_seconds(&clock, None)?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE events(id UInt8,literal Int64,parent Nullable(Int64),state UInt8) ENGINE=Memory; INSERT INTO events VALUES (0,12,NULL,0),(1,12,NULL,1),(2,12,7,2); SELECT ifNull(toString({result}),'missing') FROM events ORDER BY id;"
++        ))?,
++        "missing\n12\n12\n"
++    );
++    assert_eq!(
++        b.timestamp_source_fields(&clock)?,
++        BTreeSet::from(["literal".into(), "parent".into()])
++    );
++    Ok(())
++}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/contributions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/contributions.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..e4c48678643e77685228ac2875b4e456e56db3b0
@@ -16900,10 +18645,10 @@ index 0000000000000000000000000000000000000000..2af5c73dc471d01ca507550e10952648
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..526e9c6e3a736b18cb93f1a5ef4b1376ef5845c3
+index 0000000000000000000000000000000000000000..a78e4ec5b51d27937411641b8531874565a81449
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,487 @@
 +use super::*;
 +fn rule(field: &str) -> String {
 +    format!(
@@ -17237,6 +18982,57 @@ index 0000000000000000000000000000000000000000..526e9c6e3a736b18cb93f1a5ef4b1376
 +
 +#[test]
 +#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_numeric_normalization_preserves_float_scalar_identity() -> TestResult<()> {
++    let mut values = vec![
++        -0.0,
++        0.0,
++        1.0,
++        -1.0,
++        1e15,
++        1e16,
++        1e-6,
++        f64::MIN_POSITIVE,
++        f64::from_bits(1),
++        f64::MAX,
++    ];
++    let mut bits = 0x57d8_303e_1e99_45a5_u64;
++    while values.len() < 512 {
++        // Deterministic bit coverage; wraparound is intentional for this LCG.
++        bits = bits.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
++        let value = f64::from_bits(bits);
++        if value.is_finite() {
++            values.push(value);
++        }
++    }
++    let yaml = "title: float identity\nlogsource: {category: test}\ndetection: {sel: {n|fieldref: expected}, condition: sel}";
++    let mut events = Vec::new();
++    let mut sql = "CREATE TABLE security_events(id UInt32,data String) ENGINE=Memory;".to_owned();
++    for (id, value) in values.into_iter().enumerate() {
++        let scalar = serde_json::to_string(&value)?;
++        // Bare -0 forces document normalization even for otherwise native tokens.
++        // Field references use Rust Display rather than JSON's scientific
++        // notation. This independent expected string is untouched by admission.
++        let raw = format!(
++            "{{\"force\":-0,\"n\":{scalar},\"expected\":{}}}",
++            serde_json::to_string(&value.to_string())?
++        );
++        events.push(serde_json::from_str(&raw)?);
++        sql.push_str(&format!(
++            "INSERT INTO security_events VALUES ({id},{});",
++            rsigma_convert::backends::clickhouse::str_literal(&raw)
++        ));
++    }
++    let expected = evaluator_matches(yaml, &events)?;
++    assert_eq!(expected.len(), events.len());
++    let query = one_query(yaml, "default", &[("json_string_field", "data")])?;
++    sql.push_str(&format!("SELECT id FROM ({query}) ORDER BY id;"));
++    let expected: String = expected.into_iter().map(|id| format!("{id}\n")).collect();
++    assert_eq!(execute(&sql)?, expected);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
 +fn json_text_numeric_admission_does_not_repair_invalid_json() -> TestResult<()> {
 +    let query = one_query(&rule("x"), "default", &[("json_string_field", "data")])?;
 +    for body in [
@@ -17284,6 +19080,60 @@ index 0000000000000000000000000000000000000000..526e9c6e3a736b18cb93f1a5ef4b1376
 +        ))?;
 +        assert_eq!(result, "1\n", "{number}");
 +    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_correlation_projection_preserves_physical_names_and_null_keys() -> TestResult<()> {
++    let rule = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: corr\ncorrelation: {type: value_count, rules: [source], group-by: [User], timespan: 10s, condition: {field: Value, gte: 1}}\n";
++    for (document, identity, timestamp) in [
++        ("data", "__rsigma_json_normalized", "timestamp"),
++        ("__rsigma_json_normalized", "id", "timestamp"),
++        ("data", "id", "__rsigma_json_normalized"),
++    ] {
++        let query = one_query(
++            rule,
++            "default",
++            &[
++                ("json_string_field", document),
++                ("event_id_field", identity),
++                ("timestamp_field", timestamp),
++                ("as_of_unix_micros", "100000000"),
++            ],
++        )?;
++        let body = rsigma_convert::backends::clickhouse::str_literal(
++            r#"{"E":"a","User":"alice","Value":null,"force":-0}"#,
++        );
++        let sql = format!(
++            "CREATE TABLE security_events({identity} String,{timestamp} DateTime64(6,'UTC'),{document} String) ENGINE=Memory; INSERT INTO security_events VALUES ('first',fromUnixTimestamp64Micro(99000000),{body}),('second',fromUnixTimestamp64Micro(100000000),{body}); SELECT User,value_count FROM ({query}) FORMAT TSV;"
++        );
++        assert_eq!(
++            execute(&sql)?,
++            "alice\t1\n",
++            "{document}/{identity}/{timestamp}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_physical_keyword_count_does_not_read_unused_payload() -> TestResult<()> {
++    let rule = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: [needle], condition: s}\n---\ntitle: corr\ncorrelation: {type: event_count, rules: [source], timespan: 10s, condition: {gte: 1}}\n";
++    let query = one_query(
++        rule,
++        "default",
++        &[
++            ("json_string_field", "absent_payload"),
++            ("keyword_field", "message"),
++            ("as_of_unix_micros", "100000000"),
++        ],
++    )?;
++    let sql = format!(
++        "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),message String) ENGINE=Memory; INSERT INTO security_events VALUES (fromUnixTimestamp64Micro(99000000),'needle'); SELECT event_count FROM ({query}) FORMAT TSV;"
++    );
++    assert_eq!(execute(&sql)?, "1\n");
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/keywords.rs b/crates/rsigma-convert/tests/clickhouse_regressions/keywords.rs

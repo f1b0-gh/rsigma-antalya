@@ -37,6 +37,8 @@ Pass options via `-O key=value`. Unknown keys are ignored.
 | `table` | `security_events` | Events table. Quoted as one identifier, so an Iceberg table name such as `security.windows` stays whole. Overridden by pipeline `set_state` (`table`) and the per-rule `clickhouse.table` custom attribute. |
 | `database` | unset | Database qualifying the table (`database.table`), typically a `DataLakeCatalog` database on Antalya. Overridden by pipeline state (`database`, or `schema`) and the `clickhouse.database` custom attribute. |
 | `timestamp_field` | `timestamp` | `DateTime`/`DateTime64` column used by correlation windows. |
+| `timestamp_fallback` | `evaluation` | With `rsigma.timestamp_field`: `skip`, `evaluation`, or `recorded:<physical column>`. |
+| `timestamp_schema` | unset | JSON map of available flat field names to SQL types for logical timestamp extraction. Qualification supplies this metadata. |
 | `as_of_unix_micros` | current query time | Signed 64-bit epoch microseconds fixing correlation evaluation time. Every correlation excludes later events. Required for reproducible scheduled or historical queries. |
 | `event_id_field` | unset | Physical column holding stable logical event identity, including in JSON mode. Required for deterministic per-row counts when timestamps tie. |
 | `correlation_evidence_limit` | unset | Include complete sorted `(detection, event_id, timestamp)` contributions in `__rsigma_contributions`. Requires `event_id_field` and a limit of 1 to 16,384. Missing/empty identities, duplicate detection/event pairs and excess contributions fail the query; they are never truncated. Detection names are limited to 256 bytes and event IDs to 1,024 bytes. Unsupported for per-event `sliding_window` event counts. |
@@ -384,7 +386,9 @@ remain distinct. Integer tokens outside Int64/UInt64 are admitted through the
 same finite Float64 conversion as the RSigma JSON reader. The integer spelling
 `-0` retains its floating-point negative-zero identity. Documents requiring
 these conversions use a normalized internal representation for predicates;
-full correlation display retains the original source bytes. Invalid JSON and
+correlations share that validation across the fields read from each source.
+Physical-only predicates and counts do not read an unused payload. Full
+correlation display retains the original source bytes. Invalid JSON and
 nonfinite numeric overflow are still refused. Floating-point values use
 Float64; arbitrary-precision numbers are not provided.
 
@@ -490,6 +494,44 @@ publication, not already deduplicated public alerts.
 `event_count` correlations as per-row window functions (see below); other rules render as in `default`.
 
 ## Correlations
+
+Rules may declare `rsigma.timestamp_field` to use the evaluator's logical event
+clock. String declarations are processed in collection order (detections, then
+correlations); each new name is prepended to the default priority list
+`@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`. Repeated names
+keep their existing position. Unreferenced declarations also participate.
+Non-string declarations have no effect, as in the evaluator.
+
+The first parseable value wins. Integers/floats are seconds, or milliseconds when
+the absolute value exceeds 10^12; fractional seconds round down, including before
+1970. Strings use the pinned evaluator's RFC3339/naive UTC date syntax, calendar
+range and leap-second handling. Numeric strings are not epochs. Missing, null,
+boolean and container values fall through to the next candidate. Timestamp
+strings are limited to 1 MiB. Priorities have at most 64 unique names of 256 bytes.
+Flat profiles require complete `timestamp_schema` metadata. An exact literal key
+wins, including explicit null; only its absence enables signed array-index
+navigation. Nested array indices and escaped brackets are supported, with at most
+31 indices after the root and 4096 members per traversed array. Dotted flat keys
+do not act as nested object prefixes. Optional nullable/array literal keys need
+state metadata when their absence enables navigation; erased missing/null states
+cannot be recovered. Qualified mappings retain logical paths separately from
+physical column names. Malformed escaped paths also retain the evaluator's
+root-presence prerequisite; explicit null counts as present. Native DateTime
+values, including array leaves, accept
+precision through microseconds and reject physical type drift.
+Raw `json_field` logical clocks are refused: native JSON inference can erase the
+original date text and field-path distinctions. Use retained `json_string_field`
+or a tagged JSON data contract for faithful extraction, including indexed paths.
+
+`timestamp_fallback=skip` excludes an event from correlation updates when all
+candidates fail. `evaluation` uses the captured `as_of_unix_micros`, rounded down
+to seconds (query-stable time for standalone SQL without `as_of`). This is not a
+reconstruction of the daemon's per-arrival wall clock. Use `recorded:<column>` to
+replay retained processing times from a non-null DateTime/DateTime64 column.
+A selected fallback outside the evaluator's calendar fails explicitly. Logical clocks
+use whole seconds; profiles without timestamp metadata keep their existing
+physical microsecond clock. Original event fields and displayed bodies are
+preserved.
 
 Correlation timestamps must use non-null `DateTime` or `DateTime64` with precision at most six. The host validates authorized source metadata with `validate_correlation_timestamp`; the generated SQL also rejects incompatible types to detect schema drift. Accepted timestamps are normalized to `DateTime64(6, 'UTC')`. Sliding row windows order by signed epoch microseconds, including dates before 1970, and durations are scaled with checked arithmetic. Nanosecond inputs are rejected instead of silently truncated.
 
@@ -699,6 +741,14 @@ Use `default`, `view` or `correlation_events`.
 A single-rule conversion call has no dependency context; use collection conversion
 or qualified runner preparation. `rsigma-data` propagates incompatible child
 contracts to their parents.
+
+Complex JSON-text chains can exceed the server's default parser limits before
+execution. The functional matrix uses a 2 MiB SQL input limit and a 250,000-node
+parser AST limit, with 700 MB query memory and a 45-second process deadline.
+These are explicit test-host budgets; the runner independently admits at most
+1 MiB per prepared query. Execution hosts must configure parser admission before
+submitting SQL. Increasing a parser ceiling does not establish throughput or
+remove runtime resource limits.
 
 ### Per-trigger correlation output
 

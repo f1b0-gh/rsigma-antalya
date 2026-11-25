@@ -15,13 +15,16 @@ cargo run --locked --manifest-path tests/sigma-execution/Cargo.toml -- \
 
 `--output` must name a new directory. Without `--engine`, only reference evaluation
 and conversion are checked; that mode does **not** prove SQL execution.
+Generated SQL is retained in either mode for inspection and byte comparisons.
 `--filter ID_SUBSTRING` selects cases for debugging and fails if none match.
+`--profile NAME` selects one exact storage profile and also fails if none match.
 Use the unfiltered engine run for complete local qualification.
 
 The engine command uses the pinned Antalya image from `src/process.rs` with an
 isolated table per case (Memory, or MergeTree for tagged JSON), no network, two CPUs,
 a 1 GiB container limit,
-a 700 MB query memory limit and a 45-second deadline. Docker must be available.
+a 700 MB query memory limit, a 2 MiB SQL input/parser limit,
+a 250,000-node parser AST limit and a 45-second deadline. Docker must be available.
 `RSIGMA_MATRIX_ENGINE_JSON` optionally supplies an argv array for a local engine;
 the report records this override and does not certify it as the pinned image.
 Engine errors, malformed output and timeouts fail the run.

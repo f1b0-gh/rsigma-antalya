@@ -8,7 +8,8 @@ use crate::{
 };
 use antalya_rs::Parameter;
 use rsigma_convert::backends::clickhouse::{
-    ClickHouseBackend, TaggedJsonStorage, quote_literal_ident as quote_ident, str_literal,
+    ClickHouseBackend, CorrelationClock, TaggedJsonStorage, TimestampFallback,
+    quote_literal_ident as quote_ident, str_literal,
 };
 use rsigma_parser::{SigmaCollection, WindowMode};
 use serde::Serialize;
@@ -28,6 +29,8 @@ mod restore;
 
 #[derive(thiserror::Error)]
 pub enum SourceError {
+    #[error("restored source clock differs from the effective rule clock")]
+    ClockMismatch,
     #[error("the original ECSpect projection must be bound before preparing a scan")]
     ProjectionRequired,
     #[error("ECSpect projection does not match the retained source selection")]
@@ -411,21 +414,61 @@ pub struct SourceManifest {
     swarm: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) lease: Option<String>,
+    #[serde(skip)]
+    restored_clock: Option<CorrelationClock>,
+    #[serde(skip)]
+    clock_fallback: TimestampFallback,
 }
 impl SourceManifest {
+    /// Choose missing-clock behavior for rule metadata extraction. Recorded
+    /// processing clocks must be nonnullable DateTime/DateTime64 (precision<=6)
+    /// in every retained source. A restored clock policy cannot be relabelled.
+    pub fn with_timestamp_fallback(
+        mut self,
+        fallback: TimestampFallback,
+    ) -> Result<Self, SourceError> {
+        if self
+            .restored_clock
+            .as_ref()
+            .is_some_and(|clock| clock.fallback() != &fallback)
+        {
+            return Err(SourceError::ClockMismatch);
+        }
+        if let TimestampFallback::Recorded(field) = &fallback {
+            identifier(field)?;
+            let mut backend = ClickHouseBackend::new();
+            backend.timestamp_field = field.clone();
+            for source in &self.sources {
+                let columns = source.query_columns()?;
+                backend.validate_correlation_timestamp(
+                    columns.iter().map(|(n, t)| (n.as_str(), t.as_str())),
+                )?;
+            }
+        }
+        self.clock_fallback = fallback;
+        Ok(self)
+    }
     pub(crate) fn dataset(&self) -> &str {
         &self.dataset
     }
-    pub(crate) fn binding(&self, window: ScanWindow) -> Result<SourceBinding, SourceError> {
+    fn binding_with_clock(
+        &self,
+        window: ScanWindow,
+        clock: Option<&CorrelationClock>,
+    ) -> Result<SourceBinding, SourceError> {
         let source = self;
         #[derive(Serialize)]
         struct Manifest<'a> {
             version: u8,
             source: &'a SourceManifest,
             window: ScanWindow,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            clock: Option<&'a CorrelationClock>,
         }
         let manifest = serde_json::to_value(Manifest {
-            version: if source
+            version: if clock.is_some() {
+                8
+            } else if source
                 .sources
                 .iter()
                 .any(|s| s.projection.as_ref().is_some_and(|p| p.native))
@@ -446,6 +489,7 @@ impl SourceManifest {
             },
             source,
             window,
+            clock,
         })?;
         let encoded = serde_json::to_vec(&manifest)?;
         if encoded.len() > 32768 {
@@ -553,6 +597,8 @@ impl SourceManifest {
             sources,
             swarm: None,
             lease: None,
+            restored_clock: None,
+            clock_fallback: TimestampFallback::default(),
         })
     }
     /// Freeze an explicit object-storage swarm route with this source manifest.
@@ -703,13 +749,15 @@ impl SourceManifest {
                     }
                     let required = name == &self.event_id
                         || name == &self.timestamp
-                        || name == &self.tenant_field;
+                        || name == &self.tenant_field
+                        || matches!(&self.clock_fallback, TimestampFallback::Recorded(field) if field == name);
                     (name.clone(), ty.sql(required))
                 })
                 .collect()
         };
         let mut backend = ClickHouseBackend::new();
         backend.timestamp_field = self.timestamp.clone();
+        backend.timestamp_fallback = self.clock_fallback.clone();
         backend.event_id_field = Some(self.event_id.clone());
         Ok((backend, columns))
     }
@@ -754,9 +802,15 @@ impl SourceManifest {
     }
     fn prefix(&self, backend: &ClickHouseBackend) -> Result<String, SourceError> {
         let payload = backend.json_string_field.as_deref();
+        let clock_fields = backend
+            .timestamp_clock
+            .as_ref()
+            .map(|clock| backend.timestamp_source_fields(clock))
+            .transpose()?
+            .unwrap_or_default();
         let schema = &self.sources.first().ok_or(SourceError::Schema)?.logical;
         let mut branches = Vec::with_capacity(self.sources.len());
-        let names = schema
+        let mut names = schema
             .keys()
             .map(|n| quote_ident(n))
             .collect::<Result<Vec<_>, _>>()?;
@@ -799,9 +853,13 @@ impl SourceManifest {
                         || name == &self.tenant_field
                         || payload == Some(name.as_str())
                         || backend.correlation_event_field.as_deref() == Some(name.as_str());
+                    let recorded = matches!(backend.timestamp_clock.as_ref().map(CorrelationClock::fallback), Some(TimestampFallback::Recorded(field)) if field == name);
+                    let required = required || recorded;
                     let state = backend.state_fields.values().any(|s| s.column == *name);
                     let expected = backend.keyword_fields.as_ref()
                         .and_then(|fields| fields.get(name)).map(String::as_str)
+                        .or_else(|| clock_fields.contains(name).then_some(()).and(backend.timestamp_schema.as_ref()).and_then(|fields| fields.get(name)).map(String::as_str))
+                        .or_else(|| recorded.then(|| source.query_type(name)).flatten())
                         .or_else(|| state.then_some("UInt8"))
                         .or_else(|| (backend.correlation_event_field.as_deref() == Some(name.as_str())).then_some("String"));
                     let column = quote_ident(name)?;
@@ -824,14 +882,23 @@ impl SourceManifest {
                     // A contract qualifies physical metadata. Validate that type
                     // before casts can conceal drift, including empty arrays.
                     let value = match expected {
-                        Some(ty) => format!("tupleElement(({column}, throwIf(toTypeName({column}) != {}, 'RSigma: native keyword column type mismatch')), 1)", str_literal(ty)),
+                        Some(ty) => format!("tupleElement(({column}, throwIf(replaceAll(toTypeName({column}), ' ', '') != replaceAll({}, ' ', ''), 'RSigma: qualified column type mismatch')), 1)", str_literal(ty)),
                         None => column.clone(),
                     };
                     let target = expected.map(str::to_owned).unwrap_or_else(|| ty.sql(required));
                     Ok(format!("accurateCast({value}, {}) AS {column}", str_literal(&target)))
                 })
                 .collect::<Result<Vec<_>, SourceError>>()?;
-            branches.push(format!("SELECT {} FROM {relation} WHERE toString({}) = {{rsigma_tenant:String}} AND toUnixTimestamp64Micro(toDateTime64({}, 6, 'UTC')) >= {{rsigma_scan_from:Int64}} AND toUnixTimestamp64Micro(toDateTime64({}, 6, 'UTC')) <= {{rsigma_as_of:Int64}}", projected.join(", "), quote_ident(&self.tenant_field)?, quote_ident(&self.timestamp)?, quote_ident(&self.timestamp)?));
+            let time_filter = if backend.timestamp_clock.is_some() {
+                String::new()
+            } else {
+                format!(
+                    " AND toUnixTimestamp64Micro(toDateTime64({},6,'UTC')) >= {{rsigma_scan_from:Int64}} AND toUnixTimestamp64Micro(toDateTime64({},6,'UTC')) <= {{rsigma_as_of:Int64}}",
+                    quote_ident(&self.timestamp)?,
+                    quote_ident(&self.timestamp)?
+                )
+            };
+            branches.push(format!("SELECT {} FROM {relation} WHERE toString({}) = {{rsigma_tenant:String}}{time_filter}",projected.join(", "),quote_ident(&self.tenant_field)?));
         }
         // Normalize physical carriers per source, then decode their shared
         // contract once. Deduplication must still compare canonical documents,
@@ -858,6 +925,23 @@ impl SourceManifest {
             )
         } else {
             branches.join(" UNION ALL ")
+        };
+        let raw = if let Some(clock) = &backend.timestamp_clock {
+            let column = backend
+                .timestamp_clock_column
+                .as_deref()
+                .ok_or(SourceError::Schema)?;
+            let column = quote_ident(column)?;
+            let mut reader = backend.clone();
+            reader.tagged_json = None;
+            let seconds = reader.timestamp_clock_seconds(clock, None)?;
+            let original = names.join(", ");
+            names.push(column.clone());
+            format!(
+                "SELECT {original},fromUnixTimestamp64Micro(assumeNotNull(__rsigma_extracted_seconds)*toInt64(1000000)) AS {column} FROM (SELECT *,{seconds} AS __rsigma_extracted_seconds FROM ({raw})) WHERE isNotNull(__rsigma_extracted_seconds) AND __rsigma_extracted_seconds*toInt64(1000000) >= {{rsigma_scan_from:Int64}} AND __rsigma_extracted_seconds*toInt64(1000000) <= {{rsigma_as_of:Int64}}"
+            )
+        } else {
+            raw
         };
         let fields = names
             .iter()
@@ -1008,6 +1092,39 @@ pub(crate) fn prepare_scan_backend_with_output(
             return Err(SourceError::InsufficientHistory);
         }
     }
+    backend.timestamp_fallback = source.clock_fallback.clone();
+    if backend.timestamp_clock.is_none() {
+        backend.timestamp_clock =
+            CorrelationClock::from_collection(collection, backend.timestamp_fallback.clone())?;
+    }
+    if source
+        .restored_clock
+        .as_ref()
+        .is_some_and(|clock| Some(clock) != backend.timestamp_clock.as_ref())
+    {
+        return Err(SourceError::ClockMismatch);
+    }
+    if backend.timestamp_clock.is_some() {
+        let schema = &source.sources.first().ok_or(SourceError::Schema)?.logical;
+        for name in ["__rsigma_effective_timestamp", "__rsigma_extracted_seconds"] {
+            if schema.contains_key(name) {
+                return Err(SourceError::Schema);
+            }
+        }
+        if backend.timestamp_schema.is_none()
+            && backend.json_string_field.is_none()
+            && backend.json_field.is_none()
+        {
+            backend.timestamp_schema = Some(
+                source
+                    .sources
+                    .first()
+                    .ok_or(SourceError::Schema)?
+                    .query_columns()?,
+            );
+        }
+        backend.timestamp_clock_column = Some("__rsigma_effective_timestamp".into());
+    }
     backend.table = "__rsigma_input".into();
     backend.timestamp_field = source.timestamp.clone();
     backend.event_id_field = Some(source.event_id.clone());
@@ -1042,7 +1159,11 @@ pub(crate) fn prepare_scan_backend_with_output(
             settings.insert("iceberg_snapshot_id".into(), snapshot_id.to_string());
         }
     }
-    let binding = Arc::new(source.binding(window)?);
+    let binding = Arc::new(source.binding_with_clock(window, None)?);
+    let clock_binding = match &backend.timestamp_clock {
+        Some(clock) => Arc::new(source.binding_with_clock(window, Some(clock))?),
+        None => Arc::clone(&binding),
+    };
     let parameters = Arc::new(BTreeMap::from([
         (
             "rsigma_tenant".into(),
@@ -1067,7 +1188,15 @@ pub(crate) fn prepare_scan_backend_with_output(
             None,
         )?;
     }
-    let prefix = source.prefix(&backend)?;
+    let clock_prefix = source.prefix(&backend)?;
+    let prefix = if backend.timestamp_clock.is_some() {
+        let mut physical = backend.clone();
+        physical.timestamp_clock = None;
+        physical.timestamp_clock_column = None;
+        source.prefix(&physical)?
+    } else {
+        clock_prefix.clone()
+    };
     if backend.tagged_json.is_some() {
         // Retain the prefix decoder's required settings after removing its schema.
         // Preparation still checks their counts/bytes and host-setting conflicts.
@@ -1116,6 +1245,11 @@ pub(crate) fn prepare_scan_backend_with_output(
         } else {
             ")"
         };
+        let prefix = if correlation.is_some() {
+            &clock_prefix
+        } else {
+            &prefix
+        };
         let size = prefix
             .len()
             .checked_add(draft.sql.len())
@@ -1126,14 +1260,18 @@ pub(crate) fn prepare_scan_backend_with_output(
             return Err(SourceError::Limit);
         }
         let mut sql = String::with_capacity(size);
-        sql.push_str(&prefix);
+        sql.push_str(prefix);
         sql.push_str(&draft.sql);
         sql.push_str(suffix);
         crate::statement::validate(&sql)?;
         draft.sql = sql;
         draft.database = Some("system".into());
         draft.parameters = Arc::clone(&parameters);
-        draft.source = Some(Arc::clone(&binding));
+        draft.source = Some(Arc::clone(if correlation.is_some() {
+            &clock_binding
+        } else {
+            &binding
+        }));
         draft.profile = Some(if let Some(rule) = correlation {
             HitProfile::Correlation {
                 groups: rule.group_by.clone(),

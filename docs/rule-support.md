@@ -173,7 +173,11 @@ display, suppression/reset, per-rule computational retention and
 consistent window overrides across nodes. Retention preserves session anchors,
 applies separately to each temporal reference, and keeps matching original
 contributions. It does not increase the independent replay admission budget. Default/view SQL returns checkpoint
-aggregates. Other runtime attributes remain restricted. See the [backend chain contract](clickhouse.md)
+aggregates. `rsigma.timestamp_field` also applies across the collection, including
+chains and qualified frozen scans: extraction precedes correlation time filtering,
+with explicit skip, captured evaluation time or recorded processing time fallback.
+Logical clocks use evaluator-compatible whole seconds; physical clocks retain
+microseconds. Other runtime attributes remain restricted. See the [backend chain contract](clickhouse.md)
 for identity, source-history and evidence requirements.
 
 Exact ordinary sessions allow at most 4096 distinct timestamps per group and

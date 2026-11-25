@@ -14,6 +14,8 @@ struct Saved<'a> {
     #[serde(borrow)]
     source: Manifest<'a>,
     window: Window,
+    #[serde(default)]
+    clock: Option<rsigma_convert::backends::clickhouse::CorrelationClock>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,7 +98,29 @@ impl SourceManifest {
                 }
             }
         }
+        if let Some(clock) = value.get("clock") {
+            if let Some(recorded) = clock.get("fallback").and_then(|f| f.get("recorded")) {
+                identifier(recorded.as_str().ok_or(SourceError::Manifest)?)?;
+            }
+            let fields = clock
+                .get("fields")
+                .and_then(Value::as_array)
+                .ok_or(SourceError::Manifest)?;
+            if fields.len() > 64
+                || fields
+                    .iter()
+                    .any(|v| v.as_str().is_none_or(|s| s.len() > 256))
+            {
+                return Err(SourceError::Limit);
+            }
+        }
         let saved = Saved::deserialize(value)?;
+        if (saved.version == 8) != saved.clock.is_some() {
+            return Err(SourceError::Manifest);
+        }
+        if let Some(clock) = &saved.clock {
+            clock.validate()?;
+        }
         let projected = saved.source.sources.iter().any(|s| s.projection.is_some());
         let mapped = saved
             .source
@@ -108,10 +132,12 @@ impl SourceManifest {
             .sources
             .iter()
             .any(|s| s.projection.as_ref().is_some_and(|p| p.native));
-        if native != (saved.version == 7) {
+        if saved.version != 8 && native != (saved.version == 7) {
             return Err(SourceError::Manifest);
         }
-        if saved.version == 7 {
+        if saved.version == 8 {
+            // The clock policy is retained independently of carrier/projection shape.
+        } else if saved.version == 7 {
             // Native projections carry an explicit format marker and reattach
             // only against their exact original physical schema.
         } else if saved.version == 6 {
@@ -135,7 +161,12 @@ impl SourceManifest {
         match (saved.version, saved.source.swarm, saved.source.lease) {
             (1, None, None) if !has_swarm && !has_lease => {}
             (2, Some(cluster), None) if !has_lease => swarm_name(cluster)?,
-            (3, swarm, Some(_)) | (4, swarm, _) | (5, swarm, _) | (6, swarm, _) | (7, swarm, _) => {
+            (3, swarm, Some(_))
+            | (4, swarm, _)
+            | (5, swarm, _)
+            | (6, swarm, _)
+            | (7, swarm, _)
+            | (8, swarm, _) => {
                 if let Some(lease) = saved.source.lease {
                     if lease.len() != 64
                         || !lease
@@ -244,6 +275,10 @@ impl SourceManifest {
             source = source.with_swarm(cluster.to_owned())?;
         }
         source.lease = m.lease.map(str::to_owned);
+        if let Some(clock) = saved.clock {
+            source = source.with_timestamp_fallback(clock.fallback().clone())?;
+            source.restored_clock = Some(clock);
+        }
         Ok((source, window))
     }
 }

@@ -548,9 +548,7 @@ fn native_keyword_literal_columns_survive_frozen_source_projection() -> Result<(
             .err()
             .ok_or(TestError::Missing("frozen source type drift rejection"))?;
         assert!(
-            error
-                .to_string()
-                .contains("native keyword column type mismatch"),
+            error.to_string().contains("qualified column type mismatch"),
             "{error}"
         );
     }

@@ -66,6 +66,7 @@ impl Qualification {
 #[derive(Clone, Copy)]
 enum Use {
     Predicate,
+    Clock,
     Group,
     Value,
     Distinct,
@@ -100,7 +101,11 @@ fn field(
     {
         r.issue("state_column_type_mismatch", Some(name));
     }
-    if f.array && (f.optional || f.nullable) && f.state_column.is_none() {
+    if !matches!(usage, Use::Clock)
+        && f.array
+        && (f.optional || f.nullable)
+        && f.state_column.is_none()
+    {
         r.issue("array_presence_lost", Some(name));
     }
     if matches!(usage, Use::Distinct) && f.optional && f.nullable && f.state_column.is_none() {
@@ -359,6 +364,7 @@ fn qualify_output(
                 && !(matches!(
                     k.as_str(),
                     "rsigma.max_group_entries"
+                        | "rsigma.timestamp_field"
                         | "rsigma.correlation_event_mode"
                         | "rsigma.max_correlation_events"
                 ) || (events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action")))
@@ -418,6 +424,7 @@ fn qualify_output(
                 && !(matches!(
                     k.as_str(),
                     "rsigma.max_group_entries"
+                        | "rsigma.timestamp_field"
                         | "rsigma.correlation_event_mode"
                         | "rsigma.max_correlation_events"
                 ) || (events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action")))
@@ -507,6 +514,91 @@ fn qualify_output(
     }
     for c in &mut mapped.correlations {
         apply_pipelines_to_correlation(&pipelines, c).map_err(Error::Mapping)?;
+    }
+    let mut clock = rsigma_convert::backends::clickhouse::CorrelationClock::from_collection(
+        collection,
+        backend.timestamp_fallback.clone(),
+    )
+    .map_err(Error::Sql)?;
+    if let Some(clock) = &clock {
+        for rule in report.rules.iter_mut().skip(collection.rules.len()) {
+            for name in clock.fields() {
+                if contract.fields().contains_key(name)
+                    || (contract.nested_storage()
+                        && crate::shape::lookup(contract, None, name).is_some())
+                {
+                    field(contract, columns, name, Use::Clock, rule);
+                }
+                if !json_text
+                    && contract
+                        .fields()
+                        .get(name)
+                        .is_none_or(|literal| literal.optional)
+                {
+                    use rsigma_convert::backends::clickhouse::CorrelationClock;
+                    let dependencies = CorrelationClock::flat_path_fields(name, &mapping);
+                    if !dependencies.is_empty() {
+                        for root in dependencies {
+                            field(contract, columns, &root, Use::Clock, rule);
+                        }
+                        for presence in std::iter::once(name.clone())
+                            .chain(CorrelationClock::flat_path_presence_root(name))
+                        {
+                            if contract.fields().get(&presence).is_some_and(|literal| {
+                                literal.optional
+                                    && (literal.nullable || literal.array)
+                                    && literal.state_column.is_none()
+                            }) {
+                                rule.issue("timestamp_path_state_lost", Some(&presence));
+                            }
+                        }
+                    }
+                }
+            }
+            if let rsigma_convert::backends::clickhouse::TimestampFallback::Recorded(column) =
+                clock.fallback()
+            {
+                let mut recorded = backend.clone();
+                recorded.timestamp_field = column.clone();
+                if recorded
+                    .validate_correlation_timestamp(
+                        columns.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    )
+                    .is_err()
+                {
+                    rule.issue("timestamp_fallback_schema", Some(column));
+                }
+            }
+        }
+    }
+    if !json_text && let Some(clock) = &mut clock {
+        let optional = contract
+            .fields()
+            .iter()
+            .filter(|(_, field)| field.optional)
+            .map(|(name, _)| name.clone())
+            .collect();
+        clock.map_flat_fields_with_paths(&mapping, &optional);
+    }
+    if backend
+        .timestamp_clock
+        .as_ref()
+        .is_some_and(|configured| Some(configured) != clock.as_ref())
+        || backend.timestamp_clock_column.is_some()
+    {
+        return Err(Error::Sql(
+            rsigma_convert::backends::clickhouse::CorrelationError::TimestampPolicy.into(),
+        ));
+    }
+    backend.timestamp_clock = clock;
+    if !json_text {
+        backend.timestamp_schema = Some(
+            contract
+                .fields()
+                .values()
+                .map(|f| (f.column.clone(), f.sql_type()))
+                .collect(),
+        );
     }
     // Conversion errors can contain rule values: expose stable codes only.
     match rsigma_convert::convert_collection(

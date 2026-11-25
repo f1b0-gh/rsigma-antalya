@@ -62,14 +62,22 @@ directory:
 ```sh
 python3 ../../antalya-rs/scripts/fixture.py \
   cargo test --locked --test live_antalya -- --ignored --test-threads=1
-RSIGMA_ICEBERG_ECSPECT=1 RSIGMA_ICEBERG_NATIVE=1 RSIGMA_ICEBERG_MAPPING=1 \
+RSIGMA_ICEBERG_ECSPECT=1 RSIGMA_ICEBERG_ECSPECT_NATIVE=1 \
+RSIGMA_ICEBERG_NATIVE=1 RSIGMA_ICEBERG_MAPPING=1 \
 RSIGMA_ICEBERG_ECSPECT_STATES=1 RSIGMA_ICEBERG_ECSPECT_ARRAYS=1 \
 RSIGMA_ICEBERG_ECSPECT_NESTED=1 RSIGMA_ICEBERG_ECSPECT_MAPS=1 \
 python3 ../../antalya-rs/scripts/fixture.py \
   python3 scripts/iceberg_fixture.py \
-  cargo test --locked --test hot_copy --test snapshot_plan \
-    --test projected_iceberg -- --ignored --test-threads=1
+  cargo test --locked --test projected_iceberg ecspect_maps:: \
+    -- --ignored --test-threads=1 --nocapture
 ```
+
+Run each `projected_iceberg` test separately using its name as the filter (list
+names with `cargo test --test projected_iceberg -- --list`). Run `hot_copy` and
+`snapshot_plan` as separate fixture invocations with the same environment flags.
+The bearer fixture has a 20-minute child deadline and retains normal query-log
+flush timing; combining every live suite can exceed that deadline. `--nocapture`
+retains diagnostics if the fixture terminates a test.
 
 The default test profile uses Linux x86_64, default TLS and Cargo dev/test builds.
 These functional checks do not establish production capacity, distributed owner
@@ -109,6 +117,23 @@ retained in bundle version 3; existing aggregate bundles keep versions 1/2.
 use Float64, including counts, as in the bounded replay evaluator. Temporal
 outputs retain their kind but do not invent checkpoint `first_seen`/`last_seen`
 bounds. Event schedules may split tumbling buckets and retain one history origin.
+
+When rules declare `rsigma.timestamp_field`, source preparation extracts the
+logical clock before applying correlation time bounds. Physical timestamps and
+original bodies remain available; simple detections retain their physical scan
+window. `SourceManifest::with_timestamp_fallback` selects `Skip`, `Evaluation`
+(default: captured scan time) or `Recorded(column)` for missing dates. Recorded
+clocks must be non-null DateTime/DateTime64 with precision at most six in every
+source. Tagged JSON is decoded before clock extraction. Flat logical names follow
+the data-contract mapping, including indexed array roots, without reading
+undeclared host columns as defaults. Exact literal keys keep priority over
+navigation; their retained state distinguishes absence from explicit null.
+
+Source manifest version 8 binds the resolved priority and fallback policy.
+Restoration verifies the same policy before generating SQL, including the recorded
+column and any logical-to-physical path mapping. Profiles without logical clock
+extraction retain their previous manifest
+versions. See [timestamp semantics](../docs/clickhouse.md) for parsing and limits.
 
 ## Optional data contract gate
 

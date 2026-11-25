@@ -49,11 +49,10 @@ checkpoint gaps, durable replay and duplicate alert delivery.
 
 - Detection predicates, nested events, count/numeric/temporal correlations,
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
-- Local validation: **1,713 SQL executions and 2 expected refusals**, plus
-  **420 microsecond/event-output/runtime/retention profiles**, **80 display profiles**,
-  36 signed-clock profiles and 21 Unicode/CRLF regex profiles. Real HTTP and Iceberg fixtures verify retained
-  sources, alert identities and evidence. The SQL/daemon comparison retains six
-  explicit periodic coverage gaps.
+- Local validation: **2,288 SQL executions and 2 expected refusals** across
+  **1,174 fixtures**, plus targeted clock, source-state and replay regressions.
+  Real HTTP and Iceberg fixtures verify retained sources, alert identities and
+  evidence. The SQL/daemon comparison retains six explicit periodic coverage gaps.
 - Support is still incomplete: raw flat/native JSON keywords, other runtime attributes,
   incremental state and arbitrary late arrivals retain restrictions. Per-trigger
   correlation output supports suppression/reset, per-group retention, original-event

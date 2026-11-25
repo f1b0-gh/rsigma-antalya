@@ -644,3 +644,158 @@ fn display_qualification_requires_bound_original_text_and_event_output() -> Test
     }
     Ok(())
 }
+
+#[test]
+fn timestamp_qualification_refuses_preconfigured_policy_drift() -> TestResult {
+    use rsigma_convert::backends::clickhouse::{CorrelationClock, TimestampFallback};
+    let rules = rsigma_parser::parse_sigma_yaml(&format!("rsigma.timestamp_field: E\n{RULE}"))?;
+    let altered =
+        rsigma_parser::parse_sigma_yaml(&format!("rsigma.timestamp_field: User\n{RULE}"))?;
+    let mut b = backend();
+    b.timestamp_clock = CorrelationClock::from_collection(&altered, TimestampFallback::Evaluation)?;
+    assert!(qualify(&contract(true)?, &rules, &schema(), b).is_err());
+    Ok(())
+}
+
+#[test]
+fn timestamp_qualification_checks_clock_only_columns_and_recorded_fallback() -> TestResult {
+    use rsigma_convert::backends::clickhouse::TimestampFallback;
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: User\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    let mut accepted = Vec::new();
+    for case in ["missing", "drift", "recorded_missing", "recorded_type"] {
+        let mut columns = schema();
+        let mut b = backend();
+        match case {
+            "missing" => {
+                columns.remove("user");
+            }
+            "drift" => {
+                columns.insert("user".into(), "Int64".into());
+            }
+            "recorded_missing" => {
+                b.timestamp_fallback = TimestampFallback::Recorded("absent".into());
+            }
+            _ => {
+                b.timestamp_fallback = TimestampFallback::Recorded("physical_e".into());
+            }
+        }
+        let q = qualify(&contract(false)?, &rules, &columns, b)?;
+        if q.report().is_compatible() || q.into_executable().is_ok() {
+            accepted.push(case);
+        }
+    }
+    assert!(accepted.is_empty(), "accepted {accepted:?}");
+    Ok(())
+}
+
+#[test]
+fn timestamp_qualification_maps_flat_indexed_paths() -> TestResult {
+    let contract=Contract::from_json(br#"{"version":1,"dataset":"clocks","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"physical_e","type":"string","nullable":true},"User":{"path":["User"],"column":"user","type":"string","array":true}}}"#)?;
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: User[0]\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    let mut columns = schema();
+    columns.insert("user".into(), "Array(String)".into());
+    let q = qualify(&contract, &rules, &columns, backend())?;
+    assert!(
+        q.report().is_compatible(),
+        "indexed clock must be qualified: {:?}",
+        q.report()
+    );
+    Ok(())
+}
+#[test]
+fn timestamp_qualification_can_skip_unparseable_array_without_presence_bits() -> TestResult {
+    let contract=Contract::from_json(br#"{"version":1,"dataset":"clocks","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"physical_e","type":"string","nullable":true},"User":{"path":["User"],"column":"user","type":"string","array":true,"optional":true,"nullable":true}}}"#)?;
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: User\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    let mut columns = schema();
+    columns.insert("user".into(), "Array(String)".into());
+    let q = qualify(&contract, &rules, &columns, backend())?;
+    assert!(q.report().is_compatible(), "{:?}", q.report());
+    Ok(())
+}
+
+#[test]
+fn timestamp_indexed_literal_fallback_requires_only_missing_null_information() -> TestResult {
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: User[0]\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    for (nullable, state, accepted) in [
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let mut definition = json!({"version":1,"dataset":"clock_paths","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"physical_e","type":"string","nullable":true},"User":{"path":["User"],"column":"user","type":"string","array":true},"User[0]":{"path":["literal"],"column":"user_lit","type":"string","optional":true,"nullable":nullable}}});
+        if state {
+            definition["version"] = 2.into();
+            definition["fields"]["User[0]"]["state_column"] = "user_state".into();
+        }
+        let contract = Contract::from_json(&serde_json::to_vec(&definition)?)?;
+        let mut columns = schema();
+        columns.insert("user".into(), "Array(String)".into());
+        columns.insert("user_lit".into(), "Nullable(String)".into());
+        if state {
+            columns.insert("user_state".into(), "UInt8".into());
+        }
+        let q = qualify(&contract, &rules, &columns, backend())?;
+        assert_eq!(
+            q.report().is_compatible(),
+            accepted,
+            "{nullable}/{state}: {:?}",
+            q.report()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn timestamp_qualification_required_literal_does_not_require_shadowed_root() -> TestResult {
+    let contract = Contract::from_json(br#"{"version":1,"dataset":"clock_paths","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"physical_e","type":"string","nullable":true},"User":{"path":["User"],"column":"unused","type":"string","array":true},"User[0]":{"path":["literal"],"column":"user_lit","type":"int64"}}}"#)?;
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: User[0]\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    let mut columns = schema();
+    columns.insert("user_lit".into(), "Int64".into());
+    let q = qualify(&contract, &rules, &columns, backend())?;
+    assert!(q.report().is_compatible(), "{:?}", q.report());
+    Ok(())
+}
+
+#[test]
+fn timestamp_qualification_checks_malformed_path_presence_dependency() -> TestResult {
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: 'T[bad]\\[0\\]'\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    for (optional, state, root_column, accepted) in [
+        (false, false, false, false),
+        (true, false, true, false),
+        (true, true, true, true),
+    ] {
+        let mut definition = json!({"version":1,"dataset":"clock_guard","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"physical_e","type":"string","nullable":true},"T[bad][0]":{"path":["literal"],"column":"clockvalue","type":"int64"},"T":{"path":["T"],"column":"parent","type":"int64","nullable":true,"optional":optional}}});
+        if state {
+            definition["version"] = 2.into();
+            definition["fields"]["T"]["state_column"] = "parent_state".into();
+        }
+        let contract = Contract::from_json(&serde_json::to_vec(&definition)?)?;
+        let mut columns = schema();
+        columns.insert("clockvalue".into(), "Int64".into());
+        if root_column {
+            columns.insert("parent".into(), "Nullable(Int64)".into());
+        }
+        if state {
+            columns.insert("parent_state".into(), "UInt8".into());
+        }
+        let q = qualify(&contract, &rules, &columns, backend())?;
+        assert_eq!(
+            q.report().is_compatible(),
+            accepted,
+            "{optional}/{state}/{root_column}: {:?}",
+            q.report()
+        );
+    }
+    Ok(())
+}

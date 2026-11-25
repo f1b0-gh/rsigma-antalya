@@ -170,6 +170,18 @@ conversion. Set `tagged_json_storage=text` for a `String` carrier; the default
 metadata. The descriptor is data,
 not a SQL expression; unknown/duplicate fields and invalid shapes are rejected.
 Keep event identity, tenant and timestamps as separate physical scan columns.
+`rsigma.timestamp_field` can select an effective correlation clock from logical
+fields. Qualification maps flat candidates through the contract; absent defaults
+cannot address unrelated physical columns. JSON candidates read canonical logical
+paths. A preconfigured policy conflicting with the collection is refused. Flat
+clock paths support signed indices and escaped brackets while retaining
+exact-key priority through column mappings. If an optional nullable/array literal
+key can mask an indexed path, a state column must distinguish absence from null;
+otherwise qualification reports `timestamp_path_state_lost`. Required literal
+keys do not require their shadowed array roots. Malformed escaped paths retain
+the evaluator's extra root-presence dependency, with the same state requirement.
+Frozen scans extract the clock
+before time filtering and retain the physical columns.
 
 For Iceberg, export the encoded payload as a Parquet UTF8 string with
 `toJSONString(payload) AS payload` and
@@ -217,11 +229,14 @@ included in the report. Existing collections with parser diagnostics are refused
 | `backend_error_title_ambiguous` | A converter failure cannot be attributed uniquely among duplicate titles |
 | `scalar_required` | An object is used in a predicate that requires a scalar |
 | `dependency_unresolved` / `dependency_incompatible` | A referenced rule cannot be used |
-| `timestamp_schema` / `event_identity_schema` | Required physical metadata is absent or incompatible |
+| `timestamp_schema` / `timestamp_fallback_schema` / `event_identity_schema` | Required physical metadata is absent or incompatible |
 | `backend_*_unsupported` / `backend_unsupported` / `backend_approximation` | Conversion refused the rule or requires approximation |
 
-Untagged native JSON, `clickhouse.*`/`rsigma.*` rule behavior overrides and approximate
-sessions are not qualified. Whole-event keywords support JSON-text storage and
+Untagged native JSON, `clickhouse.*` overrides and approximate sessions are not
+qualified. Supported `rsigma.*` attributes are `timestamp_field`,
+`max_group_entries`, `correlation_event_mode` and `max_correlation_events`, plus
+`suppress` and `action` for per-trigger correlation output; other runtime
+overrides are refused. Whole-event keywords support JSON-text storage and
 declared native scalar/array columns, including decoded version 3 events;
 undeclared physical metadata is excluded. Object scopes require version 2
 JSON-text storage or version 3 tagged JSON. Cased scalar field references preserve value types; default
