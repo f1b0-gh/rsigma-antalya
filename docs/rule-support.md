@@ -160,11 +160,16 @@ calculations use only finite inputs. Infinite results retain their comparison
 meaning; NaN results satisfy no threshold. Empty median/percentile state has no
 aggregate and emits nothing.
 
-Chains do not support contribution evidence, per-event output formats, numeric
-parents of correlations, custom runtime attributes or window overrides. Therefore the
-ordinary prepared-query API can run supported chains, while the frozen scan API
-that requires complete contribution evidence still refuses them. Final chain SQL
-returns checkpoint/window aggregates, not every transient streaming root alert.
+Chains support numeric and distinct parents of correlation children, including
+child metrics and original-event fields. With `correlation_evidence_limit`, they
+retain complete canonical original contributions through nested children and
+shared branches. Qualified frozen scans can execute these chains over retained
+hot sources and Iceberg snapshots under the same history and resource bounds.
+
+Per-event output formats, custom runtime attributes and window overrides remain
+unsupported. Final chain SQL returns checkpoint/window aggregates, not every
+transient streaming root alert. See the [backend chain contract](clickhouse.md)
+for identity, source-history and evidence requirements.
 
 Exact ordinary sessions allow at most 4096 distinct timestamps per group and
 16384 original hits per numeric session, including excluded inputs. Only retained
