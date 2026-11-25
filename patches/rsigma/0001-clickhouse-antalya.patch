@@ -3192,14 +3192,14 @@ index 0000000000000000000000000000000000000000..d553c229bf460c2f7c8345952ee45103
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ff597a70966f032510e8479bf49be8b85945e908
+index 0000000000000000000000000000000000000000..e72fe239adb196d6e5ba5822ddbdf12c4f3da554
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 @@ -0,0 +1,467 @@
 +//! Read typed leaves without numeric normalization. Direct reads use the original
 +//! document; traversed fragments protect numeric lexemes with reversible tags.
 +mod fieldref;
-+mod path;
++pub(super) mod path;
 +mod structured;
 +
 +use super::{ClickHouseBackend, quote_ident, str_literal};
@@ -3730,7 +3730,7 @@ index 0000000000000000000000000000000000000000..11465b4b3382405c7a77a1bc351b06d4
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/path.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/path.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c07357308752d2d345a18b823758587a1b4c1b2a
+index 0000000000000000000000000000000000000000..b2ea1a04f14163bbb8585b4db431a8e2fc0dca10
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/path.rs
 @@ -0,0 +1,131 @@
@@ -3738,7 +3738,7 @@ index 0000000000000000000000000000000000000000..c07357308752d2d345a18b823758587a
 +//! cannot normalize numbers because every numeric lexeme is carried as text.
 +use super::{Op, str_literal};
 +
-+const TOKENS: &str = r#""(?:[^"\\]|\\.)*"(?:\s*:)?|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[{}\[\],:]"#;
++pub(in super::super) const TOKENS: &str = r#""(?:[^"\\]|\\.)*"(?:\s*:)?|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[{}\[\],:]"#;
 +const STEPS: usize = 64;
 +const NODES: usize = 65_536;
 +
@@ -3746,7 +3746,7 @@ index 0000000000000000000000000000000000000000..c07357308752d2d345a18b823758587a
 +    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
 +}
 +
-+pub(super) fn encode(document: &str) -> String {
++pub(in super::super) fn encode(document: &str) -> String {
 +    format!(
 +        "arrayStringConcat(arrayMap(__rsigma_path_token -> multiIf(endsWith(__rsigma_path_token, ':'), __rsigma_path_token, startsWith(__rsigma_path_token, '\"'), concat('\"s', substring(__rsigma_path_token, 2)), match(__rsigma_path_token, '^[-0-9]'), concat('\"n', __rsigma_path_token, '\"'), __rsigma_path_token), extractAll({document}, {})))",
 +        str_literal(TOKENS)
@@ -4570,10 +4570,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..30ae6c69d7825c6be20ec9ebc9e2afe9d6b17cc3
+index 0000000000000000000000000000000000000000..113cec0ebaaf1999ff14bced38a2a082687692bb
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2080 @@
+@@ -0,0 +1,2081 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -4619,7 +4619,8 @@ index 0000000000000000000000000000000000000000..30ae6c69d7825c6be20ec9ebc9e2afe9
 +mod json_text;
 +mod tagged_json;
 +pub use tagged_json::{
-+    TaggedJsonError, TaggedJsonField, TaggedJsonKind, TaggedJsonSchema, TaggedJsonStorage,
++    JsonProjectionMode, TaggedJsonError, TaggedJsonField, TaggedJsonKind, TaggedJsonSchema,
++    TaggedJsonStorage,
 +};
 +mod keyword;
 +pub use field_state::FieldState;
@@ -7157,14 +7158,16 @@ index 0000000000000000000000000000000000000000..fd63bb2a7dc9130efb68ca13ec3226f1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e30f865b72adb342ab9adfaeb95519655e618fc1
+index 0000000000000000000000000000000000000000..fb87c861965907fe14d45790431701764f09e925
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,453 @@
 +//! Decode the explicit native JSON envelope in SQL. Its numeric leaves are
 +//! integer words (Float64 uses IEEE bits), so native JSON serialization cannot
 +//! erase decimal types or negative zero before the logical document is rebuilt.
++mod encode;
 +use super::{keyword, quote_literal_ident, str_literal};
++pub use encode::JsonProjectionMode;
 +use serde::{Deserialize, Serialize};
 +use std::collections::BTreeMap;
 +
@@ -7358,12 +7361,26 @@ index 0000000000000000000000000000000000000000..e30f865b72adb342ab9adfaeb9551965
 +    }
 +
 +    fn document(&self, column: &str, storage: TaggedJsonStorage) -> Result<String> {
++        self.document_with_limit(column, storage, true)
++    }
++
++    fn document_with_limit(
++        &self,
++        column: &str,
++        storage: TaggedJsonStorage,
++        bounded: bool,
++    ) -> Result<String> {
 +        self.validate()?;
 +        let mut renderer = Renderer { next: 0 };
 +        let document = "__rsigma_native_document";
 +        let logical = renderer.fields(&self.fields, document, "true")?;
 +        let invalid = format!(
-+            "length({document}) > 1048576 OR NOT isValidJSON({document}) OR JSONType({document}) != 'Object' OR ({}) OR JSONExtractRaw({document}, 'v') != '1' OR JSONExtractString({document}, 'c') != {}",
++            "{} OR NOT isValidJSON({document}) OR JSONType({document}) != 'Object' OR ({}) OR JSONExtractRaw({document}, 'v') != '1' OR JSONExtractString({document}, 'c') != {}",
++            if bounded {
++                format!("length({document}) > 1048576")
++            } else {
++                "false".into()
++            },
 +            duplicate_keys(document),
 +            str_literal(&self.contract_id)
 +        );
@@ -7554,7 +7571,7 @@ index 0000000000000000000000000000000000000000..e30f865b72adb342ab9adfaeb9551965
 +                TaggedJsonKind::String => {
 +                    let value = format!("JSONExtractString({node}, 's')");
 +                    (
-+                        format!("toJSONString(substring({value}, 3))"),
++                        encode::string(&format!("substring({value}, 3)")),
 +                        format!(
 +                            "JSONType({node}, 's') != 'String' OR NOT startsWith({value}, 's:') OR NOT isValidUTF8({value})"
 +                        ),
@@ -7597,6 +7614,421 @@ index 0000000000000000000000000000000000000000..e30f865b72adb342ab9adfaeb9551965
 +        );
 +        Ok(bind(&cell, &format!("({value}, {active})"), &body))
 +    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5188c02fdc938fa6cad2b24374ba1003638224b1
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
+@@ -0,0 +1,409 @@
++//! Project original JSON tokens into the typed envelope entirely in SQL.
++use super::super::{json_text::path, numeric};
++use super::{
++    Result, TaggedJsonError, TaggedJsonField, TaggedJsonKind, TaggedJsonSchema, bind, encoded_key,
++    quote_literal_ident, str_literal,
++};
++use std::collections::BTreeMap;
++
++/// Destination semantics of an original-JSON projection.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum JsonProjectionMode {
++    /// Bounded native tagged envelope, including its 1 MiB output limit.
++    Tagged,
++    /// Logical JSON text, with the 1 MiB limit applied after decoding.
++    Logical,
++    /// Intermediate envelope for flat typed columns; selected-input budget only.
++    Flat,
++}
++
++impl TaggedJsonSchema {
++    /// Project a required String column containing original event JSON into an
++    /// envelope String. Paths are literal object keys, not Sigma field paths.
++    /// All input values are checked, including unselected numbers and keys.
++    /// Use short_circuit_function_evaluation=disable and
++    /// output_format_json_quote_64bit_integers=0.
++    ///
++    /// # Errors
++    /// Invalid descriptors, identifiers or path mappings fail compilation.
++    /// Invalid rows, incompatible shapes and resource limits fail in SQL.
++    pub fn encode_column(
++        &self,
++        column: &str,
++        paths: &BTreeMap<String, Vec<String>>,
++    ) -> std::result::Result<String, crate::error::ConvertError> {
++        self.project_column(column, paths, JsonProjectionMode::Tagged)
++    }
++
++    /// Project original JSON into tagged or logical text, or a flat-column
++    /// intermediate envelope. Flat mode admits only homogeneous scalar shapes.
++    /// Original input and selected subtrees retain their 4 MiB budgets. Logical
++    /// and tagged modes also charge nested projection work and limit arrays.
++    ///
++    /// # Errors
++    /// Invalid schema/path mappings fail compilation; invalid rows fail in SQL.
++    pub fn project_column(
++        &self,
++        column: &str,
++        paths: &BTreeMap<String, Vec<String>>,
++        mode: JsonProjectionMode,
++    ) -> std::result::Result<String, crate::error::ConvertError> {
++        let envelope = self.encode_envelope(column, paths, mode)?;
++        if mode != JsonProjectionMode::Logical {
++            return Ok(envelope);
++        }
++        let decoded = self.document_with_limit(
++            "__rsigma_projection_envelope",
++            super::TaggedJsonStorage::Text,
++            false,
++        )?;
++        let checked = bind(
++            "__rsigma_projection_logical",
++            &decoded,
++            "if(throwIf(length(__rsigma_projection_logical)>1048576,'RSigma: logical JSON projection budget exceeded')=0,__rsigma_projection_logical,'')",
++        );
++        Ok(bind("__rsigma_projection_envelope", &envelope, &checked))
++    }
++
++    fn encode_envelope(
++        &self,
++        column: &str,
++        paths: &BTreeMap<String, Vec<String>>,
++        mode: JsonProjectionMode,
++    ) -> std::result::Result<String, crate::error::ConvertError> {
++        self.validate()?;
++        if mode == JsonProjectionMode::Flat
++            && self.fields.values().any(|f| {
++                f.scalar_or_array
++                    || matches!(f.kind, TaggedJsonKind::Object | TaggedJsonKind::Number)
++            })
++        {
++            return Err(TaggedJsonError::Schema.into());
++        }
++        if paths.len() != self.fields.len()
++            || self.fields.keys().any(|k| !paths.contains_key(k))
++            || paths.values().any(|p| {
++                p.is_empty()
++                    || p.len() > 16
++                    || p.iter()
++                        .any(|s| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
++            })
++        {
++            return Err(TaggedJsonError::Schema.into());
++        }
++        let column = quote_literal_ident(column)?;
++        let raw = "__rsigma_encode_original";
++        let doc = "__rsigma_encode_document";
++        let mut encoder = Encoder {
++            next: 0,
++            nested: mode != JsonProjectionMode::Flat,
++        };
++        let mut fields = Vec::new();
++        for (name, shape) in &self.fields {
++            let selected = select(doc, paths.get(name).ok_or(TaggedJsonError::Schema)?);
++            let node = encoder.node("__rsigma_encode_selected", shape, "true")?;
++            // Flat projection admits missing/null cells before measuring values.
++            // Nested projection measures every selected subtree before shape work.
++            let cost = measure("__rsigma_encode_selected");
++            let cost = if mode == JsonProjectionMode::Flat {
++                format!("if(__rsigma_encode_selected='null',toUInt64(0),{cost})")
++            } else {
++                cost
++            };
++            let node = bind(
++                "__rsigma_encode_selected",
++                &selected,
++                &format!("({node}, {cost})"),
++            );
++            fields.push(format!("({}, {node})", str_literal(&encoded_key(name))));
++        }
++        let combined = format!("[{}]", fields.join(","));
++        let body = format!(
++            "concat('{{\"c\":',{},',\"o\":{{',arrayStringConcat(arrayMap(f -> concat(toJSONString(f.1),':',f.2.1.1),__rsigma_encode_fields),','),'}},\"v\":1}}')",
++            str_literal(&serde_json::to_string(&self.contract_id).map_err(TaggedJsonError::from)?)
++        );
++        let checked = bind(
++            "__rsigma_encode_output",
++            &body,
++            &format!(
++                "if(throwIf({} OR arraySum(arrayMap(f -> {},__rsigma_encode_fields))>4194304,'RSigma: canonical projection budget exceeded')=0,__rsigma_encode_output,'')",
++                if mode == JsonProjectionMode::Tagged {
++                    "length(__rsigma_encode_output)>1048576"
++                } else {
++                    "false"
++                },
++                if mode == JsonProjectionMode::Flat {
++                    "f.2.2"
++                } else {
++                    "f.2.1.2+f.2.2"
++                }
++            ),
++        );
++        let body = bind("__rsigma_encode_fields", &combined, &checked);
++        let body = bind(doc, &validate(&path::encode(raw)), &body);
++        // Validate before token rewriting; rewriting must not repair bad JSON.
++        let value = format!(
++            "if(throwIf(toTypeName({column})!='String' OR length({column})>4194304 OR NOT isValidUTF8({column}) OR NOT isValidJSON({column}) OR JSONType({column})!='Object','RSigma: invalid original JSON event')=0,{column},'')"
++        );
++        Ok(bind(raw, &value, &body))
++    }
++}
++
++fn select(document: &str, parts: &[String]) -> String {
++    let keys = parts
++        .iter()
++        .map(|s| str_literal(s))
++        .collect::<Vec<_>>()
++        .join(",");
++    format!(
++        "arrayFold((__rsigma_select_value,__rsigma_select_key) -> if(throwIf(notEmpty(__rsigma_select_value) AND __rsigma_select_value!='null' AND JSONType(__rsigma_select_value)!='Object','RSigma: canonical path ancestor is not an object')=0,JSONExtractRaw(__rsigma_select_value,__rsigma_select_key),''),[{keys}],{document})"
++    )
++}
++
++fn measure(document: &str) -> String {
++    let token = "__rsigma_measure_token";
++    let text = format!("JSONExtractString({token})");
++    let key = format!("JSONExtractString(replaceRegexpOne({token},'[:][[:space:]]*$', ''))");
++    format!(
++        "arraySum(arrayMap({token} -> toUInt64(multiIf(endsWith({token},':'),length({key}),startsWith({token},'\"'),16+if(startsWith({text},'s'),length({text})-1,0),has(['{{','[','true','false','null'],{token}),16,0)),extractAll({document},{})))",
++        str_literal(path::TOKENS)
++    )
++}
++
++// Integer casts can wrap on overflow, so compare decimal magnitude first.
++fn signed(token: &str) -> String {
++    format!(
++        "match({token},'^-?(0|[1-9][0-9]*)$') AND if(startsWith({token},'-'),length({token})<20 OR (length({token})=20 AND substring({token},2)<='9223372036854775808'),length({token})<19 OR (length({token})=19 AND {token}<='9223372036854775807')) AND {token}!='-0'"
++    )
++}
++fn unsigned(token: &str) -> String {
++    format!(
++        "match({token},'^(0|[1-9][0-9]*)$') AND (length({token})<20 OR (length({token})=20 AND {token}<='18446744073709551615'))"
++    )
++}
++fn floating(token: &str) -> String {
++    format!("({token}='-0' OR match({token},'[.eE]'))")
++}
++
++fn validate(encoded: &str) -> String {
++    let v = "__rsigma_validate_node";
++    let keys = format!("JSONExtractKeys({v})");
++    let children = format!(
++        "multiIf(JSONType({v})='Object',arrayMap(k -> JSONExtractRaw({v},k),{keys}),JSONType({v})='Array',JSONExtractArrayRaw({v}),CAST([],'Array(String)'))"
++    );
++    let token = "__rsigma_validate_number";
++    let parsed = numeric::parse_float(token);
++    let number_ok = format!(
++        "if({},isNotNull({parsed}) AND isFinite(ifNull({parsed},0)),({}) OR ({}))",
++        floating(token),
++        signed(token),
++        unsigned(token)
++    );
++    let bad_number = bind(
++        token,
++        &format!("substring(JSONExtractString({v}),2)"),
++        &format!("startsWith(JSONExtractString({v}),'n') AND NOT ({number_ok})"),
++    );
++    let bad = format!(
++        "(JSONType({v})='Object' AND (length({keys})>65536 OR length({keys})!=length(arrayDistinct({keys})))) OR ({bad_number})"
++    );
++    let visited = format!("arrayMap({v} -> ({children},toUInt8({bad})),__rsigma_validate_state.1)");
++    let step = bind(
++        "__rsigma_validate_nodes",
++        &visited,
++        "(arrayFlatten(arrayMap(n -> n.1,__rsigma_validate_nodes)),toUInt8(__rsigma_validate_state.2 OR arrayExists(n -> n.2,__rsigma_validate_nodes)))",
++    );
++    let fold = format!(
++        "arrayFold((__rsigma_validate_state,__rsigma_validate_depth) -> {step},range(33),([__rsigma_validate_input],toUInt8(0)))"
++    );
++    let guard = bind(
++        "__rsigma_validate_result",
++        &fold,
++        "if(throwIf(notEmpty(__rsigma_validate_result.1) OR __rsigma_validate_result.2,'RSigma: invalid JSON depth, duplicate keys or numeric domain')=0,__rsigma_validate_input,'')",
++    );
++    bind(
++        "__rsigma_validate_input",
++        encoded,
++        &format!(
++            "if(throwIf({}>4194304,'RSigma: input measurement budget exceeded')=0,{guard},'')",
++            measure("__rsigma_validate_input")
++        ),
++    )
++}
++
++struct Encoder {
++    next: usize,
++    nested: bool,
++}
++impl Encoder {
++    // Every result is (envelope JSON, Rust projection allocation charge).
++    fn node(&mut self, value: &str, shape: &TaggedJsonField, active: &str) -> Result<String> {
++        let input = format!("({value},toUInt8({active}))");
++        let index = self.next;
++        self.next += 1;
++        let pair = format!("__rsigma_encode_pair_{index}");
++        let node = format!("{pair}.1");
++        let active = format!("{pair}.2");
++        let present = format!("({active} AND notEmpty({node}) AND {node}!='null')");
++        let scalar_active = if shape.array || shape.scalar_or_array {
++            format!("({present} AND JSONType({node})!='Array')")
++        } else {
++            present.clone()
++        };
++        let scalar = self.scalar(&node, shape, &scalar_active)?;
++        let values = if shape.array || shape.scalar_or_array {
++            let mut member = shape.clone();
++            member.array = false;
++            member.scalar_or_array = false;
++            member.optional = false;
++            member.nullable = shape.element_nullable;
++            member.element_nullable = false;
++            let item = format!("__rsigma_encode_item_{index}");
++            // Array members pay project_value rather than project_cell + value.
++            let child = self.node(
++                &item,
++                &member,
++                &format!("{present} AND JSONType({node})='Array'"),
++            )?;
++            let items = format!("arrayMap({item} -> {child},JSONExtractArrayRaw({node}))");
++            let arr = bind(
++                &format!("__rsigma_encode_items_{index}"),
++                &items,
++                &format!(
++                    "(concat('{{\"a\":[',arrayStringConcat(arrayMap(i -> i.1,__rsigma_encode_items_{index}),','),'],\"t\":7}}'),toUInt64(128)+arraySum(arrayMap(i -> if(i.1='{{\"t\":1}}',i.2,toUInt64(i.2-least(i.2,toUInt64(128)))),__rsigma_encode_items_{index})))"
++                ),
++            );
++            let check = format!(
++                "{present} AND ({}{})",
++                if self.nested {
++                    format!("length(JSONExtractArrayRaw({node}))>4096")
++                } else {
++                    "false".into()
++                },
++                if shape.array {
++                    format!(" OR JSONType({node})!='Array'")
++                } else {
++                    String::new()
++                }
++            );
++            format!(
++                "if(throwIf({check},'RSigma: invalid canonical array')=0,if(JSONType({node})='Array',{arr},{scalar}),('',toUInt64(0)))"
++            )
++        } else {
++            scalar
++        };
++        let invalid = format!(
++            "{active} AND ((empty({node}) AND {}) OR ({node}='null' AND {}))",
++            !shape.optional, !shape.nullable
++        );
++        let result = format!(
++            "if(throwIf({invalid},'RSigma: invalid canonical field presence')=0,multiIf(NOT {active},('',toUInt64(0)),empty({node}),('{{\"t\":0}}',toUInt64(128)),{node}='null',('{{\"t\":1}}',toUInt64(128)),{values}),('',toUInt64(0)))"
++        );
++        Ok(bind(&pair, &input, &result))
++    }
++    fn scalar(&mut self, node: &str, shape: &TaggedJsonField, active: &str) -> Result<String> {
++        let (valid, payload, cost): (String, String, String) = match shape.kind {
++            TaggedJsonKind::String => (
++                format!("JSONType({node})='String' AND startsWith(JSONExtractString({node}),'s')"),
++                format!(
++                    "concat('{{\"s\":',{},',\"t\":2}}')",
++                    string(&format!(
++                        "concat('s:',substring(JSONExtractString({node}),2))"
++                    ))
++                ),
++                "toUInt64(256)".into(),
++            ),
++            TaggedJsonKind::Bool => (
++                format!("{node} IN ('true','false')"),
++                format!("concat('{{\"b\":',{node},',\"t\":8}}')"),
++                "toUInt64(256)".into(),
++            ),
++            TaggedJsonKind::Object => {
++                let mut children = Vec::new();
++                for (name, child) in &shape.properties {
++                    let child = self.node(
++                        &format!("JSONExtractRaw({node},{})", str_literal(name)),
++                        child,
++                        &format!("{active} AND JSONType({node})='Object'"),
++                    )?;
++                    children.push(format!(
++                        "({}, {child}, toUInt64({}))",
++                        str_literal(&encoded_key(name)),
++                        name.len()
++                    ));
++                }
++                let fields = if children.is_empty() {
++                    "CAST([],'Array(Tuple(String,Tuple(String,UInt64),UInt64))')".into()
++                } else {
++                    format!("[{}]", children.join(","))
++                };
++                let body = "(concat('{\"o\":{',arrayStringConcat(arrayMap(f -> concat(toJSONString(f.1),':',f.2.1),__rsigma_encode_object),','),'},\"t\":6}'),toUInt64(256)+arraySum(arrayMap(f -> f.2.2+f.3,__rsigma_encode_object)))";
++                let object = bind("__rsigma_encode_object", &fields, body);
++                return Ok(format!(
++                    "if(throwIf({active} AND JSONType({node})!='Object','RSigma: canonical object type mismatch')=0,{object},('',toUInt64(0)))"
++                ));
++            }
++            kind => {
++                let token = "__rsigma_encode_number";
++                let is_signed = signed(token);
++                let is_unsigned = unsigned(token);
++                let is_float = floating(token);
++                let number = numeric::parse_float(token);
++                let float_ok =
++                    format!("{is_float} AND isNotNull({number}) AND isFinite(ifNull({number},0))");
++                let valid = match kind {
++                    TaggedJsonKind::Int64 => is_signed.clone(),
++                    TaggedJsonKind::UInt64 => is_unsigned.clone(),
++                    TaggedJsonKind::Float64 => float_ok,
++                    _ => format!("({is_signed}) OR ({is_unsigned}) OR ({float_ok})"),
++                };
++                let tag = match kind {
++                    TaggedJsonKind::Int64 => "3".into(),
++                    TaggedJsonKind::UInt64 => "4".into(),
++                    TaggedJsonKind::Float64 => "5".into(),
++                    _ => format!("multiIf({is_float},5,({is_signed}),3,4)"),
++                };
++                let payload = format!(
++                    "multiIf(__rsigma_encode_tag=3,concat('{{\"i\":',{token},',\"t\":3}}'),__rsigma_encode_tag=4,concat('{{\"t\":4,\"u\":',{token},'}}'),concat('{{\"f\":',toString(reinterpretAsUInt64(ifNull({number},0))),',\"t\":5}}'))"
++                );
++                let checked = format!(
++                    "if(throwIf({active} AND (NOT startsWith(JSONExtractString({node}),'n') OR NOT ({valid})),'RSigma: canonical numeric type mismatch')=0,{payload},'')"
++                );
++                return Ok(bind(
++                    token,
++                    &format!("substring(JSONExtractString({node}),2)"),
++                    &bind(
++                        "__rsigma_encode_tag",
++                        &tag,
++                        &format!("({checked},toUInt64(256))"),
++                    ),
++                ));
++            }
++        };
++        Ok(format!(
++            "(if(throwIf({active} AND NOT ({valid}),'RSigma: canonical scalar type mismatch')=0,{payload},''),{cost})"
++        ))
++    }
++}
++
++pub(super) fn string(value: &str) -> String {
++    // Antalya also escapes '/', U+2028 and U+2029; serde_json leaves them
++    // literal. Split around escaped backslash pairs before normalizing so a
++    // literal backslash followed by "u2028" cannot become a Unicode character.
++    let pair = str_literal("\\\\");
++    let mut chunk = "__rsigma_json_chunk".to_owned();
++    for (escaped, literal) in [
++        ("\\/", "/"),
++        ("\\u2028", "\u{2028}"),
++        ("\\u2029", "\u{2029}"),
++    ] {
++        chunk = format!(
++            "replaceAll({chunk},{},{})",
++            str_literal(escaped),
++            str_literal(literal)
++        );
++    }
++    format!(
++        "arrayStringConcat(arrayMap(__rsigma_json_chunk -> {chunk},splitByString({pair},toJSONString({value}))),{pair})"
++    )
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/template.rs b/crates/rsigma-convert/src/backends/clickhouse/template.rs
 new file mode 100644

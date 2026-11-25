@@ -31,3 +31,29 @@ pub enum TestError {
     Qualification(Box<rsigma_data::Report>),
 }
 pub type TestResult<T = ()> = Result<T, TestError>;
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+pub fn execute(sql: &str) -> TestResult<String> {
+    let command = std::env::var("RSIGMA_CLICKHOUSE_LOCAL")?;
+    let mut child = Command::new("sh")
+        .args(["-c", &command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or(TestError::Missing("engine stdin"))?
+        .write_all(sql.as_bytes())?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(TestError::Engine {
+            status: output.status,
+            stderr: String::from_utf8(output.stderr)?,
+        });
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}

@@ -1,4 +1,5 @@
 //! Descriptor-guided SQL reconstruction into the canonical tagged envelope.
+use super::super::json::string as json_string;
 use super::{kind, list, pointers, raw, str_literal};
 use crate::source::ecspect::{MAX_SQL, ProjectionError};
 use rsigma_data::{Contract, ScalarType, Shape};
@@ -51,27 +52,7 @@ fn object_json(parts: Vec<(String, String)>) -> String {
     terms.push(str_literal("}"));
     format!("concat({})", terms.join(","))
 }
-fn json_string(value: &str) -> String {
-    // Antalya also escapes '/', U+2028 and U+2029; serde_json leaves them
-    // literal. Split around escaped backslash pairs before normalizing so a
-    // literal backslash followed by "u2028" cannot become a Unicode character.
-    let pair = str_literal("\\\\");
-    let mut chunk = "__rsigma_json_chunk".to_owned();
-    for (escaped, literal) in [
-        ("\\/", "/"),
-        ("\\u2028", "\u{2028}"),
-        ("\\u2029", "\u{2029}"),
-    ] {
-        chunk = format!(
-            "replaceAll({chunk},{},{})",
-            str_literal(escaped),
-            str_literal(literal)
-        );
-    }
-    format!(
-        "arrayStringConcat(arrayMap(__rsigma_json_chunk -> {chunk},splitByString({pair},toJSONString({value}))),{pair})"
-    )
-}
+
 fn scalar_type(layout: &Value, shape: &Shape) -> Result<&'static str, ProjectionError> {
     Ok(match (kind(layout)?, shape.kind) {
         ("string", ScalarType::String) => "String",

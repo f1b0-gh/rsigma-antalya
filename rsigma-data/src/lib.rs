@@ -8,15 +8,19 @@ mod nested;
 mod qualification;
 mod requirements;
 mod shape;
+mod sql;
 mod tagged_json;
 mod value;
 pub use contract::{Contract, Field, ScalarType, SourceKind};
 pub use qualification::{Issue, Qualification, Report, RuleReport, qualify};
 pub use shape::Shape;
+pub use sql::SqlProjection;
 pub use value::{CanonicalEvent, Cell, TypedValue};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("SQL projection compilation failed")]
+    Sql(#[from] rsigma_convert::error::ConvertError),
     #[error("Sigma filter expansion failed")]
     Filter(#[from] FilterError),
     #[error("invalid or oversized data contract")]

@@ -167,6 +167,28 @@ INSERT INTO rsigma_ice_fixture.cold_input VALUES
         ice('s3://warehouse/staging/append.parquet')
         current = observe('namespaces/logs/tables/events_cold')
         native = native_fixture(query, ice, observe) if any(os.environ.get(name) == '1' for name in ('RSIGMA_ICEBERG_NATIVE', 'RSIGMA_ICEBERG_MAPPING')) else None
+        ecspect_native = None
+        if os.environ.get('RSIGMA_ICEBERG_ECSPECT_NATIVE') == '1':
+            # Import original SDK files unchanged: adding host columns or
+            # roundtripping through the analytical reader voids SDK admission.
+            fixture = Path(__file__).resolve().parent.parent / 'tests/fixtures/ecspect-native'
+            provenance = json.loads((fixture / 'provenance.json').read_text())
+            import hashlib
+            for filename in ('native.parquet', 'append.parquet'):
+                data = (fixture / filename).read_bytes()
+                if hashlib.sha256(data).hexdigest() != provenance['files'][filename]:
+                    raise RuntimeError('Native SDK fixture identity mismatch')
+                command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                         '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(fixture / filename),
+                         f'http://{address(s3)}:9000/warehouse/staging/sdk-{filename}'])
+            ice('s3://warehouse/staging/sdk-native.parquet', create=True, table='logs.ecspect_native')
+            sdk_initial = observe('namespaces/logs/tables/ecspect_native')
+            raw = "s3('http://rustfs:9000/warehouse/staging/sdk-native.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet')"
+            query(f"CREATE TABLE rsigma_ice_fixture.ecspect_native_raw ENGINE=MergeTree ORDER BY tuple() AS SELECT * FROM {raw}")
+            hot_uuid = query("SELECT toString(uuid) FROM system.tables WHERE database='rsigma_ice_fixture' AND name='ecspect_native_raw' FORMAT TSVRaw").strip()
+            ice('s3://warehouse/staging/sdk-append.parquet', table='logs.ecspect_native')
+            ecspect_native = {'initial': sdk_initial, 'current': observe('namespaces/logs/tables/ecspect_native'), 'hot_uuid': hot_uuid,
+                              'original_sdk_files': {n: provenance['files'][n] for n in ('native.parquet', 'append.parquet')}}
         ecspect_states = None
         if os.environ.get('RSIGMA_ICEBERG_ECSPECT_STATES') == '1':
             parquet = Path(__file__).resolve().parent.parent / 'tests/fixtures/ecspect-states/native.parquet'
@@ -255,7 +277,7 @@ GRANT SELECT ON system.tables TO team_dmz;
 GRANT SELECT ON system.query_log TO team_dmz;
 GRANT KILL QUERY,SYSTEM FLUSH LOGS ON *.* TO team_dmz;""")
         metadata = work / 'snapshots.json'
-        metadata.write_text(json.dumps({'initial': initial, 'current': current, 'ecspect': ecspect, 'native': native, 'ecspect_states': ecspect_states, 'ecspect_arrays': ecspect_arrays, 'ecspect_nested': ecspect_nested, 'ecspect_maps': ecspect_maps}))
+        metadata.write_text(json.dumps({'initial': initial, 'current': current, 'ecspect': ecspect, 'native': native, 'ecspect_states': ecspect_states, 'ecspect_arrays': ecspect_arrays, 'ecspect_nested': ecspect_nested, 'ecspect_maps': ecspect_maps, 'ecspect_native': ecspect_native}))
         (work / 'native-metadata.tsv').write_text(query("DESCRIBE TABLE rsigma_ice.`logs.events_cold`; SELECT count() FROM rsigma_ice.`logs.events_cold`; SELECT database,name,toString(uuid),engine FROM system.tables WHERE database='rsigma_ice'; SELECT name,type FROM system.columns WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_history; SELECT * FROM system.iceberg_history WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_files;"))
         print(f'Iceberg append fixture ready; artifacts: {work}', flush=True)
         return subprocess.run(sys.argv[1:], env=dict(os.environ, RSIGMA_ICEBERG_METADATA=str(metadata),

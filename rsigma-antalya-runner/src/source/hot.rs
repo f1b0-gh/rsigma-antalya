@@ -1,6 +1,6 @@
 //! Physical hot-copy operations; LO owns intent, dispatch, recovery and retention.
 //! A plan is neither an acquisition proof nor permission to replay a command.
-use super::ecspect::{Projection, ProjectionBinding, ProjectionError, validate_raw_columns};
+use super::ecspect::{Projection, ProjectionBinding, ProjectionError};
 use super::{ScanWindow, SourceError, SourceSpec, SourceVersion, identifier, validate_manifest};
 use crate::deployment::{Deployment, DeploymentError};
 use antalya_rs::{
@@ -117,6 +117,7 @@ impl HotCopyInput {
         projection: &Projection,
         reference: String,
     ) -> Result<Self, HotCopyError> {
+        projection.validate_raw_schema(columns.iter().map(|(n, t)| (n.as_str(), t.as_str())))?;
         let input = Input {
             database,
             table,
@@ -173,7 +174,8 @@ impl Input {
             }
         }
         if let Some(projection) = &self.projection {
-            validate_raw_columns(self.columns.iter().map(|(n, t)| (n.as_str(), t.as_str())))?;
+            projection
+                .validate_raw_columns(self.columns.iter().map(|(n, t)| (n.as_str(), t.as_str())))?;
             projection.logical()?;
             if self.tenant_field != "tenant"
                 || self.event_id != "event_id"
@@ -257,7 +259,9 @@ impl HotCopyPlan {
         }
         Endpoint::parse(endpoint)?;
         let saved = Saved {
-            version: if window.session_history.is_some() {
+            version: if input.0.projection.as_ref().is_some_and(|p| p.native) {
+                4
+            } else if window.session_history.is_some() {
                 3
             } else if input.0.projection.is_some() {
                 2
@@ -283,7 +287,9 @@ impl HotCopyPlan {
         logical_run: Uuid,
     ) -> Result<Self, HotCopyError> {
         if saved.version
-            != (if saved.session_history.is_some() {
+            != (if saved.input.projection.as_ref().is_some_and(|p| p.native) {
+                4
+            } else if saved.session_history.is_some() {
                 3
             } else if saved.input.projection.is_some() {
                 2
@@ -431,7 +437,11 @@ impl HotCopyPlan {
         let input = &self.saved.input;
         match (&input.projection, selected) {
             (None, None) => {}
-            (Some(binding), Some(selected)) if binding.matches(selected) => {}
+            (Some(binding), Some(selected)) if binding.matches(selected) => {
+                selected.validate_raw_schema(
+                    input.columns.iter().map(|(n, t)| (n.as_str(), t.as_str())),
+                )?;
+            }
             (Some(_), None) => return Err(HotCopyError::ProjectionRequired),
             _ => return Err(HotCopyError::Mismatch),
         }

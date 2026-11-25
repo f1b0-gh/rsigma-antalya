@@ -27,8 +27,15 @@ Explicit source column mappings allow hot and Iceberg inputs to use different
 physical names while presenting the same typed contract. Original metadata and
 mappings are retained together; restored scans reproduce the selection. Mapping
 performs no implicit casts and preserves ECSpect publication identity.
-The current ECSpect adapter targets the retained `ecspect.parquet.v1` format.
-The replacement native Rust SDK format is not yet qualified.
+The retained `ecspect.parquet.v1` layout uses `Projection::compile_contract`.
+The Rust SDK's `ecspect-native-typed-v1` layout uses
+`Projection::compile_native_contract`: Parquet detection/count execution and
+manifest restoration are tested for tagged, JSON-text and flat outputs. Native
+hot-copy preserves canonical rows through receipt recovery. Native Iceberg
+tests cover eight detection/count rules on two snapshots with hot/cold overlap.
+Both layouts require original SDK admission and retained provenance; SQL cannot restore list validity erased by
+the analytical reader. The following sidecar restrictions concern the retained
+`ecspect.parquet.v1` layout.
 Contract-aware ECSpect scalar and homogeneous scalar-array projections decode
 SDK presence sidecars and check physical types before conversion, including
 indexed null markers for array elements. Version 3 tagged projections also

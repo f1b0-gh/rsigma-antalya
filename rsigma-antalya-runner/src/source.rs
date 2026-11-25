@@ -366,6 +366,7 @@ impl SourceSpec {
         projection: Arc<ecspect::Projection>,
         reference: String,
     ) -> Result<Self, SourceError> {
+        projection.validate_raw_schema(columns.iter().map(|(n, t)| (n.as_str(), t.as_str())))?;
         let binding = ecspect::ProjectionBinding::new(&projection, reference);
         let mut source = Self::detached(database, table, version, columns, binding)?;
         source.compiled = Some(projection);
@@ -378,7 +379,7 @@ impl SourceSpec {
         columns: Vec<(String, String)>,
         projection: ecspect::ProjectionBinding,
     ) -> Result<Self, SourceError> {
-        ecspect::validate_raw_columns(columns.iter().map(|(n, t)| (n.as_str(), t.as_str())))?;
+        projection.validate_raw_columns(columns.iter().map(|(n, t)| (n.as_str(), t.as_str())))?;
         identifier(&database)?;
         identifier(&table)?;
         version.validate()?;
@@ -425,7 +426,13 @@ impl SourceManifest {
             window: ScanWindow,
         }
         let manifest = serde_json::to_value(Manifest {
-            version: if source.sources.iter().any(|s| s.column_mapping.is_some()) {
+            version: if source
+                .sources
+                .iter()
+                .any(|s| s.projection.as_ref().is_some_and(|p| p.native))
+            {
+                7
+            } else if source.sources.iter().any(|s| s.column_mapping.is_some()) {
                 6
             } else if window.session_history.is_some() {
                 5
@@ -586,6 +593,17 @@ impl SourceManifest {
         }
         if !found {
             return Err(SourceError::ProjectionMismatch);
+        }
+        for source in &self.sources {
+            if source
+                .projection
+                .as_ref()
+                .is_some_and(|p| p.reference == reference)
+            {
+                projection.validate_raw_schema(
+                    source.columns.iter().map(|(n, t)| (n.as_str(), t.as_str())),
+                )?;
+            }
         }
         for source in &mut self.sources {
             if source

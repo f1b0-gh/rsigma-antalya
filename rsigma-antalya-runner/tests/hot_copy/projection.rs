@@ -184,7 +184,14 @@ async fn live_maps_copy_preserves_canonical_payload_and_receipt_recovery() -> Re
     live_copy(CopyFixture::Maps).await
 }
 
+#[tokio::test]
+#[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
+async fn live_native_copy_preserves_exact_payload_and_receipt_recovery() -> Result<(), TestError> {
+    live_copy(CopyFixture::Native).await
+}
+
 enum CopyFixture {
+    Native,
     Legacy,
     Scalars,
     Arrays,
@@ -193,7 +200,8 @@ enum CopyFixture {
 }
 
 async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
-    let states = !matches!(fixture, CopyFixture::Legacy);
+    let native = matches!(fixture, CopyFixture::Native);
+    let states = !matches!(fixture, CopyFixture::Legacy | CopyFixture::Native);
     let arrays = matches!(fixture, CopyFixture::Arrays);
     let maps = matches!(fixture, CopyFixture::Maps);
     let nested = matches!(fixture, CopyFixture::Nested | CopyFixture::Maps);
@@ -236,7 +244,9 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
     let client = AntalyaClient::new(config)?;
     let database = format!("rsigma_projected_{}", Uuid::new_v4().simple());
     let filename = format!("{database}.parquet");
-    let parquet = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(if maps {
+    let parquet = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(if native {
+        "tests/fixtures/ecspect-native/native.parquet"
+    } else if maps {
         "tests/fixtures/ecspect-maps/native.parquet"
     } else if nested {
         "tests/fixtures/ecspect-nested/native.parquet"
@@ -272,7 +282,14 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
         .spawn()?;
     write!(
         setup.stdin.take().ok_or(TestError::Fixture)?,
-        "CREATE DATABASE {database}; CREATE TABLE {database}.events UUID '{input_uuid}' ENGINE=MergeTree ORDER BY tuple() AS SELECT * FROM file('{filename}', Parquet); INSERT INTO {database}.events SELECT * REPLACE('other' AS tenant) FROM {database}.events;"
+        "CREATE DATABASE {database}; CREATE TABLE {database}.events UUID '{input_uuid}' ENGINE=MergeTree ORDER BY tuple() AS SELECT * FROM file('{filename}', Parquet); {}",
+        if native {
+            String::new()
+        } else {
+            format!(
+                "INSERT INTO {database}.events SELECT * REPLACE('other' AS tenant) FROM {database}.events;"
+            )
+        }
     )?;
     if !setup.wait()?.success() {
         return Err(TestError::Fixture);
@@ -311,7 +328,25 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
         }
     }
     assert_eq!(read.outcome(), Outcome::Succeeded);
-    let selected = if maps {
+    let selected = if native {
+        let descriptor = include_bytes!("../fixtures/ecspect-native/descriptor.json");
+        let contract = rsigma_data::Contract::from_json(include_bytes!(
+            "../fixtures/ecspect-native/contract.json"
+        ))?;
+        Projection::compile_native_contract(
+            descriptor,
+            Sha256::digest(descriptor).into(),
+            "ecspect-native-typed-v1",
+            &columns,
+            rsigma_antalya_runner::source::ecspect::native::DocumentMetadata {
+                tenant: "a",
+                event_namespace: "p",
+                event_id_path: &["event", "id"],
+                utc_timestamp_path: &["@timestamp"],
+            },
+            &contract,
+        )?
+    } else if maps {
         let descriptor = include_bytes!("../fixtures/ecspect-maps/descriptor.json");
         let contract = rsigma_data::Contract::from_json(include_bytes!(
             "../fixtures/ecspect-maps/contract.json"
@@ -345,8 +380,29 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
         &selected,
         "evidence:fixture-selection/1".into(),
     )?;
-    let deployment = deployment(if states { "a" } else { "team" })?;
-    let start = if states {
+    let deployment = if native {
+        Deployment::compile(
+            DeploymentConfig {
+                tenant: "a".into(),
+                stream: "test.raw".into(),
+                release: "v1".into(),
+                rule_id: "49f487da-7466-4025-9ee0-55ac847e418c".into(),
+                compiler: [7; 32],
+                origin: 0,
+                cadence: 10_000_000,
+                allowed_lateness: 0,
+                page_limit: 2,
+                session_history: None,
+            },
+            RULE,
+        )?
+    } else {
+        deployment(if states { "a" } else { "team" })?
+    };
+    let span = if native { 10_000_000 } else { 10 };
+    let start = if native {
+        0
+    } else if states {
         1_000_000
     } else {
         1_794_916_800_000_000
@@ -355,7 +411,7 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
     let plan = HotCopyPlan::new(
         &deployment,
         run,
-        ScanWindow::new(start, start + 10, 0)?,
+        ScanWindow::new(start, start + span, 0)?,
         &address,
         input,
     )?;
@@ -398,7 +454,9 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
     } else {
         String::new()
     };
-    let matches = if maps {
+    let matches = if native {
+        "1"
+    } else if maps {
         "JSONExtractString(payload,'o','k53656c6563746564','s')='s:alice'"
     } else if nested {
         "JSONExtractString(payload,'o','k4f626a656374','o','k6c6162656c','s')='s:alice'"
@@ -415,13 +473,15 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
             ),
             Uuid::new_v4().to_string(),
         )?,
-        endpoint,
+        endpoint.clone(),
         Format::ArrowStream,
         grant(),
     )?;
     let mut result = client.fetch_authorized_arrow(request).await?;
     let batch = result.next_batch().await?.ok_or(TestError::Fixture)?;
-    let expected = if nested {
+    let expected = if native {
+        vec![("rows", "4"), ("occurrences", "4"), ("matches", "4")]
+    } else if nested {
         vec![
             ("rows", "6"),
             ("occurrences", "6"),
@@ -461,10 +521,20 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
     drop(batch);
     assert!(result.next_batch().await?.is_none());
     assert_eq!(result.outcome(), Outcome::Succeeded);
+    if native {
+        super::native::verify_native_rows(
+            &client,
+            &endpoint,
+            grant(),
+            &database,
+            restored.table_name(),
+        )
+        .await?;
+    }
     let empty = HotCopyPlan::new(
         &deployment,
         Uuid::new_v4(),
-        ScanWindow::new(start + 10, start + 20, 0)?,
+        ScanWindow::new(start + span, start + 2 * span, 0)?,
         &address,
         HotCopyInput::projected(
             database.clone(),

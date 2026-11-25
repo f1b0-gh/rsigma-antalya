@@ -1,0 +1,47 @@
+title: named
+name: named
+id: 10000001-2222-4222-8222-222222222222
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {Name: alice}, condition: s}
+---
+title: literal
+id: 10000002-2222-4222-8222-222222222222
+logsource: {category: test}
+detection: {s: {Label: v}, condition: s}
+---
+title: precise
+author: fixture
+id: 10000003-2222-4222-8222-222222222222
+logsource: {category: test}
+detection: {s: {'Pid|gte': 9223372036854775807}, condition: s}
+---
+title: first
+id: 10000004-2222-4222-8222-222222222222
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {'Name[0]': same}, condition: s}
+---
+title: scoped
+id: 10000005-2222-4222-8222-222222222222
+sigma-version: 3
+logsource: {category: test}
+detection:
+  s:
+    Answers[any]: {name: alice}
+  condition: s
+---
+title: missing
+id: 10000006-2222-4222-8222-222222222222
+logsource: {category: test}
+detection: {s: {'Name|exists': false}, condition: s}
+---
+title: count
+id: 10000007-2222-4222-8222-222222222222
+generate: true
+correlation: {type: event_count, rules: [named], window: tumbling, timespan: 10s, condition: {gte: 1}}
+---
+title: distinct
+id: 10000008-2222-4222-8222-222222222222
+generate: true
+correlation: {type: value_count, rules: [named], window: tumbling, timespan: 10s, condition: {field: Label, gte: 1}}

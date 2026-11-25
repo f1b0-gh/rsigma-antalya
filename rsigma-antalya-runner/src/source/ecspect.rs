@@ -12,7 +12,9 @@ use std::{collections::BTreeMap, fmt};
 
 mod binding;
 mod contract;
-pub(super) use binding::{ProjectionBinding, compatible_raw_types, validate_raw_columns};
+mod json;
+pub mod native;
+pub(super) use binding::{ProjectionBinding, compatible_raw_types};
 
 const MAX_DESCRIPTOR: usize = 4 * 1024 * 1024;
 const MAX_FIELDS: usize = 61; // Three mandatory columns in the 64-column source contract.
@@ -20,6 +22,8 @@ const MAX_SQL: usize = 128 * 1024;
 
 #[derive(thiserror::Error)]
 pub enum ProjectionError {
+    #[error("canonical data projection compilation failed")]
+    Data(#[from] rsigma_data::Error),
     #[error("ECSpect projection exceeds its resource bounds")]
     Limit,
     #[error("ECSpect descriptor identity mismatch")]
@@ -57,6 +61,7 @@ pub struct Projection {
     columns: Vec<(String, String)>,
     expressions: Vec<String>,
     contract: Option<contract::ContractProjection>,
+    native: Option<native::SourceProjection>,
 }
 
 impl Projection {
@@ -171,6 +176,7 @@ impl Projection {
             columns,
             expressions,
             contract: None,
+            native: None,
         })
     }
 
@@ -201,6 +207,9 @@ impl Projection {
         &self,
         relation: &str,
     ) -> Result<String, ProjectionError> {
+        if let Some(native) = &self.native {
+            return native.select(relation, &self.columns);
+        }
         if let Some(contract) = &self.contract {
             return contract.select(relation, &self.columns);
         }

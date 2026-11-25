@@ -120,6 +120,25 @@ Set `RSIGMA_ICEBERG_MAPPING=1` alongside the fixture flags above to include the
 live test with distinct hot/cold column names and restored mappings. The mapping
 API alone does not add ECSpect state or nested-shape decoding.
 
+For the Rust SDK's `ecspect-native-typed-v1` layout, use
+`Projection::compile_native_contract` with its retained descriptor, exact admitted
+reader schema, explicit metadata recipe and canonical contract. Use
+`native::MetadataColumns` for host publication columns, or
+`native::DocumentMetadata` to keep SDK files unchanged: declare the tenant, event
+namespace, literal event-ID path and UTC timestamp path. Document IDs must be
+nonempty strings; timestamps must be canonical UTC strings with at most six
+fractional digits. Namespaced IDs use `hex(namespace):hex(id)`. It supports tagged,
+JSON-text and flat/state outputs through SQL projection. Bind and restore it with
+`SourceSpec::projected` and `bind_projection`; contract, schema or metadata drift
+changes its identity. Original immutable-file SDK admission remains mandatory:
+the analytical Parquet reader can erase list nullability. Native Parquet rule
+execution, manifest restoration and recovered hot-copy fidelity are tested.
+The native SDK Iceberg fixture runs eight detection/count rules against two
+snapshots, with and without hot overlap, using unchanged SDK-admitted files.
+`compile_native` exposes raw logical JSON and does not qualify a canonical contract.
+
+For the retained `ecspect.parquet.v1` layout, the following adapters apply.
+
 For scalar or homogeneous scalar-array ECSpect data, use `Projection::compile_contract(descriptor, schema_id,
 &contract)` with a flat data contract. The projection reads `null_paths`,
 `absent_paths` and `scalar_paths`, distinguishes absent/null ancestors, checks

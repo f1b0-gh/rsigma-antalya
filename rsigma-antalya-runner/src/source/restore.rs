@@ -103,7 +103,18 @@ impl SourceManifest {
             .sources
             .iter()
             .any(|s| s.column_mapping.is_some());
-        if saved.version == 6 {
+        let native = saved
+            .source
+            .sources
+            .iter()
+            .any(|s| s.projection.as_ref().is_some_and(|p| p.native));
+        if native != (saved.version == 7) {
+            return Err(SourceError::Manifest);
+        }
+        if saved.version == 7 {
+            // Native projections carry an explicit format marker and reattach
+            // only against their exact original physical schema.
+        } else if saved.version == 6 {
             if !mapped {
                 return Err(SourceError::Manifest);
             }
@@ -124,7 +135,7 @@ impl SourceManifest {
         match (saved.version, saved.source.swarm, saved.source.lease) {
             (1, None, None) if !has_swarm && !has_lease => {}
             (2, Some(cluster), None) if !has_lease => swarm_name(cluster)?,
-            (3, swarm, Some(_)) | (4, swarm, _) | (5, swarm, _) | (6, swarm, _) => {
+            (3, swarm, Some(_)) | (4, swarm, _) | (5, swarm, _) | (6, swarm, _) | (7, swarm, _) => {
                 if let Some(lease) = saved.source.lease {
                     if lease.len() != 64
                         || !lease
@@ -165,7 +176,7 @@ impl SourceManifest {
             identifier(s.table)?;
             if let Some(projection) = &s.projection {
                 projection.logical()?;
-                super::ecspect::validate_raw_columns(s.columns.iter().map(|(n, t)| (*n, *t)))?;
+                projection.validate_raw_columns(s.columns.iter().map(|(n, t)| (*n, *t)))?;
             }
             let mut columns = Vec::with_capacity(s.columns.len());
             for (name, ty) in s.columns {

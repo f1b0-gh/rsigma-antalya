@@ -11,6 +11,8 @@ pub(in crate::source) struct ProjectionBinding<S = String> {
     pub reference: S,
     pub dataset: S,
     pub columns: Vec<(S, S)>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native: bool,
 }
 impl ProjectionBinding {
     pub fn new(projection: &Projection, reference: String) -> Self {
@@ -19,15 +21,27 @@ impl ProjectionBinding {
             reference,
             dataset: projection.dataset().into(),
             columns: projection.columns().to_vec(),
+            native: projection.native.is_some(),
         }
     }
     pub fn matches(&self, projection: &Projection) -> bool {
         self.id == *projection.id()
             && self.dataset == projection.dataset()
             && self.columns == projection.columns()
+            && self.native == projection.native.is_some()
     }
 }
 impl<S: AsRef<str>> ProjectionBinding<S> {
+    pub(in crate::source) fn validate_raw_columns<'a>(
+        &self,
+        columns: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<(), SourceError> {
+        if self.native {
+            validate_column_bounds(columns)
+        } else {
+            validate_raw_columns(columns)
+        }
+    }
     pub fn logical(&self) -> Result<BTreeMap<&str, LogicalType>, SourceError> {
         identifier(self.dataset.as_ref())?;
         let reference = self.reference.as_ref();
@@ -83,8 +97,31 @@ impl ProjectionBinding<&str> {
                 .into_iter()
                 .map(|(n, t)| (n.into(), t.into()))
                 .collect(),
+            native: self.native,
         }
     }
+}
+
+pub(in crate::source::ecspect) fn validate_column_bounds<'a>(
+    columns: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<(), SourceError> {
+    let mut names = BTreeSet::new();
+    for (name, ty) in columns {
+        identifier(name)?;
+        if ty.is_empty() || ty.len() > 8192 || ty.chars().any(|c| c.is_control() && c != '\n') {
+            return Err(SourceError::ColumnType);
+        }
+        if !names.insert(name) {
+            return Err(SourceError::Schema);
+        }
+        if names.len() > 64 {
+            return Err(SourceError::Limit);
+        }
+    }
+    if names.is_empty() {
+        return Err(SourceError::Schema);
+    }
+    Ok(())
 }
 
 pub(in crate::source) fn validate_raw_columns<'a>(

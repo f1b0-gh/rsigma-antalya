@@ -1,0 +1,3 @@
+{"client":{"geo":{"location":[2.35,48.85]}},"container":{"labels":{"literal.key":["x","x"]}},"dll":{"pe":{"go_imports":[{},{"literal.key":[1e400,null,{"x":false}]}]}},"event":{"created":[1767225600000,"2026-01-01T00:00:00Z"],"dataset":"test.raw","ingested":1.7672256e12},"gen_ai":{"request":{"frequency_penalty":-0.0}},"process":{"args":["curl","curl"]},"source":{"geo":{"location":[{"lat":48.85,"lon":2.35},{"coordinates":[3,4,1e400],"type":"Point"},"u4pruydqqvj"]}}}
+{"client":{"geo":{"location":{"coordinates":[3,4],"type":"Point"}}},"container":{"labels":{}},"event":{"created":"2026-01-01T00:00:00Z","dataset":"test.raw"},"gen_ai":{"request":{"frequency_penalty":1e400}}}
+{"dll":{"pe":{"go_imports":[]}},"event":{"dataset":"test.raw"},"source":{"geo":{"location":[]}}}

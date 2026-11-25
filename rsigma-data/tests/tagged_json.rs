@@ -233,3 +233,6 @@ fn native_shape_keeps_the_declared_maximum_object_depth() -> TestResult {
 
 #[path = "tagged_json/paths.rs"]
 mod paths;
+
+#[path = "tagged_json/encode.rs"]
+mod encode;

@@ -155,6 +155,14 @@ the logical event before evaluating predicates and correlations. No Rust fallbac
 executes rules. Existing natural JSON requires re-ingestion from original events
 to recover distinctions already lost in storage.
 
+`Contract::sql_projection(column)` projects original JSON from a required String
+column entirely in SQL. It returns one tuple expression and its ordered physical
+columns for tagged, JSON-text and flat/state contracts. It validates unselected
+input too, preserves numeric categories and applies each carrier's own budgets.
+Use `short_circuit_function_evaluation=disable` and
+`output_format_json_quote_64bit_integers=0`. Source admission and publication
+metadata remain separate responsibilities.
+
 Pass the exported descriptor as the `tagged_json_schema` backend option and the
 physical column name as `json_string_field` when using standalone CLI/MCP
 conversion. Set `tagged_json_storage=text` for a `String` carrier; the default

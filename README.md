@@ -41,8 +41,7 @@ The output directory must be new. See [test details](tests/sigma-execution/READM
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
 - Local validation: **1,200 SQL case/profile executions passed on Antalya**,
   plus **2 expected rejections** for undeclared rule references. Runner tests cover
-  HTTP execution and Iceberg snapshots, including hot/cold overlap and
-  64 ECSpect projection combinations.
+  HTTP execution, native ECSpect Parquet and Iceberg snapshots with hot/cold overlap.
 - Support is still incomplete: raw flat/native JSON keywords, some modifiers and
   chain shapes, incremental state and late arrivals retain restrictions. See the
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).

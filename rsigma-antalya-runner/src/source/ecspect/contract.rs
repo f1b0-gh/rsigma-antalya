@@ -249,7 +249,10 @@ impl Projection {
         Ok(projection)
     }
     pub(in crate::source) fn contract_id(&self) -> Option<&str> {
-        self.contract.as_ref().map(|c| c.id.as_str())
+        self.contract
+            .as_ref()
+            .map(|c| c.id.as_str())
+            .or_else(|| self.native.as_ref().and_then(|n| n.contract_id()))
     }
 }
 impl ContractProjection {
