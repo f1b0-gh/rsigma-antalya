@@ -13,7 +13,7 @@ pub(super) fn required(layout: &Value, contract: &Contract) -> bool {
             Value::Object(map) => {
                 matches!(
                     map.get("type").and_then(Value::as_str),
-                    Some("variant" | "tree")
+                    Some("variant" | "tree" | "timestamp_ns")
                 ) || map.values().any(variant)
             }
             Value::Array(values) => values.iter().any(variant),
@@ -30,7 +30,7 @@ pub(super) fn required(layout: &Value, contract: &Contract) -> bool {
         for key in path {
             if matches!(
                 layout.get("type").and_then(Value::as_str),
-                Some("variant" | "tree")
+                Some("variant" | "tree" | "timestamp_ns")
             ) {
                 return true;
             }
@@ -435,6 +435,13 @@ impl Compiler<'_> {
                 (
                     format!("multiIf({},'null')", branches.join(",")),
                     Some(format!("tuple({})", nodes.join(","))),
+                )
+            }
+            "timestamp_ns" => {
+                invalid.push(format!("{state}=2 AND ({descendant} OR {child}.2)"));
+                (
+                    json_string(&format!("{child}.1")),
+                    Some(super::super::super::timestamp::decode(&value)),
                 )
             }
             "tree" => {

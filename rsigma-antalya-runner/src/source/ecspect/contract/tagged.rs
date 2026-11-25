@@ -187,6 +187,7 @@ fn physical_empty_with(
     }
     match kind(layout)? {
         "list" | "map" => Ok(format!("empty({value})")),
+        "timestamp_ns" => Ok(super::super::timestamp::empty(value)),
         "tree" => Ok(if storage.policy(layout)?.is_some() {
             format!("isNull({value})")
         } else {

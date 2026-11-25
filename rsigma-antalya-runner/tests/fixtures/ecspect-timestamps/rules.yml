@@ -1,0 +1,16 @@
+title: exact timestamp field
+name: timestamp
+id: 66000001-3333-4333-8333-333333333333
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {'When|endswith': '+02:30'}, condition: s}
+---
+title: timestamp field boundary
+id: 66000002-3333-4333-8333-333333333333
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {'When|endswith': '+02:30'}, condition: s}
+---
+title: count timestamp fields
+id: 66000003-3333-4333-8333-333333333333
+correlation: {type: event_count, rules: [timestamp], timespan: 10s, window: tumbling, condition: {gte: 1}}

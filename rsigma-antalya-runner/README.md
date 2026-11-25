@@ -294,8 +294,13 @@ document, so every layout in that document must be supported. Typed trees can
 be stored directly or in pools shared by unsigned policy. Reconstruction validates
 physical types, node ownership, contiguous array positions, unused payloads and
 exact fragment occurrence pointers. Sparse and reordered node IDs are supported.
-Every pooled fragment must be used exactly once. Timestamp wrappers remain
-unsupported. Whole-document canonical validation is limited to depth 32, even
+Every pooled fragment must be used exactly once. Retained `timestamp_ns`
+companions are validated with exact integer arithmetic; rules receive the
+original string, including its offset and nanoseconds. Wrapper event clocks
+must divide exactly into signed microseconds. Scalar/list, variant and
+scalar/list-wrapper fields preserve their original cardinality and null states.
+The retained SDK refuses native Iceberg export of nanosecond wrappers; use the
+String timestamp layout for that path. Whole-document canonical validation is limited to depth 32, even
 when the SDK admits a deeper tree; those values are refused explicitly.
 Use `RSIGMA_ICEBERG_ECSPECT_VARIANTS=1` and `qualified_variants_survive_` for the
 variant snapshot fixture. `RSIGMA_ICEBERG_ECSPECT_TREES=1` with

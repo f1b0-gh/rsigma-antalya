@@ -1,0 +1,46 @@
+tenant: string not null
+producer: string not null
+occurrence_id: string not null
+finding_ref: string
+document: struct<@timestamp: string, choice: struct<tag: string not null, v_58c4edfb6b4510b75f2f02a3aab499ee7b (... 656 chars omitted) not null
+  child 0, @timestamp: string
+  child 1, choice: struct<tag: string not null, v_58c4edfb6b4510b75f2f02a3aab499ee7b806d5fe9e574872a76242744f74be4: boo (... 146 chars omitted)
+      child 0, tag: string not null
+      child 1, v_58c4edfb6b4510b75f2f02a3aab499ee7b806d5fe9e574872a76242744f74be4: bool
+      child 2, v_74f77c6b6de9ef4bae799c9ea9dc5d87aebc9ae3f2b141e4c9e9d0cc133ee211: struct<instant: timestamp[ns, tz=UTC] not null, original: string not null>
+          child 0, instant: timestamp[ns, tz=UTC] not null
+          child 1, original: string not null
+  child 2, ecs: struct<version: string>
+      child 0, version: string
+  child 3, ecspect: struct<activity: string, class: string>
+      child 0, activity: string
+      child 1, class: string
+  child 4, event: struct<dataset: string, id: string, kind: string>
+      child 0, dataset: string
+      child 1, id: string
+      child 2, kind: string
+  child 5, times: list<element: struct<instant: timestamp[ns, tz=UTC] not null, original: string not null>>
+      child 0, element: struct<instant: timestamp[ns, tz=UTC] not null, original: string not null>
+          child 0, instant: timestamp[ns, tz=UTC] not null
+          child 1, original: string not null
+  child 6, user: struct<domain: string, id: string, name: string>
+      child 0, domain: string
+      child 1, id: string
+      child 2, name: string
+  child 7, when: struct<instant: timestamp[ns, tz=UTC] not null, original: string not null>
+      child 0, instant: timestamp[ns, tz=UTC] not null
+      child 1, original: string not null
+  child 8, wrapped: list<element: struct<instant: timestamp[ns, tz=UTC] not null, original: string not null>>
+      child 0, element: struct<instant: timestamp[ns, tz=UTC] not null, original: string not null>
+          child 0, instant: timestamp[ns, tz=UTC] not null
+          child 1, original: string not null
+null_paths: list<element: string not null> not null
+  child 0, element: string not null
+scalar_paths: list<element: string not null> not null
+  child 0, element: string not null
+absent_paths: list<element: string not null> not null
+  child 0, element: string not null
+-- schema metadata --
+ecspect.selection: '{"dataset":"identity.events","finding":false,"layout"' + 8206
+ecspect.schema_id: '0948c16af18b0e84f20714b7894d3644a425eb1de4fec534f2c39' + 11
+ecspect.writer: 'ecspect-sdk/0.1.0;pyarrow/26.0.1'

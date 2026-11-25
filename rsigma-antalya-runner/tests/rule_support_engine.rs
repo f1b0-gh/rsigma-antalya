@@ -682,3 +682,6 @@ fn tagged_json_survives_frozen_deduplication_and_refuses_drift() -> Result<(), T
     }
     Ok(())
 }
+
+#[path = "rule_support_engine/ecspect_timestamps.rs"]
+mod ecspect_timestamps;

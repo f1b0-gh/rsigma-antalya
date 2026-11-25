@@ -105,6 +105,7 @@ pub(super) fn types_with(
                 list(&names)
             ));
         }
+        "timestamp_ns" => out.push(super::super::super::timestamp::type_invalid(value)),
         "tree" => {
             if storage.policy(layout)?.is_some() {
                 out.push(format!(

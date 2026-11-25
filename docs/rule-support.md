@@ -73,7 +73,12 @@ ownership and contiguous array positions. Each pooled fragment must be reference
 once at its original occurrence pointer; unused fragments and hidden payloads
 are refused. Canonical validation of the reconstructed whole document has a
 depth-32 limit, independently of the SDK's depth-64 tree admission.
-Timestamp wrappers remain a restriction for this reconstruction path.
+Retained `timestamp_ns` wrappers validate the exact signed nanosecond instant
+against the original RFC3339 string. Rules see the unchanged string, including
+its offset and fractional spelling. Scalar/list fields, variants and scalar/list
+wrappers are supported. An event clock must be exactly representable in signed
+microseconds; sub-microsecond clocks are refused. The retained SDK refuses native
+Iceberg export of these wrappers; String timestamp layouts remain portable.
 
 Version 2 JSON text requires a physical nonnullable `String` payload. Recursive
 contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,

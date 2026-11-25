@@ -1,0 +1,16 @@
+[
+  "unknown-offset",
+  "invalid-day",
+  "invalid-month",
+  "leap-second",
+  "hour",
+  "offset-hour",
+  "offset-minute",
+  "year-zero",
+  "overflow-max",
+  "overflow-min",
+  "fraction-ten",
+  "trailing-newline",
+  "empty",
+  "mismatch"
+]
