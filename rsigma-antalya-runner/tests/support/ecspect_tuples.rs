@@ -19,16 +19,31 @@ pub enum Error {
     Fixture,
 }
 pub fn expected(appended: bool) -> Result<BTreeMap<String, Vec<String>>, Error> {
-    let contract = rsigma_data::Contract::from_json(CONTRACT)?;
-    let rules = rsigma_parser::parse_sigma_yaml(RULES)?;
+    expected_for(
+        CONTRACT,
+        RULES,
+        include_bytes!("../fixtures/ecspect-tuples/events.json"),
+        2,
+        appended,
+    )
+}
+
+pub fn expected_for(
+    contract: &[u8],
+    rules: &str,
+    events: &[u8],
+    append_index: usize,
+    appended: bool,
+) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    let contract = rsigma_data::Contract::from_json(contract)?;
+    let rules = rsigma_parser::parse_sigma_yaml(rules)?;
     let mut detection = Engine::new();
     detection.add_collection(&rules)?;
     let mut correlations = CorrelationEngine::new(CorrelationConfig::default());
     correlations.add_collection(&rules)?;
-    let mut events: Vec<serde_json::Value> =
-        serde_json::from_slice(include_bytes!("../fixtures/ecspect-tuples/events.json"))?;
+    let mut events: Vec<serde_json::Value> = serde_json::from_slice(events)?;
     if appended {
-        let mut duplicate = events.get(2).ok_or(Error::Fixture)?.clone();
+        let mut duplicate = events.get(append_index).ok_or(Error::Fixture)?.clone();
         duplicate["producer"] = serde_json::json!("new-producer");
         events.push(duplicate);
     }

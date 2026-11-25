@@ -5,6 +5,8 @@ use crate::source::ecspect::{MAX_SQL, ProjectionError};
 use rsigma_data::{Contract, ScalarType, Shape};
 use serde_json::Value;
 mod object;
+mod physical;
+mod sequence;
 mod tuple;
 
 fn bind(name: &str, value: &str, body: &str) -> String {
@@ -47,6 +49,19 @@ fn joined(terms: &[String], op: &str, empty: &str) -> String {
             .join(op)
     }
 }
+
+fn sql_budget(parts: &[String]) -> Result<(), ProjectionError> {
+    let mut bytes = 0usize;
+    for part in parts {
+        bytes = bytes
+            .checked_add(part.len())
+            .ok_or(ProjectionError::Limit)?;
+        if bytes > MAX_SQL {
+            return Err(ProjectionError::Limit);
+        }
+    }
+    Ok(())
+}
 fn object_json(parts: Vec<(String, String)>) -> String {
     let mut terms = vec![str_literal("{")];
     for (index, (key, value)) in parts.into_iter().enumerate() {
@@ -84,18 +99,39 @@ fn type_guards(
         return Err(ProjectionError::Field);
     }
     if shape.array || shape.kind == ScalarType::Array {
-        if kind(layout)? != "list" {
-            return Err(ProjectionError::Field);
+        let member = member(shape)?;
+        out.extend(tuple::types(layout, value)?);
+        if kind(layout)? == "list" {
+            type_guards(
+                layout.get("items").ok_or(ProjectionError::Field)?,
+                &member,
+                &format!("arrayElement({value},1)"),
+                out,
+            )?;
+        } else {
+            for index in 0..tuple::slots(layout)?.len() {
+                let (item, value) = tuple::element(layout, value, index)?;
+                type_guards(item, &member, &value, out)?;
+            }
+            if let Some(tail) = layout.get("tail") {
+                type_guards(
+                    tail,
+                    &member,
+                    &format!("arrayElement({},1)", tuple::field(value, "tail")),
+                    out,
+                )?;
+            }
         }
-        out.push(format!("NOT startsWith(toTypeName({value}),'Array(')"));
-        type_guards(
-            layout.get("items").ok_or(ProjectionError::Field)?,
-            &member(shape)?,
-            &format!("arrayElement({value},1)"),
-            out,
-        )?;
     } else if shape.kind == ScalarType::Tuple {
         out.extend(tuple::types(layout, value)?);
+        if shape.elements.is_empty() && kind(layout)? == "list" {
+            physical::types(
+                layout.get("items").ok_or(ProjectionError::Field)?,
+                &format!("arrayElement({value},1)"),
+                out,
+                0,
+            )?;
+        }
         for (index, child) in shape.elements.iter().enumerate() {
             let (layout, value) = tuple::element(layout, value, index)?;
             type_guards(layout, child, &value, out)?;
@@ -114,7 +150,7 @@ fn type_guards(
             str_literal(&format!("Nullable({ty})"))
         ));
     }
-    Ok(())
+    sql_budget(out)
 }
 // A projected object null bitmap is flattened by analytical tuple readers.
 // Every declared child must still have its physical null/empty placeholder.
@@ -195,24 +231,15 @@ impl Compiler {
             invalid.push(format!("{state}=1"));
         }
         let (payload, child_binding, cost) = if shape.array || shape.kind == ScalarType::Array {
-            invalid.push(format!("{state}=2 AND length({value})>4096"));
-            let item = layout.get("items").ok_or(ProjectionError::Field)?;
-            let raw_item = format!("__rsigma_item{id}");
-            let index = format!("__rsigma_index{id}");
             let member = member(shape)?;
-            let child = self.node(
-                item,
-                &member,
-                &raw_item,
-                &format!("concat({prefix},toString({index}-1))"),
-                "false",
-                "true",
-            )?;
-            let nodes = format!(
-                "arrayMap(({raw_item},{index}) -> {child},{value},arrayEnumerate({value}))"
+            let (nodes, guards) = self.array_nodes(layout, &member, &value, &prefix, id)?;
+            invalid.push(format!(
+                "{state}=2 AND ({})",
+                joined(&guards, " OR ", "false")
+            ));
+            let indices = format!(
+                "arrayMap(__rsigma_i -> toString(__rsigma_i-1),arrayEnumerate({children}))"
             );
-            let indices =
-                format!("arrayMap(__rsigma_i -> toString(__rsigma_i-1),arrayEnumerate({value}))");
             let component = format!(
                 "arrayElement(splitByChar('/',substring(__rsigma_marker,length({path_value})+2)),1)"
             );

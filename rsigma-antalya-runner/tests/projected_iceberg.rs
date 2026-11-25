@@ -28,6 +28,8 @@ mod ecspect_maps;
 mod ecspect_native;
 #[path = "projected_iceberg/ecspect_nested.rs"]
 mod ecspect_nested;
+#[path = "projected_iceberg/ecspect_sequences.rs"]
+mod ecspect_sequences;
 #[path = "projected_iceberg/ecspect_states.rs"]
 mod ecspect_states;
 #[path = "projected_iceberg/ecspect_tuples.rs"]

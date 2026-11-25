@@ -43,12 +43,15 @@ indexed null markers for array elements. Version 3 tagged projections also
 reconstruct declared objects and lists of objects, keeping typed numbers and
 nested presence through source overlap and restoration. Dictionary and mixed-object
 keys can be selected by the contract, including paths through dynamic keys;
-missing keys and null entries remain distinct. Positional tuple descriptors also
+missing keys and null entries remain distinct. Positional tuple descriptors
 support fixed slots, short values and homogeneous tails under a fixed-length
-canonical tuple contract, including nested lists and null positions. The retained
-SDK tuple fixture covers Parquet payload equality, rules, counts, source
-restoration, corrupt input and budget/type guards, plus two Iceberg snapshots
-with hot/cold overlap and an independent appended occurrence. Variants, shared tree fragments and broader typed normalization
+canonical tuple contract or a compatible homogeneous array contract. Physical
+lists can also supply canonical tuples when their length matches exactly.
+Conversions preserve nested lists and null positions, reject hidden payload in
+unused slots, and enforce physical types even when values are absent.
+The retained SDK fixtures cover Parquet payload equality, rules, counts, source
+restoration, corrupt input and budget/type guards, plus Iceberg snapshots
+with hot/cold overlap and independent appended occurrences. Variants, shared tree fragments and broader typed normalization
 remain separate restrictions.
 
 Version 2 JSON text requires a physical nonnullable `String` payload. Recursive

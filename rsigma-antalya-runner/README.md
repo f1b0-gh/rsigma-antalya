@@ -253,15 +253,23 @@ objects, including field paths through dynamic keys. Missing keys remain
 distinct from null entries. Duplicate/invalid keys, declared/extras collisions
 and contradictory presence markers are rejected.
 
-The selected descriptor subtree may use objects, dictionaries, mixed objects,
+For version 3 tagged projections, the selected subtree may use objects, dictionaries, mixed objects,
 homogeneous lists, positional tuples and scalar nodes. Tuple descriptors retain
-fixed slots and an optional homogeneous tail; the canonical contract selects an
-exact logical length. Unused slots must remain empty, and missing/null positions
+fixed slots and an optional homogeneous tail. A canonical tuple selects an
+exact logical length; a compatible homogeneous array accepts variable lengths.
+Physical lists can supply canonical tuples with exact length checks.
+Unused slots must remain empty, and missing/null positions
 are checked against the sidecars. SDK-generated tuple Parquet files qualify
 payloads, positional detection rules, counts and source restoration. The same
 fixture passes two Iceberg snapshots with hot/cold overlap: an appended occurrence
 from a new producer increments the count once. Run the Iceberg fixture with
 `RSIGMA_ICEBERG_ECSPECT_TUPLES=1` and test filter `qualified_tuples_survive_`.
+For conversions between lists and tuples, use
+`RSIGMA_ICEBERG_ECSPECT_SEQUENCES=1` and `qualified_sequences_survive_`.
+The `ecspect_tuples` test target includes a wide-descriptor budget regression.
+After building it with `cargo test --test ecspect_tuples --no-run`, Linux hosts
+can run `python3 scripts/check_projection_budget.py --test-binary /path/to/test-binary`
+to verify its typed refusal under a child-only 256 MiB address-space limit.
 Variants, shared tree fragments and logical scalar/list unions remain unsupported. Complete validation of unrelated paths
 still belongs to the host SDK publication gate.
 The existing limits of 16 path components, 64 columns and 128 KiB of projection

@@ -3,16 +3,44 @@ use super::*;
 #[tokio::test]
 #[ignore = "requires Antalya + Iceberg fixture with RSIGMA_ICEBERG_ECSPECT_TUPLES=1"]
 async fn qualified_tuples_survive_snapshots_restore_and_hot_overlap() -> Result<(), Error> {
-    qualify().await.inspect_err(|error| {
+    qualify(Fixture {
+        kind: "tuples",
+        contract: ecspect_tuples_fixture::CONTRACT,
+        descriptor: ecspect_tuples_fixture::DESCRIPTOR,
+        rules: ecspect_tuples_fixture::RULES,
+        expected: ecspect_tuples_fixture::expected,
+        count_id: "60000003-3333-4333-8333-333333333333",
+    })
+    .await
+}
+
+type Expected =
+    fn(
+        bool,
+    )
+        -> Result<std::collections::BTreeMap<String, Vec<String>>, ecspect_tuples_fixture::Error>;
+
+pub(super) struct Fixture {
+    pub kind: &'static str,
+    pub contract: &'static [u8],
+    pub descriptor: &'static [u8],
+    pub rules: &'static str,
+    pub expected: Expected,
+    pub count_id: &'static str,
+}
+
+pub(super) async fn qualify(fixture: Fixture) -> Result<(), Error> {
+    run(&fixture).await.inspect_err(|error| {
         let mut cause: Option<&dyn std::error::Error> = Some(error);
         while let Some(error) = cause {
-            eprintln!("tuple qualification cause: {error:?}");
+            eprintln!("sequence qualification cause: {error:?}");
             cause = error.source();
         }
     })
 }
 
-async fn qualify() -> Result<(), Error> {
+async fn run(fixture: &Fixture) -> Result<(), Error> {
+    let kind = fixture.kind;
     let mut bytes = Vec::new();
     std::fs::File::open(std::env::var("RSIGMA_ICEBERG_METADATA")?)?
         .take(524289)
@@ -21,7 +49,7 @@ async fn qualify() -> Result<(), Error> {
         return Err(Error::Fixture);
     }
     let metadata: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let state = &metadata["ecspect_tuples"];
+    let state = &metadata[format!("ecspect_{kind}")];
     let original = &state["initial"]["metadata"];
     let table_uuid = Uuid::parse_str(original["table-uuid"].as_str().ok_or(Error::Fixture)?)?;
     let initial = original["current-snapshot-id"]
@@ -40,60 +68,61 @@ async fn qualify() -> Result<(), Error> {
     .timeout(Duration::from_secs(30));
     let client = AntalyaClient::new(config.clone())?;
     let url = std::env::var("RSIGMA_ICEBERG_CATALOG_URL")?
-        .replace("/tables/events_cold", "/tables/ecspect_tuples");
+        .replace("/tables/events_cold", &format!("/tables/ecspect_{kind}"));
     let catalogs = Catalogs::new(vec![CatalogTarget::new(
         "rsigma_ice",
-        "logs.ecspect_tuples",
+        &format!("logs.ecspect_{kind}"),
         &url,
         &std::env::var("RSIGMA_ICEBERG_CATALOG_TOKEN")?,
     )?])?;
     let mut runner = Runner::with_catalogs(config, RunnerLimits::default(), catalogs)?;
-    let cold_columns = table_columns(&client, &endpoint, initial, "logs.ecspect_tuples").await?;
+    let cold_columns =
+        table_columns(&client, &endpoint, initial, &format!("logs.ecspect_{kind}")).await?;
     let hot_columns = table_columns_at(
         &client,
         &endpoint,
         "rsigma_ice_fixture",
-        "ecspect_tuples_raw",
+        &format!("ecspect_{kind}_raw"),
         None,
     )
     .await?;
-    let contract = rsigma_data::Contract::from_json(ecspect_tuples_fixture::CONTRACT)?;
-    let descriptor = ecspect_tuples_fixture::DESCRIPTOR;
+    let contract = rsigma_data::Contract::from_json(fixture.contract)?;
+    let descriptor = fixture.descriptor;
     let selected = Arc::new(Projection::compile_contract(
         descriptor,
         Sha256::digest(descriptor).into(),
         &contract,
     )?);
-    let rules = rsigma_parser::parse_sigma_yaml(ecspect_tuples_fixture::RULES)?;
+    let rules = rsigma_parser::parse_sigma_yaml(fixture.rules)?;
     let window = ScanWindow::new(0, 10_000_000, 10_000_000)?;
     for (snapshot, appended) in [(initial, false), (current, true)] {
-        let expected = ecspect_tuples_fixture::expected(appended)?;
+        let expected = (fixture.expected)(appended)?;
         assert_eq!(
-            expected.get("60000003-3333-4333-8333-333333333333"),
+            expected.get(fixture.count_id),
             Some(&vec![if appended { "2".into() } else { "1".into() }])
         );
         for overlap in [false, true] {
             let mut specs = vec![SourceSpec::projected(
                 "rsigma_ice".into(),
-                "logs.ecspect_tuples".into(),
+                format!("logs.ecspect_{kind}"),
                 SourceVersion::Iceberg {
                     table_uuid,
                     snapshot_id: snapshot,
                 },
                 cold_columns.clone(),
                 Arc::clone(&selected),
-                "fixture:qualified-tuples".into(),
+                format!("fixture:qualified-{kind}"),
             )?];
             if overlap {
                 specs.push(SourceSpec::projected(
                     "rsigma_ice_fixture".into(),
-                    "ecspect_tuples_raw".into(),
+                    format!("ecspect_{kind}_raw"),
                     SourceVersion::SealedHot {
                         table_uuid: hot_uuid,
                     },
                     hot_columns.clone(),
                     Arc::clone(&selected),
-                    "fixture:qualified-tuples".into(),
+                    format!("fixture:qualified-{kind}"),
                 )?);
             }
             let source = SourceManifest::new(
@@ -119,7 +148,8 @@ async fn qualify() -> Result<(), Error> {
                 )
                 .is_err()
             );
-            restored.bind_projection("fixture:qualified-tuples", Arc::clone(&selected))?;
+            restored
+                .bind_projection(&format!("fixture:qualified-{kind}"), Arc::clone(&selected))?;
             let replay = rsigma_antalya_runner::data::prepare_qualified_scan(
                 &contract,
                 &rules,
@@ -133,11 +163,11 @@ async fn qualify() -> Result<(), Error> {
             assert_eq!(replay.queries.len(), 2);
             for query in replay.queries {
                 eprintln!(
-                    "tuples snapshot={snapshot} appended={appended} overlap={overlap} rule={}",
+                    "{kind} snapshot={snapshot} appended={appended} overlap={overlap} rule={}",
                     query.rule_id()
                 );
                 let oracle = expected.get(query.rule_id()).ok_or(Error::Fixture)?;
-                if query.rule_id().starts_with("60000003") {
+                if query.rule_id() == fixture.count_id {
                     let column = "event_count";
                     let (result, _) = execute_verified(
                         &mut runner,
