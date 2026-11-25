@@ -812,13 +812,16 @@ pub(crate) fn prepare_scan_backend(
             )
             .map_err(|_| SourceError::Bounds)?;
             // Inclusive session boundaries close on the next representable microsecond.
+            // Empty accumulator epochs have no anchors and cannot be finalized.
+            // Use safe operands even when the engine evaluates before filtering;
+            // the outer predicate excludes these rows, never publishes zero dates.
             draft.sql = format!(
-                "SELECT *, accurateCast(least(toInt128(toUnixTimestamp64Micro(last_seen)) + {gap}, toInt128(toUnixTimestamp64Micro(first_seen)) + {span}) + 1, 'Int64') AS __rsigma_session_closed FROM ({})",
+                "SELECT *, accurateCast(least(toInt128(ifNull(toUnixTimestamp64Micro(last_seen), toInt64(0))) + {gap}, toInt128(ifNull(toUnixTimestamp64Micro(first_seen), toInt64(0))) + {span}) + 1, 'Int64') AS __rsigma_session_closed FROM ({})",
                 draft.sql
             );
         }
         let suffix = if correlation.is_some_and(|r| r.window == WindowMode::Session) {
-            ") WHERE __rsigma_session_closed >= {rsigma_emit_from:Int64} AND __rsigma_session_closed <= {rsigma_as_of:Int64}"
+            ") WHERE isNotNull(first_seen) AND isNotNull(last_seen) AND __rsigma_session_closed >= {rsigma_emit_from:Int64} AND __rsigma_session_closed <= {rsigma_as_of:Int64}"
         } else if correlation.is_some_and(|r| r.window == WindowMode::Tumbling) {
             ") WHERE correlation_bucket >= {rsigma_emit_from:Int64} AND correlation_bucket <= {rsigma_as_of:Int64}"
         } else {

@@ -310,3 +310,65 @@ fn structured_references_execute_after_contract_projection_and_runner_preparatio
     assert_eq!(execute(&sql)?, "0\n3\n4\n");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn completed_value_sessions_use_accumulator_anchors_and_keep_excluded_evidence()
+-> Result<(), TestError> {
+    let source = SourceManifest::new(
+        "events".into(),
+        "a".into(),
+        "tenant".into(),
+        "id".into(),
+        "ts".into(),
+        vec![SourceSpec::new(
+            "fixture".into(),
+            "events".into(),
+            SourceVersion::SealedHot {
+                table_uuid: uuid::Uuid::from_u128(1),
+            },
+            vec![
+                ("tenant".into(), "String".into()),
+                ("id".into(), "String".into()),
+                ("ts".into(), "DateTime64(6,'UTC')".into()),
+                ("E".into(), "String".into()),
+                ("Value".into(), "Nullable(String)".into()),
+            ],
+        )?],
+    )?;
+    let yaml = RULE
+        .replace("type: event_count", "type: value_sum")
+        .replace("condition: {gte: 2}", "condition: {field: Value, gte: 0}");
+    let collection = rsigma_parser::parse_sigma_yaml(&yaml)?;
+    let setup = "CREATE DATABASE fixture;CREATE TABLE fixture.events(tenant String,id String,ts DateTime64(6,'UTC'),E String,Value Nullable(String)) ENGINE=Memory; INSERT INTO fixture.events VALUES ('a','0',fromUnixTimestamp64Micro(12000000),'a',NULL),('a','1',fromUnixTimestamp64Micro(14000000),'a','2'),('a','2',fromUnixTimestamp64Micro(17000000),'a','invalid'),('a','3',fromUnixTimestamp64Micro(21000000),'a','4'),('a','4',fromUnixTimestamp64Micro(25000000),'a',NULL);";
+    for (from, to, expected) in [
+        (10_000_000, 15_000_000, ""),
+        (15_000_000, 20_000_000, "14000000\t17000001\t2\t3\n"),
+        (20_000_000, 25_000_000, "21000000\t24000001\t4\t1\n"),
+        (25_000_000, 30_000_000, ""),
+    ] {
+        let window = ScanWindow::with_session_history(from, to, 10_000_000, 0)?;
+        let draft = prepare_scan(&collection, &source, window)?
+            .pop()
+            .ok_or(TestError::Missing("value session query"))?;
+        assert_eq!(
+            execute(&format!(
+                "{setup}{}SELECT toUnixTimestamp64Micro(first_seen),__rsigma_session_closed,value_sum,length(__rsigma_contributions) FROM ({});",
+                settings(&draft)?,
+                bound(&draft, window)
+            ))?,
+            expected
+        );
+        let (restored, w) = SourceManifest::restore(
+            draft
+                .source_manifest()
+                .ok_or(TestError::Missing("value session manifest"))?,
+        )?;
+        let replay = prepare_scan(&collection, &restored, w)?
+            .pop()
+            .ok_or(TestError::Missing("value session replay"))?;
+        assert_eq!(draft.sql(), replay.sql());
+        assert_eq!(draft.source_id(), replay.source_id());
+    }
+    Ok(())
+}

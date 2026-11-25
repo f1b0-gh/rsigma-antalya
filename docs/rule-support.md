@@ -42,8 +42,8 @@ The string `"null"` shares that key. These semantics apply to JSON-text
 objects/arrays and qualified native arrays; containers are never flattened into
 member keys. Composite counts exclude a row if any component has no scalar key
 and use UTF-8 byte-length prefixes to preserve boundaries even when strings
-contain separators. Exact distinct-count sessions still refuse missing/structured
-inputs because their effect on session boundaries is not yet implemented.
+contain separators. Exact sessions retain these exclusions while preserving every
+detection as evidence and a possible state-reset trigger.
 
 Qualified scans support retained hot tables and explicit Iceberg snapshots.
 They require authoritative metadata, stable event identity and source retention.
@@ -107,8 +107,13 @@ that requires complete contribution evidence still refuses them. Final chain SQL
 returns checkpoint/window aggregates, not every transient streaming root alert.
 
 Exact ordinary sessions allow at most 4096 distinct timestamps per group and
-16384 numeric hits per session. Numeric sessions require valid finite values;
-missing/invalid values that could change session anchors are refused. Scheduled
+16384 original hits per numeric session, including excluded inputs. Only retained
+aggregate values advance session anchors. Missing/container distinct keys and
+invalid numeric inputs remain evidence and state-reset triggers; empty
+count/sum/average epochs have zero value and NULL anchors, and empty
+median/percentile epochs emit nothing. Nonfinite numeric inputs and results remain
+explicit refusals, as does numeric text outside the engine parser range (including
+extreme underflow to zero). Scheduled publication excludes unanchored epochs; anchored
 sessions close at `min(last + gap, first + timespan) + 1 microsecond`. A scan whose
 first matching event could connect to an unseen predecessor is refused. Events
 arriving beyond the allowed-lateness policy need explicit host reconciliation.

@@ -104,7 +104,7 @@ A version 2 contract selects exactly one of these profiles:
   structured fields and include explicit null as the string key `null`; the literal string
   `"null"` has the same key, following evaluator semantics. Composite counts
   exclude rows with any missing/structured component and preserve component boundaries.
-  Exact sessions still reject missing/structured distinct-count inputs at runtime.
+  Exact sessions preserve these exclusions without advancing accumulator anchors.
 - `state_column` on one or more flat fields: each named physical column must be
   `UInt8`, distinct from every value/state column. `native_row` emits 0 for absent,
   1 for explicit null and 2 for a value. Absent/null arrays use an empty physical
@@ -152,7 +152,7 @@ included in the report. Existing collections with parser diagnostics are refused
 | `presence_lost` / `array_presence_lost` | Flat encoding cannot preserve semantics required here |
 | `fieldref_semantics_unsupported` | Field comparison lacks presence metadata or uses a non-string field name |
 | `backend_error_title_ambiguous` | A converter failure cannot be attributed uniquely among duplicate titles |
-| `scalar_required` | A numeric aggregate input is a container |
+| `scalar_required` | An object is used in a predicate that requires a scalar |
 | `dependency_unresolved` / `dependency_incompatible` | A referenced rule cannot be used |
 | `timestamp_schema` / `event_identity_schema` | Required physical metadata is absent or incompatible |
 | `backend_*_unsupported` / `backend_unsupported` / `backend_approximation` | Conversion refused the rule or requires approximation |
@@ -169,7 +169,9 @@ the actual source field. Displayed names are always literal in qualified queries
 `length(x)`, `x as y` or `*`; they must resolve to declared fields.
 The ordinary converter/evaluator APIs retain their existing capabilities.
 Exact sessions are qualified, subject to the backend's runtime limit of 4096 distinct
-timestamps per group, 16,384 numeric hits per session, and its numeric/value input guards; see the
+timestamps per group, 16,384 original hits per numeric session and nonfinite/order
+guards. Numeric containers are qualified and excluded from the accumulator, while
+their detections remain evidence and state-reset triggers; see the
 [session contract](../docs/clickhouse.md#correlations).
 Compatibility is not a guarantee of matches, performance, complete Sigma
 conformance, row quality, source authorization or runner preparation limits.

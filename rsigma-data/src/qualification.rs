@@ -78,14 +78,11 @@ fn field(
     r: &mut RuleReport,
 ) {
     if contract.json_string_column().is_some() {
-        let Some(shape) = crate::shape::lookup(contract, None, name) else {
+        let Some(_) = crate::shape::lookup(contract, None, name) else {
             r.issue("field_unmapped", Some(name));
             return;
         };
         r.fields.insert(name.into(), name.into());
-        if matches!(usage, Use::Value) && (shape.array || shape.kind == crate::ScalarType::Object) {
-            r.issue("scalar_required", Some(name));
-        }
         return;
     }
     let Some(f) = contract.fields().get(name) else {
@@ -105,9 +102,6 @@ fn field(
     }
     if f.array && (f.optional || f.nullable) && f.state_column.is_none() {
         r.issue("array_presence_lost", Some(name));
-    }
-    if f.array && matches!(usage, Use::Value) {
-        r.issue("scalar_required", Some(name));
     }
     if matches!(usage, Use::Distinct) && f.optional && f.nullable && f.state_column.is_none() {
         r.issue("presence_lost", Some(name));

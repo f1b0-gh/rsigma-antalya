@@ -1,0 +1,92 @@
+{
+  "id": "numeric_containers_sliding_json_object_value_median",
+  "description": "Qualified container numeric inputs are excluded consistently across ordinary window modes",
+  "family": "data_contract",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: session\ncorrelation:\n  type: value_median\n  rules: [hit]\n  group-by: [User]\n  window: sliding\n  timespan: 5s\n  condition: {field: V, gte: 0}\n",
+  "events": [
+    {
+      "e": "match",
+      "user": "alice",
+      "id": 0,
+      "t": 0
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": null,
+      "id": 1,
+      "t": 1
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": {},
+      "id": 2,
+      "t": 2
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": {
+        "x": "x"
+      },
+      "id": 3,
+      "t": 3
+    }
+  ],
+  "schema": {
+    "data": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 3,
+  "evaluation": "last",
+  "target": "session",
+  "select": "User, pct_value AS value",
+  "expected": [],
+  "expected_eval": [],
+  "data_contract": {
+    "version": 2,
+    "dataset": "presence",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string",
+        "optional": false
+      },
+      "User": {
+        "path": [
+          "user"
+        ],
+        "column": "User",
+        "type": "string",
+        "optional": false
+      },
+      "V": {
+        "path": [
+          "v"
+        ],
+        "column": "V",
+        "type": "object",
+        "optional": true,
+        "nullable": true,
+        "array": false,
+        "element_nullable": false,
+        "properties": {
+          "x": {
+            "type": "string",
+            "optional": true
+          }
+        }
+      }
+    },
+    "json_string_column": "data"
+  }
+}

@@ -436,12 +436,23 @@ with `gap: 10s` and `timespan: 10s` form sessions of two hits and one hit. Restr
 `last_seen`/`session_id` when selecting one session. `session_id` is the one-based
 ordinal within its group and input history, not a durable global identity.
 
-Exact numeric sessions require present, finite numeric values with decimal syntax;
-invalid, null and nonfinite values abort execution, because they must not bridge
-an evaluator session gap. Exact distinct-count sessions require present scalar
-normalized values; the native-column/null and JSON restrictions below still apply.
-Exact numeric sessions retain at most **16,384 hits per session** for deterministic
-arithmetic and refuse larger sessions. Sum and average replay values by timestamp,
+Exact numeric sessions accumulate finite numeric values with decimal syntax;
+missing, null, boolean, container and invalid-string inputs are excluded from the
+accumulator. Distinct sessions exclude missing/container keys but retain explicit
+null keys where the storage profile preserves them. Every group-valid detection
+still participates in state resets and contribution evidence. Only retained values
+establish or advance `first_seen` and `last_seen`; excluded hits cannot bridge a
+gap or extend the span. An expired state resets even when the triggering hit is
+excluded. Subsequent excluded hits share that empty epoch until a valid value
+establishes its anchors. Empty count/sum/average epochs have value zero and NULL
+anchors; empty median/percentile epochs emit nothing. Scheduled publication
+excludes unanchored epochs because they have no finite closure.
+
+Parsed nonfinite numeric inputs and numeric text outside the engine parser range
+remain explicit execution refusals. This includes extreme negative exponents
+that Rust would round to signed zero; parser-range refusals are an implementation
+limit, not a SQL expressibility boundary. Exact numeric sessions allow at most **16,384 original hits per session**,
+including excluded inputs, and refuse larger sessions. Sum and average replay values by timestamp,
 then textual event identity; conflicting values at the same timestamp/identity
 are refused. Supply `event_id_field` to disambiguate simultaneous different values.
 Without it, simultaneous equal values remain supported. Median and percentile use
@@ -467,9 +478,9 @@ scalar inputs, because that storage loses the missing/null distinction. JSON-tex
 arrays/objects and declared native arrays do not contribute a distinct key; they
 are not flattened or serialized. Only a whole-field null contributes `"null"`.
 Excluded values still trigger evaluation of retained state in supported chains.
-Exact sessions additionally reject missing or structured distinct inputs, whose
-effect on session boundaries is not implemented yet. The execution host must
-validate the profile before dispatch.
+In exact sessions, excluded distinct inputs can reset expired state but cannot
+establish or extend accumulator anchors. The execution host must validate the
+profile before dispatch.
 
 `temporal_ordered` checks the order with one `min(if(rule_name = ..., timestamp, NULL)) OVER (PARTITION BY ...)` step per referenced rule.
 

@@ -978,10 +978,10 @@ index 5148846dc4116833aab86989d55b07590eaa2a4a..94e56ade0b8f675f7c8fc4ca70d60ebf
      ///
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4802e84638c9012214511a60b16037e333f07e05
+index 0000000000000000000000000000000000000000..bdf1ed820234bc64085eba46128b887bacc66b2b
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1307 @@
+@@ -0,0 +1,1348 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -1298,7 +1298,7 @@ index 0000000000000000000000000000000000000000..4802e84638c9012214511a60b16037e3
 +                    if self.allow_approximate_session {
 +                        session_aggregate(&ctx, &source, &agg, alias, &having, gap, warnings)
 +                    } else {
-+                        let guard = self.exact_session_value_guard(rule)?;
++                        let guard = self.exact_session_input(rule)?;
 +                        if matches!(
 +                            rule.correlation_type,
 +                            CorrelationType::EventCount | CorrelationType::ValueCount
@@ -1409,26 +1409,28 @@ index 0000000000000000000000000000000000000000..4802e84638c9012214511a60b16037e3
 +        Ok(fields)
 +    }
 +
-+    // Invalid values do not enter evaluator state, so treating their timestamps
-+    // as session hits could bridge a gap. Refuse them in the exact SQL profile.
-+    fn exact_session_value_guard(
-+        &self,
-+        rule: &CorrelationRule,
-+    ) -> Result<Option<SessionValueGuard>> {
-+        let (valid, message) = match rule.correlation_type {
-+            CorrelationType::EventCount => return Ok(None),
-+            CorrelationType::ValueCount => (
-+                (0..self.value_fields(rule)?.len()).map(|i| format!("isNotNull(__rsigma_value_{i})")).collect::<Vec<_>>().join(" AND "),
-+                "RSigma: session requires present scalar distinct values",
-+            ),
-+            _ => (
-+                "isNotNull(toFloat64OrNull(__rsigma_value_0)) AND isFinite(toFloat64OrNull(__rsigma_value_0)) AND match(ifNull(__rsigma_value_0, ''), '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')".into(),
-+                "RSigma: session requires finite numeric values",
-+            ),
-+        };
-+        Ok(Some(SessionValueGuard {
-+            predicate: valid,
-+            message,
++    // Only retained values anchor evaluator sessions. Other matching events
++    // remain triggers/evidence, but cannot advance the gap or timespan clock.
++    fn exact_session_input(&self, rule: &CorrelationRule) -> Result<Option<SessionInput>> {
++        if rule.correlation_type == CorrelationType::EventCount {
++            return Ok(None);
++        }
++        if rule.correlation_type == CorrelationType::ValueCount {
++            return Ok(Some(SessionInput {
++                valid: (0..self.value_fields(rule)?.len())
++                    .map(|i| format!("isNotNull(__rsigma_value_{i})"))
++                    .collect::<Vec<_>>()
++                    .join(" AND "),
++                refusal: None,
++            }));
++        }
++        let number = "toFloat64OrNull(__rsigma_value_0)";
++        let decimal = "match(ifNull(__rsigma_value_0, ''), '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')";
++        Ok(Some(SessionInput {
++            valid: format!("isNotNull({number}) AND isFinite({number}) AND {decimal}"),
++            refusal: Some(format!(
++                "(isNotNull({number}) AND NOT isFinite({number})) OR match(ifNull(__rsigma_value_0, ''), '(?i)^[+-]?(inf(inity)?|nan)$') OR (isNull({number}) AND {decimal})"
++            )),
 +        }))
 +    }
 +
@@ -1953,20 +1955,16 @@ index 0000000000000000000000000000000000000000..4802e84638c9012214511a60b16037e3
 +    )
 +}
 +
-+struct SessionValueGuard {
-+    predicate: String,
-+    message: &'static str,
++struct SessionInput {
++    valid: String,
++    // Nonfinite numeric input remains explicitly outside this profile.
++    refusal: Option<String>,
 +}
 +
 +/// Exact greedy session boundaries over event-time-ordered hits. Bound unique
 +/// timestamps before folding; original rows are joined back to retain every hit.
 +/// The boundary vector can grow quadratically while folding, hence the cap.
-+fn exact_session_ctes(
-+    ctx: &Ctx,
-+    src: &str,
-+    gap_secs: u64,
-+    guard: Option<&SessionValueGuard>,
-+) -> String {
++fn exact_session_ctes(ctx: &Ctx, src: &str, gap_secs: u64, guard: Option<&SessionInput>) -> String {
 +    let groups = ctx.group_exprs.join(", ");
 +    let prefix = if groups.is_empty() {
 +        String::new()
@@ -1985,28 +1983,54 @@ index 0000000000000000000000000000000000000000..4802e84638c9012214511a60b16037e3
 +                .join(" AND ")
 +        )
 +    };
-+    let (validation, refusal) = guard.map_or((String::new(), String::new()), |g| {
++    let (inputs, times, first_time, fold) = if let Some(input) = guard {
++        let valid = input.refusal.as_ref().map_or_else(
++            || format!("toUInt8(ifNull({}, false))", input.valid),
++            |refusal| format!("toUInt8(if(throwIf({refusal}, 'RSigma: nonfinite numeric session input') = 0, ifNull({}, false), false))", input.valid),
++        );
++        let inputs = format!("SELECT *, {valid} AS __rsigma_session_valid FROM {src}");
++        // Aggregate validity per timestamp before the bounded fold. All hits
++        // at one instant share a state epoch, independent of their value type.
++        let times = format!(
++            "SELECT {prefix}arraySort(groupArray(4097)((toUnixTimestamp64Micro({ts}), __rsigma_tick_valid))) AS __rsigma_times FROM (SELECT {prefix}{ts}, max(__rsigma_session_valid) AS __rsigma_tick_valid FROM __rsigma_session_inputs GROUP BY {prefix}{ts}){gb}",
++            ts = ctx.ts,
++            gb = group_by_clause(&ctx.group_exprs),
++        );
++        let reset = format!(
++            "a.4 AND (toInt128(t.1) - toInt128(a.1) > toInt128({gap_secs}) * 1000000 OR toInt128(t.1) - toInt128(a.2) > {})",
++            ctx.window_micros,
++        );
++        // (last retained hit, first retained hit, epoch starts, has state).
++        // An invalid hit can clear expired state, but cannot create an anchor.
++        let fold = format!(
++            "arrayFold((a, t) -> arrayElement(arrayMap(reset -> (if(t.2, t.1, a.1), if(t.2 AND (NOT a.4 OR reset), t.1, a.2), if(empty(a.3) OR reset, arrayPushBack(a.3, t.1), a.3), toUInt8(t.2 OR (a.4 AND NOT reset))), [{reset}]), 1), __rsigma_times, (toInt64(0), toInt64(0), CAST([] AS Array(Int64)), toUInt8(0))).3"
++        );
++        (inputs, times, "__rsigma_times[1].1", fold)
++    } else {
++        let reset = format!(
++            "empty(a.3) OR toInt128(t) - toInt128(a.1) > toInt128({gap_secs}) * 1000000 OR toInt128(t) - toInt128(a.2) > {}",
++            ctx.window_micros,
++        );
 +        (
++            format!("SELECT * FROM {src}"),
 +            format!(
-+                ", countIf(ifNull(NOT ({}), 1)) AS __rsigma_invalid",
-+                g.predicate
++                "SELECT {prefix}arraySort(groupUniqArray(4097)(toUnixTimestamp64Micro({ts}))) AS __rsigma_times FROM __rsigma_session_inputs{gb}",
++                ts = ctx.ts,
++                gb = group_by_clause(&ctx.group_exprs)
 +            ),
-+            format!(" + throwIf(__rsigma_invalid > 0, '{}')", g.message),
++            "__rsigma_times[1]",
++            format!(
++                "arrayFold((a, t) -> (t, if({reset}, t, a.2), if({reset}, arrayPushBack(a.3, t), a.3)), __rsigma_times, (toInt64(0), toInt64(0), CAST([] AS Array(Int64)))).3"
++            ),
 +        )
-+    });
-+    let history_guard = ctx.session_history_start.map(|origin| format!(" + throwIf(notEmpty(__rsigma_times) AND toInt128(__rsigma_times[1]) <= toInt128({origin}) + toInt128({gap_secs}) * 1000000, 'RSigma: incomplete session history; initial quiet gap required')")).unwrap_or_default();
-+    let reset = format!(
-+        "empty(a.3) OR toInt128(t) - toInt128(a.1) > toInt128({gap_secs}) * 1000000 OR toInt128(t) - toInt128(a.2) > {}",
-+        ctx.window_micros
-+    );
++    };
++    let history_guard = ctx.session_history_start.map(|origin| format!(" + throwIf(notEmpty(__rsigma_times) AND toInt128({first_time}) <= toInt128({origin}) + toInt128({gap_secs}) * 1000000, 'RSigma: incomplete session history; initial quiet gap required')")).unwrap_or_default();
 +    format!(
-+        "__rsigma_session_inputs AS (SELECT * FROM {src}), \
-+         __rsigma_session_times AS (SELECT {prefix}arraySort(groupUniqArray(4097)(toUnixTimestamp64Micro({ts}))) AS __rsigma_times{validation} FROM __rsigma_session_inputs{gb}), \
-+         __rsigma_session_boundaries AS (SELECT {prefix}if(throwIf(length(__rsigma_times) > 4096, 'RSigma: session timestamp limit exceeded'){refusal}{history_guard} = 0, \
-+         arrayFold((a, t) -> (t, if({reset}, t, a.2), if({reset}, arrayPushBack(a.3, t), a.3)), __rsigma_times, (toInt64(0), toInt64(0), CAST([] AS Array(Int64)))).3, CAST([] AS Array(Int64))) AS __rsigma_starts FROM __rsigma_session_times), \
++        "__rsigma_session_inputs AS ({inputs}), \
++         __rsigma_session_times AS ({times}), \
++         __rsigma_session_boundaries AS (SELECT {prefix}if(throwIf(length(__rsigma_times) > 4096, 'RSigma: session timestamp limit exceeded'){history_guard} = 0, {fold}, CAST([] AS Array(Int64))) AS __rsigma_starts FROM __rsigma_session_times), \
 +         sessions AS (SELECT s.*, arrayCount(t -> t <= toUnixTimestamp64Micro(s.{ts}), b.__rsigma_starts) AS session_id FROM __rsigma_session_inputs AS s {join})",
 +        ts = ctx.ts,
-+        gb = group_by_clause(&ctx.group_exprs),
 +    )
 +}
 +
@@ -2017,18 +2041,27 @@ index 0000000000000000000000000000000000000000..4802e84638c9012214511a60b16037e3
 +    alias: &str,
 +    having: &str,
 +    gap_secs: u64,
-+    guard: Option<&SessionValueGuard>,
++    guard: Option<&SessionInput>,
 +) -> String {
 +    let mut groups = ctx.group_exprs.clone();
 +    groups.push("session_id".into());
++    let first = if guard.is_some() {
++        format!("minOrNullIf({}, __rsigma_session_valid)", ctx.ts)
++    } else {
++        format!("min({})", ctx.ts)
++    };
++    let last = if guard.is_some() {
++        format!("maxOrNullIf({}, __rsigma_session_valid)", ctx.ts)
++    } else {
++        format!("max({})", ctx.ts)
++    };
 +    format!(
-+        "{}, {} SELECT {}session_id, {agg} AS {alias}, min({ts}) AS first_seen, max({ts}) AS last_seen{contributions} FROM sessions{} HAVING {}",
++        "{}, {} SELECT {}session_id, {agg} AS {alias}, {first} AS first_seen, {last} AS last_seen{contributions} FROM sessions{} HAVING {}",
 +        source.trim_end(),
 +        exact_session_ctes(ctx, "combined_events", gap_secs, guard),
 +        ctx.group_select(),
 +        group_by_clause(&groups),
 +        having.replace("{agg}", agg),
-+        ts = ctx.ts,
 +        contributions = ctx.contributions
 +    )
 +}
@@ -2041,12 +2074,12 @@ index 0000000000000000000000000000000000000000..4802e84638c9012214511a60b16037e3
 +    rule: &CorrelationRule,
 +    alias: &str,
 +    gap_secs: u64,
-+    guard: Option<&SessionValueGuard>,
++    guard: Option<&SessionInput>,
 +) -> Result<String> {
 +    let mut groups = ctx.group_exprs.clone();
 +    groups.push("session_id".into());
 +    let group_columns = groups.join(", ");
-+    let entries = "groupArray(16385)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, assumeNotNull(toFloat64OrNull(__rsigma_value_0))))";
++    let entries = "groupArrayIf(16385)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, assumeNotNull(toFloat64OrNull(__rsigma_value_0))), __rsigma_session_valid)";
 +    let ordered = matches!(
 +        rule.correlation_type,
 +        CorrelationType::ValueSum | CorrelationType::ValueAvg
@@ -2069,23 +2102,31 @@ index 0000000000000000000000000000000000000000..4802e84638c9012214511a60b16037e3
 +        } => (*p).min(100) as f64 / 100.0,
 +        _ => 0.5,
 +    };
-+    let pos = format!("(toFloat64({rank}) * toFloat64(length(__rsigma_values) - 1))");
++    let pos = format!(
++        "(toFloat64({rank}) * toFloat64(greatest(toInt64(length(__rsigma_values)) - 1, 0)))"
++    );
 +    let low = format!("__rsigma_values[toUInt64(floor({pos})) + 1]");
 +    let high = format!("__rsigma_values[toUInt64(ceil({pos})) + 1]");
 +    let calculation = match rule.correlation_type {
 +        CorrelationType::ValueSum => "arrayFold((a, x) -> a + x, __rsigma_values, toFloat64(0))".into(),
-+        CorrelationType::ValueAvg => "arrayFold((a, x) -> a + x, __rsigma_values, toFloat64(0)) / toFloat64(length(__rsigma_values))".into(),
++        CorrelationType::ValueAvg => "if(empty(__rsigma_values), toFloat64(0), arrayFold((a, x) -> a + x, __rsigma_values, toFloat64(0)) / toFloat64(length(__rsigma_values)))".into(),
 +        CorrelationType::ValueMedian => "if(modulo(length(__rsigma_values), 2) = 0, (__rsigma_values[intDiv(length(__rsigma_values), 2)] + __rsigma_values[intDiv(length(__rsigma_values), 2) + 1]) / toFloat64(2), __rsigma_values[intDiv(length(__rsigma_values), 2) + 1])".into(),
 +        _ => format!("if(floor({pos}) = ceil({pos}), {low}, {low} + ({pos} - floor({pos})) * ({high} - {low}))"),
 +    };
-+    let having = numeric_session_threshold(&rule.condition)?;
++    let mut having = numeric_session_threshold(&rule.condition)?;
++    if matches!(
++        rule.correlation_type,
++        CorrelationType::ValueMedian | CorrelationType::ValuePercentile
++    ) {
++        having.push_str(" AND notEmpty(__rsigma_values)");
++    }
 +    let evidence = if ctx.contributions.is_empty() {
 +        ""
 +    } else {
 +        ", __rsigma_contributions"
 +    };
 +    Ok(format!(
-+        "{}, {}, __rsigma_numeric_groups AS (SELECT {group_columns}, {entries} AS __rsigma_entries, count() AS __rsigma_n, min({ts}) AS first_seen, max({ts}) AS last_seen{contributions} FROM sessions{}), \
++        "{}, {}, __rsigma_numeric_groups AS (SELECT {group_columns}, {entries} AS __rsigma_entries, count() AS __rsigma_n, minOrNullIf({ts}, __rsigma_session_valid) AS first_seen, maxOrNullIf({ts}, __rsigma_session_valid) AS last_seen{contributions} FROM sessions{}), \
 +         __rsigma_numeric_values AS (SELECT *, if(throwIf(__rsigma_n > 16384{ambiguity}, 'RSigma: numeric session hit limit or ambiguous event order') = 0, {values}, CAST([] AS Array(Float64))) AS __rsigma_values FROM __rsigma_numeric_groups), \
 +         __rsigma_numeric_results AS (SELECT *, if(throwIf(NOT isFinite({calculation}), 'RSigma: nonfinite session aggregate') = 0, {calculation}, toFloat64(0)) AS __rsigma_result FROM __rsigma_numeric_values) \
 +         SELECT {}session_id, __rsigma_result AS {alias}, first_seen, last_seen{evidence} FROM __rsigma_numeric_results WHERE {having}",
@@ -10666,10 +10707,10 @@ index 0000000000000000000000000000000000000000..2102ae1676861fab2b4da32d070996a4
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ff0ed39fd70a20319c5a2a6565e3733e3155155c
+index 0000000000000000000000000000000000000000..45ce07d9473f35a7e1c7ab2cc9e2bfc0be7da581
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,353 @@
 +use super::*;
 +
 +fn rule(kind: &str) -> String {
@@ -10750,23 +10791,41 @@ index 0000000000000000000000000000000000000000..ff0ed39fd70a20319c5a2a6565e3733e
 +
 +#[test]
 +#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
-+fn exact_sessions_reject_values_that_would_bridge_a_gap() -> TestResult<()> {
-+    for value in ["NULL", "'invalid'", "'NaN'", "'Inf'"] {
++fn exact_sessions_skip_invalid_values_without_bridging_a_gap() -> TestResult<()> {
++    for value in ["NULL", "'invalid'", "' 2'", "'true'"] {
 +        let query = one_query(
 +            &rule("value_sum"),
 +            "default",
 +            &[("as_of_unix_micros", "20000000")],
 +        )?;
 +        let data = format!(
-+            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value Nullable(String)) ENGINE=Memory; INSERT INTO security_events VALUES (0,'alice','a','1'),(3,'alice','a',{value}),(6,'alice','a','2');"
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value Nullable(String)) ENGINE=Memory; INSERT INTO security_events VALUES (fromUnixTimestamp64Micro(0),'alice','a','1'),(fromUnixTimestamp64Micro(3000000),'alice','a',{value}),(fromUnixTimestamp64Micro(6000000),'alice','a','2');"
++        );
++        assert_eq!(
++            execute(&format!(
++                "{data} SELECT session_id,value_sum,toUnixTimestamp64Micro(first_seen),toUnixTimestamp64Micro(last_seen) FROM ({query}) ORDER BY session_id;"
++            ))?,
++            "1\t1\t0\t0\n2\t2\t6000000\t6000000\n"
++        );
++    }
++    for value in ["'NaN'", "'Inf'", "'1e999'"] {
++        let query = one_query(
++            &rule("value_sum"),
++            "default",
++            &[("as_of_unix_micros", "20000000")],
++        )?;
++        let data = format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value Nullable(String)) ENGINE=Memory; INSERT INTO security_events VALUES (fromUnixTimestamp64Micro(0),'alice','a','1'),(fromUnixTimestamp64Micro(3000000),'alice','a',{value}),(fromUnixTimestamp64Micro(6000000),'alice','a','2');"
 +        );
 +        let error = execute(&format!("{data} SELECT * FROM ({query});"))
 +            .err()
-+            .ok_or(TestError::Missing("invalid numeric session value error"))?;
++            .ok_or(TestError::Missing(
++                "nonfinite numeric session input refusal",
++            ))?;
 +        assert!(
 +            error
 +                .to_string()
-+                .contains("session requires finite numeric values"),
++                .contains("nonfinite numeric session input"),
 +            "{error}"
 +        );
 +    }
@@ -10895,13 +10954,40 @@ index 0000000000000000000000000000000000000000..ff0ed39fd70a20319c5a2a6565e3733e
 +
 +#[test]
 +#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_numeric_sessions_bound_excluded_hits_too() -> TestResult<()> {
++    let query = one_query(
++        &rule("value_sum").replace("gte: 1", "gte: 0"),
++        "default",
++        &[("as_of_unix_micros", "20000000")],
++    )?;
++    for (count, ok) in [(16384, true), (16385, false)] {
++        let result = execute(&format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value String) ENGINE=Memory; INSERT INTO security_events SELECT fromUnixTimestamp64Micro(0),'alice','a','invalid' FROM numbers({count}); SELECT value_sum,isNull(first_seen),isNull(last_seen) FROM ({query});"
++        ));
++        if ok {
++            assert_eq!(result?, "0\t1\t1\n");
++        } else {
++            assert!(
++                result
++                    .err()
++                    .ok_or(TestError::Missing("excluded session capacity error"))?
++                    .to_string()
++                    .contains("numeric session hit limit")
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
 +fn exact_session_value_guards_apply_after_checkpoint_filtering() -> TestResult<()> {
 +    let query = one_query(
 +        &rule("value_sum"),
 +        "default",
 +        &[("as_of_unix_micros", "108000000")],
 +    )?;
-+    let data = "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value String) ENGINE=Memory; INSERT INTO security_events VALUES ('1970-01-01 00:01:40','alice','a','2'),('1970-01-01 00:01:51','alice','a','garbage');";
++    let data = "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value String) ENGINE=Memory; INSERT INTO security_events VALUES ('1970-01-01 00:01:40','alice','a','2'),('1970-01-01 00:01:51','alice','a','Inf');";
 +    assert_eq!(
 +        execute(&format!("{data} SELECT value_sum FROM ({query});"))?,
 +        "2\n"
@@ -10911,7 +10997,7 @@ index 0000000000000000000000000000000000000000..ff0ed39fd70a20319c5a2a6565e3733e
 +
 +#[test]
 +#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
-+fn exact_sessions_reject_missing_distinct_inputs_for_presence_profiles() -> TestResult<()> {
++fn exact_sessions_skip_missing_distinct_inputs_for_presence_profiles() -> TestResult<()> {
 +    use rsigma_convert::backends::clickhouse::FieldState;
 +    for profile in ["json", "state", "optional"] {
 +        let mut options = HashMap::from([
@@ -10968,14 +11054,12 @@ index 0000000000000000000000000000000000000000..ff0ed39fd70a20319c5a2a6565e3733e
 +                "E,User,Value"
 +            }
 +        );
-+        let error = execute(&format!("{data} SELECT * FROM ({query});"))
-+            .err()
-+            .ok_or(TestError::Missing("missing distinct session refusal"))?;
-+        assert!(
-+            error
-+                .to_string()
-+                .contains("session requires present scalar distinct values"),
-+            "{profile}: {error}"
++        assert_eq!(
++            execute(&format!(
++                "{data} SELECT value_count,toUnixTimestamp64Micro(first_seen),toUnixTimestamp64Micro(last_seen) FROM ({query});"
++            ))?,
++            "1\t0\t0\n",
++            "{profile}"
 +        );
 +    }
 +    Ok(())

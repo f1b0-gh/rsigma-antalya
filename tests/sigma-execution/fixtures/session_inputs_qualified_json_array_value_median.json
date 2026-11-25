@@ -1,0 +1,95 @@
+{
+  "id": "session_inputs_qualified_json_array_value_median",
+  "description": "Qualified numeric containers do not create accumulator state or anchors",
+  "family": "data_contract",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: session\ncorrelation:\n  type: value_median\n  rules: [hit]\n  group-by: [User]\n  window: session\n  gap: 3s\n  timespan: 5s\n  condition: {field: V, gte: 0}\n",
+  "events": [
+    {
+      "e": "match",
+      "user": "alice",
+      "id": 0,
+      "t": 0
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": null,
+      "id": 1,
+      "t": 1
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": [],
+      "id": 2,
+      "t": 2
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": [
+        "x"
+      ],
+      "id": 3,
+      "t": 3
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "v": [
+        null
+      ],
+      "id": 4,
+      "t": 4
+    }
+  ],
+  "schema": {
+    "data": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 4,
+  "evaluation": "last",
+  "target": "session",
+  "select": "User, pct_value AS value, toUnixTimestamp64Micro(first_seen) AS first, toUnixTimestamp64Micro(last_seen) AS last",
+  "expected": [],
+  "expected_eval": [],
+  "data_contract": {
+    "version": 2,
+    "dataset": "presence",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string",
+        "optional": false
+      },
+      "User": {
+        "path": [
+          "user"
+        ],
+        "column": "User",
+        "type": "string",
+        "optional": false
+      },
+      "V": {
+        "path": [
+          "v"
+        ],
+        "column": "V",
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "array": true,
+        "element_nullable": true
+      }
+    },
+    "json_string_column": "data"
+  }
+}

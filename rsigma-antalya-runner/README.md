@@ -94,7 +94,10 @@ an incomplete history; choose an earlier retained origin, never guess a session
 start. Normal timestamp/hit and query resource limits still apply.
 
 A session closes at `min(last_seen + gap, first_seen + timespan) + 1 microsecond`
-because the rule boundaries are inclusive. Only closures in the scheduled
+because the rule boundaries are inclusive. For value correlations, these bounds
+come from retained aggregate values; excluded inputs remain contribution
+evidence without extending the bounds. Empty epochs have NULL anchors and are
+not published because they have no finite closure. Only closures in the scheduled
 half-open interval are published, after allowed lateness. Identity uses the
 session start and grouping keys; the emission time is closure. Retained source
 manifest version 5 and deployment bundle version 2 bind the history origin.
