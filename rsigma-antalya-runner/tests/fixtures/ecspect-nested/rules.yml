@@ -1,0 +1,51 @@
+title: all_rows
+name: all_rows
+id: 00000001-2222-4222-8222-222222222222
+sigma-version: 3
+logsource: {category: test}
+detection: {sel_yes: {Object|exists: true}, sel_no: {Object|exists: false}, condition: 1 of sel_*}
+---
+title: missing
+name: missing
+id: 00000002-2222-4222-8222-222222222222
+sigma-version: 3
+logsource: {category: test}
+detection: {sel: {Object|exists: false}, condition: sel}
+---
+title: null_object
+name: null_object
+id: 00000003-2222-4222-8222-222222222222
+sigma-version: 3
+logsource: {category: test}
+detection: {sel: {Object: null, Object|exists: true}, condition: sel}
+---
+title: scoped
+name: scoped
+id: 00000004-2222-4222-8222-222222222222
+sigma-version: 3
+logsource: {category: test}
+detection: {sel: {'Object.items[any]': {name|fieldref: Selected}}, condition: sel}
+---
+title: position
+name: position
+id: 00000005-2222-4222-8222-222222222222
+sigma-version: 3
+logsource: {category: test}
+detection: {sel: {'Object.items[2].n': 18446744073709551615}, condition: sel}
+---
+title: negative_zero
+name: negative_zero
+id: 00000006-2222-4222-8222-222222222222
+sigma-version: 3
+logsource: {category: test}
+detection: {sel: ['-0.0'], condition: sel}
+---
+title: count
+id: 00000007-2222-4222-8222-222222222222
+generate: true
+correlation: {type: event_count, rules: [all_rows], window: tumbling, timespan: 10s, condition: {gte: 1}}
+---
+title: distinct
+id: 00000008-2222-4222-8222-222222222222
+generate: true
+correlation: {type: value_count, rules: [all_rows], window: tumbling, timespan: 10s, condition: {field: Object, gte: 1}}

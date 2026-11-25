@@ -1,10 +1,12 @@
-//! Scalar and homogeneous array values with presence decoded from the retained ECSpect storage recipe.
+//! Contract values and presence decoded from the retained ECSpect storage recipe.
 use super::{MAX_SQL, Projection, ProjectionError, kind, resolve, timestamp_value};
 use rsigma_convert::backends::clickhouse::{quote_ident, str_literal};
 use rsigma_data::{Contract, ScalarType};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+
+mod tagged;
 
 const INPUT: &str = "__rsigma_ecspect_input";
 pub(super) struct ContractProjection {
@@ -42,8 +44,9 @@ fn list(values: &[String]) -> String {
 }
 
 impl Projection {
-    /// Compile scalar and scalar-array fields with exact physical types and presence
-    /// sidecars. The host must retain validated SDK publication provenance.
+    /// Compile flat scalar/array fields or a version 3 tagged object/list payload,
+    /// preserving physical types and presence sidecars. The host must retain
+    /// validated SDK publication provenance.
     ///
     /// # Errors
     /// Rejects descriptor/contract disagreement, unsupported shapes, duplicate
@@ -54,10 +57,7 @@ impl Projection {
         contract: &Contract,
     ) -> Result<Self, ProjectionError> {
         let mut projection = Self::compile(descriptor, schema_id, &[])?;
-        if contract.dataset() != projection.dataset
-            || contract.json_string_column().is_some()
-            || contract.tagged_json_column().is_some()
-        {
+        if contract.dataset() != projection.dataset || contract.json_string_column().is_some() {
             return Err(ProjectionError::Descriptor);
         }
         let descriptor: Value = serde_json::from_slice(descriptor)?;
@@ -107,110 +107,120 @@ impl Projection {
         }
         let mut names: BTreeSet<String> =
             projection.columns.iter().map(|(n, _)| n.clone()).collect();
-        for field in contract.fields().values() {
-            if field.kind == ScalarType::Object {
-                return Err(ProjectionError::Field);
-            }
-            let path: Vec<_> = field.path.iter().map(String::as_str).collect();
-            let node = resolve(layout, &path)?;
-            let physical = if field.array {
-                if kind(node)? != "list" {
-                    return Err(ProjectionError::Field);
-                }
-                kind(node.get("items").ok_or(ProjectionError::Field)?)?
-            } else {
-                kind(node)?
-            };
-            let sql_type = match (physical, field.kind) {
-                ("string", ScalarType::String) => "String",
-                ("bool", ScalarType::Bool) => "Bool",
-                ("int64", ScalarType::Int64) => "Int64",
-                ("uint64", ScalarType::UInt64) => "UInt64",
-                ("uint64_decimal", ScalarType::UInt64) => "Decimal(20, 0)",
-                ("float64", ScalarType::Float64) => "Float64",
-                _ => return Err(ProjectionError::Field),
-            };
-            if !names.insert(field.column.clone()) {
+        if let Some(column) = contract.tagged_json_column() {
+            if !names.insert(column.into()) {
                 return Err(ProjectionError::Column);
             }
-            let value = path_expression(&path);
-            let pointers = pointers(&path);
-            let (leaf, ancestors) = pointers.split_last().ok_or(ProjectionError::Field)?;
-            let leaf_sql = str_literal(leaf);
-            let ancestry = list(ancestors);
-            let ancestor_absent =
-                format!("hasAny({nulls},{ancestry}) OR hasAny({absents},{ancestry})");
-            let state = format!(
-                "toUInt8(multiIf({ancestor_absent} OR has({absents},{leaf_sql}),0,has({nulls},{leaf_sql}),1,2))"
-            );
-            if field.array {
-                // Like Contract::native_row, a flat array without a state
-                // column cannot represent absent/null as []. Required,
-                // nonnullable arrays already reject both states below.
-                if field.state_column.is_none() && (field.optional || field.nullable) {
-                    invalid.push(format!("{state} != 2"));
+            let (value, guard) = tagged::payload(layout, contract)?;
+            projection.columns.push((column.into(), "String".into()));
+            values.push(value);
+            invalid.push(guard);
+        } else {
+            for field in contract.fields().values() {
+                if field.kind == ScalarType::Object {
+                    return Err(ProjectionError::Field);
                 }
-                array_guards(
-                    &mut invalid,
-                    &value,
-                    &state,
-                    leaf,
-                    sql_type,
-                    field.element_nullable,
-                );
-                // A scalar-or-list storage descriptor may also carry logical
-                // scalars. Those rows cannot satisfy a pure array contract.
-                invalid.push(format!("hasAny({scalars},{})", list(&pointers)));
-            } else {
-                invalid.push(format!(
-                    "toTypeName({value}) NOT IN ({}, {})",
-                    str_literal(sql_type),
-                    str_literal(&format!("Nullable({sql_type})"))
-                ));
-                invalid.push(format!("isNull({value}) != ({state} != 2)"));
-                invalid.push(format!("hasAny({scalars},{}) OR arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{}), arrayConcat({nulls},{absents},{scalars}))",list(&pointers),str_literal(&format!("{leaf}/"))));
-            }
-            // A marker at an ancestor excludes every marker below that ancestor.
-            for ancestor in ancestors.iter().filter(|p| !p.is_empty()) {
-                let ancestor_sql = str_literal(ancestor);
-                invalid.push(format!("(has({nulls},{ancestor_sql}) OR has({absents},{ancestor_sql})) AND arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{}),arrayConcat({nulls},{absents},{scalars}))",str_literal(&format!("{ancestor}/"))));
-            }
-            if !field.optional {
-                invalid.push(format!("{state} = 0"));
-            }
-            if !field.nullable {
-                invalid.push(format!("{state} = 1"));
-            }
-            let scalar = if field.array { "__rsigma_item" } else { &value };
-            let numeric_guard = if field.kind == ScalarType::Float64 {
-                Some(format!("ifNull(NOT isFinite({scalar}),false)"))
-            } else if physical == "uint64_decimal" {
-                Some(format!(
-                    "ifNull({scalar} < 0 OR {scalar} > toDecimal128('18446744073709551615',0),false)"
-                ))
-            } else {
-                None
-            };
-            if let Some(guard) = numeric_guard {
-                invalid.push(if field.array {
-                    format!("arrayExists(__rsigma_item -> {guard}, {value})")
+                let path: Vec<_> = field.path.iter().map(String::as_str).collect();
+                let node = resolve(layout, &path)?;
+                let physical = if field.array {
+                    if kind(node)? != "list" {
+                        return Err(ProjectionError::Field);
+                    }
+                    kind(node.get("items").ok_or(ProjectionError::Field)?)?
                 } else {
-                    guard
-                });
-            }
-            projection
-                .columns
-                .push((field.column.clone(), field.sql_type()));
-            values.push(format!(
-                "accurateCast({value},{})",
-                str_literal(&field.sql_type())
-            ));
-            if let Some(name) = &field.state_column {
-                if !names.insert(name.clone()) {
+                    kind(node)?
+                };
+                let sql_type = match (physical, field.kind) {
+                    ("string", ScalarType::String) => "String",
+                    ("bool", ScalarType::Bool) => "Bool",
+                    ("int64", ScalarType::Int64) => "Int64",
+                    ("uint64", ScalarType::UInt64) => "UInt64",
+                    ("uint64_decimal", ScalarType::UInt64) => "Decimal(20, 0)",
+                    ("float64", ScalarType::Float64) => "Float64",
+                    _ => return Err(ProjectionError::Field),
+                };
+                if !names.insert(field.column.clone()) {
                     return Err(ProjectionError::Column);
                 }
-                projection.columns.push((name.clone(), "UInt8".into()));
-                values.push(state);
+                let value = path_expression(&path);
+                let pointers = pointers(&path);
+                let (leaf, ancestors) = pointers.split_last().ok_or(ProjectionError::Field)?;
+                let leaf_sql = str_literal(leaf);
+                let ancestry = list(ancestors);
+                let ancestor_absent =
+                    format!("hasAny({nulls},{ancestry}) OR hasAny({absents},{ancestry})");
+                let state = format!(
+                    "toUInt8(multiIf({ancestor_absent} OR has({absents},{leaf_sql}),0,has({nulls},{leaf_sql}),1,2))"
+                );
+                if field.array {
+                    // Like Contract::native_row, a flat array without a state
+                    // column cannot represent absent/null as []. Required,
+                    // nonnullable arrays already reject both states below.
+                    if field.state_column.is_none() && (field.optional || field.nullable) {
+                        invalid.push(format!("{state} != 2"));
+                    }
+                    array_guards(
+                        &mut invalid,
+                        &value,
+                        &state,
+                        leaf,
+                        sql_type,
+                        field.element_nullable,
+                    );
+                    // A scalar-or-list storage descriptor may also carry logical
+                    // scalars. Those rows cannot satisfy a pure array contract.
+                    invalid.push(format!("hasAny({scalars},{})", list(&pointers)));
+                } else {
+                    invalid.push(format!(
+                        "toTypeName({value}) NOT IN ({}, {})",
+                        str_literal(sql_type),
+                        str_literal(&format!("Nullable({sql_type})"))
+                    ));
+                    invalid.push(format!("isNull({value}) != ({state} != 2)"));
+                    invalid.push(format!("hasAny({scalars},{}) OR arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{}), arrayConcat({nulls},{absents},{scalars}))",list(&pointers),str_literal(&format!("{leaf}/"))));
+                }
+                // A marker at an ancestor excludes every marker below that ancestor.
+                for ancestor in ancestors.iter().filter(|p| !p.is_empty()) {
+                    let ancestor_sql = str_literal(ancestor);
+                    invalid.push(format!("(has({nulls},{ancestor_sql}) OR has({absents},{ancestor_sql})) AND arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{}),arrayConcat({nulls},{absents},{scalars}))",str_literal(&format!("{ancestor}/"))));
+                }
+                if !field.optional {
+                    invalid.push(format!("{state} = 0"));
+                }
+                if !field.nullable {
+                    invalid.push(format!("{state} = 1"));
+                }
+                let scalar = if field.array { "__rsigma_item" } else { &value };
+                let numeric_guard = if field.kind == ScalarType::Float64 {
+                    Some(format!("ifNull(NOT isFinite({scalar}),false)"))
+                } else if physical == "uint64_decimal" {
+                    Some(format!(
+                        "ifNull({scalar} < 0 OR {scalar} > toDecimal128('18446744073709551615',0),false)"
+                    ))
+                } else {
+                    None
+                };
+                if let Some(guard) = numeric_guard {
+                    invalid.push(if field.array {
+                        format!("arrayExists(__rsigma_item -> {guard}, {value})")
+                    } else {
+                        guard
+                    });
+                }
+                projection
+                    .columns
+                    .push((field.column.clone(), field.sql_type()));
+                values.push(format!(
+                    "accurateCast({value},{})",
+                    str_literal(&field.sql_type())
+                ));
+                if let Some(name) = &field.state_column {
+                    if !names.insert(name.clone()) {
+                        return Err(ProjectionError::Column);
+                    }
+                    projection.columns.push((name.clone(), "UInt8".into()));
+                    values.push(state);
+                }
             }
         }
         if projection.columns.len() > 64 {

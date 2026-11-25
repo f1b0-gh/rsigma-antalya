@@ -608,6 +608,33 @@ impl SourceManifest {
             ContractPayload::Tagged(column) => Some(column),
             _ => None,
         }))?;
+        for source in &self.sources {
+            if source.projection.is_some() {
+                let selected = source
+                    .compiled
+                    .as_ref()
+                    .ok_or(SourceError::ProjectionRequired)?;
+                if selected.contract_id().is_none()
+                    || contract.is_some_and(|c| selected.contract_id() != Some(c.id().as_str()))
+                {
+                    return Err(SourceError::ProjectionMismatch);
+                }
+                if let Some(payload) = payload {
+                    if source.input_name(payload.column()) != Some(payload.column()) {
+                        return Err(SourceError::ProjectionMismatch);
+                    }
+                } else {
+                    for field in contract.into_iter().flat_map(|c| c.fields().values()) {
+                        for name in std::iter::once(&field.column).chain(field.state_column.iter())
+                        {
+                            if source.input_name(name) != Some(name.as_str()) {
+                                return Err(SourceError::ProjectionMismatch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(payload) = payload {
             let column = payload.column();
             if matches!(payload, ContractPayload::Tagged(_))
@@ -621,10 +648,9 @@ impl SourceManifest {
                 return Err(SourceError::Schema);
             }
             for source in &self.sources {
-                if source.projection.is_some()
-                    || source
-                        .query_type(column)
-                        .is_none_or(|ty| !payload.accepts(ty))
+                if source
+                    .query_type(column)
+                    .is_none_or(|ty| !payload.accepts(ty))
                 {
                     return Err(SourceError::ColumnType);
                 }
@@ -633,25 +659,6 @@ impl SourceManifest {
         let columns = if payload.is_none() {
             let columns = first.query_columns()?;
             for source in &self.sources {
-                if source.projection.is_some() {
-                    let selected = source
-                        .compiled
-                        .as_ref()
-                        .ok_or(SourceError::ProjectionRequired)?;
-                    if selected.contract_id().is_none()
-                        || contract.is_some_and(|c| selected.contract_id() != Some(c.id().as_str()))
-                    {
-                        return Err(SourceError::ProjectionMismatch);
-                    }
-                    for field in contract.into_iter().flat_map(|c| c.fields().values()) {
-                        for name in std::iter::once(&field.column).chain(field.state_column.iter())
-                        {
-                            if source.input_name(name) != Some(name.as_str()) {
-                                return Err(SourceError::ProjectionMismatch);
-                            }
-                        }
-                    }
-                }
                 if source.query_columns()? != columns {
                     return Err(SourceError::Schema);
                 }

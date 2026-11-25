@@ -1,8 +1,8 @@
 # RSigma Antalya runner
 
 Version `0.1.0` of the Antalya execution adapter. It supports retained MergeTree
-sources, explicit Iceberg snapshots, hot/cold overlap deduplication, scalar ECSpect
-projections and correlation evidence.
+sources, explicit Iceberg snapshots, hot/cold overlap deduplication, contract-bound
+ECSpect projections and correlation evidence.
 
 The runner is maintained at the repository root in its own Cargo workspace.
 Detect is not a dependency; any future Detect binding remains separate and
@@ -62,6 +62,7 @@ python3 ../../antalya-rs/scripts/fixture.py \
   cargo test --locked --test live_antalya -- --ignored --test-threads=1
 RSIGMA_ICEBERG_ECSPECT=1 RSIGMA_ICEBERG_NATIVE=1 RSIGMA_ICEBERG_MAPPING=1 \
 RSIGMA_ICEBERG_ECSPECT_STATES=1 RSIGMA_ICEBERG_ECSPECT_ARRAYS=1 \
+RSIGMA_ICEBERG_ECSPECT_NESTED=1 \
 python3 ../../antalya-rs/scripts/fixture.py \
   python3 scripts/iceberg_fixture.py \
   cargo test --locked --test hot_copy --test snapshot_plan \
@@ -141,8 +142,19 @@ preserved. Without a state column, absent/null arrays are rejected instead of
 being materialized as empty lists. A logical scalar wrapped by an SDK scalar-or-list descriptor is
 rejected when the contract requires an array. The tests compare detection,
 field references and count correlations with Rust evaluation of SDK events.
-Nested arrays, object-valued fields, variants and shared tree fragments remain
-unsupported by this contract-aware adapter.
+For objects and lists of objects, pass a version 3 `tagged_json_column` contract
+to the same API. It reconstructs a canonical tagged String payload in SQL,
+including nested presence, nullable members, typed integers and Float64 bits.
+Direct projection and materialization enforce the contract's 4,096-element
+array limit and 1 MiB encoded payload limit before accepting a row.
+That payload can be combined with existing tagged String/JSON sources; restore
+requires the same projection, and mappings cannot redirect its payload column.
+`RSIGMA_ICEBERG_ECSPECT_NESTED=1` enables the nested snapshot fixture.
+
+The selected descriptor subtree must use objects, homogeneous lists and scalar
+nodes. Variants, maps, positional tuples, shared tree fragments and logical
+scalar/list unions remain unsupported. Complete validation of unrelated paths
+still belongs to the host SDK publication gate.
 The existing limits of 16 path components, 64 columns and 128 KiB of projection
 SQL still apply. Source preflight ignores formatting whitespace between type
 tokens, while preserving quoted names, type parameters and column ordering

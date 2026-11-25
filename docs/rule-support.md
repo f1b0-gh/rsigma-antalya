@@ -29,8 +29,10 @@ mappings are retained together; restored scans reproduce the selection. Mapping
 performs no implicit casts and preserves ECSpect publication identity.
 Contract-aware ECSpect scalar and homogeneous scalar-array projections decode
 SDK presence sidecars and check physical types before conversion, including
-indexed null markers for array elements. Nested ECSpect shapes, variants, shared tree
-fragments and broader typed normalization remain separate restrictions.
+indexed null markers for array elements. Version 3 tagged projections also
+reconstruct declared objects and lists of objects, keeping typed numbers and
+nested presence through source overlap and restoration. Variants, maps, tuples,
+shared tree fragments and broader typed normalization remain separate restrictions.
 
 Version 2 JSON text requires a physical nonnullable `String` payload. Recursive
 contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,
@@ -81,7 +83,7 @@ Qualified scans support retained hot tables and explicit Iceberg snapshots.
 They require authoritative metadata, stable event identity and source retention.
 JSON-text payloads require String carriers; tagged payloads accept JSON or String.
 Qualified flat sources require matching output types after declared column
-mappings. ECSpect scalar/array scans require `Projection::compile_contract` and the
+mappings. Contract-aware ECSpect scans require `Projection::compile_contract` and the
 original descriptor/contract binding; legacy scalar projections remain outside
 the data-contract scan gate. No source check can restore information already
 lost by ingestion.
