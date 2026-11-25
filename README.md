@@ -39,7 +39,7 @@ The output directory must be new. See [test details](tests/sigma-execution/READM
 
 - Detection predicates, nested events, count/numeric/temporal correlations,
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
-- Latest targeted validation: **183 Antalya case/profile executions passed**;
+- Latest targeted local validation: **183 Antalya case/profile executions passed**;
   **1,037 case/profile checks passed against the Rust reference and conversion**.
   These are distinct checks, not 1,037 SQL executions. Separate runner tests cover
   HTTP execution and Iceberg snapshots, including 64 projection combinations.
@@ -47,7 +47,6 @@ The output directory must be new. See [test details](tests/sigma-execution/READM
   shapes, incremental state and late arrivals retain restrictions. See the
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).
 - No production throughput or pySigma/Elasticsearch performance comparison has
-  been established. GitHub CI is currently blocked before execution by an account
-  billing/spending limit; the results above come from local validation.
+  been established.
 
 MIT — [LICENSE](LICENSE). Regular code updates; no packaged releases.
