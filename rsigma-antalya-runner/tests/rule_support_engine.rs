@@ -415,3 +415,109 @@ fn keywords_execute_on_projected_values_through_runner_preparation() -> Result<(
     assert_eq!(execute(&sql)?, "0\n");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn native_keywords_preserve_types_through_runner_preparation() -> Result<(), TestError> {
+    let contract = rsigma_data::Contract::from_json(br#"{"version":1,"dataset":"keywords","logsource":{"category":"test"},"fields":{"Message":{"path":["message"],"column":"message","type":"string"},"Number":{"path":["number"],"column":"n","type":"float64"}}}"#)?;
+    let yaml = "title: native keywords\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {category: test}\ndetection: {sel: {'|all': [k, '-0.0']}, condition: sel}";
+    let mut backend = ClickHouseBackend::new();
+    backend.table = "events".into();
+    backend.event_id_field = Some("id".into());
+    backend.as_of_unix_micros = Some(100);
+    let draft = rsigma_antalya_runner::data::prepare_qualified(
+        &contract,
+        &rsigma_parser::parse_sigma_yaml(yaml)?,
+        &BTreeMap::from([
+            ("id".into(), "UInt32".into()),
+            ("message".into(), "String".into()),
+            ("n".into(), "Float64".into()),
+            ("hidden".into(), "String".into()),
+        ]),
+        backend,
+        BTreeMap::new(),
+    )?
+    .queries
+    .pop()
+    .ok_or(TestError::Missing("native keyword query"))?;
+    let setup =
+        "CREATE TABLE events(id UInt32,message String,n Float64,hidden String) ENGINE=Memory;";
+    let sql = format!(
+        "{setup} INSERT INTO events VALUES (0,'K',-0.0,''),(1,'k',0.0,''),(2,'x',-0.0,'k'); {} SELECT id FROM ({});",
+        settings(&draft)?,
+        draft.sql()
+    );
+    assert_eq!(execute(&sql)?, "0\n");
+    let invalid = format!(
+        "{setup} INSERT INTO events VALUES (0,'k -0.0',nan,''); {} SELECT id FROM ({});",
+        settings(&draft)?,
+        draft.sql()
+    );
+    let error = execute(&invalid)
+        .err()
+        .ok_or(TestError::Missing("nonfinite input rejection"))?;
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported or nonfinite native keyword value"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn native_keyword_literal_columns_survive_frozen_source_projection() -> Result<(), TestError> {
+    let contract = rsigma_data::Contract::from_json(br#"{"version":2,"dataset":"keywords","logsource":{"category":"test"},"fields":{"Values":{"path":["v"],"column":"true","state_column":"null","type":"string","array":true,"optional":true,"nullable":true}}}"#)?;
+    let source = SourceManifest::new(
+        "keywords".into(),
+        "a".into(),
+        "tenant".into(),
+        "id".into(),
+        "ts".into(),
+        vec![SourceSpec::new(
+            "fixture".into(),
+            "events".into(),
+            SourceVersion::SealedHot {
+                table_uuid: uuid::Uuid::from_u128(1),
+            },
+            vec![
+                ("tenant".into(), "String".into()),
+                ("id".into(), "String".into()),
+                ("ts".into(), "DateTime64(6,'UTC')".into()),
+                ("true".into(), "Array(String)".into()),
+                ("null".into(), "UInt8".into()),
+            ],
+        )?],
+    )?;
+    let rule = rsigma_parser::parse_sigma_yaml(
+        "title: native keywords\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {category: test}\ndetection: {sel: [needle], condition: sel}",
+    )?;
+    let window = ScanWindow::new(0, 10_000_000, 10_000_000)?;
+    let draft =
+        rsigma_antalya_runner::data::prepare_qualified_scan(&contract, &rule, &source, window)?
+            .queries
+            .pop()
+            .ok_or(TestError::Missing("frozen keyword query"))?;
+    let sql = format!(
+        "CREATE DATABASE fixture; CREATE TABLE fixture.events(tenant String,id String,ts DateTime64(6,'UTC'),`true` Array(String),`null` UInt8) ENGINE=Memory; INSERT INTO fixture.events VALUES ('a','0',fromUnixTimestamp64Micro(1),['needle'],2),('a','1',fromUnixTimestamp64Micro(2),[],0); {} SELECT id FROM ({});",
+        settings(&draft)?,
+        bound(&draft, window)
+    );
+    assert_eq!(execute(&sql)?, "0\n");
+    for drift in [
+        sql.replace("`true` Array(String)", "`true` Array(Nullable(String))"),
+        sql.replace("`null` UInt8", "`null` UInt16"),
+    ] {
+        let error = execute(&drift)
+            .err()
+            .ok_or(TestError::Missing("frozen source type drift rejection"))?;
+        assert!(
+            error
+                .to_string()
+                .contains("native keyword column type mismatch"),
+            "{error}"
+        );
+    }
+    Ok(())
+}

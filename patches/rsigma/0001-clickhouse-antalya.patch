@@ -3031,12 +3031,12 @@ index 0000000000000000000000000000000000000000..3c34a1132705fd04b49544b02facfbe1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_state.rs b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c96125337a2686b7548775e5fb5bfa92b8e34144
+index 0000000000000000000000000000000000000000..d553c229bf460c2f7c8345952ee45103dcc79b8c
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,106 @@
 +//! Explicit flat-column missing/null/value metadata. Never infer presence from NULL.
-+use super::{ClickHouseBackend, ConfigurationError, quote_ident};
++use super::{ClickHouseBackend, ConfigurationError, quote_ident, quote_literal_ident};
 +use crate::error::{ConvertError, Result};
 +use std::{collections::HashSet, sync::Arc};
 +
@@ -3048,6 +3048,15 @@ index 0000000000000000000000000000000000000000..c96125337a2686b7548775e5fb5bfa92
 +    pub array: bool,
 +}
 +impl ClickHouseBackend {
++    pub(super) fn source_ident(&self, name: &str) -> Result<String> {
++        if self.canonical_field_refs || self.literal_select_fields || self.keyword_fields.is_some()
++        {
++            quote_literal_ident(name)
++        } else {
++            quote_ident(name)
++        }
++    }
++
 +    pub(super) fn validate_states(&self) -> Result<()> {
 +        let invalid_presence =
 +            || ConvertError::ClickHouseConfiguration(Arc::new(ConfigurationError::FieldPresence));
@@ -3058,7 +3067,7 @@ index 0000000000000000000000000000000000000000..c96125337a2686b7548775e5fb5bfa92
 +            return Err(invalid_presence());
 +        }
 +        for field in self.required_fields.iter().chain(&self.optional_fields) {
-+            quote_ident(field)?;
++            self.source_ident(field)?;
 +            if let Some(state) = self.state_fields.get(field)
 +                && state.optional != self.optional_fields.contains(field)
 +            {
@@ -3073,7 +3082,7 @@ index 0000000000000000000000000000000000000000..c96125337a2686b7548775e5fb5bfa92
 +        }
 +        for (name, state) in &self.state_fields {
 +            quote_ident(name)?;
-+            quote_ident(&state.column)?;
++            self.source_ident(&state.column)?;
 +            if self.state_fields.contains_key(&state.column)
 +                || !columns.insert(&state.column)
 +                || state.array != self.array_fields.contains(name)
@@ -3095,8 +3104,8 @@ index 0000000000000000000000000000000000000000..c96125337a2686b7548775e5fb5bfa92
 +            .map(|q| quote_ident(q).map(|s| format!("{s}.")))
 +            .transpose()?
 +            .unwrap_or_default();
-+        let value = format!("{prefix}{}", quote_ident(field)?);
-+        let code = format!("{prefix}{}", quote_ident(&state.column)?);
++        let value = format!("{prefix}{}", self.source_ident(field)?);
++        let code = format!("{prefix}{}", self.source_ident(&state.column)?);
 +        let mut invalid = vec![format!("isNull({code}) OR {code} NOT IN (0, 1, 2)")];
 +        if !state.optional {
 +            invalid.push(format!("{code} = 0"));
@@ -3126,7 +3135,7 @@ index 0000000000000000000000000000000000000000..c96125337a2686b7548775e5fb5bfa92
 +            .map(|q| quote_ident(q).map(|s| format!("{s}.")))
 +            .transpose()?
 +            .unwrap_or_default();
-+        Ok(format!("{prefix}{}", quote_ident(field)?))
++        Ok(format!("{prefix}{}", self.source_ident(field)?))
 +    }
 +}
 +fn invalid() -> ConvertError {
@@ -3134,14 +3143,13 @@ index 0000000000000000000000000000000000000000..c96125337a2686b7548775e5fb5bfa92
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..175e36a152b3d393a8cf226726e2686c055f2fc0
+index 0000000000000000000000000000000000000000..a11324841d4a19b0a3588ede43f9d857730892b4
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,455 @@
 +//! Read typed leaves from the original document. Raw fragments are structural
 +//! probes only: JSONExtractRaw normalizes numbers and cannot carry value types.
 +mod fieldref;
-+mod keyword;
 +mod structured;
 +
 +use super::{ClickHouseBackend, quote_ident, str_literal};
@@ -3291,8 +3299,8 @@ index 0000000000000000000000000000000000000000..175e36a152b3d393a8cf226726e2686c
 +            .as_ref()
 +            .ok_or(ConvertError::UnsupportedArrayMatching)?;
 +        let column = match source_alias {
-+            Some(alias) => format!("{}.{}", quote_ident(alias)?, quote_ident(column)?),
-+            None => quote_ident(column)?,
++            Some(alias) => format!("{}.{}", quote_ident(alias)?, self.source_ident(column)?),
++            None => self.source_ident(column)?,
 +        };
 +        // The engine parses the integer token -0 as Int64(0), whereas serde
 +        // retains its negative floating-point sign. Refuse that spelling rather
@@ -3656,384 +3664,6 @@ index 0000000000000000000000000000000000000000..e419b2a77f9a232377eb81f6e0261285
 +        ))
 +    }
 +}
-diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..f39e549391731618820c0a1534a50441bd7434cc
---- /dev/null
-+++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword.rs
-@@ -0,0 +1,259 @@
-+//! Whole-event keywords visit values, never serialized keys or punctuation.
-+//! Tag numeric tokens before subtree extraction can erase integer/float types.
-+use super::{ClickHouseBackend, quote_ident, str_literal};
-+use crate::error::{ConvertError, Result};
-+use crate::{backend::Backend, state::ConversionState};
-+use rsigma_ir::{IrDetectionItem, IrMatcher, IrPattern, IrPatternPart, IrStrOp};
-+mod lowercase;
-+
-+fn bind(name: &str, value: &str, body: &str) -> String {
-+    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
-+}
-+
-+/// serde_json's finite Float64 representation uses the shortest even-tie
-+/// decimal, fixed notation for decimal exponents -5..=15, and `.0` for whole
-+/// floating values. This is deliberately distinct from Rust f64 Display.
-+fn float_text(value: &str) -> String {
-+    let rendered = "toString(__rsigma_kw_float)";
-+    let mantissa = "replaceAll(arrayElement(__rsigma_kw_parts, 1), '-', '')";
-+    let point = format!(
-+        "toInt32OrZero(arrayElement(__rsigma_kw_parts, 2)) + toInt32(if(position({mantissa}, '.') = 0, length({mantissa}), position({mantissa}, '.') - 1)) - toInt32(length(__rsigma_kw_digits) - length(replaceRegexpOne(__rsigma_kw_digits, '^0+', '')))"
-+    );
-+    let digits = "__rsigma_kw_significant";
-+    let pos = "__rsigma_kw_point";
-+    let scientific = format!(
-+        "concat(substring({digits}, 1, 1), if(length({digits}) > 1, concat('.', substring({digits}, 2)), ''), 'e', if({pos} > 0, '+', ''), toString({pos} - 1))"
-+    );
-+    let left_zeros = format!("repeat('0', toUInt32(least(324, greatest(0, -{pos}))))");
-+    let right_zeros = format!(
-+        "repeat('0', toUInt32(least(309, greatest(0, {pos} - toInt32(length({digits}))))))"
-+    );
-+    let fixed = format!(
-+        "multiIf({pos} <= 0, concat('0.', {left_zeros}, {digits}), {pos} >= length({digits}), concat({digits}, {right_zeros}, '.0'), concat(substring({digits}, 1, greatest(1, {pos})), '.', substring({digits}, greatest(1, {pos} + 1))))"
-+    );
-+    let body = format!(
-+        "if(__rsigma_kw_float = 0, if(bitTest(reinterpretAsUInt64(__rsigma_kw_float), 63), '-0.0', '0.0'), concat(if(__rsigma_kw_float < 0, '-', ''), if({pos} < -4 OR {pos} > 16, {scientific}, {fixed})))"
-+    );
-+    let body = bind(
-+        digits,
-+        "replaceRegexpOne(replaceRegexpOne(__rsigma_kw_digits, '^0+', ''), '0+$', '')",
-+        &bind(pos, &point, &body),
-+    );
-+    let body = bind(
-+        "__rsigma_kw_digits",
-+        &format!("replaceAll({mantissa}, '.', '')"),
-+        &body,
-+    );
-+    let body = bind(
-+        "__rsigma_kw_parts",
-+        &format!("splitByChar('e', {rendered})"),
-+        &body,
-+    );
-+    bind("__rsigma_kw_float", value, &body)
-+}
-+
-+fn number_text() -> String {
-+    // JSON is already validated. Preserve UInt64 rather than applying the
-+    // evaluator's separate EventValue promotion used by field predicates.
-+    let integer = "NOT match(__rsigma_kw_number, '[.eE]') AND __rsigma_kw_number != '-0' AND if(startsWith(__rsigma_kw_number, '-'), length(__rsigma_kw_number) < 20 OR (length(__rsigma_kw_number) = 20 AND __rsigma_kw_number <= '-9223372036854775808'), length(__rsigma_kw_number) < 20 OR (length(__rsigma_kw_number) = 20 AND __rsigma_kw_number <= '18446744073709551615'))";
-+    let parsed = super::super::numeric::parse_float("__rsigma_kw_number");
-+    let floating = float_text(&format!("ifNull({parsed}, toFloat64(0))"));
-+    bind(
-+        "__rsigma_kw_number",
-+        "substring(__rsigma_kw_tag, 2)",
-+        &format!("if({integer}, __rsigma_kw_number, {floating})"),
-+    )
-+}
-+
-+fn needs_lowercase(matcher: &IrMatcher) -> bool {
-+    let mut pending = vec![matcher];
-+    while let Some(matcher) = pending.pop() {
-+        match matcher {
-+            IrMatcher::Str {
-+                pattern,
-+                case_insensitive: true,
-+                ..
-+            } if !pattern.has_wildcards() => return true,
-+            IrMatcher::NumericEq(_) => return true,
-+            IrMatcher::AnyOf(items) | IrMatcher::AllOf(items) => pending.extend(items),
-+            IrMatcher::Not(inner) => pending.push(inner),
-+            _ => {}
-+        }
-+    }
-+    false
-+}
-+
-+impl ClickHouseBackend {
-+    pub(in crate::backends::clickhouse) fn text_keyword_matcher(
-+        &self,
-+        matcher: &IrMatcher,
-+        state: &mut ConversionState,
-+    ) -> Result<String> {
-+        if !self.keyword_scope {
-+            return self.bind_keyword_values(needs_lowercase(matcher), |bound| {
-+                bound.text_keyword_matcher(matcher, state)
-+            });
-+        }
-+        match matcher {
-+            IrMatcher::Str {
-+                op: IrStrOp::Exact | IrStrOp::Contains,
-+                pattern,
-+                case_insensitive,
-+            } => {
-+                crate::backend::reject_nul_pattern("ClickHouse", pattern)?;
-+                self.keyword_pattern(pattern, *case_insensitive)
-+            }
-+            IrMatcher::AnyOf(items) | IrMatcher::AllOf(items) => {
-+                let all = matches!(matcher, IrMatcher::AllOf(_));
-+                if items.is_empty() {
-+                    return Ok(if all { "true" } else { "false" }.into());
-+                }
-+                let parts = items
-+                    .iter()
-+                    .map(|item| {
-+                        self.text_keyword_matcher(item, state)
-+                            .map(|sql| format!("({sql})"))
-+                    })
-+                    .collect::<Result<Vec<_>>>()?;
-+                Ok(parts.join(if all { " AND " } else { " OR " }))
-+            }
-+            IrMatcher::Not(inner) => {
-+                self.convert_condition_not(&self.text_keyword_matcher(inner, state)?)
-+            }
-+            _ => crate::ir_convert::default_convert_ir_detection_item(
-+                self,
-+                &IrDetectionItem {
-+                    field: None,
-+                    matcher: matcher.clone(),
-+                    exists: None,
-+                },
-+                state,
-+            ),
-+        }
-+    }
-+
-+    pub(in crate::backends::clickhouse) fn text_keyword(
-+        &self,
-+        pattern: &IrPattern,
-+    ) -> Result<String> {
-+        self.keyword_pattern(pattern, true)
-+    }
-+    fn keyword_pattern(&self, pattern: &IrPattern, case_insensitive: bool) -> Result<String> {
-+        let expression = if let Some(plain) = pattern.as_plain() {
-+            let (plain, values) = if case_insensitive {
-+                (plain.to_lowercase(), "__rsigma_kw_lower_values")
-+            } else {
-+                (plain, "__rsigma_kw_values")
-+            };
-+            format!(
-+                "arrayExists(v -> position(v, {}) > 0, {values})",
-+                str_literal(&plain)
-+            )
-+        } else {
-+            let mut regex = String::new();
-+            for part in &pattern.parts {
-+                match part {
-+                    IrPatternPart::Literal(text) => regex.push_str(&regex::escape(text)),
-+                    IrPatternPart::WildcardMulti => regex.push_str(".*"),
-+                    IrPatternPart::WildcardSingle => regex.push('.'),
-+                }
-+            }
-+            let regex = super::super::re2::translate(
-+                &regex,
-+                crate::backend::RegexFlags {
-+                    case_insensitive,
-+                    multiline: false,
-+                    dotall: true,
-+                    cased: false,
-+                },
-+            )?;
-+            format!(
-+                "arrayExists(v -> match(v, {}), __rsigma_kw_values)",
-+                str_literal(&regex)
-+            )
-+        };
-+        if self.keyword_scope {
-+            Ok(expression)
-+        } else {
-+            self.bind_keyword_values(case_insensitive && !pattern.has_wildcards(), |_| {
-+                Ok(expression)
-+            })
-+        }
-+    }
-+
-+    fn bind_keyword_values(
-+        &self,
-+        lowercase: bool,
-+        read: impl FnOnce(&Self) -> Result<String>,
-+    ) -> Result<String> {
-+        let mut bound = self.clone();
-+        bound.keyword_scope = true;
-+        let expression = read(&bound)?;
-+        // Preserve every original character. Numeric tokens followed by a
-+        // colon stay unquoted, so invalid numeric object keys cannot become
-+        // valid string keys. Validation happens after number tagging because
-+        // the engine rejects some integers that serde parses as finite f64.
-+        let tokens = str_literal(
-+            r#""(?:[^"\\]|\\.)*"(?:\s*:)?|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:\s*:)?|[\s\S]"#,
-+        );
-+        let numeric = str_literal(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z");
-+        let parsed = super::super::numeric::parse_float("__rsigma_kw_token");
-+        let tagged_number = format!(
-+            "if(throwIf(match(__rsigma_kw_token, {numeric}) AND NOT ifNull(isFinite({parsed}), false), 'RSigma: non-finite JSON keyword number') = 0, concat('\"n', __rsigma_kw_token, '\"'), '')"
-+        );
-+        let tagged = format!(
-+            "arrayStringConcat(arrayMap(__rsigma_kw_token -> multiIf(endsWith(__rsigma_kw_token, ':'), __rsigma_kw_token, startsWith(__rsigma_kw_token, '\"'), concat('\"s', substring(__rsigma_kw_token, 2)), match(__rsigma_kw_token, {numeric}), {tagged_number}, __rsigma_kw_token), extractAll(__rsigma_kw_document, {tokens})))"
-+        );
-+        let number = number_text();
-+        let leaf = bind(
-+            "__rsigma_kw_tag",
-+            "JSONExtractString(__rsigma_kw_node)",
-+            &format!(
-+                "if(JSONType(__rsigma_kw_node) = 'String', [if(startsWith(__rsigma_kw_tag, 's'), substring(__rsigma_kw_tag, 2), {number})], [])"
-+            ),
-+        );
-+        // Traverse all visited nodes, even after a match: duplicate keys must
-+        // not be hidden behind an early successful predicate. Sixty-four
-+        // levels reproduce JsonEvent's MAX_NESTING_DEPTH, including the root.
-+        let children = "arrayConcat(JSONExtractArrayRaw(__rsigma_kw_node), arrayMap(kv -> kv.2, JSONExtractKeysAndValuesRaw(__rsigma_kw_node)))";
-+        let duplicate = "length(JSONExtractKeys(__rsigma_kw_node)) != length(arrayDistinct(JSONExtractKeys(__rsigma_kw_node)))";
-+        let nodes = format!(
-+            "arrayMap(__rsigma_kw_node -> ({leaf}, {children}, toUInt8({duplicate})), __rsigma_kw_walk.1)"
-+        );
-+        let step = bind(
-+            "__rsigma_kw_nodes",
-+            &nodes,
-+            "(arrayFlatten(arrayMap(n -> n.2, __rsigma_kw_nodes)), arrayConcat(__rsigma_kw_walk.2, arrayFlatten(arrayMap(n -> n.1, __rsigma_kw_nodes))), toUInt8(__rsigma_kw_walk.3 OR arrayExists(n -> n.3, __rsigma_kw_nodes)))",
-+        );
-+        let walk = format!(
-+            "arrayFold((__rsigma_kw_walk, __rsigma_kw_depth) -> {step}, range(64), ([__rsigma_kw_root], CAST([], 'Array(String)'), toUInt8(0)))"
-+        );
-+        let expression = if lowercase {
-+            bind(
-+                "__rsigma_kw_lower_values",
-+                &format!("arrayMap(v -> {}, __rsigma_kw_values)", lowercase::sql("v")),
-+                &expression,
-+            )
-+        } else {
-+            expression
-+        };
-+        let matched = bind("__rsigma_kw_values", "__rsigma_kw_result.2", &expression);
-+        let checked = format!(
-+            "if(throwIf(__rsigma_kw_result.3, 'RSigma: duplicate keys in keyword event') = 0, {matched}, false)"
-+        );
-+        let result = bind("__rsigma_kw_result", &walk, &checked);
-+        let valid = format!(
-+            "if(throwIf(NOT isValidJSON(__rsigma_kw_root) OR JSONType(__rsigma_kw_root) != 'Object', 'RSigma: invalid JSON keyword document') = 0, {result}, false)"
-+        );
-+        let result = bind("__rsigma_kw_root", &tagged, &valid);
-+        let column = quote_ident(
-+            self.json_string_field
-+                .as_deref()
-+                .ok_or(ConvertError::UnsupportedKeyword)?,
-+        )?;
-+        let document = format!(
-+            "if(throwIf(length({column}) > 1048576, 'RSigma: keyword document exceeds 1 MiB') = 0, {column}, '')"
-+        );
-+        Ok(bind("__rsigma_kw_document", &document, &result))
-+    }
-+}
-diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword/lowercase.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword/lowercase.rs
-new file mode 100644
-index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fdf069ee3a
---- /dev/null
-+++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/keyword/lowercase.rs
-@@ -0,0 +1,107 @@
-+//! Emit Rust's Unicode lowercase semantics without relying on the engine's
-+//! Unicode version. Contextual final sigma uses the same standard library as
-+//! the evaluator; wildcard matching has separate regex case-fold semantics.
-+use super::{bind, str_literal};
-+use std::sync::LazyLock;
-+
-+struct Tables {
-+    from: String,
-+    to: String,
-+    expanded: Vec<(char, String)>,
-+    cased: String,
-+    ignorable: String,
-+}
-+static TABLES: LazyLock<Tables> = LazyLock::new(build);
-+
-+fn range(ranges: &mut Vec<(u32, u32)>, value: u32) {
-+    if let Some(last) = ranges.last_mut()
-+        && last.1 + 1 == value
-+    {
-+        last.1 = value;
-+    } else {
-+        ranges.push((value, value));
-+    }
-+}
-+fn pattern(ranges: &[(u32, u32)]) -> String {
-+    let mut pattern = String::from("[");
-+    for (first, last) in ranges {
-+        pattern.push_str(&format!("\\x{{{first:x}}}"));
-+        if first != last {
-+            pattern.push_str(&format!("-\\x{{{last:x}}}"));
-+        }
-+    }
-+    pattern.push(']');
-+    pattern
-+}
-+fn build() -> Tables {
-+    let mut from = String::new();
-+    let mut to = String::new();
-+    let mut expanded = Vec::new();
-+    let mut cased = Vec::new();
-+    let mut ignorable = Vec::new();
-+    let mut probe = String::with_capacity(16);
-+    for code in 0..=0x10ffff {
-+        let Some(ch) = char::from_u32(code) else {
-+            continue;
-+        };
-+        let mut lowercase = ch.to_lowercase();
-+        if let Some(first) = lowercase.next() {
-+            if lowercase.next().is_some() {
-+                expanded.push((ch, ch.to_lowercase().collect()));
-+            } else if first != ch {
-+                from.push(ch);
-+                to.push(first);
-+            }
-+        }
-+        // Ask the actual Rust contextual lowercase implementation whether this
-+        // scalar is a non-ignorable cased character or transparent to sigma.
-+        // This avoids copying/versioning Unicode property data independently.
-+        probe.clear();
-+        probe.push_str("AΣ");
-+        probe.push(ch);
-+        if probe.to_lowercase().chars().nth(1) == Some('σ') {
-+            range(&mut cased, code);
-+        } else {
-+            probe.push('A');
-+            if probe.to_lowercase().chars().nth(1) == Some('σ') {
-+                range(&mut ignorable, code);
-+            }
-+        }
-+    }
-+    Tables {
-+        from,
-+        to,
-+        expanded,
-+        cased: pattern(&cased),
-+        ignorable: pattern(&ignorable),
-+    }
-+}
-+
-+pub(super) fn sql(value: &str) -> String {
-+    let table = &*TABLES;
-+    let classes = format!(
-+        "arrayMap(c -> toUInt8(multiIf(match(c, {}), 0, match(c, {}), 1, 2)), __rsigma_lower_chars)",
-+        str_literal(&table.ignorable),
-+        str_literal(&table.cased)
-+    );
-+    let contextual = "arrayStringConcat(arrayMap((c, before, after) -> if(c = 'Σ' AND before = 1 AND after != 1, 'ς', c), __rsigma_lower_chars, arrayPopBack(arrayFill(x -> x != 0, arrayPushFront(__rsigma_lower_classes, toUInt8(2)))), arrayPopFront(arrayReverseFill(x -> x != 0, arrayPushBack(__rsigma_lower_classes, toUInt8(2))))))";
-+    let contextual = bind("__rsigma_lower_classes", &classes, contextual);
-+    let contextual = bind(
-+        "__rsigma_lower_chars",
-+        &format!("extractAll(if(position({value}, 'Σ') = 0, '', {value}), '(?s).')"),
-+        &contextual,
-+    );
-+    let mut text = format!("if(position({value}, 'Σ') = 0, {value}, {contextual})");
-+    for (ch, expanded) in &table.expanded {
-+        text = format!(
-+            "replaceAll({text}, {}, {})",
-+            str_literal(&ch.to_string()),
-+            str_literal(expanded)
-+        );
-+    }
-+    format!(
-+        "translateUTF8({text}, {}, {})",
-+        str_literal(&table.from),
-+        str_literal(&table.to)
-+    )
-+}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..30beb39b94f4cee55b09f488bf02b5cb91fc4a9a
@@ -4244,12 +3874,505 @@ index 0000000000000000000000000000000000000000..30beb39b94f4cee55b09f488bf02b5cb
 +        ))
 +    }
 +}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/keyword.rs b/crates/rsigma-convert/src/backends/clickhouse/keyword.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..29a506f5f9c95ac1e01e64c03329ddeb99f923ac
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/keyword.rs
+@@ -0,0 +1,374 @@
++//! Whole-event keywords visit values, never serialized keys or punctuation.
++//! Tag numeric tokens before subtree extraction can erase integer/float types.
++use super::{ClickHouseBackend, str_literal};
++use crate::error::{ConvertError, Result};
++use crate::{backend::Backend, state::ConversionState};
++use rsigma_ir::{IrDetectionItem, IrMatcher, IrPattern, IrPatternPart, IrStrOp};
++mod lowercase;
++
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
++}
++
++/// serde_json's finite Float64 representation uses the shortest even-tie
++/// decimal, fixed notation for decimal exponents -5..=15, and `.0` for whole
++/// floating values. This is deliberately distinct from Rust f64 Display.
++fn float_text(value: &str) -> String {
++    let rendered = "toString(__rsigma_kw_float)";
++    let mantissa = "replaceAll(arrayElement(__rsigma_kw_parts, 1), '-', '')";
++    let point = format!(
++        "toInt32OrZero(arrayElement(__rsigma_kw_parts, 2)) + toInt32(if(position({mantissa}, '.') = 0, length({mantissa}), position({mantissa}, '.') - 1)) - toInt32(length(__rsigma_kw_digits) - length(replaceRegexpOne(__rsigma_kw_digits, '^0+', '')))"
++    );
++    let digits = "__rsigma_kw_significant";
++    let pos = "__rsigma_kw_point";
++    let scientific = format!(
++        "concat(substring({digits}, 1, 1), if(length({digits}) > 1, concat('.', substring({digits}, 2)), ''), 'e', if({pos} > 0, '+', ''), toString({pos} - 1))"
++    );
++    let left_zeros = format!("repeat('0', toUInt32(least(324, greatest(0, -{pos}))))");
++    let right_zeros = format!(
++        "repeat('0', toUInt32(least(309, greatest(0, {pos} - toInt32(length({digits}))))))"
++    );
++    let fixed = format!(
++        "multiIf({pos} <= 0, concat('0.', {left_zeros}, {digits}), {pos} >= length({digits}), concat({digits}, {right_zeros}, '.0'), concat(substring({digits}, 1, greatest(1, {pos})), '.', substring({digits}, greatest(1, {pos} + 1))))"
++    );
++    let body = format!(
++        "if(__rsigma_kw_float = 0, if(bitTest(reinterpretAsUInt64(__rsigma_kw_float), 63), '-0.0', '0.0'), concat(if(__rsigma_kw_float < 0, '-', ''), if({pos} < -4 OR {pos} > 16, {scientific}, {fixed})))"
++    );
++    let body = bind(
++        digits,
++        "replaceRegexpOne(replaceRegexpOne(__rsigma_kw_digits, '^0+', ''), '0+$', '')",
++        &bind(pos, &point, &body),
++    );
++    let body = bind(
++        "__rsigma_kw_digits",
++        &format!("replaceAll({mantissa}, '.', '')"),
++        &body,
++    );
++    let body = bind(
++        "__rsigma_kw_parts",
++        &format!("splitByChar('e', {rendered})"),
++        &body,
++    );
++    bind("__rsigma_kw_float", value, &body)
++}
++
++fn number_text() -> String {
++    // JSON is already validated. Preserve UInt64 rather than applying the
++    // evaluator's separate EventValue promotion used by field predicates.
++    let integer = "NOT match(__rsigma_kw_number, '[.eE]') AND __rsigma_kw_number != '-0' AND if(startsWith(__rsigma_kw_number, '-'), length(__rsigma_kw_number) < 20 OR (length(__rsigma_kw_number) = 20 AND __rsigma_kw_number <= '-9223372036854775808'), length(__rsigma_kw_number) < 20 OR (length(__rsigma_kw_number) = 20 AND __rsigma_kw_number <= '18446744073709551615'))";
++    let parsed = super::numeric::parse_float("__rsigma_kw_number");
++    let floating = float_text(&format!("ifNull({parsed}, toFloat64(0))"));
++    bind(
++        "__rsigma_kw_number",
++        "substring(__rsigma_kw_tag, 2)",
++        &format!("if({integer}, __rsigma_kw_number, {floating})"),
++    )
++}
++
++fn needs_lowercase(matcher: &IrMatcher) -> bool {
++    let mut pending = vec![matcher];
++    while let Some(matcher) = pending.pop() {
++        match matcher {
++            IrMatcher::Str {
++                pattern,
++                case_insensitive: true,
++                ..
++            } if !pattern.has_wildcards() => return true,
++            IrMatcher::NumericEq(_) => return true,
++            IrMatcher::AnyOf(items) | IrMatcher::AllOf(items) => pending.extend(items),
++            IrMatcher::Not(inner) => pending.push(inner),
++            _ => {}
++        }
++    }
++    false
++}
++
++impl ClickHouseBackend {
++    pub(in crate::backends::clickhouse) fn validate_keyword_schema(
++        &self,
++        columns: &[(&str, &str)],
++    ) -> std::result::Result<(), super::ArrayProfileError> {
++        use super::ArrayProfileError;
++        let Some(fields) = &self.keyword_fields else {
++            return Ok(());
++        };
++        for (field, expected) in fields {
++            let actual = columns
++                .iter()
++                .find(|(name, _)| *name == field)
++                .map(|(_, ty)| *ty)
++                .ok_or_else(|| ArrayProfileError::MissingField {
++                    field: field.clone(),
++                })?;
++            let scalar = if self.array_fields.contains(field) {
++                actual
++                    .strip_prefix("Array(")
++                    .and_then(|s| s.strip_suffix(')'))
++                    .unwrap_or("")
++            } else {
++                actual
++            };
++            let mut scalar = scalar;
++            // Storage wrappers do not change the logical leaf type.
++            while let Some(inner) = scalar
++                .strip_prefix("LowCardinality(")
++                .or_else(|| scalar.strip_prefix("Nullable("))
++                .and_then(|s| s.strip_suffix(')'))
++            {
++                scalar = inner;
++            }
++            if actual != expected
++                || !matches!(
++                    scalar,
++                    "String"
++                        | "Bool"
++                        | "Int8"
++                        | "Int16"
++                        | "Int32"
++                        | "Int64"
++                        | "UInt8"
++                        | "UInt16"
++                        | "UInt32"
++                        | "UInt64"
++                        | "Float32"
++                        | "Float64"
++                )
++            {
++                return Err(ArrayProfileError::UnsupportedType {
++                    field: field.clone(),
++                    actual: actual.into(),
++                });
++            }
++        }
++        Ok(())
++    }
++    pub(in crate::backends::clickhouse) fn value_keyword_matcher(
++        &self,
++        matcher: &IrMatcher,
++        state: &mut ConversionState,
++    ) -> Result<String> {
++        if !self.keyword_scope {
++            return self.bind_keyword_values(needs_lowercase(matcher), |bound| {
++                bound.value_keyword_matcher(matcher, state)
++            });
++        }
++        match matcher {
++            IrMatcher::Str {
++                op: IrStrOp::Exact | IrStrOp::Contains,
++                pattern,
++                case_insensitive,
++            } => {
++                crate::backend::reject_nul_pattern("ClickHouse", pattern)?;
++                self.keyword_pattern(pattern, *case_insensitive)
++            }
++            IrMatcher::AnyOf(items) | IrMatcher::AllOf(items) => {
++                let all = matches!(matcher, IrMatcher::AllOf(_));
++                if items.is_empty() {
++                    return Ok(if all { "true" } else { "false" }.into());
++                }
++                let parts = items
++                    .iter()
++                    .map(|item| {
++                        self.value_keyword_matcher(item, state)
++                            .map(|sql| format!("({sql})"))
++                    })
++                    .collect::<Result<Vec<_>>>()?;
++                Ok(parts.join(if all { " AND " } else { " OR " }))
++            }
++            IrMatcher::Not(inner) => {
++                self.convert_condition_not(&self.value_keyword_matcher(inner, state)?)
++            }
++            _ => crate::ir_convert::default_convert_ir_detection_item(
++                self,
++                &IrDetectionItem {
++                    field: None,
++                    matcher: matcher.clone(),
++                    exists: None,
++                },
++                state,
++            ),
++        }
++    }
++
++    pub(in crate::backends::clickhouse) fn value_keyword(
++        &self,
++        pattern: &IrPattern,
++    ) -> Result<String> {
++        self.keyword_pattern(pattern, true)
++    }
++    fn keyword_pattern(&self, pattern: &IrPattern, case_insensitive: bool) -> Result<String> {
++        let expression = if let Some(plain) = pattern.as_plain() {
++            let (plain, values) = if case_insensitive {
++                (plain.to_lowercase(), "__rsigma_kw_lower_values")
++            } else {
++                (plain, "__rsigma_kw_values")
++            };
++            format!(
++                "arrayExists(v -> position(v, {}) > 0, {values})",
++                str_literal(&plain)
++            )
++        } else {
++            let mut regex = String::new();
++            for part in &pattern.parts {
++                match part {
++                    IrPatternPart::Literal(text) => regex.push_str(&regex::escape(text)),
++                    IrPatternPart::WildcardMulti => regex.push_str(".*"),
++                    IrPatternPart::WildcardSingle => regex.push('.'),
++                }
++            }
++            let regex = super::re2::translate(
++                &regex,
++                crate::backend::RegexFlags {
++                    case_insensitive,
++                    multiline: false,
++                    dotall: true,
++                    cased: false,
++                },
++            )?;
++            format!(
++                "arrayExists(v -> match(v, {}), __rsigma_kw_values)",
++                str_literal(&regex)
++            )
++        };
++        if self.keyword_scope {
++            Ok(expression)
++        } else {
++            self.bind_keyword_values(case_insensitive && !pattern.has_wildcards(), |_| {
++                Ok(expression)
++            })
++        }
++    }
++
++    fn bind_keyword_values(
++        &self,
++        lowercase: bool,
++        read: impl FnOnce(&Self) -> Result<String>,
++    ) -> Result<String> {
++        let mut bound = self.clone();
++        bound.keyword_scope = true;
++        let expression = read(&bound)?;
++        let expression = if lowercase {
++            bind(
++                "__rsigma_kw_lower_values",
++                &format!("arrayMap(v -> {}, __rsigma_kw_values)", lowercase::sql("v")),
++                &expression,
++            )
++        } else {
++            expression
++        };
++        if let Some(fields) = &self.keyword_fields {
++            return Ok(bind(
++                "__rsigma_kw_values",
++                &self.native_keyword_values(fields)?,
++                &expression,
++            ));
++        }
++        // Preserve every original character. Numeric tokens followed by a
++        // colon stay unquoted, so invalid numeric object keys cannot become
++        // valid string keys. Validation happens after number tagging because
++        // the engine rejects some integers that serde parses as finite f64.
++        let tokens = str_literal(
++            r#""(?:[^"\\]|\\.)*"(?:\s*:)?|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:\s*:)?|[\s\S]"#,
++        );
++        let numeric = str_literal(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z");
++        let parsed = super::numeric::parse_float("__rsigma_kw_token");
++        let tagged_number = format!(
++            "if(throwIf(match(__rsigma_kw_token, {numeric}) AND NOT ifNull(isFinite({parsed}), false), 'RSigma: non-finite JSON keyword number') = 0, concat('\"n', __rsigma_kw_token, '\"'), '')"
++        );
++        let tagged = format!(
++            "arrayStringConcat(arrayMap(__rsigma_kw_token -> multiIf(endsWith(__rsigma_kw_token, ':'), __rsigma_kw_token, startsWith(__rsigma_kw_token, '\"'), concat('\"s', substring(__rsigma_kw_token, 2)), match(__rsigma_kw_token, {numeric}), {tagged_number}, __rsigma_kw_token), extractAll(__rsigma_kw_document, {tokens})))"
++        );
++        let number = number_text();
++        let leaf = bind(
++            "__rsigma_kw_tag",
++            "JSONExtractString(__rsigma_kw_node)",
++            &format!(
++                "if(JSONType(__rsigma_kw_node) = 'String', [if(startsWith(__rsigma_kw_tag, 's'), substring(__rsigma_kw_tag, 2), {number})], [])"
++            ),
++        );
++        // Traverse all visited nodes, even after a match: duplicate keys must
++        // not be hidden behind an early successful predicate. Sixty-four
++        // levels reproduce JsonEvent's MAX_NESTING_DEPTH, including the root.
++        let children = "arrayConcat(JSONExtractArrayRaw(__rsigma_kw_node), arrayMap(kv -> kv.2, JSONExtractKeysAndValuesRaw(__rsigma_kw_node)))";
++        let duplicate = "length(JSONExtractKeys(__rsigma_kw_node)) != length(arrayDistinct(JSONExtractKeys(__rsigma_kw_node)))";
++        let nodes = format!(
++            "arrayMap(__rsigma_kw_node -> ({leaf}, {children}, toUInt8({duplicate})), __rsigma_kw_walk.1)"
++        );
++        let step = bind(
++            "__rsigma_kw_nodes",
++            &nodes,
++            "(arrayFlatten(arrayMap(n -> n.2, __rsigma_kw_nodes)), arrayConcat(__rsigma_kw_walk.2, arrayFlatten(arrayMap(n -> n.1, __rsigma_kw_nodes))), toUInt8(__rsigma_kw_walk.3 OR arrayExists(n -> n.3, __rsigma_kw_nodes)))",
++        );
++        let walk = format!(
++            "arrayFold((__rsigma_kw_walk, __rsigma_kw_depth) -> {step}, range(64), ([__rsigma_kw_root], CAST([], 'Array(String)'), toUInt8(0)))"
++        );
++        let matched = bind("__rsigma_kw_values", "__rsigma_kw_result.2", &expression);
++        let checked = format!(
++            "if(throwIf(__rsigma_kw_result.3, 'RSigma: duplicate keys in keyword event') = 0, {matched}, false)"
++        );
++        let result = bind("__rsigma_kw_result", &walk, &checked);
++        let valid = format!(
++            "if(throwIf(NOT isValidJSON(__rsigma_kw_root) OR JSONType(__rsigma_kw_root) != 'Object', 'RSigma: invalid JSON keyword document') = 0, {result}, false)"
++        );
++        let result = bind("__rsigma_kw_root", &tagged, &valid);
++        let column = self.source_ident(
++            self.json_string_field
++                .as_deref()
++                .ok_or(ConvertError::UnsupportedKeyword)?,
++        )?;
++        let document = format!(
++            "if(throwIf(length({column}) > 1048576, 'RSigma: keyword document exceeds 1 MiB') = 0, {column}, '')"
++        );
++        Ok(bind("__rsigma_kw_document", &document, &result))
++    }
++
++    fn native_keyword_values(
++        &self,
++        fields: &std::collections::BTreeMap<String, String>,
++    ) -> Result<String> {
++        let mut columns =
++            vec!["arrayMap(v -> CAST(v, 'Dynamic'), CAST([], 'Array(String)'))".to_string()];
++        for (field, expected) in fields {
++            let value = self.state_value(field, None)?;
++            // Check the physical type even when the value is NULL or an array
++            // has no leaves. Per-leaf Dynamic tags cannot prove that type.
++            let value = format!(
++                "tupleElement(({value}, throwIf(toTypeName({}) != {}, 'RSigma: native keyword column type mismatch')), 1)",
++                self.source_ident(field)?,
++                str_literal(expected)
++            );
++            let values = if self.array_fields.contains(field) {
++                format!("arrayMap(v -> {}, {value})", super::scalar::dynamic("v"))
++            } else {
++                format!("[{}]", super::scalar::dynamic(&value))
++            };
++            columns.push(values);
++        }
++        let values = format!("arrayConcat({})", columns.join(", "));
++        let tag = "dynamicType(__rsigma_kw_native_value)";
++        let integers = "'Int8', 'Int16', 'Int32', 'Int64', 'UInt8', 'UInt16', 'UInt32', 'UInt64'";
++        let searchable = format!("{tag} IN ('String', 'Float32', 'Float64', {integers})");
++        let invalid = format!(
++            "{tag} NOT IN ('String', 'Float32', 'Float64', 'Bool', 'None', {integers}) OR NOT isFinite(ifNull(__rsigma_kw_native_float, toFloat64(0))) OR NOT isValidUTF8(ifNull(dynamicElement(__rsigma_kw_native_value, 'String'), ''))"
++        );
++        let float = super::scalar::float_value("__rsigma_kw_native_value");
++        // Format only finite values; the guard below rejects nonfinite inputs.
++        let rendered_float = float_text(
++            "if(isFinite(ifNull(__rsigma_kw_native_float, toFloat64(0))), ifNull(__rsigma_kw_native_float, toFloat64(0)), toFloat64(0))",
++        );
++        let text = format!(
++            "if(isNotNull(__rsigma_kw_native_float), {rendered_float}, ifNull(toString(__rsigma_kw_native_value), ''))"
++        );
++        let item = bind(
++            "__rsigma_kw_native_float",
++            &float,
++            &format!("({searchable}, {text}, toUInt8({invalid}))"),
++        );
++        let items = format!("arrayMap(__rsigma_kw_native_value -> {item}, {values})");
++        Ok(bind(
++            "__rsigma_kw_native_items",
++            &items,
++            "if(throwIf(arrayExists(v -> v.3, __rsigma_kw_native_items), 'RSigma: unsupported or nonfinite native keyword value') = 0, arrayMap(v -> v.2, arrayFilter(v -> v.1, __rsigma_kw_native_items)), CAST([], 'Array(String)'))",
++        ))
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/keyword/lowercase.rs b/crates/rsigma-convert/src/backends/clickhouse/keyword/lowercase.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fdf069ee3a
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/keyword/lowercase.rs
+@@ -0,0 +1,107 @@
++//! Emit Rust's Unicode lowercase semantics without relying on the engine's
++//! Unicode version. Contextual final sigma uses the same standard library as
++//! the evaluator; wildcard matching has separate regex case-fold semantics.
++use super::{bind, str_literal};
++use std::sync::LazyLock;
++
++struct Tables {
++    from: String,
++    to: String,
++    expanded: Vec<(char, String)>,
++    cased: String,
++    ignorable: String,
++}
++static TABLES: LazyLock<Tables> = LazyLock::new(build);
++
++fn range(ranges: &mut Vec<(u32, u32)>, value: u32) {
++    if let Some(last) = ranges.last_mut()
++        && last.1 + 1 == value
++    {
++        last.1 = value;
++    } else {
++        ranges.push((value, value));
++    }
++}
++fn pattern(ranges: &[(u32, u32)]) -> String {
++    let mut pattern = String::from("[");
++    for (first, last) in ranges {
++        pattern.push_str(&format!("\\x{{{first:x}}}"));
++        if first != last {
++            pattern.push_str(&format!("-\\x{{{last:x}}}"));
++        }
++    }
++    pattern.push(']');
++    pattern
++}
++fn build() -> Tables {
++    let mut from = String::new();
++    let mut to = String::new();
++    let mut expanded = Vec::new();
++    let mut cased = Vec::new();
++    let mut ignorable = Vec::new();
++    let mut probe = String::with_capacity(16);
++    for code in 0..=0x10ffff {
++        let Some(ch) = char::from_u32(code) else {
++            continue;
++        };
++        let mut lowercase = ch.to_lowercase();
++        if let Some(first) = lowercase.next() {
++            if lowercase.next().is_some() {
++                expanded.push((ch, ch.to_lowercase().collect()));
++            } else if first != ch {
++                from.push(ch);
++                to.push(first);
++            }
++        }
++        // Ask the actual Rust contextual lowercase implementation whether this
++        // scalar is a non-ignorable cased character or transparent to sigma.
++        // This avoids copying/versioning Unicode property data independently.
++        probe.clear();
++        probe.push_str("AΣ");
++        probe.push(ch);
++        if probe.to_lowercase().chars().nth(1) == Some('σ') {
++            range(&mut cased, code);
++        } else {
++            probe.push('A');
++            if probe.to_lowercase().chars().nth(1) == Some('σ') {
++                range(&mut ignorable, code);
++            }
++        }
++    }
++    Tables {
++        from,
++        to,
++        expanded,
++        cased: pattern(&cased),
++        ignorable: pattern(&ignorable),
++    }
++}
++
++pub(super) fn sql(value: &str) -> String {
++    let table = &*TABLES;
++    let classes = format!(
++        "arrayMap(c -> toUInt8(multiIf(match(c, {}), 0, match(c, {}), 1, 2)), __rsigma_lower_chars)",
++        str_literal(&table.ignorable),
++        str_literal(&table.cased)
++    );
++    let contextual = "arrayStringConcat(arrayMap((c, before, after) -> if(c = 'Σ' AND before = 1 AND after != 1, 'ς', c), __rsigma_lower_chars, arrayPopBack(arrayFill(x -> x != 0, arrayPushFront(__rsigma_lower_classes, toUInt8(2)))), arrayPopFront(arrayReverseFill(x -> x != 0, arrayPushBack(__rsigma_lower_classes, toUInt8(2))))))";
++    let contextual = bind("__rsigma_lower_classes", &classes, contextual);
++    let contextual = bind(
++        "__rsigma_lower_chars",
++        &format!("extractAll(if(position({value}, 'Σ') = 0, '', {value}), '(?s).')"),
++        &contextual,
++    );
++    let mut text = format!("if(position({value}, 'Σ') = 0, {value}, {contextual})");
++    for (ch, expanded) in &table.expanded {
++        text = format!(
++            "replaceAll({text}, {}, {})",
++            str_literal(&ch.to_string()),
++            str_literal(expanded)
++        );
++    }
++    format!(
++        "translateUTF8({text}, {}, {})",
++        str_literal(&table.from),
++        str_literal(&table.to)
++    )
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd29804006
+index 0000000000000000000000000000000000000000..700948bf173d22016fb423beb7cf6da9ec42f21e
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,1916 @@
+@@ -0,0 +1,1962 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -4293,6 +4416,7 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +pub use template::TemplateError;
 +mod field_state;
 +mod json_text;
++mod keyword;
 +pub use field_state::FieldState;
 +mod numeric;
 +mod scalar;
@@ -4403,6 +4527,14 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +    }
 +    if simple_identifier(name) {
 +        return Ok(name.to_string());
++    }
++    quote_literal_ident(name)
++}
++
++/// Quote an exact physical identifier, including SQL literal/keyword spellings.
++pub fn quote_literal_ident(name: &str) -> Result<String> {
++    if name.is_empty() || name.contains('\0') {
++        return Err(ConvertError::InvalidIdentifier(name.to_owned()));
 +    }
 +    Ok(format!(
 +        "`{}`",
@@ -4705,6 +4837,8 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +    ImpreciseFloatParsing,
 +    #[error("invalid flat field-state profile")]
 +    FieldState,
++    #[error("invalid native keyword field profile")]
++    KeywordFields,
 +    #[error("inconsistent native field presence declarations")]
 +    FieldPresence,
 +    #[error("guarded profiles require short_circuit_function_evaluation=disable")]
@@ -4763,6 +4897,9 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +    /// Column searched by keyword (unbound) detections. Without it, keywords
 +    /// search the whole row rendered as text.
 +    pub keyword_field: Option<String>,
++    /// Complete logical event columns and exact physical types for native keywords.
++    /// Set by qualification; physical metadata is excluded unless declared.
++    pub keyword_fields: Option<BTreeMap<String, String>>,
 +    /// Query-level settings appended as `SETTINGS k = v, ...`, in order. The
 +    /// `object_storage_cluster` option lands here to target an Antalya swarm.
 +    pub settings: Vec<(String, String)>,
@@ -4796,6 +4933,7 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +            return Err(ArrayProfileError::ConflictingJsonProfiles);
 +        }
 +        let columns: Vec<_> = columns.into_iter().collect();
++        self.validate_keyword_schema(&columns)?;
 +        for state in self.state_fields.values() {
 +            let ty = columns
 +                .iter()
@@ -4913,6 +5051,7 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +            keyword_scope: false,
 +            array_fields: HashSet::new(),
 +            keyword_field: None,
++            keyword_fields: None,
 +            settings: Vec::new(),
 +            alert_table: None,
 +            correlation_method: None,
@@ -5048,6 +5187,22 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +    /// Returns the typed constructor failure, retaining its original source.
 +    pub fn validate_options(&self) -> Result<()> {
 +        self.validate_states()?;
++        if let Some(fields) = &self.keyword_fields {
++            if fields.len() > 64 || self.has_json_storage() || self.keyword_field.is_some() {
++                return Err(ConvertError::ClickHouseConfiguration(Arc::new(
++                    ConfigurationError::KeywordFields,
++                )));
++            }
++            for field in fields.keys() {
++                quote_ident(field)?;
++            }
++            self.validate_keyword_schema(
++                &fields
++                    .iter()
++                    .map(|(name, ty)| (name.as_str(), ty.as_str()))
++                    .collect::<Vec<_>>(),
++            )?;
++        }
 +        if self.json_field.is_some() && self.json_string_field.is_some() {
 +            return Err(ArrayProfileError::ConflictingJsonProfiles.into());
 +        }
@@ -5057,7 +5212,9 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +        if let Some(field) = &self.json_string_field {
 +            quote_ident(field)?;
 +        }
-+        if (self.json_string_field.is_some() || !self.state_fields.is_empty())
++        if (self.json_string_field.is_some()
++            || !self.state_fields.is_empty()
++            || self.keyword_fields.is_some())
 +            && self
 +                .settings
 +                .iter()
@@ -5104,7 +5261,10 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +        let mut settings = std::mem::take(&mut self.settings);
 +        settings.retain(|(key, _)| key != "precise_float_parsing");
 +        settings.insert(0, ("precise_float_parsing".into(), "1".into()));
-+        if self.json_string_field.is_some() || !self.state_fields.is_empty() {
++        if self.json_string_field.is_some()
++            || !self.state_fields.is_empty()
++            || self.keyword_fields.is_some()
++        {
 +            settings.retain(|(k, _)| k != "short_circuit_function_evaluation");
 +            settings.push(("short_circuit_function_evaluation".into(), "disable".into()));
 +        }
@@ -5129,7 +5289,9 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +            .iter()
 +            .filter(|(key, _)| {
 +                key != "precise_float_parsing"
-+                    && !((self.json_string_field.is_some() || !self.state_fields.is_empty())
++                    && !((self.json_string_field.is_some()
++                        || !self.state_fields.is_empty()
++                        || self.keyword_fields.is_some())
 +                        && key == "short_circuit_function_evaluation")
 +            })
 +            .map(|(k, v)| {
@@ -5142,7 +5304,10 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +            .collect::<Result<Vec<_>>>()?;
 +        if self.emit_required_settings {
 +            parts.insert(0, "precise_float_parsing = 1".into());
-+            if self.json_string_field.is_some() || !self.state_fields.is_empty() {
++            if self.json_string_field.is_some()
++                || !self.state_fields.is_empty()
++                || self.keyword_fields.is_some()
++            {
 +                parts.push("short_circuit_function_evaluation = 'disable'".into());
 +            }
 +        }
@@ -5380,8 +5545,10 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +    /// - JSON column: the event's JSON text, with `\/` turned back into `/`.
 +    ///   The pattern is JSON-escaped to match the encoded text.
 +    fn keyword_expr(&self, pattern: &IrPattern) -> Result<String> {
-+        if self.json_string_field.is_some() && self.keyword_field.is_none() {
-+            return self.text_keyword(pattern);
++        if (self.json_string_field.is_some() || self.keyword_fields.is_some())
++            && self.keyword_field.is_none()
++        {
++            return self.value_keyword(pattern);
 +        }
 +        match (&self.keyword_field, &self.json_field) {
 +            (Some(k), _) => Ok(format!(
@@ -5686,9 +5853,11 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +        if self.json_scope.is_some() && item.field.is_none() {
 +            return self.scoped_item(item, state);
 +        }
-+        if item.field.is_none() && self.json_string_field.is_some() && self.keyword_field.is_none()
++        if item.field.is_none()
++            && (self.json_string_field.is_some() || self.keyword_fields.is_some())
++            && self.keyword_field.is_none()
 +        {
-+            return self.text_keyword_matcher(&item.matcher, state);
++            return self.value_keyword_matcher(&item.matcher, state);
 +        }
 +        if let Some(field) = item.field.as_deref()
 +            && (!field_has_positional_index(field) || self.supports_field_index())
@@ -5752,10 +5921,10 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +            );
 +        }
 +        if let rsigma_ir::IrDetection::Keywords(matcher) = det
-+            && self.json_string_field.is_some()
++            && (self.json_string_field.is_some() || self.keyword_fields.is_some())
 +            && self.keyword_field.is_none()
 +        {
-+            return self.text_keyword_matcher(matcher, state);
++            return self.value_keyword_matcher(matcher, state);
 +        }
 +        crate::ir_convert::default_convert_ir_detection(self, det, state)
 +    }
@@ -6016,7 +6185,7 @@ index 0000000000000000000000000000000000000000..fb6fb65291fedf82cde4af502723f2dd
 +                    } else {
 +                        self.state_value(field, Some(alias))?
 +                    };
-+                    Ok(format!("{value} AS {}", quote_ident(field)?))
++                    Ok(format!("{value} AS {}", quote_literal_ident(field)?))
 +                })
 +                .collect::<Result<Vec<_>>>()?
 +                .join(", ");
@@ -11537,10 +11706,10 @@ index 0000000000000000000000000000000000000000..2102ae1676861fab2b4da32d070996a4
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/keywords.rs b/crates/rsigma-convert/tests/clickhouse_regressions/keywords.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3c1d6fa6700b3e47569aa5049fbd662028470ff7
+index 0000000000000000000000000000000000000000..2a9682162eb1a678ad8e44d0bbbb3052926c74c3
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/keywords.rs
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,504 @@
 +use super::*;
 +use rsigma_convert::backends::clickhouse::str_literal;
 +
@@ -11743,6 +11912,306 @@ index 0000000000000000000000000000000000000000..3c1d6fa6700b3e47569aa5049fbd6620
 +    }
 +    sql.push_str(&format!("SELECT groupArray(id) FROM (SELECT id FROM security_events WHERE id NOT IN (SELECT id FROM ({query})) LIMIT 10);"));
 +    assert_eq!(execute(&sql)?, "[]\n");
++    Ok(())
++}
++
++#[test]
++fn native_keyword_fields_require_compatible_source_metadata() -> TestResult<()> {
++    let mut backend = ClickHouseBackend::new();
++    backend.keyword_fields = Some([("v".into(), "String".into())].into_iter().collect());
++    assert!(backend.validate_schema(std::iter::empty()).is_err());
++    for ty in [
++        "DateTime",
++        "UUID",
++        "Tuple(String)",
++        "Int128",
++        "Array(String)",
++    ] {
++        assert!(backend.validate_schema([("v", ty)]).is_err(), "{ty}");
++    }
++    for ty in [
++        "String",
++        "Nullable(Float64)",
++        "UInt64",
++        "Bool",
++        "LowCardinality(Nullable(String))",
++    ] {
++        backend.keyword_fields = Some([("v".into(), ty.into())].into_iter().collect());
++        backend
++            .validate_schema([("v", ty)])
++            .map_err(rsigma_convert::ConvertError::from)?;
++    }
++    backend.array_fields.insert("v".into());
++    backend.keyword_fields = Some(
++        [("v".into(), "Array(Nullable(Float64))".into())]
++            .into_iter()
++            .collect(),
++    );
++    backend
++        .validate_schema([("v", "Array(Nullable(Float64))")])
++        .map_err(rsigma_convert::ConvertError::from)?;
++    assert!(backend.validate_schema([("v", "Array(IPv4)")]).is_err());
++    Ok(())
++}
++
++fn native_keyword_query(backend: &ClickHouseBackend, word: &str) -> TestResult<String> {
++    let yaml = format!(
++        "title: native keywords\nlogsource: {{category: test}}\ndetection: {{s: ['{word}'], condition: s}}"
++    );
++    let output = convert_collection(backend, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    output
++        .queries
++        .into_iter()
++        .flat_map(|q| q.queries)
++        .next()
++        .ok_or(TestError::Missing("native keyword query"))
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_keyword_float_bits_render_like_serde() -> TestResult<()> {
++    let mut backend = ClickHouseBackend::new();
++    backend.keyword_fields = Some([("v".into(), "Float64".into())].into_iter().collect());
++    let query = native_keyword_query(&backend, "sentinel")?;
++    assert!(query.contains("position(v, 'sentinel') > 0"));
++    let query = query.replace("position(v, 'sentinel') > 0", "v = expected");
++    let mut values = vec![
++        0.0,
++        -0.0,
++        1.0,
++        -1.0,
++        1e-5,
++        1e-6,
++        1e15,
++        1e16,
++        f64::MAX,
++        f64::MIN_POSITIVE,
++        f64::from_bits(1),
++    ];
++    let mut bits = 0x4a83_f279_3e45_7319_u64;
++    for _ in 0..512 {
++        bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
++        let value = f64::from_bits(bits);
++        if value.is_finite() {
++            values.push(value);
++        }
++    }
++    let rows = values
++        .iter()
++        .map(|value| {
++            format!(
++                "(reinterpretAsFloat64(toUInt64('{}')), {})",
++                value.to_bits(),
++                str_literal(&serde_json::json!(value).to_string())
++            )
++        })
++        .collect::<Vec<_>>()
++        .join(",");
++    let sql = format!(
++        "CREATE TABLE security_events(v Float64, expected String) ENGINE=Memory; INSERT INTO security_events VALUES {rows}; SELECT count() FROM ({query});"
++    );
++    assert_eq!(execute(&sql)?, format!("{}\n", values.len()));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_keyword_checks_every_declared_value_after_a_match() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::FieldState;
++    let mut backend = ClickHouseBackend::new();
++    backend.keyword_fields = Some(
++        [
++            ("message".into(), "String".into()),
++            ("v".into(), "Float64".into()),
++        ]
++        .into_iter()
++        .collect(),
++    );
++    let query = native_keyword_query(&backend, "needle")?;
++    for (ty, literal) in [
++        ("Float64", "nan"),
++        ("Float64", "inf"),
++        ("Float64", "-inf"),
++        ("Date", "toDate('2026-01-01')"),
++    ] {
++        let sql = format!(
++            "CREATE TABLE security_events(message String, v {ty}) ENGINE=Memory; INSERT INTO security_events VALUES ('needle', {literal}); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("native keyword input rejection"))?;
++        assert!(error.to_string().contains("native keyword"), "{error}");
++    }
++    backend.array_fields.insert("v".into());
++    backend.keyword_fields = Some(
++        [
++            ("message".into(), "String".into()),
++            ("v".into(), "Array(String)".into()),
++        ]
++        .into_iter()
++        .collect(),
++    );
++    backend.state_fields.insert(
++        "v".into(),
++        FieldState {
++            column: "state".into(),
++            optional: true,
++            nullable: true,
++            array: true,
++        },
++    );
++    let query = native_keyword_query(&backend, "needle")?;
++    for (value, state) in [("['needle']", 0), ("['needle']", 1), ("[]", 3)] {
++        let sql = format!(
++            "CREATE TABLE security_events(message String, v Array(String), state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES ('needle', {value}, {state}); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("native keyword state rejection"))?;
++        assert!(
++            error.to_string().contains("invalid field state/value"),
++            "{error}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_keyword_rejects_invalid_utf8_in_all_declared_leaves() -> TestResult<()> {
++    let mut backend = ClickHouseBackend::new();
++    backend.keyword_fields = Some(
++        [
++            ("message".into(), "String".into()),
++            ("v".into(), "String".into()),
++        ]
++        .into_iter()
++        .collect(),
++    );
++    for array in [false, true] {
++        if array {
++            backend.array_fields.insert("v".into());
++        }
++        backend.keyword_fields = Some(
++            [
++                ("message".into(), "String".into()),
++                (
++                    "v".into(),
++                    if array { "Array(String)" } else { "String" }.into(),
++                ),
++            ]
++            .into_iter()
++            .collect(),
++        );
++        let query = native_keyword_query(&backend, "needle")?;
++        let (ty, value) = if array {
++            ("Array(String)", "[unhex('FF')]")
++        } else {
++            ("String", "unhex('FF')")
++        };
++        let sql = format!(
++            "CREATE TABLE security_events(message String,v {ty}) ENGINE=Memory; INSERT INTO security_events VALUES ('needle', {value}); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("invalid UTF8 rejection"))?;
++        assert!(error.to_string().contains("native keyword"), "{error}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_keyword_column_names_are_literal() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::FieldState;
++    for field in [
++        "true",
++        "false",
++        "null",
++        "nan",
++        "inf",
++        "not",
++        "v",
++        "__rsigma_kw_values",
++        "a.b",
++        "literal[0]",
++    ] {
++        let mut backend = ClickHouseBackend::new();
++        backend.keyword_fields = Some([(field.into(), "String".into())].into_iter().collect());
++        let query = native_keyword_query(&backend, "needle")?;
++        let sql = format!(
++            "CREATE TABLE security_events(id UInt8, `{field}` String) ENGINE=Memory; INSERT INTO security_events VALUES (0,'needle'),(1,'other'); SELECT id FROM ({query});"
++        );
++        assert_eq!(execute(&sql)?, "0\n", "{field}");
++        backend.array_fields.insert(field.into());
++        backend.keyword_fields = Some(
++            [(field.into(), "Array(String)".into())]
++                .into_iter()
++                .collect(),
++        );
++        backend.state_fields.insert(
++            field.into(),
++            FieldState {
++                column: "case".into(),
++                optional: true,
++                nullable: true,
++                array: true,
++            },
++        );
++        let query = native_keyword_query(&backend, "needle")?;
++        let sql = format!(
++            "CREATE TABLE security_events(id UInt8, `{field}` Array(String), `case` UInt8) ENGINE=Memory; INSERT INTO security_events VALUES (0,['needle'],2),(1,[],0); SELECT id FROM ({query});"
++        );
++        assert_eq!(execute(&sql)?, "0\n", "array {field}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_keyword_rejects_source_type_drift_before_empty_leaf_extraction() -> TestResult<()> {
++    let mut backend = ClickHouseBackend::new();
++    backend.keyword_fields = Some(
++        [
++            ("message".into(), "String".into()),
++            ("v".into(), "String".into()),
++        ]
++        .into_iter()
++        .collect(),
++    );
++    for (ty, value, array) in [
++        ("Nullable(Date)", "NULL", false),
++        ("Array(Date)", "[]", true),
++    ] {
++        if array {
++            backend.array_fields.insert("v".into());
++        }
++        backend.keyword_fields = Some(
++            [
++                ("message".into(), "String".into()),
++                (
++                    "v".into(),
++                    if array {
++                        "Array(String)"
++                    } else {
++                        "Nullable(String)"
++                    }
++                    .into(),
++                ),
++            ]
++            .into_iter()
++            .collect(),
++        );
++        let query = native_keyword_query(&backend, "needle")?;
++        let sql = format!(
++            "CREATE TABLE security_events(message String,v {ty}) ENGINE=Memory; INSERT INTO security_events VALUES ('needle', {value}); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("column type rejection"))?;
++        assert!(error.to_string().contains("native keyword"), "{error}");
++    }
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs b/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs

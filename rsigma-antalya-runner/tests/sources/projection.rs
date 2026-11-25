@@ -57,7 +57,7 @@ fn projected_snapshot_restores_detached_and_requires_original_mapping() -> Resul
     let saved = original.source_manifest().ok_or(TestError::Missing)?;
     assert_eq!(saved["version"], 4);
     assert!(original.sql().contains("FROM ice.`logs.events`"));
-    assert!(original.sql().contains("FROM hot.copy"));
+    assert!(original.sql().contains("FROM `hot`.`copy`"));
     assert_eq!(
         original
             .settings()

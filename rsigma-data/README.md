@@ -157,8 +157,9 @@ included in the report. Existing collections with parser diagnostics are refused
 | `timestamp_schema` / `event_identity_schema` | Required physical metadata is absent or incompatible |
 | `backend_*_unsupported` / `backend_unsupported` / `backend_approximation` | Conversion refused the rule or requires approximation |
 
-Native JSON, keyword detections, `clickhouse.*`/`rsigma.*` rule behavior overrides
-and approximate sessions are not qualified. Object scopes require version 2
+Native JSON, `clickhouse.*`/`rsigma.*` rule behavior overrides and approximate
+sessions are not qualified. Whole-event keywords support JSON-text storage and
+declared native scalar/array columns; undeclared physical metadata is excluded. Object scopes require version 2
 JSON-text storage. Cased scalar field references preserve value types; default
 scalar comparisons use evaluator scalar text. Exact JSON-text array/object comparisons
 preserve nested types and case; object key order is irrelevant. Explicit null equals explicit null; missing

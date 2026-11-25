@@ -61,6 +61,11 @@ negation, Unicode lowercase versus regex folding, numeric spelling, and exclusio
 of physical metadata from qualified events. The Rust reference keeps projected
 logical values separate from its replay IDs and clocks.
 
+Declared native keyword fixtures cover scalar and nullable array values, explicit
+whole-field states, exact UInt64/Float64 text, Unicode/cased matching, independent
+array leaves and count correlations. Their logical event excludes undeclared
+physical columns, as in the qualified JSON-text fixtures.
+
 ## Semantic contract and limits
 
 The evaluator replays events by timestamp, then decimal textual event ID (so

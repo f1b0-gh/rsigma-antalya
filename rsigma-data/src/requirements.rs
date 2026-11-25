@@ -71,7 +71,6 @@ fn detection(d: &Detection, r: &mut Requirements, depth: usize) {
                     }
                 } else {
                     r.keywords = true;
-                    r.unsupported = true;
                 }
                 if item.field.modifiers.contains(&Modifier::FieldRef) {
                     for v in &item.values {
@@ -104,7 +103,6 @@ fn detection(d: &Detection, r: &mut Requirements, depth: usize) {
         } => condition(expr, named, r, depth + 1),
         Detection::Keywords(_) => {
             r.keywords = true;
-            r.unsupported = true;
         }
         Detection::ArrayMatch { .. } => r.unsupported = true,
     }

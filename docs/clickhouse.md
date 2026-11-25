@@ -245,14 +245,20 @@ Keyword detections have different source profiles:
   two values. `all` terms may match different values; negation applies to the
   whole search. Qualified contracts search only the declared logical event,
   excluding physical IDs, clocks and undeclared raw fields.
+- **Declared native columns**: qualification supplies the complete logical field
+  set. String/integer/Float64 scalars and scalar-array members use the same
+  matching and number formatting as JSON text, with explicit state guards.
+  Booleans, nulls and physical metadata outside the contract are excluded.
+  Missing columns, type mismatches (including empty arrays and nulls), invalid
+  states, invalid UTF-8 strings and non-finite numbers are rejected; a match in another field cannot conceal an invalid input.
 - **Explicit `keyword_field`**: searches that physical column using `ILIKE`.
   This restricted search is not accepted as a whole-event qualified contract.
-- **Flat columns**: searches each physical column rendered as text. Boolean,
+- **Raw flat columns without a contract**: searches each physical column rendered as text. Boolean,
   container and numeric formatting parity is not yet qualified.
 - **Native JSON**: searches serialized event text, including keys; wildcards can
   span fields. This legacy profile does not establish evaluator keyword parity.
 
-By default, JSON-text plain keywords use Rust Unicode lowercase, including
+By default, JSON-text and declared-native plain keywords use Rust Unicode lowercase, including
 contextual final sigma and expanding lowercase characters. `cased` retains the
 original case for both plain and wildcard keywords. Wildcards instead use the evaluator's
 Unicode regex case folding, translated to explicit RE2 ranges. The two operations

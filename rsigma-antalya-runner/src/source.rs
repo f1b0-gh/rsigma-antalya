@@ -8,7 +8,9 @@ use crate::{
     prepare,
 };
 use antalya_rs::Parameter;
-use rsigma_convert::backends::clickhouse::{ClickHouseBackend, quote_ident, str_literal};
+use rsigma_convert::backends::clickhouse::{
+    ClickHouseBackend, quote_literal_ident as quote_ident, str_literal,
+};
 use rsigma_parser::{SigmaCollection, WindowMode};
 use serde::Serialize;
 use serde_json::Value;
@@ -619,18 +621,19 @@ impl SourceManifest {
                         || name == &self.timestamp
                         || name == &self.tenant_field
                         || payload == Some(name.as_str());
-                    Ok(format!(
-                        "accurateCast({}, {}) AS {}",
-                        quote_ident(name)?,
-                        str_literal(
-                            &if backend.state_fields.values().any(|s| s.column == *name) {
-                                "UInt8".into()
-                            } else {
-                                ty.sql(required)
-                            }
-                        ),
-                        quote_ident(name)?
-                    ))
+                    let state = backend.state_fields.values().any(|s| s.column == *name);
+                    let expected = backend.keyword_fields.as_ref()
+                        .and_then(|fields| fields.get(name)).map(String::as_str)
+                        .or_else(|| state.then_some("UInt8"));
+                    let column = quote_ident(name)?;
+                    // A contract qualifies physical metadata. Validate that type
+                    // before casts can conceal drift, including empty arrays.
+                    let value = match expected {
+                        Some(ty) => format!("tupleElement(({column}, throwIf(toTypeName({column}) != {}, 'RSigma: native keyword column type mismatch')), 1)", str_literal(ty)),
+                        None => column.clone(),
+                    };
+                    let target = expected.map(str::to_owned).unwrap_or_else(|| ty.sql(required));
+                    Ok(format!("accurateCast({value}, {}) AS {column}", str_literal(&target)))
                 })
                 .collect::<Result<Vec<_>, SourceError>>()?;
             branches.push(format!("SELECT {} FROM {relation} WHERE toString({}) = {{rsigma_tenant:String}} AND toUnixTimestamp64Micro(toDateTime64({}, 6, 'UTC')) >= {{rsigma_scan_from:Int64}} AND toUnixTimestamp64Micro(toDateTime64({}, 6, 'UTC')) <= {{rsigma_as_of:Int64}}", projected.join(", "), quote_ident(&self.tenant_field)?, quote_ident(&self.timestamp)?, quote_ident(&self.timestamp)?));

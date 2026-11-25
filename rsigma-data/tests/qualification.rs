@@ -408,3 +408,31 @@ fn input_serialization_limit_preserves_its_cause() -> TestResult {
     assert!(std::error::Error::source(&error).is_some());
     Ok(())
 }
+
+#[test]
+fn native_keywords_qualify_all_logical_fields_and_reject_schema_drift() -> TestResult {
+    let rule = rsigma_parser::parse_sigma_yaml(
+        "title: keywords\nlogsource: {category: test}\ndetection: {sel: [attack], condition: sel}",
+    )?;
+    let q = qualify(&contract(true)?, &rule, &schema(), backend())?;
+    assert!(q.report().is_compatible(), "{:?}", q.report());
+    assert_eq!(q.report().rules[0].fields.len(), 2);
+    let mut columns = schema();
+    columns.remove("user");
+    let q = qualify(&contract(true)?, &rule, &columns, backend())?;
+    assert!(!q.report().is_compatible());
+    assert!(
+        q.report().rules[0]
+            .issues
+            .iter()
+            .any(|i| i.code == "column_missing" && i.field.as_deref() == Some("User"))
+    );
+    let mut restricted = backend();
+    restricted.keyword_field = Some("physical_e".into());
+    assert!(
+        !qualify(&contract(true)?, &rule, &schema(), restricted)?
+            .report()
+            .is_compatible()
+    );
+    Ok(())
+}

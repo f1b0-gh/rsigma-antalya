@@ -225,6 +225,13 @@ pub fn qualify(
         .filter(|f| f.array && !json_text)
         .map(|f| f.column.clone())
         .collect();
+    backend.keyword_fields = (!json_text && requirements.iter().any(|r| r.keywords)).then(|| {
+        contract
+            .fields()
+            .values()
+            .map(|f| (f.column.clone(), f.sql_type()))
+            .collect()
+    });
     backend.canonical_field_refs = true;
     backend.literal_select_fields = true;
     backend.required_fields = contract
@@ -294,13 +301,13 @@ pub fn qualify(
         let required = &requirements[i];
         if json_text {
             crate::nested::check(contract, &rule.detection, r);
-            if required.keywords {
-                if backend.keyword_field.is_some() {
-                    r.issue("execution_profile_unsupported", None);
-                }
-                for name in contract.fields().keys() {
-                    field(contract, columns, name, Use::Predicate, r);
-                }
+        }
+        if required.keywords {
+            if backend.keyword_field.is_some() {
+                r.issue("execution_profile_unsupported", None);
+            }
+            for name in contract.fields().keys() {
+                field(contract, columns, name, Use::Predicate, r);
             }
         }
         if required.unsupported && !json_text {

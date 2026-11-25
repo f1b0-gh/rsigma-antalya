@@ -37,7 +37,7 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         .as_ref()
         .map(|v| rsigma_data::Contract::from_json(&serde_json::to_vec(v)?))
         .transpose()?;
-    let (collection, backend) = if let Some(contract) = &contract {
+    let (collection, mut backend) = if let Some(contract) = &contract {
         if !pipelines.is_empty() {
             return Err(Error::ContractPipeline);
         }
@@ -51,6 +51,9 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
     } else {
         (collection, backend)
     };
+    // The harness adds a projection around each query. Required engine settings
+    // must apply to that outer statement, as they do in runner transport.
+    let query_settings = backend.take_query_settings()?;
     let result =
         rsigma_convert::convert_collection(&backend, &collection, &pipelines, &case.format)?;
     if let Some(reason) = &case.rejection {
@@ -75,6 +78,13 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
     }
     let mut setup =
         "SET output_format_json_quote_64bit_integers=0; SET max_execution_time=20; ".to_string();
+    for (name, value) in query_settings {
+        setup.push_str(&format!(
+            "SET {}={}; ",
+            quote_ident(&name)?,
+            str_literal(&value)
+        ));
+    }
     let defs = if profile == "json" {
         "data JSON".into()
     } else if profile == "json_string" {
@@ -206,6 +216,43 @@ mod tests {
                 output
             )
             .is_err()
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod keyword_settings_tests {
+    #[test]
+    #[ignore = "requires the pinned Docker engine"]
+    fn projected_keyword_queries_keep_guards_under_mixed_conditions() -> crate::Result<()> {
+        let mut case = crate::load_cases()?
+            .into_iter()
+            .find(|c| c.id == "keywords_native_qualified_all")
+            .ok_or(crate::Error::MissingFixture(
+                "keywords_native_qualified_all",
+            ))?;
+        case.rule = case.rule.replace(
+            "  condition: sel",
+            "  bypass: {Message|cased: needle}\n  condition: bypass or sel",
+        );
+        let mut sql = super::convert(&case, "columns")?
+            .ok_or(crate::Error::MissingFixture("native keyword query"))?;
+        let position = sql
+            .rfind("SELECT id FROM (")
+            .ok_or(crate::Error::Arguments("fixture projection missing"))?;
+        sql.insert_str(position, "INSERT INTO events (`timestamp`,id,physical_Message,physical_Tags,state_Tags) VALUES (fromUnixTimestamp64Micro(3),3,'needle',['other'],0);");
+        let dir =
+            std::env::temp_dir().join(format!("rsigma-keyword-settings-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let result = crate::process::execute(&sql, &dir, 1);
+        std::fs::remove_dir_all(&dir)?;
+        let error = result.err().ok_or(crate::Error::Arguments(
+            "malformed state passed projected keyword guard",
+        ))?;
+        assert!(
+            error.to_string().contains("invalid field state/value"),
+            "{error}"
         );
         Ok(())
     }

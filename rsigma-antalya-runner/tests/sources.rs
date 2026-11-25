@@ -258,8 +258,8 @@ fn source_scan_binds_bounds_tenant_and_snapshot_before_authorization() -> Result
     assert_eq!(window.as_of_micros(), 199);
     let mut drafts = prepare_scan(&rules, &source, window)?;
     let draft = drafts.pop().ok_or(TestError::Missing)?;
-    assert!(draft.sql().contains("fixture.`logs.cold`"));
-    assert!(draft.sql().contains("GROUP BY event_id"));
+    assert!(draft.sql().contains("`fixture`.`logs.cold`"));
+    assert!(draft.sql().contains("GROUP BY `event_id`"));
     assert!(!draft.sql().contains("dmz' OR 1=1"));
     assert!(!draft.sql().contains("SETTINGS"));
     assert_eq!(

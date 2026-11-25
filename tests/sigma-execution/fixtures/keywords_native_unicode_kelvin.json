@@ -1,0 +1,74 @@
+{
+  "id": "keywords_native_unicode_kelvin",
+  "description": "Declared native fields: Plain keywords use Rust lowercase, wildcard keywords use Unicode regex folding",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: [\"k\"]\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "k"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": "K"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": "K"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": "x"
+    }
+  ],
+  "schema": {
+    "physical_a": "Nullable(String)"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    }
+  ],
+  "data_contract": {
+    "version": 1,
+    "dataset": "native_keywords",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "a": {
+        "path": [
+          "a"
+        ],
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "column": "physical_a"
+      }
+    }
+  }
+}

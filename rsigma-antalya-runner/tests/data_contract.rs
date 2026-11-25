@@ -178,7 +178,7 @@ fn qualified_json_scan_binds_hot_and_iceberg_payload_schema() -> Result<(), Test
                 assert_eq!(prepared.queries.len(), 1);
                 let query = &prepared.queries[0];
                 assert!(
-                    query.sql().contains("accurateCast(data, 'String')"),
+                    query.sql().contains("accurateCast(`data`, 'String')"),
                     "{}",
                     query.sql()
                 );
