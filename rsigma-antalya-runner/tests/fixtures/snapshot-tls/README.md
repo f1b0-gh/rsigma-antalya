@@ -2,7 +2,7 @@
 
 These three PEM files are copied byte-for-byte from
 `lo-boundaries/crates/lo-gnap/client/tests/fixtures/` to make the adapter's TLS test
-self-contained when CI restores LO's source-only build archive. The private key
+self-contained when restoring LO's source-only build archive. The private key
 is public fixture material. Never use this CA or identity for deployment.
 
 The test supplies this CA explicitly, verifies `localhost`, uses TLS 1.3 and

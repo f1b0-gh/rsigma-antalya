@@ -4,8 +4,8 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
-# CI-only fixture that links rsigma-parser and rsigma-eval into a cdylib and
-# exports a self-test entry point. CI instantiates the module in Wasmtime to
+# Fixture that links rsigma-parser and rsigma-eval into a cdylib and
+# exports a self-test entry point. Instantiate the module in Wasmtime to
 # verify that parsing and evaluation work without JavaScript imports.
 [lib]
 crate-type = ["cdylib"]

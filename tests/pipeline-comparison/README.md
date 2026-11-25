@@ -36,9 +36,10 @@ private IPv4 HTTP endpoint and container naming contract. This is a disposable
 test boundary, not production endpoint authorization. Never supply production
 credentials. Neither tokens nor the fixture's environment are written to reports.
 
-CI runs the Python contracts and Rust driver tests. The live campaign is an
-explicit qualification requiring the externally built Normalizr binary; CI does
-not silently substitute precomputed normalized output.
+Run the Python contracts and Rust driver tests locally. The live campaign is an
+explicit qualification requiring the externally built Normalizr binary; it does
+not substitute precomputed normalized output. This repository has no GitHub
+Actions CI workflows.
 
 ## What is compared
 
