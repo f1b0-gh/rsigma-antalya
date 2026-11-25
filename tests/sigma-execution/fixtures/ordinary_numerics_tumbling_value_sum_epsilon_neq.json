@@ -1,0 +1,25 @@
+{
+  "id": "ordinary_numerics_tumbling_value_sum_epsilon_neq",
+  "description": "Numeric equality follows the evaluator absolute epsilon comparison",
+  "family": "numeric",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: session\ncorrelation:\n  type: value_sum\n  rules: [hit]\n  group-by: [User]\n  timespan: 5s\n  window: tumbling\n  condition: {field: V, neq: 0}\n",
+  "events": [
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 0,
+      "t": 0,
+      "V": "1e-17"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 0,
+  "evaluation": "last",
+  "target": "session",
+  "select": "User, value_sum AS value",
+  "expected": [],
+  "expected_eval": []
+}

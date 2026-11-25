@@ -96,9 +96,11 @@ nonnegative whole-second timestamps, at most 4096 occurrences per intermediate
 group, ten correlation levels including the root and 64 intermediate nodes.
 Two detections may match one event, but their observations of its time and value
 must agree. Child emissions are deduplicated per physical event and propagation
-wave. Invalid numeric strings do not enter numeric state; parsed nonfinite inputs
-and nonfinite computed aggregates are explicitly refused. Empty median/percentile
-state has no aggregate and emits nothing.
+wave. Invalid numeric strings do not enter numeric state. Parsed nonfinite inputs
+remain in sum/average state and establish session anchors; median/percentile
+calculations use only finite inputs. Infinite results retain their comparison
+meaning; NaN results satisfy no threshold. Empty median/percentile state has no
+aggregate and emits nothing.
 
 Chains do not support contribution evidence, per-event output formats, mixed-depth
 intermediate inputs, custom runtime attributes or window overrides. Therefore the
@@ -110,14 +112,19 @@ Exact ordinary sessions allow at most 4096 distinct timestamps per group and
 16384 original hits per numeric session, including excluded inputs. Only retained
 aggregate values advance session anchors. Missing/container distinct keys and
 invalid numeric inputs remain evidence and state-reset triggers; empty
-count/sum/average epochs have zero value and NULL anchors, and empty
+count/sum/average epochs have zero value (negative zero for sum) and NULL anchors, and empty
 median/percentile epochs emit nothing. Numeric parsing preserves signed underflow
 and overflow. Parsed nonfinite values anchor sessions; median/percentile calculations
 exclude them, while sum/average retain them. NaN results satisfy no threshold,
 and infinite results retain their comparison meaning. The runner encodes nonfinite
-aggregate values explicitly as strings. These parser guarantees currently apply
-to exact ordinary sessions; sliding/tumbling and chain numeric parsing still have
-separate limits. Scheduled publication excludes unanchored epochs; anchored
+aggregate values explicitly as strings. These parsing and arithmetic guarantees
+also apply to sliding/tumbling numeric windows and numeric chain intermediates.
+Sum/average preserve signed zero and replay timestamp/textual-ID order. Without
+an unambiguous order, ordinary windows accept equal tied values or a sufficient
+proof that all reductions are exact and finite (also any at-most-two-value input);
+other conflicting ties are refused. Sliding/tumbling retain all occurrences under
+host memory/time budgets, without imposing the numeric session hit cap.
+Scheduled publication excludes unanchored epochs; anchored
 sessions close at `min(last + gap, first + timespan) + 1 microsecond`. A scan whose
 first matching event could connect to an unseen predecessor is refused. Events
 arriving beyond the allowed-lateness policy need explicit host reconciliation.
@@ -150,7 +157,11 @@ if both `{}` and `{"x": null}` were stored as the same SQL NULL, no predicate on
 that column can distinguish their original presence. Likewise, two distinct
 integers rounded to the same Float64, discarded array members/order, or events
 removed by retention cannot be recovered from that storage. Preserve the original
-data or ingest it again using a faithful contract.
+data or ingest it again using a faithful contract. If the original order of
+simultaneous events is lost, SQL cannot reproduce an order-sensitive streaming
+reduction: `(1e16 + 1) - 1e16` yields zero, while `(1e16 - 1e16) + 1` yields one.
+Retain a stable ordering key or establish that the particular reduction is
+independent of order; a fabricated order cannot recover the original result.
 
 A missing referenced rule has no defined detection predicate; a corrupt state
 code has no defined event meaning. Both are input errors, not SQL limitations.

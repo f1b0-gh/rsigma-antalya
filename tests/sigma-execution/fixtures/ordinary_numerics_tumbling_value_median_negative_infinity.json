@@ -1,0 +1,42 @@
+{
+  "id": "ordinary_numerics_tumbling_value_median_negative_infinity",
+  "description": "Nonfinite arithmetic is compared by evaluator semantics and preserved explicitly in output",
+  "family": "numeric",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: session\ncorrelation:\n  type: value_median\n  rules: [hit]\n  group-by: [User]\n  timespan: 5s\n  window: tumbling\n  condition: {field: V, lt: 0}\n",
+  "events": [
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 0,
+      "t": 0,
+      "V": "-1e308"
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 1,
+      "t": 1,
+      "V": "-1e308"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 1,
+  "evaluation": "last",
+  "target": "session",
+  "select": "User, if(isFinite(pct_value), toString(pct_value), if(isNaN(pct_value), 'NaN', if(pct_value > 0, 'Infinity', '-Infinity'))) AS value",
+  "expected": [
+    {
+      "User": "alice",
+      "value": "-Infinity"
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": "-Infinity"
+    }
+  ]
+}

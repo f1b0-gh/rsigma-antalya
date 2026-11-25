@@ -1,0 +1,63 @@
+{
+  "id": "ordinary_numerics_chain_sequence_tumbling_value_sum",
+  "description": "Nonfinite state participates in eviction and resets before a later finite child emission",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation:\n  type: value_sum\n  rules: [a]\n  group-by: [User]\n  timespan: 5s\n  window: tumbling\n  condition: {field: Value, gte: 0}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [User]\n  timespan: 20s\n  condition: {gte: 1}\n",
+  "events": [
+    {
+      "E": "a",
+      "User": "alice",
+      "id": 0,
+      "t": 100,
+      "Value": "Inf"
+    },
+    {
+      "E": "a",
+      "User": "alice",
+      "id": 1,
+      "t": 101,
+      "Value": "-Inf"
+    },
+    {
+      "E": "a",
+      "User": "alice",
+      "id": 2,
+      "t": 106,
+      "Value": "2"
+    },
+    {
+      "E": "a",
+      "User": "alice",
+      "id": 3,
+      "t": 107,
+      "Value": "4"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 107,
+  "select": "User, event_count AS value",
+  "filter": "User='alice'",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ]
+}

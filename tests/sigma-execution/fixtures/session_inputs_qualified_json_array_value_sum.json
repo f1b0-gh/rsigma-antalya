@@ -56,7 +56,7 @@
   "expected": [
     {
       "User": "alice",
-      "value": 0,
+      "value": -0.0,
       "first": null,
       "last": null
     }
@@ -64,7 +64,7 @@
   "expected_eval": [
     {
       "User": "alice",
-      "value": 0
+      "value": -0.0
     }
   ],
   "data_contract": {

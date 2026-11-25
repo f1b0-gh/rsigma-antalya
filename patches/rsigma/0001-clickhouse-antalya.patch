@@ -978,10 +978,10 @@ index 5148846dc4116833aab86989d55b07590eaa2a4a..94e56ade0b8f675f7c8fc4ca70d60ebf
      ///
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..7029952490ad962c223d23953af6b45d7b4ab217
+index 0000000000000000000000000000000000000000..6c461d3b1e1103d3735a70d0ff053104a231b9bb
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1347 @@
+@@ -0,0 +1,1431 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -1291,7 +1291,17 @@ index 0000000000000000000000000000000000000000..7029952490ad962c223d23953af6b45d
 +                None => self.combined_events(rule, pipeline_state)?,
 +            };
 +            let (agg, alias) = self.aggregate(rule)?;
++            let numeric = matches!(
++                rule.correlation_type,
++                CorrelationType::ValueSum
++                    | CorrelationType::ValueAvg
++                    | CorrelationType::ValueMedian
++                    | CorrelationType::ValuePercentile
++            );
 +            match window {
++                WindowMode::Sliding | WindowMode::Tumbling if numeric => {
++                    ordinary_numeric_aggregate(&ctx, &source, rule, alias, window)?
++                }
 +                WindowMode::Tumbling => tumbling_aggregate(&ctx, &source, &agg, alias, &having),
 +                WindowMode::Session => {
 +                    let gap = self.session_gap(rule)?;
@@ -2078,22 +2088,55 @@ index 0000000000000000000000000000000000000000..7029952490ad962c223d23953af6b45d
 +    groups.push("session_id".into());
 +    let group_columns = groups.join(", ");
 +    let entries = "groupArrayIf(16385)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, assumeNotNull(__rsigma_number)), __rsigma_session_valid)";
-+    let ordered = matches!(
++    let ambiguity = numeric_ambiguity(rule);
++    let values = numeric_values(rule);
++    let calculation = numeric_calculation(rule);
++    let having = numeric_having(rule)?;
++    let evidence = if ctx.contributions.is_empty() {
++        ""
++    } else {
++        ", __rsigma_contributions"
++    };
++    Ok(format!(
++        "{}, {}, __rsigma_numeric_groups AS (SELECT {group_columns}, {entries} AS __rsigma_entries, count() AS __rsigma_n, minOrNullIf({ts}, __rsigma_session_valid) AS first_seen, maxOrNullIf({ts}, __rsigma_session_valid) AS last_seen{contributions} FROM sessions{}), \
++         __rsigma_numeric_values AS (SELECT *, if(throwIf(__rsigma_n > 16384 OR ({ambiguity}), 'RSigma: numeric session hit limit or ambiguous event order') = 0, {values}, CAST([] AS Array(Float64))) AS __rsigma_values FROM __rsigma_numeric_groups), \
++         __rsigma_numeric_results AS (SELECT *, {calculation} AS __rsigma_result FROM __rsigma_numeric_values) \
++         SELECT {}session_id, __rsigma_result AS {alias}, first_seen, last_seen{evidence} FROM __rsigma_numeric_results WHERE NOT isNaN(__rsigma_result) AND ({having})",
++        source.trim_end(),
++        exact_session_ctes(ctx, "combined_events", gap_secs, guard),
++        group_by_clause(&groups),
++        ctx.group_select(),
++        ts = ctx.ts,
++        contributions = ctx.contributions,
++    ))
++}
++
++fn numeric_ambiguity(rule: &CorrelationRule) -> String {
++    if matches!(
 +        rule.correlation_type,
 +        CorrelationType::ValueSum | CorrelationType::ValueAvg
-+    );
-+    let ambiguity = if ordered {
-+        " OR length(arrayDistinct(arrayMap(x -> (x.1, x.2), __rsigma_entries))) != length(arrayDistinct(arrayMap(x -> (x.1, x.2, x.4), __rsigma_entries)))"
++    ) {
++        format!(
++            "(length(arrayDistinct(arrayMap(x -> (x.1, x.2), __rsigma_entries))) != length(arrayDistinct(arrayMap(x -> (x.1, x.2, x.4), __rsigma_entries)))) AND NOT ({})",
++            super::numeric::order_independent("arrayMap(x -> x.4, __rsigma_entries)")
++        )
 +    } else {
-+        ""
-+    };
-+    let values = if ordered {
++        "false".into()
++    }
++}
++
++fn numeric_values(rule: &CorrelationRule) -> &'static str {
++    if matches!(
++        rule.correlation_type,
++        CorrelationType::ValueSum | CorrelationType::ValueAvg
++    ) {
 +        "arrayMap(x -> x.4, arraySort(__rsigma_entries))"
 +    } else {
-+        // Nonfinite inputs anchor the session but do not enter percentiles.
-+        // f64::total_cmp orders -0 before +0 among the retained finite values.
 +        "arraySort(x -> (x, if(reinterpretAsUInt64(x) = toUInt64(9223372036854775808), 0, 1)), arrayFilter(x -> isFinite(x), arrayMap(x -> x.4, __rsigma_entries)))"
-+    };
++    }
++}
++
++fn numeric_calculation(rule: &CorrelationRule) -> String {
 +    let rank = match &rule.condition {
 +        CorrelationCondition::Threshold {
 +            percentile: Some(p),
@@ -2106,42 +2149,83 @@ index 0000000000000000000000000000000000000000..7029952490ad962c223d23953af6b45d
 +    );
 +    let low = format!("__rsigma_values[toUInt64(floor({pos})) + 1]");
 +    let high = format!("__rsigma_values[toUInt64(ceil({pos})) + 1]");
-+    let calculation = match rule.correlation_type {
-+        CorrelationType::ValueSum => "arrayFold((a, x) -> a + x, __rsigma_values, toFloat64(0))".into(),
-+        CorrelationType::ValueAvg => "if(empty(__rsigma_values), toFloat64(0), arrayFold((a, x) -> a + x, __rsigma_values, toFloat64(0)) / toFloat64(length(__rsigma_values)))".into(),
++    match rule.correlation_type {
++        CorrelationType::ValueSum => "arrayFold((a, x) -> a + x, __rsigma_values, reinterpretAsFloat64(toUInt64(9223372036854775808)))".into(),
++        CorrelationType::ValueAvg => "if(empty(__rsigma_values), toFloat64(0), arrayFold((a, x) -> a + x, __rsigma_values, reinterpretAsFloat64(toUInt64(9223372036854775808))) / toFloat64(length(__rsigma_values)))".into(),
 +        CorrelationType::ValueMedian => "if(modulo(length(__rsigma_values), 2) = 0, (__rsigma_values[intDiv(length(__rsigma_values), 2)] + __rsigma_values[intDiv(length(__rsigma_values), 2) + 1]) / toFloat64(2), __rsigma_values[intDiv(length(__rsigma_values), 2) + 1])".into(),
 +        _ => format!("if(floor({pos}) = ceil({pos}), {low}, {low} + ({pos} - floor({pos})) * ({high} - {low}))"),
-+    };
-+    let mut having = numeric_session_threshold(&rule.condition)?;
++    }
++}
++
++fn numeric_having(rule: &CorrelationRule) -> Result<String> {
++    let mut having = numeric_threshold(&rule.condition)?;
 +    if matches!(
 +        rule.correlation_type,
 +        CorrelationType::ValueMedian | CorrelationType::ValuePercentile
 +    ) {
 +        having.push_str(" AND notEmpty(__rsigma_values)");
 +    }
++    Ok(having)
++}
++
++/// Ordinary numeric windows retain every occurrence and use the engine's memory
++/// and time budgets. The session hit cap must not truncate or limit these arrays.
++fn ordinary_numeric_aggregate(
++    ctx: &Ctx,
++    source: &str,
++    rule: &CorrelationRule,
++    alias: &str,
++    window: WindowMode,
++) -> Result<String> {
++    let tumbling = window == WindowMode::Tumbling;
++    let bucket = if tumbling {
++        format!("{} AS correlation_bucket, ", ctx.bucket())
++    } else {
++        String::new()
++    };
++    let bucket_output = if tumbling { "correlation_bucket, " } else { "" };
++    let mut groups = ctx.group_exprs.clone();
++    if tumbling {
++        groups.push("correlation_bucket".into());
++    }
++    let group_prefix = if ctx.group_exprs.is_empty() {
++        String::new()
++    } else {
++        format!("{}, ", ctx.group_exprs.join(", "))
++    };
++    let recent = if tumbling {
++        String::new()
++    } else {
++        format!(" WHERE {}", ctx.recent())
++    };
++    let number = super::numeric::parse_float("__rsigma_value_0");
++    let entries = "groupArrayIf((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, assumeNotNull(__rsigma_number)), isNotNull(__rsigma_number))";
++    let ambiguity = numeric_ambiguity(rule);
++    let values = numeric_values(rule);
++    let calculation = numeric_calculation(rule);
++    let having = numeric_having(rule)?;
 +    let evidence = if ctx.contributions.is_empty() {
 +        ""
 +    } else {
 +        ", __rsigma_contributions"
 +    };
 +    Ok(format!(
-+        "{}, {}, __rsigma_numeric_groups AS (SELECT {group_columns}, {entries} AS __rsigma_entries, count() AS __rsigma_n, minOrNullIf({ts}, __rsigma_session_valid) AS first_seen, maxOrNullIf({ts}, __rsigma_session_valid) AS last_seen{contributions} FROM sessions{}), \
-+         __rsigma_numeric_values AS (SELECT *, if(throwIf(__rsigma_n > 16384{ambiguity}, 'RSigma: numeric session hit limit or ambiguous event order') = 0, {values}, CAST([] AS Array(Float64))) AS __rsigma_values FROM __rsigma_numeric_groups), \
++        "{}, __rsigma_numeric_inputs AS (SELECT *, {number} AS __rsigma_number FROM combined_events{recent}), \
++         __rsigma_numeric_groups AS (SELECT {bucket}{group_prefix}{entries} AS __rsigma_entries, count() AS __rsigma_n{contributions} FROM __rsigma_numeric_inputs{}), \
++         __rsigma_numeric_values AS (SELECT *, if(throwIf({ambiguity}, 'RSigma: numeric window has ambiguous event order') = 0, {values}, CAST([] AS Array(Float64))) AS __rsigma_values FROM __rsigma_numeric_groups), \
 +         __rsigma_numeric_results AS (SELECT *, {calculation} AS __rsigma_result FROM __rsigma_numeric_values) \
-+         SELECT {}session_id, __rsigma_result AS {alias}, first_seen, last_seen{evidence} FROM __rsigma_numeric_results WHERE NOT isNaN(__rsigma_result) AND ({having})",
++         SELECT {bucket_output}{}__rsigma_result AS {alias}{evidence} FROM __rsigma_numeric_results WHERE __rsigma_n > 0 AND NOT isNaN(__rsigma_result) AND ({having})",
 +        source.trim_end(),
-+        exact_session_ctes(ctx, "combined_events", gap_secs, guard),
 +        group_by_clause(&groups),
 +        ctx.group_select(),
-+        ts = ctx.ts,
 +        contributions = ctx.contributions,
 +    ))
 +}
 +
-+fn numeric_session_threshold(condition: &CorrelationCondition) -> Result<String> {
++fn numeric_threshold(condition: &CorrelationCondition) -> Result<String> {
 +    let CorrelationCondition::Threshold { predicates, .. } = condition else {
 +        return Err(ConvertError::UnsupportedCorrelation(
-+            "numeric sessions require threshold predicates".into(),
++            "numeric correlations require threshold predicates".into(),
 +        ));
 +    };
 +    Ok(predicates
@@ -2681,17 +2765,17 @@ index 0000000000000000000000000000000000000000..8ce4c4e590c31e35719ad17a3f1277da
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4442ec6727e559ab9f124d32706b53435afec279
+index 0000000000000000000000000000000000000000..f097704a23789056ced12643ff172784e2e48ef7
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,129 @@
 +//! Replay intermediate count/distinct/numeric state before emitting child occurrences.
 +use super::{
-+    ClickHouseBackend, CorrelationError, distinct_key, group_by_clause, numeric_session_threshold,
-+    threshold,
++    ClickHouseBackend, CorrelationError, distinct_key, group_by_clause, numeric_calculation,
++    numeric_threshold, threshold,
 +};
 +use crate::error::Result;
-+use rsigma_parser::{CorrelationCondition, CorrelationRule, CorrelationType, WindowMode};
++use rsigma_parser::{CorrelationRule, CorrelationType, WindowMode};
 +
 +pub(super) fn replay(
 +    backend: &ClickHouseBackend,
@@ -2712,33 +2796,34 @@ index 0000000000000000000000000000000000000000..4442ec6727e559ab9f124d32706b5343
 +    } else {
 +        "''".into()
 +    };
++    let parsed_input;
++    let input = if count || distinct {
++        input
++    } else {
++        parsed_input = format!(
++            "SELECT *, {} AS __chain_number FROM ({input})",
++            super::super::numeric::parse_float("__rsigma_value_0")
++        );
++        &parsed_input
++    };
 +    let number = if count || distinct {
 +        "toFloat64(0)"
 +    } else {
-+        "toFloat64OrNull(__rsigma_value_0)"
++        "__chain_number"
 +    };
 +    let valid = if count {
 +        "true".into()
 +    } else if distinct {
 +        format!("isNotNull({key})")
 +    } else {
-+        format!(
-+            "isNotNull({number}) AND isFinite({number}) AND match(ifNull(__rsigma_value_0, ''), '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$')"
-+        )
-+    };
-+    let nonfinite_guard = if count || distinct {
-+        String::new()
-+    } else {
-+        format!(
-+            " + throwIf(countIf((isNotNull({number}) AND NOT isFinite({number})) OR match(ifNull(__rsigma_value_0, ''), '(?i)^[+-]?(inf(inity)?|nan)$') OR (isNull({number}) AND match(ifNull(__rsigma_value_0, ''), '^[+-]?(?:[0-9]+(?:[.][0-9]*)?|[.][0-9]+)(?:[eE][+-]?[0-9]+)?$'))) > 0, 'RSigma: nonfinite intermediate input')"
-+        )
++        format!("isNotNull({number})")
 +    };
 +    let entries = format!(
 +        "groupArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, ifNull({key}, ''), ifNull({number}, toFloat64(0)), toUInt8({valid})))"
 +    );
 +    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR toUnixTimestamp64Micro(__rsigma_timestamp) < 0 OR modulo(toUnixTimestamp64Micro(__rsigma_timestamp), 1000000) != 0) > 0";
 +    let guarded = format!(
-+        "SELECT {prefix}if(throwIf(count() > 4096 OR {invalid} OR length(arrayDistinct(arrayMap(e -> (e.2,e.3), {entries}))) != count() OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != length(arrayDistinct(arrayMap(e -> (e.1,e.2,e.4,reinterpretAsUInt64(e.5),e.6), {entries}))), 'RSigma: chain input exceeds capacity or has invalid replay identity/time'){nonfinite_guard} = 0, arraySort({entries}), CAST([] AS Array(Tuple(Int64,String,String,String,Float64,UInt8)))) AS __chain_entries FROM ({input}){}",
++        "SELECT {prefix}if(throwIf(count() > 4096 OR {invalid} OR length(arrayDistinct(arrayMap(e -> (e.2,e.3), {entries}))) != count() OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != length(arrayDistinct(arrayMap(e -> (e.1,e.2,e.4,reinterpretAsUInt64(e.5),e.6), {entries}))), 'RSigma: chain input exceeds capacity or has invalid replay identity/time') = 0, arraySort({entries}), CAST([] AS Array(Tuple(Int64,String,String,String,Float64,UInt8)))) AS __chain_entries FROM ({input}){}",
 +        group_by_clause(groups)
 +    );
 +    let window = i64::try_from(rule.timespan.seconds.checked_mul(1_000_000).ok_or(
@@ -2771,17 +2856,15 @@ index 0000000000000000000000000000000000000000..4442ec6727e559ab9f124d32706b5343
 +    } else if distinct {
 +        "toFloat64(length(arrayDistinct(arrayMap(t -> t.2, q))))".into()
 +    } else {
-+        numeric(rule)?
++        numeric(rule)
 +    };
-+    let value = format!(
-+        "if(throwIf(NOT isFinite({aggregate}), 'RSigma: nonfinite intermediate aggregate') = 0, {aggregate}, toFloat64(0))"
-+    );
++    let value = aggregate;
 +    let emitted = format!("arrayPushBack(a.2,(e.1,e.2,{value}))");
 +    let emitted = if matches!(
 +        rule.correlation_type,
 +        CorrelationType::ValueMedian | CorrelationType::ValuePercentile
 +    ) {
-+        format!("if(empty(q), a.2, {emitted})")
++        format!("if(arrayExists(t -> isFinite(t.3), q), {emitted}, a.2)")
 +    } else {
 +        emitted
 +    };
@@ -2791,49 +2874,29 @@ index 0000000000000000000000000000000000000000..4442ec6727e559ab9f124d32706b5343
 +    let having = if count || distinct {
 +        threshold(&rule.condition, "__chain_alert.3")?
 +    } else {
-+        numeric_session_threshold(&rule.condition)?.replace("__rsigma_result", "__chain_alert.3")
++        numeric_threshold(&rule.condition)?.replace("__rsigma_result", "__chain_alert.3")
 +    };
 +    // Upstream propagates each fired child once per physical event and wave.
 +    Ok(format!(
-+        "SELECT DISTINCT {prefix}fromUnixTimestamp64Micro(__chain_alert.1) AS __rsigma_timestamp, CAST(__chain_alert.2 AS Nullable(String)) AS __rsigma_event_id FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE {having}"
++        "SELECT DISTINCT {prefix}fromUnixTimestamp64Micro(__chain_alert.1) AS __rsigma_timestamp, CAST(__chain_alert.2 AS Nullable(String)) AS __rsigma_event_id FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having})"
 +    ))
 +}
-+fn numeric(rule: &CorrelationRule) -> Result<String> {
++fn numeric(rule: &CorrelationRule) -> String {
 +    let values = "arrayMap(t -> t.3, q)";
-+    let sum = format!("arrayFold((s,x) -> s+x, {values}, toFloat64(0))");
-+    let sorted = format!(
-+        "arraySort(x -> (x, if(reinterpretAsUInt64(x) = toUInt64(9223372036854775808),0,1)), {values})"
-+    );
-+    let result = match rule.correlation_type {
-+        CorrelationType::ValueSum => sum,
-+        CorrelationType::ValueAvg => {
-+            format!("if(empty(q),toFloat64(0),{sum}/toFloat64(length(q)))")
-+        }
-+        CorrelationType::ValueMedian => format!(
-+            "if(empty(q),toFloat64(0),if(modulo(length(q),2)=0, ({sorted}[intDiv(length(q),2)]+{sorted}[intDiv(length(q),2)+1])/toFloat64(2), {sorted}[intDiv(length(q),2)+1]))"
-+        ),
-+        CorrelationType::ValuePercentile => {
-+            let rank = match &rule.condition {
-+                CorrelationCondition::Threshold {
-+                    percentile: Some(p),
-+                    ..
-+                } => (*p).min(100) as f64 / 100.0,
-+                _ => 0.5,
-+            };
-+            let pos = format!("toFloat64({rank})*toFloat64(greatest(toInt64(length(q))-1,0))");
-+            let lo = format!("{sorted}[toUInt64(floor({pos}))+1]");
-+            let hi = format!("{sorted}[toUInt64(ceil({pos}))+1]");
-+            format!(
-+                "if(empty(q),toFloat64(0),if(floor({pos})=ceil({pos}),{lo},{lo}+({pos}-floor({pos}))*({hi}-{lo})))"
-+            )
-+        }
-+        _ => {
-+            return Err(super::chain::unsupported(
-+                "unsupported intermediate aggregate",
-+            ));
-+        }
++    let values = if matches!(
++        rule.correlation_type,
++        CorrelationType::ValueSum | CorrelationType::ValueAvg
++    ) {
++        values.into()
++    } else {
++        format!(
++            "arraySort(x -> (x, if(reinterpretAsUInt64(x) = toUInt64(9223372036854775808), 0, 1)), arrayFilter(x -> isFinite(x), {values}))"
++        )
 +    };
-+    Ok(result)
++    format!(
++        "arrayElement(arrayMap(__rsigma_values -> {}, [{values}]), 1)",
++        numeric_calculation(rule)
++    )
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs b/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs
 new file mode 100644
@@ -5608,10 +5671,10 @@ index 0000000000000000000000000000000000000000..f58143bac82a76a322b73ee5e61773a6
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/numeric.rs b/crates/rsigma-convert/src/backends/clickhouse/numeric.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..581399bde6bdcce88f16d0f536214c0a6d262c16
+index 0000000000000000000000000000000000000000..944137898d3e823ce7c295a20caa6a12193f9f0b
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/numeric.rs
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,115 @@
 +//! Rust-compatible decimal parsing for correlation state, including signed
 +//! underflow and overflow. Invalid syntax remains SQL NULL, distinct from NaN.
 +
@@ -5685,6 +5748,47 @@ index 0000000000000000000000000000000000000000..581399bde6bdcce88f16d0f536214c0a
 +        &format!("ifNull({value}, '')"),
 +        result,
 +    )
++}
++
++/// A sufficient proof that a sum is independent of event order. Every finite
++/// input is an integer multiple of a common binary quantum. If the sum of the
++/// absolute integer coefficients fits 53 bits and remains finite, every partial
++/// sum is exactly representable. Otherwise preserve the event-order guard.
++pub(super) fn order_independent(values: &str) -> String {
++    // Two additions from Rust's -0 identity commute, including signed zeros
++    // and infinities (NaN results are subsequently excluded by the threshold).
++    let result = "length(__rsigma_exact_values) <= 2 OR (arrayAll(x -> isFinite(x), __rsigma_exact_values) AND __rsigma_exact_units <= toInt128(9007199254740992) AND isFinite(toFloat64(__rsigma_exact_units) * exp2(toFloat64(__rsigma_exact_quantum))))".to_owned();
++    // Saturate each term before summing: even UInt64::MAX entries then fit
++    // Int128. Clamp shifts independently of IF short-circuit evaluation.
++    let units = "arraySum(arrayMap(x -> if(x.1 = 0, toInt128(0), if(x.2 - __rsigma_exact_quantum > 53, toInt128(9007199254740993), least(toInt128(9007199254740993), bitShiftLeft(toInt128(x.1), toUInt8(greatest(0, least(53, x.2 - __rsigma_exact_quantum))))))), __rsigma_exact_parts))";
++    let result = bind("__rsigma_exact_units", units, result);
++    let result = bind(
++        "__rsigma_exact_quantum",
++        "least(toInt32(1023), arrayMin(arrayMap(x -> x.2, __rsigma_exact_parts)))",
++        result,
++    );
++    let part = bind("__rsigma_exact_trailing", "toInt32(bitCount(bitXor(greatest(__rsigma_exact_significand, toUInt64(1)), greatest(__rsigma_exact_significand, toUInt64(1)) - 1))) - 1", "(bitShiftRight(__rsigma_exact_significand, toUInt8(__rsigma_exact_trailing)), if(__rsigma_exact_significand = 0, toInt32(2048), if(__rsigma_exact_exponent = 0, toInt32(-1074), __rsigma_exact_exponent - 1075) + __rsigma_exact_trailing))".to_owned());
++    let part = bind(
++        "__rsigma_exact_significand",
++        "bitAnd(__rsigma_exact_bits, toUInt64(4503599627370495)) + if(__rsigma_exact_exponent = 0, toUInt64(0), toUInt64(4503599627370496))",
++        part,
++    );
++    let part = bind(
++        "__rsigma_exact_exponent",
++        "toInt32(bitAnd(bitShiftRight(__rsigma_exact_bits, 52), toUInt64(2047)))",
++        part,
++    );
++    let part = bind(
++        "__rsigma_exact_bits",
++        "reinterpretAsUInt64(__rsigma_exact_value)",
++        part,
++    );
++    let result = bind(
++        "__rsigma_exact_parts",
++        &format!("arrayMap(__rsigma_exact_value -> {part}, __rsigma_exact_values)"),
++        result,
++    );
++    bind("__rsigma_exact_values", values, result)
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/re2.rs b/crates/rsigma-convert/src/backends/clickhouse/re2.rs
 new file mode 100644
@@ -6224,7 +6328,7 @@ index 0000000000000000000000000000000000000000..ba5ad4595af1c5d39a8a014abfb55725
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/tests.rs b/crates/rsigma-convert/src/backends/clickhouse/tests.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9a2d7436cd56036d3feaf7e7a6fcc2310f734046
+index 0000000000000000000000000000000000000000..3a2c1552a44c17aba0ece9418243eb9171c23362
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/tests.rs
 @@ -0,0 +1,710 @@
@@ -6885,13 +6989,13 @@ index 0000000000000000000000000000000000000000..9a2d7436cd56036d3feaf7e7a6fcc231
 +}
 +
 +#[test]
-+fn value_aggregates_cast_to_numbers() -> TestResult<()> {
++fn numeric_window_projections_and_percentile_rank_are_preserved() -> TestResult<()> {
 +    let yaml = COUNT
 +        .replace("type: event_count", "type: value_sum")
 +        .replace("{gte: 10}", "{gt: 1000, field: Bytes}");
 +    let q = convert(&yaml)?;
 +    assert!(
-+        q[0].contains("ifNull(sum(toFloat64OrNull(__rsigma_value_0)), 0) AS value_sum"),
++        q[0].contains("__rsigma_result AS value_sum") && q[0].contains("AS __rsigma_number"),
 +        "{}",
 +        q[0]
 +    );
@@ -6901,7 +7005,7 @@ index 0000000000000000000000000000000000000000..9a2d7436cd56036d3feaf7e7a6fcc231
 +        .replace("{gte: 10}", "{gt: 1000, field: Bytes, percentile: 90}");
 +    let q = convert(&yaml)?;
 +    assert!(
-+        q[0].contains("quantileExactInclusive(0.9)(if(isFinite(toFloat64OrNull(__rsigma_value_0)), toFloat64OrNull(__rsigma_value_0), NULL)) AS pct_value"),
++        q[0].contains("toFloat64(0.9)") && q[0].contains("__rsigma_result AS pct_value"),
 +        "{}",
 +        q[0]
 +    );
@@ -7203,10 +7307,10 @@ index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c
                  .into_iter()
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..41c4f0d1054220f6c98940f5c8691323bad8ce29
+index 0000000000000000000000000000000000000000..20b7fa4b581a2ccd09e37a7479e7f30712182bbb
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2585 @@
+@@ -0,0 +1,2587 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -7254,6 +7358,8 @@ index 0000000000000000000000000000000000000000..41c4f0d1054220f6c98940f5c8691323
 +mod field_state;
 +#[path = "clickhouse_regressions/json_text.rs"]
 +mod json_text;
++#[path = "clickhouse_regressions/ordinary_numeric.rs"]
++mod ordinary_numeric;
 +#[path = "clickhouse_regressions/sessions.rs"]
 +mod sessions;
 +#[path = "clickhouse_regressions/structured.rs"]
@@ -9794,10 +9900,10 @@ index 0000000000000000000000000000000000000000..41c4f0d1054220f6c98940f5c8691323
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3452c35dbf3ebca7e948b5ec015c8d7f14a9529f
+index 0000000000000000000000000000000000000000..db01086431dcc735951022ec5dcd113dbf8103a1
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,293 @@
 +use super::*;
 +
 +fn yaml() -> &'static str {
@@ -10032,7 +10138,7 @@ index 0000000000000000000000000000000000000000..3452c35dbf3ebca7e948b5ec015c8d7f
 +
 +#[test]
 +#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
-+fn numeric_intermediate_nonfinite_inputs_are_explicit_refusals() -> TestResult<()> {
++fn numeric_intermediate_nonfinite_inputs_preserve_threshold_semantics() -> TestResult<()> {
 +    for kind in ["value_sum", "value_avg", "value_median", "value_percentile"] {
 +        let yaml = yaml()
 +            .replacen("type: event_count", &format!("type: {kind}"), 1)
@@ -10052,10 +10158,19 @@ index 0000000000000000000000000000000000000000..3452c35dbf3ebca7e948b5ec015c8d7f
 +            .and_then(|r| r.queries.first())
 +            .ok_or(TestError::Missing("root"))?;
 +        for value in ["1e999", "inf", "-inf", "NaN"] {
-+            let error=execute(&format!("CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),id String,E String,User String,Value String) ENGINE=Memory;INSERT INTO security_events VALUES(fromUnixTimestamp64Micro(1000000),'1','a','alice',{});SELECT * FROM ({q});",rsigma_convert::backends::clickhouse::str_literal(value))).err().ok_or(TestError::Missing("nonfinite input refusal"))?;
-+            assert!(
-+                error.to_string().contains("nonfinite intermediate input"),
-+                "{error}"
++            let expected =
++                if matches!(kind, "value_sum" | "value_avg") && matches!(value, "1e999" | "inf") {
++                    "1\n"
++                } else {
++                    "0\n"
++                };
++            assert_eq!(
++                execute(&format!(
++                    "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),id String,E String,User String,Value String) ENGINE=Memory;INSERT INTO security_events VALUES(fromUnixTimestamp64Micro(1000000),'1','a','alice',{});SELECT count() FROM ({q});",
++                    rsigma_convert::backends::clickhouse::str_literal(value)
++                ))?,
++                expected,
++                "{kind}/{value}"
 +            );
 +        }
 +    }
@@ -10785,12 +10900,208 @@ index 0000000000000000000000000000000000000000..2102ae1676861fab2b4da32d070996a4
 +    }
 +    Ok(())
 +}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs b/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c70d7003c879dd0d2387ecd5840cdbc5ebb8c4b0
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs
+@@ -0,0 +1,190 @@
++use super::*;
++
++fn rule(kind: &str, window: &str) -> String {
++    format!(
++        "title: hit\nname: hit\nlogsource: {{category: test}}\ndetection: {{s: {{E: match}}, condition: s}}\n---\ntitle: numeric\ncorrelation:\n  type: {kind}\n  rules: [hit]\n  timespan: 10s\n  window: {window}\n  condition: {{field: V, gte: 0}}\n"
++    )
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn ordinary_numeric_global_windows_distinguish_empty_source_and_invalid_values() -> TestResult<()> {
++    for window in ["sliding", "tumbling"] {
++        for kind in ["value_sum", "value_avg", "value_median", "value_percentile"] {
++            let query = one_query(
++                &rule(kind, window),
++                "default",
++                &[("as_of_unix_micros", "1000000")],
++            )?;
++            let expected = if matches!(kind, "value_sum" | "value_avg") {
++                "0\n1\n"
++            } else {
++                "0\n0\n"
++            };
++            assert_eq!(
++                execute(&format!(
++                    "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),E String,V String) ENGINE=Memory; SELECT count() FROM ({query}); INSERT INTO security_events VALUES (fromUnixTimestamp64Micro(0),'match','invalid'); SELECT count() FROM ({query});"
++                ))?,
++                expected,
++                "{window}/{kind}"
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn ordinary_numeric_windows_keep_more_than_session_hit_capacity() -> TestResult<()> {
++    for window in ["sliding", "tumbling"] {
++        let query = one_query(
++            &rule("value_sum", window),
++            "default",
++            &[("as_of_unix_micros", "1000000")],
++        )?;
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),E String,V String) ENGINE=Memory; INSERT INTO security_events SELECT fromUnixTimestamp64Micro(0),'match','1' FROM numbers(20000); SELECT value_sum FROM ({query});"
++            ))?,
++            "20000\n"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_windows_accept_provably_order_independent_ties() -> TestResult<()> {
++    for window in ["sliding", "tumbling", "session"] {
++        let yaml = if window == "session" {
++            rule("value_sum", window).replace("window: session", "window: session\n  gap: 3s")
++        } else {
++            rule("value_sum", window)
++        };
++        let query = one_query(&yaml, "default", &[("as_of_unix_micros", "1000000")])?;
++        let cases: &[&[&str]] = &[
++            &["1", "2", "3"],
++            &["0.5", "0.25", "0.125"],
++            &["5e-324", "1e-323", "2e-323"],
++            &["1", "-0.5", "0.25"],
++            &["9007199254740990", "1", "1"],
++            &["1e308", "-1e308"],
++            &["1e308", "1e308"],
++            &["inf", "2"],
++        ];
++        for values in cases {
++            let expected: f64 = values
++                .iter()
++                .map(|value| value.parse::<f64>())
++                .collect::<Result<Vec<_>, _>>()?
++                .iter()
++                .sum();
++            let rows = values
++                .iter()
++                .map(|value| format!("(fromUnixTimestamp64Micro(0),'match','{value}')"))
++                .collect::<Vec<_>>()
++                .join(",");
++            assert_eq!(
++                execute(&format!(
++                    "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),E String,V String) ENGINE=Memory; INSERT INTO security_events VALUES {rows}; SELECT reinterpretAsUInt64(value_sum) FROM ({query});"
++                ))?,
++                format!("{}\n", expected.to_bits()),
++                "{window}/{values:?}"
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_sum_and_average_preserve_evaluator_signed_zero() -> TestResult<()> {
++    let cases: &[&[&str]] = &[
++        &["invalid"],
++        &["-0"],
++        &["-1e-999"],
++        &["-0", "-0"],
++        &["0", "-0"],
++    ];
++    for window in ["sliding", "tumbling", "session"] {
++        for kind in ["value_sum", "value_avg"] {
++            let yaml = rule(kind, window).replace("  timespan:", "  group-by: [User]\n  timespan:");
++            let yaml = if window == "session" {
++                yaml.replace("window: session", "window: session\n  gap: 3s")
++            } else {
++                yaml
++            };
++            let query = one_query(&yaml, "default", &[("as_of_unix_micros", "1000000")])?;
++            let mut rows = Vec::new();
++            let mut expected = String::new();
++            for (group, values) in cases.iter().enumerate() {
++                let parsed: Vec<f64> = values
++                    .iter()
++                    .filter_map(|value| value.parse().ok())
++                    .collect();
++                let sum: f64 = parsed.iter().sum();
++                let result = if kind == "value_sum" {
++                    sum
++                } else if parsed.is_empty() {
++                    0.0
++                } else {
++                    sum / parsed.len() as f64
++                };
++                expected.push_str(&format!("{group}\t{}\n", result.to_bits()));
++                rows.extend(values.iter().map(|value| {
++                    format!("(fromUnixTimestamp64Micro(0),'match','{group}','{value}')")
++                }));
++            }
++            assert_eq!(
++                execute(&format!(
++                    "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),E String,User String,V String) ENGINE=Memory; INSERT INTO security_events VALUES {}; SELECT User,reinterpretAsUInt64({kind}) FROM ({query}) ORDER BY User;",
++                    rows.join(",")
++                ))?,
++                expected,
++                "{window}/{kind}"
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_windows_keep_order_guards_for_rounding_and_overflow() -> TestResult<()> {
++    for window in ["sliding", "tumbling", "session"] {
++        for kind in ["value_sum", "value_avg"] {
++            let yaml = rule(kind, window);
++            let yaml = if window == "session" {
++                yaml.replace("window: session", "window: session\n  gap: 3s")
++            } else {
++                yaml
++            };
++            let query = one_query(&yaml, "default", &[("as_of_unix_micros", "1000000")])?;
++            for values in [
++                ["1e16", "1", "-1e16"],
++                [
++                    "8.98846567431158e307",
++                    "8.98846567431158e307",
++                    "-8.98846567431158e307",
++                ],
++                [
++                    "1.7976931348623157e308",
++                    "5e-324",
++                    "-1.7976931348623157e308",
++                ],
++            ] {
++                let rows = values
++                    .iter()
++                    .map(|value| format!("(fromUnixTimestamp64Micro(0),'match','{value}')"))
++                    .collect::<Vec<_>>()
++                    .join(",");
++                let error = execute(&format!("CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),E String,V String) ENGINE=Memory; INSERT INTO security_events VALUES {rows}; SELECT {kind} FROM ({query});")).err().ok_or(TestError::Missing("ambiguous numeric order refusal"))?;
++                assert!(
++                    error.to_string().contains("ambiguous event order"),
++                    "{window}/{kind}/{values:?}: {error}"
++                );
++            }
++        }
++    }
++    Ok(())
++}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..453dd2021e79ac473b8d699be1c8a568430ace56
+index 0000000000000000000000000000000000000000..491ef29920fce6b5d3e2e3cefc6665c63753ddaa
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs
-@@ -0,0 +1,472 @@
+@@ -0,0 +1,486 @@
 +use super::*;
 +
 +fn rule(kind: &str) -> String {
@@ -10806,7 +11117,7 @@ index 0000000000000000000000000000000000000000..453dd2021e79ac473b8d699be1c8a568
 +
 +#[test]
 +#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
-+fn exact_numeric_session_parser_preserves_rust_float_bits() -> TestResult<()> {
++fn numeric_windows_preserve_rust_float_bits_and_session_anchors() -> TestResult<()> {
 +    let mut inputs: Vec<String> = [
 +        "0",
 +        "-0",
@@ -10901,12 +11212,26 @@ index 0000000000000000000000000000000000000000..453dd2021e79ac473b8d699be1c8a568
 +            expected.push_str(&format!("{index:04}\t{}\n", parsed.to_bits()));
 +        }
 +    }
-+    assert_eq!(
-+        execute(&format!(
-+            "{setup}; SELECT User,reinterpretAsUInt64(pct_value) FROM ({query}) ORDER BY User;"
-+        ))?,
-+        expected
-+    );
++    for window in ["session", "sliding", "tumbling"] {
++        let query = if window == "session" {
++            query.clone()
++        } else {
++            one_query(
++                &rule("value_median")
++                    .replace("gte: 1", "neq: 1")
++                    .replace("window: session\n  gap: 3s", &format!("window: {window}")),
++                "default",
++                &[("as_of_unix_micros", "1000000")],
++            )?
++        };
++        assert_eq!(
++            execute(&format!(
++                "{setup}; SELECT User,reinterpretAsUInt64(pct_value) FROM ({query}) ORDER BY User;"
++            ))?,
++            expected,
++            "{window}"
++        );
++    }
 +    // A percentile drops nonfinite calculation values, so its scalar output
 +    // alone cannot distinguish them from NULL. They must still anchor state:
 +    // a finite hit after the gap belongs to epoch 2, not the initial empty epoch.
@@ -11108,12 +11433,12 @@ index 0000000000000000000000000000000000000000..453dd2021e79ac473b8d699be1c8a568
 +    for (kind, input, reason) in [
 +        (
 +            "value_sum",
-+            "(0,'alice','a',1),(0,'alice','a',2)",
++            "(0,'alice','a',1e16),(0,'alice','a',1),(0,'alice','a',-1e16)",
 +            "ambiguous event order",
 +        ),
 +        (
 +            "value_avg",
-+            "(0,'alice','a',1),(0,'alice','a',2)",
++            "(0,'alice','a',1e16),(0,'alice','a',1),(0,'alice','a',-1e16)",
 +            "ambiguous event order",
 +        ),
 +    ] {
@@ -11161,10 +11486,10 @@ index 0000000000000000000000000000000000000000..453dd2021e79ac473b8d699be1c8a568
 +    )?;
 +    for (count, ok) in [(16384, true), (16385, false)] {
 +        let result = execute(&format!(
-+            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value String) ENGINE=Memory; INSERT INTO security_events SELECT fromUnixTimestamp64Micro(0),'alice','a','invalid' FROM numbers({count}); SELECT value_sum,isNull(first_seen),isNull(last_seen) FROM ({query});"
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value String) ENGINE=Memory; INSERT INTO security_events SELECT fromUnixTimestamp64Micro(0),'alice','a','invalid' FROM numbers({count}); SELECT reinterpretAsUInt64(value_sum),isNull(first_seen),isNull(last_seen) FROM ({query});"
 +        ));
 +        if ok {
-+            assert_eq!(result?, "0\t1\t1\n");
++            assert_eq!(result?, "9223372036854775808\t1\t1\n");
 +        } else {
 +            assert!(
 +                result

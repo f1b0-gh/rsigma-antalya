@@ -1,0 +1,32 @@
+{
+  "id": "ordinary_numerics_chain_session_value_sum_nan",
+  "description": "Intermediate numeric replay preserves nonfinite classification and signed underflow without changing propagation",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation:\n  type: value_sum\n  rules: [a]\n  group-by: [User]\n  timespan: 10s\n  window: session\n  gap: 3s\n  condition: {field: Value, neq: 0}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [User]\n  timespan: 20s\n  condition: {gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": "NaN"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 100,
+  "select": "User, event_count AS value",
+  "filter": "User='alice'",
+  "expected": [],
+  "expected_eval": []
+}

@@ -1,0 +1,32 @@
+{
+  "id": "ordinary_numerics_sliding_value_sum_nan_gt",
+  "description": "NaN aggregate satisfies no evaluator threshold, including neq",
+  "family": "numeric",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: session\ncorrelation:\n  type: value_sum\n  rules: [hit]\n  group-by: [User]\n  timespan: 5s\n  window: sliding\n  condition: {field: V, gt: 0}\n",
+  "events": [
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 0,
+      "t": 0,
+      "V": "Inf"
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 1,
+      "t": 1,
+      "V": "-Inf"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 1,
+  "evaluation": "last",
+  "target": "session",
+  "select": "User, value_sum AS value",
+  "expected": [],
+  "expected_eval": []
+}

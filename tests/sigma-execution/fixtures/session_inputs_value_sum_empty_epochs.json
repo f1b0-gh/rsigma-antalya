@@ -64,7 +64,7 @@
     },
     {
       "User": "alice",
-      "value": 0,
+      "value": -0.0,
       "session_id": 3,
       "first": null,
       "last": null
@@ -73,7 +73,7 @@
   "expected_eval": [
     {
       "User": "alice",
-      "value": 0
+      "value": -0.0
     }
   ]
 }

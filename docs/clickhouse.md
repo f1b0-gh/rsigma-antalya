@@ -436,7 +436,7 @@ with `gap: 10s` and `timespan: 10s` form sessions of two hits and one hit. Restr
 `last_seen`/`session_id` when selecting one session. `session_id` is the one-based
 ordinal within its group and input history, not a durable global identity.
 
-Exact numeric sessions parse decimal values and case-insensitive `NaN`, `Inf`
+Exact numeric correlations parse decimal values and case-insensitive `NaN`, `Inf`
 and `Infinity` spellings, with optional signs, like the evaluator;
 missing, null, boolean, container and invalid-string inputs are excluded from the
 accumulator. Distinct sessions exclude missing/container keys but retain explicit
@@ -445,7 +445,7 @@ still participates in state resets and contribution evidence. Only retained valu
 establish or advance `first_seen` and `last_seen`; excluded hits cannot bridge a
 gap or extend the span. An expired state resets even when the triggering hit is
 excluded. Subsequent excluded hits share that empty epoch until a valid value
-establishes its anchors. Empty count/sum/average epochs have value zero and NULL
+establishes its anchors. Empty count/sum/average epochs have value zero (negative zero for sum) and NULL
 anchors; empty median/percentile epochs emit nothing. Scheduled publication
 excludes unanchored epochs because they have no finite closure.
 
@@ -456,9 +456,12 @@ anchors but no median/percentile result. Sum/average retain those inputs and the
 evaluator's arithmetic. Invalid strings remain excluded; they are never replaced
 by zero. Unexpected failure of the guarded decimal parser aborts execution. Exact numeric sessions allow at most **16,384 original hits per session**,
 including excluded inputs, and refuse larger sessions. Sum and average replay values by timestamp,
-then textual event identity; conflicting values at the same timestamp/identity
-are refused. Supply `event_id_field` to disambiguate simultaneous different values.
-Without it, simultaneous equal values remain supported. Median and percentile use
+then textual event identity. Conflicting values at the same timestamp/identity
+are refused unless an order-independent result is proved: at most two numeric
+inputs, or finite inputs whose common binary scale makes every partial sum exact
+and finite. Equal tied values also remain supported. Supply `event_id_field` to
+disambiguate other simultaneous values; its textual order must match the replay
+contract. This proof is sufficient, not exhaustive. Median and percentile use
 the evaluator's Float64 arithmetic; percentile ranks above 100 are clamped to 100.
 Infinite computed aggregates participate in comparisons. A NaN aggregate satisfies
 no threshold, including `neq`. Numeric `eq`/`neq` use the evaluator's absolute
@@ -470,7 +473,14 @@ which can satisfy `eq: 0` or `lte: 0`; boolean conditions still require their
 expression and a complete ordering. Gaps outside signed 64-bit seconds are refused.
 Approximate sessions remain excluded from qualified preparation.
 
-`value_sum`, `value_avg` and the percentiles require exactly one value field. Outside exact sessions, conversion still uses `toFloat64OrNull`; extreme exponent strings are not yet equivalent to Rust parsing there. Sum and average return zero for groups containing only invalid numeric values. Ordinary percentiles use `quantileExactInclusive`, discard non-finite values, and default to the 50th percentile. Full arithmetic/order and rank-edge parity with the evaluator is not yet implemented for those ordinary windows. An empty source never produces an alert.
+`value_sum`, `value_avg` and the percentiles require exactly one value field.
+Sliding and tumbling numeric windows and numeric chain intermediates use the same
+guarded decimal parser and evaluator arithmetic as exact sessions. Sum starts at
+negative zero; an empty average is positive zero. Percentiles discard nonfinite
+values, preserve signed-zero ordering, default to rank 50 and clamp ranks above
+100. Sliding/tumbling sum and average apply the same event-order check described
+above. They retain every numeric occurrence without the session hit cap; host
+memory/time budgets still apply. An empty source never produces an alert.
 
 `value_count` supports multiple fields with UTF-8 byte-length-prefixed scalar
 components, so embedded separators cannot merge distinct tuples. Scalar rendering
