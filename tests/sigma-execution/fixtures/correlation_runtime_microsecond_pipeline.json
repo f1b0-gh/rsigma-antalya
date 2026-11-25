@@ -1,0 +1,84 @@
+{
+  "id": "correlation_runtime_microsecond_pipeline",
+  "description": "Pipeline runtime controls are applied before oracle clock-unit scaling",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, window: sliding, condition: {gte: 2}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 500000,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 1,
+      "t": 1500000,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 2,
+      "t": 2500000,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 3,
+      "t": 3500000,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 4,
+      "t": 4499999,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 5,
+      "t": 5500000,
+      "E": "a",
+      "User": "alice"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 5500000,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value",
+  "expected": [
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 5,
+      "User": "alice",
+      "value": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 5,
+      "User": "alice",
+      "value": 4
+    }
+  ],
+  "time_unit": "microseconds",
+  "pipeline": "name: runtime\ntransformations:\n  - type: set_custom_attribute\n    attribute: rsigma.suppress\n    value: 3s\n  - type: set_custom_attribute\n    attribute: rsigma.action\n    value: reset\n"
+}

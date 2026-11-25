@@ -320,11 +320,49 @@ pub fn prepare(
     )
 }
 
+/// Correlation result semantics; both modes execute SQL on the admitted source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrelationOutput {
+    #[default]
+    WindowAggregates,
+    Events,
+}
+impl CorrelationOutput {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::WindowAggregates
+    }
+    fn format(self) -> &'static str {
+        match self {
+            Self::WindowAggregates => "default",
+            Self::Events => "correlation_events",
+        }
+    }
+}
+
 pub fn prepare_with_limits(
+    collection: &SigmaCollection,
+    backend: ClickHouseBackend,
+    host_settings: BTreeMap<String, String>,
+    limits: PreparationLimits,
+) -> Result<Vec<PreparedSelect>, Error> {
+    prepare_with_output(
+        collection,
+        backend,
+        host_settings,
+        limits,
+        CorrelationOutput::WindowAggregates,
+    )
+}
+
+/// Prepare exact per-trigger alerts or checkpoint aggregates under the same
+/// resource/settings/authorization contract. Event replay needs complete history.
+pub fn prepare_with_output(
     collection: &SigmaCollection,
     mut backend: ClickHouseBackend,
     mut host_settings: BTreeMap<String, String>,
     limits: PreparationLimits,
+    output_mode: CorrelationOutput,
 ) -> Result<Vec<PreparedSelect>, Error> {
     if limits.max_query_bytes == 0 || limits.max_query_bytes > 1_048_576 {
         return Err(Error::InvalidLimits);
@@ -419,7 +457,8 @@ pub fn prepare_with_limits(
         validator = validator.setting(name, value.clone())?;
     }
     let settings = Arc::new(host_settings);
-    let output = rsigma_convert::convert_collection(&backend, collection, &[], "default")?;
+    let output =
+        rsigma_convert::convert_collection(&backend, collection, &[], output_mode.format())?;
     if let Some((_, source)) = output.errors.into_iter().next() {
         return Err(source.into());
     }

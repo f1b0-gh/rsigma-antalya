@@ -458,3 +458,37 @@ fn json_text_preparation_retains_mandatory_guards() -> Result<(), TestError> {
     assert!(prepared[0].sql().contains("JSONExtract"));
     Ok(())
 }
+
+#[test]
+fn correlation_event_preparation_retains_dispatch_identity_and_limits() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(CORRELATION_RULES)?;
+    let prepared = rsigma_antalya_runner::prepare_with_output(
+        &rules,
+        backend(),
+        BTreeMap::new(),
+        PreparationLimits::default(),
+        rsigma_antalya_runner::CorrelationOutput::Events,
+    )?;
+    let query = prepared
+        .iter()
+        .find(|q| q.rule_id() == "49f487da-7466-4025-9ee0-55ac847e418d")
+        .ok_or(TestError::Missing)?;
+    assert!(query.sql().contains("AS correlation_dispatch"));
+    assert!(query.sql().contains("AS correlation_value"));
+    assert!(!query.sql().contains(" SETTINGS "));
+    let limits = PreparationLimits {
+        max_query_bytes: 100,
+        ..Default::default()
+    };
+    assert!(matches!(
+        rsigma_antalya_runner::prepare_with_output(
+            &rules,
+            backend(),
+            BTreeMap::new(),
+            limits,
+            rsigma_antalya_runner::CorrelationOutput::Events,
+        ),
+        Err(Error::Limit(Resource::QueryBytes))
+    ));
+    Ok(())
+}

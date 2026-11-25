@@ -82,6 +82,29 @@ they are never silently converted to JSON null. Consumers of aggregate `value`
 must accept this explicit number-or-special-string representation. SQL session
 thresholds suppress NaN results, while infinite results can satisfy a threshold.
 
+## Per-trigger correlation alerts
+
+Use `source::prepare_scan_events` or `data::prepare_qualified_scan_events` to
+replay every root alert, including transient matches between scheduled checkpoints.
+The latter retains the data qualification report. Both require a frozen source
+and `ScanWindow::with_session_history`, with an origin covering the complete
+replay history. Only alerts in the requested emit interval are returned.
+
+The output includes the event timestamp/ID, aggregate `correlation_value`, and
+`correlation_dispatch`. Dispatch distinguishes multiple root alerts triggered by
+one event. The prepared hit profile retains it in event-anchor identity; consumers
+must not deduplicate on event ID alone. Suppression and reset apply during replay,
+before filtering to the emit interval. See the [backend contract](../docs/clickhouse.md#per-trigger-correlation-output).
+
+For structured publication, use `Deployment::compile_with_output` with
+`CorrelationOutput::Events`. The mode is part of the deployment revision and is
+retained in bundle version 3; existing aggregate bundles keep versions 1/2.
+`Deployment::prepare` and `MatchRun` then retain dispatch identity, decode
+`correlation_value`, and expose the complete contribution manifest. Event values
+use Float64, including counts, as in the bounded replay evaluator. Temporal
+outputs retain their kind but do not invent checkpoint `first_seen`/`last_seen`
+bounds. Event schedules may split tumbling buckets and retain one history origin.
+
 ## Optional data contract gate
 
 Use `data::prepare_qualified` to check an explicit [data contract](../rsigma-data/README.md)

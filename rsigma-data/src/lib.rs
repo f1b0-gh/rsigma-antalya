@@ -12,7 +12,7 @@ mod sql;
 mod tagged_json;
 mod value;
 pub use contract::{Contract, Field, ScalarType, SourceKind};
-pub use qualification::{Issue, Qualification, Report, RuleReport, qualify};
+pub use qualification::{Issue, Qualification, Report, RuleReport, qualify, qualify_events};
 pub use shape::Shape;
 pub use sql::SqlProjection;
 pub use value::{CanonicalEvent, Cell, TypedValue};

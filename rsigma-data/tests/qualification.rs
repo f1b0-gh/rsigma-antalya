@@ -547,3 +547,31 @@ fn mapping_a_physical_metric_name_preserves_child_summary_semantics() -> TestRes
     }
     Ok(())
 }
+
+#[test]
+fn event_profile_qualifies_runtime_controls_and_rejects_unknown_behavior() -> TestResult {
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "{RULE}---\ntitle: corr\nrsigma.suppress: 2s\nrsigma.action: reset\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {{gte: 2}}}}\n"
+    ))?;
+    let qualified = rsigma_data::qualify_events(&contract(true)?, &rules, &schema(), backend())?;
+    assert!(
+        qualified.report().is_compatible(),
+        "{:?}",
+        qualified.report()
+    );
+    assert!(
+        !qualify(&contract(true)?, &rules, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    let mut invalid = rules;
+    invalid.correlations[0]
+        .custom_attributes
+        .insert("rsigma.unknown".into(), serde_json::from_str("\"x\"")?);
+    assert!(
+        !rsigma_data::qualify_events(&contract(true)?, &invalid, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    Ok(())
+}

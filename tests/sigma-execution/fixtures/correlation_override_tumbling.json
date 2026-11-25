@@ -1,0 +1,61 @@
+{
+  "id": "correlation_override_tumbling",
+  "description": "Window override applies to both child and root",
+  "family": "value_sum",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, window: sliding, condition: {gte: 1}}\n---\ntitle: corr\ncorrelation: {type: value_sum, rules: [child], group-by: [User], timespan: 10s, window: sliding, condition: {gte: 1, field: event_count}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 99,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 1,
+      "t": 100,
+      "E": "a",
+      "User": "alice"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 100,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value",
+  "expected": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1
+    }
+  ],
+  "options": {
+    "correlation_method": "tumbling"
+  }
+}

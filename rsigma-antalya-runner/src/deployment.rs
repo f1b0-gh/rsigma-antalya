@@ -2,9 +2,9 @@
 //! The host retains encoded bundles and supplies the trusted running compiler's
 //! artifact digest. This module does not discover binaries or authorize requests.
 use crate::{
-    PreparedSelect,
+    CorrelationOutput, PreparedSelect,
     scheduler::{Schedule, ScheduleError, ScheduledInterval},
-    source::{ScanWindow, SourceManifest, prepare_scan},
+    source::{ScanWindow, SourceManifest, prepare_scan, prepare_scan_events},
 };
 use rsigma_parser::SigmaCollection;
 use serde::{Deserialize, Serialize};
@@ -81,6 +81,7 @@ pub(crate) struct Binding {
     pub(crate) revision: String,
 }
 pub struct Deployment {
+    output: CorrelationOutput,
     config: DeploymentConfig,
     yaml: Box<str>,
     rules: SigmaCollection,
@@ -89,6 +90,8 @@ pub struct Deployment {
 }
 #[derive(Serialize)]
 struct Encoded<'a> {
+    #[serde(skip_serializing_if = "CorrelationOutput::is_default")]
+    output: CorrelationOutput,
     version: u8,
     config: &'a DeploymentConfig,
     yaml: &'a str,
@@ -96,21 +99,32 @@ struct Encoded<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
+    #[serde(default)]
+    output: CorrelationOutput,
     version: u8,
     config: DeploymentConfig,
     yaml: String,
 }
 impl Deployment {
     pub fn compile(config: DeploymentConfig, yaml: &str) -> Result<Self, DeploymentError> {
+        Self::compile_with_output(config, yaml, CorrelationOutput::WindowAggregates)
+    }
+    /// Select output semantics as part of the immutable deployment revision.
+    pub fn compile_with_output(
+        config: DeploymentConfig,
+        yaml: &str,
+        output: CorrelationOutput,
+    ) -> Result<Self, DeploymentError> {
         if yaml.len() > MAX_YAML_BYTES {
             return Err(DeploymentError::Limit);
         }
-        Self::build(config, yaml.into(), None)
+        Self::build(config, yaml.into(), None, output)
     }
     fn build(
         config: DeploymentConfig,
         yaml: Box<str>,
         expected: Option<&str>,
+        output: CorrelationOutput,
     ) -> Result<Self, DeploymentError> {
         if yaml.len() > MAX_YAML_BYTES {
             return Err(DeploymentError::Limit);
@@ -146,6 +160,9 @@ impl Deployment {
             hash.update(b"session-history-v1");
             hash.update(origin.to_be_bytes());
         }
+        if output == CorrelationOutput::Events {
+            hash.update(b"correlation-events-v1");
+        }
         let mut revision = String::with_capacity(REVISION_PREFIX.len() + 64);
         revision.push_str(REVISION_PREFIX);
         for byte in hash.finalize() {
@@ -174,7 +191,21 @@ impl Deployment {
         if selected != 1 {
             return Err(DeploymentError::Rule);
         }
+        if output == CorrelationOutput::Events
+            && !rules.correlations.is_empty()
+            && config.session_history.is_none()
+        {
+            return Err(crate::source::SourceError::InsufficientHistory.into());
+        }
         let schedule = match config.session_history {
+            Some(origin) if output == CorrelationOutput::Events => Schedule::with_event_history(
+                config.origin,
+                config.cadence,
+                config.allowed_lateness,
+                config.page_limit,
+                &rules,
+                origin,
+            )?,
             Some(origin) => Schedule::with_session_history(
                 config.origin,
                 config.cadence,
@@ -197,12 +228,16 @@ impl Deployment {
             revision,
         });
         Ok(Self {
+            output,
             config,
             yaml,
             rules,
             schedule,
             binding,
         })
+    }
+    pub fn correlation_output(&self) -> CorrelationOutput {
+        self.output
     }
     pub fn revision(&self) -> &str {
         &self.binding.revision
@@ -244,7 +279,10 @@ impl Deployment {
     /// contains rule literals: it is confidential deployment data, not a log.
     pub fn encode(&self) -> Result<Vec<u8>, DeploymentError> {
         let bytes = serde_json::to_vec(&Encoded {
-            version: if self.config.session_history.is_some() {
+            output: self.output,
+            version: if self.output == CorrelationOutput::Events {
+                3
+            } else if self.config.session_history.is_some() {
                 2
             } else {
                 1
@@ -269,15 +307,26 @@ impl Deployment {
         }
         let saved: Saved = serde_json::from_slice(bytes)?;
         if !matches!(
-            (saved.version, saved.config.session_history.is_some()),
-            (1, false) | (2, true)
+            (
+                saved.version,
+                saved.config.session_history.is_some(),
+                saved.output
+            ),
+            (1, false, CorrelationOutput::WindowAggregates)
+                | (2, true, CorrelationOutput::WindowAggregates)
+                | (3, _, CorrelationOutput::Events)
         ) {
             return Err(DeploymentError::Version);
         }
         if saved.config.compiler != running_compiler {
             return Err(DeploymentError::Compiler);
         }
-        Self::build(saved.config, saved.yaml.into_boxed_str(), Some(revision))
+        Self::build(
+            saved.config,
+            saved.yaml.into_boxed_str(),
+            Some(revision),
+            saved.output,
+        )
     }
     fn bind(&self, mut draft: PreparedSelect) -> Result<PreparedSelect, DeploymentError> {
         let source = draft.source.as_ref().ok_or(DeploymentError::Mismatch)?;
@@ -305,7 +354,15 @@ impl Deployment {
         interval: ScheduledInterval,
     ) -> Result<PreparedSelect, DeploymentError> {
         self.validate_window(interval.window())?;
-        let draft = prepare_scan(&self.rules, source, interval.window())?
+        let queries = match self.output {
+            CorrelationOutput::WindowAggregates => {
+                prepare_scan(&self.rules, source, interval.window())?
+            }
+            CorrelationOutput::Events => {
+                prepare_scan_events(&self.rules, source, interval.window())?
+            }
+        };
+        let draft = queries
             .into_iter()
             .find(|draft| draft.rule_id() == self.config.rule_id)
             .ok_or(DeploymentError::Rule)?;

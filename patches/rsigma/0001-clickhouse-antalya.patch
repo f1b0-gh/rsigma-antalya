@@ -2186,10 +2186,10 @@ index 5148846dc4116833aab86989d55b07590eaa2a4a..94e56ade0b8f675f7c8fc4ca70d60ebf
      ///
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ad9e178bfaa49908329e89dcaa7223a35306d274
+index 0000000000000000000000000000000000000000..6c68b2d0060a965d6bc0c2670a8e4e355f0c5742
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1541 @@
+@@ -0,0 +1,1564 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -2220,6 +2220,7 @@ index 0000000000000000000000000000000000000000..ad9e178bfaa49908329e89dcaa7223a3
 +mod chain;
 +mod chain_payload;
 +mod chain_replay;
++mod chain_runtime;
 +mod chain_temporal;
 +
 +/// Invalid inputs to a ClickHouse correlation. Callers can distinguish absent
@@ -2227,6 +2228,11 @@ index 0000000000000000000000000000000000000000..ad9e178bfaa49908329e89dcaa7223a3
 +#[derive(Debug, thiserror::Error)]
 +#[non_exhaustive]
 +pub enum CorrelationError {
++    #[error("invalid rsigma.suppress duration")]
++    RuntimeDuration {
++        #[source]
++        source: rsigma_parser::SigmaParserError,
++    },
 +    #[error("unknown correlation_method '{method}'; available: sliding, tumbling, session")]
 +    WindowMode { method: String },
 +    #[error(
@@ -2405,6 +2411,19 @@ index 0000000000000000000000000000000000000000..ad9e178bfaa49908329e89dcaa7223a3
 +        pipeline_state: &PipelineState,
 +        warnings: &mut Vec<String>,
 +    ) -> Result<Vec<String>> {
++        if output_format == "correlation_events" {
++            return Err(chain::unsupported(
++                "correlation_events requires collection conversion",
++            ));
++        }
++        if (rule.custom_attributes.contains_key("rsigma.suppress")
++            || rule.custom_attributes.contains_key("rsigma.action"))
++            && chain_runtime::Runtime::parse(&rule.custom_attributes)?.active()
++        {
++            return Err(chain::unsupported(
++                "root suppress/reset requires correlation_events output",
++            ));
++        }
 +        self.convert_correlation_input(
 +            rule,
 +            output_format,
@@ -3210,6 +3229,10 @@ index 0000000000000000000000000000000000000000..ad9e178bfaa49908329e89dcaa7223a3
 +                    | "correlation_timestamp"
 +                    | "correlation_event_count"
 +                    | "correlation_event_id"
++                    | "correlation_value"
++                    | "correlation_wave"
++                    | "correlation_order"
++                    | "correlation_dispatch"
 +            )
 +            || !group_labels.insert(field)
 +        {
@@ -3733,10 +3756,10 @@ index 0000000000000000000000000000000000000000..ad9e178bfaa49908329e89dcaa7223a3
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6f893532e7c71df24302ae0d562111c1054ab8f8
+index 0000000000000000000000000000000000000000..f6924bafd8148067da601400bfe9bed3ea1b829a
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
-@@ -0,0 +1,530 @@
+@@ -0,0 +1,565 @@
 +//! Bounded, deterministic count-alert replay for correlation dependencies.
 +//! Final root aggregates still use the ordinary ClickHouse window strategies.
 +use std::collections::{HashMap, HashSet};
@@ -3771,7 +3794,30 @@ index 0000000000000000000000000000000000000000..6f893532e7c71df24302ae0d562111c1
 +                .iter()
 +                .any(|c| identifies(c, reference))
 +        });
-+        if !chained {
++        if !chained && format != "correlation_events" {
++            let mut correlations = sources.correlations.to_vec();
++            for correlation in &mut correlations {
++                apply_pipelines_to_correlation(sources.pipelines, correlation)?;
++            }
++            let controls = |attributes: &HashMap<String, yaml_serde::Value>| {
++                attributes.contains_key("rsigma.suppress")
++                    || attributes.contains_key("rsigma.action")
++            };
++            if sources
++                .detections
++                .iter()
++                .any(|d| controls(&d.custom_attributes))
++                || correlations.iter().any(|c| controls(&c.custom_attributes))
++            {
++                let defaults = super::chain_runtime::Runtime::defaults(sources, &correlations)?;
++                let mut effective = rule.clone();
++                defaults.apply(&mut effective);
++                if super::chain_runtime::Runtime::parse(&effective.custom_attributes)?.active() {
++                    return Err(unsupported(
++                        "root suppress/reset requires correlation_events output",
++                    ));
++                }
++            }
 +            return self.convert_correlation(rule, format, state, warnings);
 +        }
 +        if self.as_of_unix_micros.is_none() || self.event_id_field.is_none() {
@@ -3780,11 +3826,10 @@ index 0000000000000000000000000000000000000000..6f893532e7c71df24302ae0d562111c1
 +            ));
 +        }
 +        if self.allow_approximate_session
-+            || self.correlation_method.is_some()
-+            || !matches!(format, "default" | "view")
++            || !matches!(format, "default" | "view" | "correlation_events")
 +        {
 +            return Err(unsupported(
-+                "approximation, window overrides and per-event formats are unsupported",
++                "approximation or the requested output format is unsupported",
 +            ));
 +        }
 +        // Runtime attributes can affect the evaluator globally, including on
@@ -3792,18 +3837,11 @@ index 0000000000000000000000000000000000000000..6f893532e7c71df24302ae0d562111c1
 +        let mut correlations = sources.correlations.to_vec();
 +        for correlation in &mut correlations {
 +            apply_pipelines_to_correlation(sources.pipelines, correlation)?;
++            correlation.window = self.resolve_window_mode(correlation)?;
 +        }
-+        if sources
-+            .detections
-+            .iter()
-+            .any(|d| has_runtime_attributes(&d.custom_attributes))
-+            || correlations
-+                .iter()
-+                .any(|c| has_runtime_attributes(&c.custom_attributes))
-+        {
-+            return Err(unsupported(
-+                "custom runtime behavior is unsupported in chains",
-+            ));
++        let defaults = super::chain_runtime::Runtime::defaults(sources, &correlations)?;
++        for correlation in &mut correlations {
++            defaults.apply(correlation);
 +        }
 +        let references = ChildReferences::new(
 +            correlations
@@ -3814,7 +3852,16 @@ index 0000000000000000000000000000000000000000..6f893532e7c71df24302ae0d562111c1
 +                .iter()
 +                .map(|d| (d.id.as_deref(), d.name.as_deref())),
 +        );
-+        let (normalized, temporal_references) = resolve_references(rule, &references)?;
++        let (mut normalized, temporal_references) = resolve_references(rule, &references)?;
++        normalized.window = self.resolve_window_mode(&normalized)?;
++        defaults.apply(&mut normalized);
++        if format != "correlation_events"
++            && super::chain_runtime::Runtime::parse(&normalized.custom_attributes)?.active()
++        {
++            return Err(unsupported(
++                "root suppress/reset requires correlation_events output",
++            ));
++        }
 +        let rule = &normalized;
 +        validate_rule(rule)?;
 +        let mut builder = Builder {
@@ -3829,6 +3876,27 @@ index 0000000000000000000000000000000000000000..6f893532e7c71df24302ae0d562111c1
 +            payload: Layout::collect(self, rule, &correlations)?,
 +        };
 +        let input = builder.input(rule, 1)?;
++        if format == "correlation_events" {
++            self.validate_options()?;
++            let query = super::chain_replay::replay(
++                self,
++                rule,
++                &input,
++                &group_columns(rule),
++                &temporal_references,
++                &builder.payload,
++                super::chain_replay::Output::Events,
++            )?;
++            let ctes = if builder.ctes.is_empty() {
++                String::new()
++            } else {
++                format!("WITH {} ", builder.ctes.join(", "))
++            };
++            return Ok(vec![format!(
++                "{ctes}{query}{}",
++                self.correlation_settings_clause()?
++            )]);
++        }
 +        let matched = format!("WITH {} {input}", builder.ctes.join(", "));
 +        self.convert_correlation_input(
 +            rule,
@@ -3859,22 +3927,12 @@ index 0000000000000000000000000000000000000000..6f893532e7c71df24302ae0d562111c1
 +
 +fn validate_rule(rule: &CorrelationRule) -> Result<()> {
 +    super::validate_group_labels(rule)?;
-+    if has_runtime_attributes(&rule.custom_attributes) {
-+        return Err(unsupported(
-+            "custom runtime behavior is unsupported in chains",
-+        ));
-+    }
++    super::chain_runtime::Runtime::parse(&rule.custom_attributes)?;
 +    if rule.timespan.seconds == 0 {
 +        return Err(CorrelationError::ZeroDuration.into());
 +    }
 +    micros(rule.timespan.seconds)?;
 +    Ok(())
-+}
-+
-+fn has_runtime_attributes(attributes: &HashMap<String, yaml_serde::Value>) -> bool {
-+    attributes
-+        .keys()
-+        .any(|k| k.starts_with("rsigma.") || k.starts_with("clickhouse."))
 +}
 +
 +fn micros(seconds: u64) -> Result<i64> {
@@ -4200,9 +4258,9 @@ index 0000000000000000000000000000000000000000..6f893532e7c71df24302ae0d562111c1
 +            &rule,
 +            &input,
 +            &groups,
-+            index,
 +            &temporal_references,
 +            &self.payload,
++            super::chain_replay::Output::Child(index),
 +        )?;
 +        let name = format!("__rsigma_chain_{index}");
 +        self.ctes.push(format!("{name} AS ({query})"));
@@ -4260,7 +4318,7 @@ index 0000000000000000000000000000000000000000..6f893532e7c71df24302ae0d562111c1
 +    let entries = format!(
 +        "groupArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''){values}{origins}{evidence}))"
 +    );
-+    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR modulo(toUnixTimestamp64Micro(__rsigma_timestamp), 1000000) != 0) > 0";
++    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024) > 0";
 +    format!(
 +        "SELECT {}if(throwIf(count() > 4096 OR {invalid} OR length(groupUniqArray(4097)(ifNull(__rsigma_event_id, ''))) != count(), 'RSigma: chain input exceeds capacity or has invalid replay identity/time') = 0, arraySort({entries}), CAST([] AS Array(Tuple(Int64, String{types})))) AS __chain_entries FROM ({input}){}",
 +        columns_prefix(groups),
@@ -4269,7 +4327,7 @@ index 0000000000000000000000000000000000000000..6f893532e7c71df24302ae0d562111c1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a584110e32831651212d78b149d453b622f44350
+index 0000000000000000000000000000000000000000..f53b4ef6f7e45d614ca2c443efb4c47f8dc20228
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs
 @@ -0,0 +1,119 @@
@@ -4389,15 +4447,15 @@ index 0000000000000000000000000000000000000000..a584110e32831651212d78b149d453b6
 +
 +pub(super) fn checked_evidence(entries: &str, limit: u32) -> String {
 +    format!(
-+        "if(throwIf(length({entries}) > {limit} OR arrayExists(e -> length(e.1) NOT BETWEEN 1 AND 256 OR length(e.2) NOT BETWEEN 1 AND 1024 OR modulo(e.3,1000000) != 0, {entries}) OR length(arrayDistinct(arrayMap(e -> (e.1,e.2), {entries}))) != length({entries}) OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != length(arrayDistinct(arrayMap(e -> (e.2,e.3), {entries}))), 'RSigma: invalid chain contribution identities or contribution limit exceeded') = 0, arraySort({entries}), CAST([] AS {EVIDENCE_TYPE}))"
++        "if(throwIf(length({entries}) > {limit} OR arrayExists(e -> length(e.1) NOT BETWEEN 1 AND 256 OR length(e.2) NOT BETWEEN 1 AND 1024, {entries}) OR length(arrayDistinct(arrayMap(e -> (e.1,e.2), {entries}))) != length({entries}) OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != length(arrayDistinct(arrayMap(e -> (e.2,e.3), {entries}))), 'RSigma: invalid chain contribution identities or contribution limit exceeded') = 0, arraySort({entries}), CAST([] AS {EVIDENCE_TYPE}))"
 +    )
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e6345921d8c425ab0e1dd0dc9a5cacb315de3edb
+index 0000000000000000000000000000000000000000..dd3f6d0313ff7ca04175ce0319427c70938b9fff
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,384 @@
 +//! Replay intermediate count/distinct/numeric state before emitting child occurrences.
 +use super::chain_payload::Layout;
 +use super::{
@@ -4407,15 +4465,25 @@ index 0000000000000000000000000000000000000000..e6345921d8c425ab0e1dd0dc9a5cacb3
 +use crate::error::Result;
 +use rsigma_parser::{CorrelationCondition, CorrelationRule, CorrelationType, WindowMode};
 +
++#[derive(Clone, Copy)]
++pub(super) enum Output {
++    Child(usize),
++    Events,
++}
++
 +pub(super) fn replay(
 +    backend: &ClickHouseBackend,
 +    rule: &CorrelationRule,
 +    input: &str,
 +    groups: &[String],
-+    node: usize,
 +    references: &rsigma_eval::correlation::TemporalReferences,
 +    payload: &Layout,
++    output: Output,
 +) -> Result<String> {
++    let node = match output {
++        Output::Child(node) => node,
++        Output::Events => 0,
++    };
 +    let prefix = if groups.is_empty() {
 +        String::new()
 +    } else {
@@ -4507,7 +4575,7 @@ index 0000000000000000000000000000000000000000..e6345921d8c425ab0e1dd0dc9a5cacb3
 +    let entries = format!(
 +        "groupArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), __chain_wave, rule_name, __chain_occurrence, ifNull({key}, ''), ifNull({number}, toFloat64(0)), toUInt8({valid}), __chain_order{extra}{evidence_input}))"
 +    );
-+    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR modulo(toUnixTimestamp64Micro(__rsigma_timestamp), 1000000) != 0) > 0";
++    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024) > 0";
 +    // Every occurrence of a physical event shares its timestamp. Raw detection
 +    // inputs must additionally agree on that event's value; child occurrences
 +    // can carry different metrics or groups for that same triggering event.
@@ -4657,9 +4725,6 @@ index 0000000000000000000000000000000000000000..e6345921d8c425ab0e1dd0dc9a5cacb3
 +    } else {
 +        format!("Tuple(Int64,String,Float64,UInt32,Array(UInt32){evidence_type})")
 +    };
-+    let fold = format!(
-+        "arrayFold((a,e) -> arrayElement(arrayMap(q -> (q, {emitted}), [{queue}]),1), __chain_entries, ({empty},CAST([] AS Array({alert_type}))))"
-+    );
 +    let having = if temporal && matches!(rule.condition, CorrelationCondition::Extended(_)) {
 +        "true".to_owned()
 +    } else if count || distinct || temporal {
@@ -4667,6 +4732,66 @@ index 0000000000000000000000000000000000000000..e6345921d8c425ab0e1dd0dc9a5cacb3
 +    } else {
 +        numeric_threshold(&rule.condition)?.replace("__rsigma_result", "__chain_alert.3")
 +    };
++    let runtime = super::chain_runtime::Runtime::parse(&rule.custom_attributes)?;
++    let fold = if runtime.active() {
++        let admitted = if let Some(seconds) = runtime.suppress {
++            let micros = i128::from(seconds) * 1_000_000;
++            format!(
++                "(isNull(a.3) OR toInt128(e.1) - toInt128(ifNull(a.3,e.1)) >= toInt128({micros}))"
++            )
++        } else {
++            "true".into()
++        };
++        let condition = having.replace("__chain_alert.3", &format!("({value})"));
++        let next =
++            format!("if(NOT isNaN({value}) AND ({condition}) AND {admitted}, {emitted}, a.2)");
++        let retained = if runtime.reset == Some(true) {
++            format!("if(length(next) > length(a.2), {empty}, q)")
++        } else {
++            "q".into()
++        };
++        format!(
++            "arrayFold((a,e) -> arrayElement(arrayMap(q -> arrayElement(arrayMap(next -> ({retained}, next, if(length(next) > length(a.2), CAST(e.1 AS Nullable(Int64)), a.3)), [{next}]),1), [{queue}]),1), __chain_entries, ({empty},CAST([] AS Array({alert_type})),CAST(NULL AS Nullable(Int64))))"
++        )
++    } else {
++        format!(
++            "arrayFold((a,e) -> arrayElement(arrayMap(q -> (q, {emitted}), [{queue}]),1), __chain_entries, ({empty},CAST([] AS Array({alert_type}))))"
++        )
++    };
++    if matches!(output, Output::Events) {
++        let labels = rule
++            .group_by
++            .iter()
++            .enumerate()
++            .map(|(index, label)| {
++                Ok(format!(
++                    "__rsigma_group_{index} AS {}, ",
++                    super::super::quote_ident(label)?
++                ))
++            })
++            .collect::<Result<Vec<_>>>()?
++            .join("");
++        let evidence = if let Some(limit) = backend.correlation_evidence_limit {
++            format!(
++                ", CAST({} AS Array(Tuple(detection String,event_id String,timestamp Int64))) AS __rsigma_contributions",
++                super::chain_payload::checked_evidence(
++                    if payload.enabled() {
++                        "__chain_alert.7"
++                    } else {
++                        "__chain_alert.6"
++                    },
++                    limit,
++                )
++            )
++        } else {
++            String::new()
++        };
++        // A root alert is observable at every dispatch. Only child propagation
++        // below deduplicates a physical event/group/wave.
++        return Ok(format!(
++            "SELECT {labels}fromUnixTimestamp64Micro(__chain_alert.1) AS correlation_timestamp, __chain_alert.2 AS correlation_event_id, __chain_alert.3 AS correlation_value, __chain_alert.4 AS correlation_wave, __chain_alert.5 AS correlation_order, toJSONString(tuple(__chain_alert.4,__chain_alert.5)) AS correlation_dispatch{evidence} FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having})"
++        ));
++    }
 +    // Propagate once per emitted group, physical input and wave. Preserve the
 +    // child group identity when a later node merges several groups together.
 +    let occurrence = if groups.is_empty() {
@@ -4714,6 +4839,95 @@ index 0000000000000000000000000000000000000000..e6345921d8c425ab0e1dd0dc9a5cacb3
 +        "arrayElement(arrayMap(__rsigma_values -> {}, [{values}]), 1)",
 +        numeric_calculation(rule)
 +    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4e78dbe1e26848b66096c549b82a5bea1ff466c
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs
+@@ -0,0 +1,83 @@
++//! Effective runtime controls for deterministic bounded replay.
++use super::chain::unsupported;
++use crate::backend::CorrelationSources;
++use crate::error::Result;
++use rsigma_parser::CorrelationRule;
++use std::collections::HashMap;
++
++#[derive(Clone, Copy, Default)]
++pub(super) struct Runtime {
++    pub suppress: Option<u64>,
++    pub reset: Option<bool>,
++}
++impl Runtime {
++    pub fn parse(attributes: &HashMap<String, yaml_serde::Value>) -> Result<Self> {
++        let mut runtime = Self::default();
++        for (key, value) in attributes {
++            match key.as_str() {
++                "rsigma.suppress" => {
++                    let value = value
++                        .as_str()
++                        .ok_or_else(|| unsupported("rsigma.suppress requires a duration string"))?;
++                    runtime.suppress = Some(
++                        rsigma_parser::Timespan::parse(value)
++                            .map_err(|source| super::CorrelationError::RuntimeDuration { source })?
++                            .seconds,
++                    );
++                }
++                "rsigma.action" => {
++                    runtime.reset = Some(match value.as_str() {
++                        Some("alert") => false,
++                        Some("reset") => true,
++                        _ => return Err(unsupported("rsigma.action requires alert or reset")),
++                    })
++                }
++                key if key.starts_with("rsigma.") || key.starts_with("clickhouse.") => {
++                    return Err(unsupported(
++                        "unsupported custom runtime attribute in replay",
++                    ));
++                }
++                _ => {}
++            }
++        }
++        Ok(runtime)
++    }
++    pub fn defaults(
++        sources: &CorrelationSources<'_>,
++        correlations: &[CorrelationRule],
++    ) -> Result<Self> {
++        let mut defaults = Self::default();
++        for detection in sources.detections {
++            // Collection conversion retains already-transformed metadata.
++            defaults.inherit(Self::parse(&detection.custom_attributes)?);
++        }
++        for correlation in correlations {
++            defaults.inherit(Self::parse(&correlation.custom_attributes)?);
++        }
++        Ok(defaults)
++    }
++    fn inherit(&mut self, other: Self) {
++        self.suppress = self.suppress.or(other.suppress);
++        // The evaluator accepts defaults until the action ceases to be Alert.
++        if self.reset != Some(true) {
++            self.reset = other.reset.or(self.reset);
++        }
++    }
++    pub fn apply(self, rule: &mut CorrelationRule) {
++        if let Some(seconds) = self.suppress {
++            rule.custom_attributes
++                .entry("rsigma.suppress".into())
++                .or_insert_with(|| yaml_serde::Value::String(format!("{seconds}s")));
++        }
++        if let Some(reset) = self.reset {
++            rule.custom_attributes
++                .entry("rsigma.action".into())
++                .or_insert_with(|| {
++                    yaml_serde::Value::String(if reset { "reset" } else { "alert" }.into())
++                });
++        }
++    }
++    pub fn active(self) -> bool {
++        self.reset == Some(true) || self.suppress.is_some_and(|seconds| seconds > 0)
++    }
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_temporal.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_temporal.rs
 new file mode 100644
@@ -6440,10 +6654,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f4e7e77921b88b78c37d651eb85c92f757ae9251
+index 0000000000000000000000000000000000000000..8f08b6c72d7623625c10723e099345cbf4980a3e
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2127 @@
+@@ -0,0 +1,2131 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -7980,6 +8194,10 @@ index 0000000000000000000000000000000000000000..f4e7e77921b88b78c37d651eb85c92f7
 +    fn formats(&self) -> &[(&str, &str)] {
 +        &[
 +            ("default", "Plain ClickHouse SQL"),
++            (
++                "correlation_events",
++                "Every correlation alert in bounded event-time replay",
++            ),
 +            ("view", "CREATE OR REPLACE VIEW for each rule"),
 +            (
 +                "materialized_view",
@@ -8460,7 +8678,7 @@ index 0000000000000000000000000000000000000000..f4e7e77921b88b78c37d651eb85c92f7
 +        let settings = self.settings_clause()?;
 +        match output_format {
 +            "_correlation_source" => Ok(query),
-+            "default" | "sliding_window" => Ok(format!("{query}{settings}")),
++            "default" | "sliding_window" | "correlation_events" => Ok(format!("{query}{settings}")),
 +            "view" => Ok(format!(
 +                "CREATE OR REPLACE VIEW {} AS {query}{settings}",
 +                Self::view_name(rule.id.as_deref(), &rule.title)
@@ -14764,10 +14982,10 @@ index 0000000000000000000000000000000000000000..e725259dea18dd10f89b2a77ac0c5489
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..5638c78fd6f8f2176c0a3dcf43faa8650a3f6a4c
+index 0000000000000000000000000000000000000000..58bd7710d9285688340ce3176a19da951a54fb8b
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,443 @@
 +use super::*;
 +
 +fn yaml() -> &'static str {
@@ -14801,13 +15019,13 @@ index 0000000000000000000000000000000000000000..5638c78fd6f8f2176c0a3dcf43faa865
 +            "{output:?}"
 +        );
 +    }
-+    for option in ["clock", "identity", "approximation", "override"] {
++    for option in ["clock", "identity", "approximation", "invalid_override"] {
 +        let mut b = backend();
 +        match option {
 +            "clock" => b.as_of_unix_micros = None,
 +            "identity" => b.event_id_field = None,
 +            "approximation" => b.allow_approximate_session = true,
-+            _ => b.correlation_method = Some("sliding".into()),
++            _ => b.correlation_method = Some("invalid".into()),
 +        }
 +        let output = convert_collection(&b, &parse_sigma_yaml(yaml())?, &[], "default")?;
 +        assert!(!output.errors.is_empty(), "accepted {option}");
@@ -14864,8 +15082,6 @@ index 0000000000000000000000000000000000000000..5638c78fd6f8f2176c0a3dcf43faa865
 +        "('same',fromUnixTimestamp64Micro(1000000),'alice','a'),('same',fromUnixTimestamp64Micro(2000000),'alice','a')",
 +        "(NULL,fromUnixTimestamp64Micro(1000000),'alice','a')",
 +        "('',fromUnixTimestamp64Micro(1000000),'alice','a')",
-+        "('one',fromUnixTimestamp64Micro(-1000001),'alice','a')",
-+        "('one',fromUnixTimestamp64Micro(1000001),'alice','a')",
 +    ] {
 +        let err = execute(&format!(
 +            "{header} INSERT INTO security_events VALUES {values}; SELECT * FROM ({query});"
@@ -14967,7 +15183,7 @@ index 0000000000000000000000000000000000000000..5638c78fd6f8f2176c0a3dcf43faa865
 +}
 +
 +#[test]
-+fn chains_refuse_global_custom_behavior_even_on_unreferenced_rules() -> TestResult<()> {
++fn checkpoint_chains_refuse_global_runtime_controls_even_on_unreferenced_rules() -> TestResult<()> {
 +    for source in [
 +        yaml().replace("name: a", "name: a\nrsigma.action: reset"),
 +        yaml().replace("name: a", "name: a\nclickhouse.table: elsewhere"),
@@ -14985,7 +15201,7 @@ index 0000000000000000000000000000000000000000..5638c78fd6f8f2176c0a3dcf43faa865
 +            output
 +                .errors
 +                .iter()
-+                .any(|(title, e)| title == "corr" && e.to_string().contains("custom")),
++                .any(|(title, e)| title == "corr" && matches!(e, rsigma_convert::ConvertError::ClickHouseCorrelation(rsigma_convert::backends::clickhouse::CorrelationError::ChainedProfile { .. }))),
 +            "custom behavior accepted"
 +        );
 +        assert!(!output.queries.iter().any(|q| q.rule_title == "corr"));
@@ -15064,12 +15280,7 @@ index 0000000000000000000000000000000000000000..5638c78fd6f8f2176c0a3dcf43faa865
 +        "default",
 +        &[("event_id_field", "id"), ("as_of_unix_micros", "2000000")],
 +    )?;
-+    for (id, time) in [
-+        ("NULL", 1_000_000),
-+        ("''", 1_000_000),
-+        ("'one'", -1_000_001),
-+        ("'one'", 1_000_001),
-+    ] {
++    for (id, time) in [("NULL", 1_000_000), ("''", 1_000_000)] {
 +        let sql = format!(
 +            "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String,sigma_metric String) ENGINE=Memory; INSERT INTO security_events VALUES ({id},fromUnixTimestamp64Micro({time}),'alice','a','2'); SELECT * FROM ({query});"
 +        );
@@ -15081,11 +15292,13 @@ index 0000000000000000000000000000000000000000..5638c78fd6f8f2176c0a3dcf43faa865
 +            "{id}/{time}: {error}"
 +        );
 +    }
-+    // Whole signed seconds are valid, including direct inputs mixed with children.
-+    let sql = format!(
-+        "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String,sigma_metric String) ENGINE=Memory; INSERT INTO security_events VALUES ('one',fromUnixTimestamp64Micro(-1000000),'alice','a','2'); SELECT User,value_sum FROM ({query});"
-+    );
-+    assert_eq!(execute(&sql)?, "alice\t2\n");
++    // Signed microseconds are valid, including direct inputs mixed with children.
++    for time in [-1_000_001, -1_000_000, 1_000_001] {
++        let sql = format!(
++            "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String,sigma_metric String) ENGINE=Memory; INSERT INTO security_events VALUES ('one',fromUnixTimestamp64Micro({time}),'alice','a','2'); SELECT User,value_sum FROM ({query});"
++        );
++        assert_eq!(execute(&sql)?, "alice\t2\n");
++    }
 +    Ok(())
 +}
 +
@@ -15190,6 +15403,30 @@ index 0000000000000000000000000000000000000000..5638c78fd6f8f2176c0a3dcf43faa865
 +        "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),E String) ENGINE=Memory; INSERT INTO security_events VALUES ('same',fromUnixTimestamp64Micro(1000000),'ab'); SELECT event_count,length(__rsigma_contributions) FROM ({query});"
 +    ))?;
 +    assert_eq!(valid, "2\t2\n");
++    Ok(())
++}
++
++#[test]
++fn checkpoint_output_refuses_runtime_controls_instead_of_ignoring_them() -> TestResult<()> {
++    let detection =
++        "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n";
++    let root = "---\ntitle: corr\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n";
++    for source in [
++        format!(
++            "{detection}{}",
++            root.replace("title: corr", "title: corr\nrsigma.action: reset")
++        ),
++        format!(
++            "{}{root}",
++            detection.replace("name: a", "name: a\nrsigma.suppress: 2s")
++        ),
++    ] {
++        let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], "default")?;
++        assert!(output.errors.iter().any(|(title, error)| title == "corr"
++            && matches!(error, rsigma_convert::error::ConvertError::ClickHouseCorrelation(
++                rsigma_convert::backends::clickhouse::CorrelationError::ChainedProfile { .. }
++            ))), "runtime controls silently ignored: {output:?}");
++    }
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/contributions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/contributions.rs

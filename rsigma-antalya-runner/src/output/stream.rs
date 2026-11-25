@@ -34,7 +34,13 @@ impl MatchRun {
         }
         let hits = decode_verified(result, &self.profile, &self.scope)?;
         if let Some(metric) = self.metric {
-            validate_metric(result.schema().ok_or(AlertError::MissingSchema)?, metric)?;
+            let schema = result.schema().ok_or(AlertError::MissingSchema)?;
+            match self.output {
+                crate::CorrelationOutput::WindowAggregates => validate_metric(schema, metric)?,
+                crate::CorrelationOutput::Events => {
+                    event_metric_index(schema)?;
+                }
+            }
         }
         Ok(OccurrenceCursor {
             run: self,
@@ -76,7 +82,14 @@ impl<'a> OccurrenceCursor<'a> {
         let aggregate = self
             .run
             .metric
-            .map(|metric| read_aggregate(record.batch, record.row, metric))
+            .map(|metric| match self.run.output {
+                crate::CorrelationOutput::WindowAggregates => {
+                    read_aggregate(record.batch, record.row, metric)
+                }
+                crate::CorrelationOutput::Events => {
+                    read_event_aggregate(record.batch, record.row, metric)
+                }
+            })
             .transpose()?;
         let contributions = self
             .run
@@ -403,5 +416,47 @@ fn read_aggregate(
         value,
         first_seen_micros,
         last_seen_micros,
+    })
+}
+
+fn event_metric_index(schema: &Schema) -> Result<usize, OutputError> {
+    let (index, field) = unique_field(schema, "correlation_value")?;
+    if field.data_type() != &DataType::Float64 {
+        return Err(AlertError::FieldType.into());
+    }
+    Ok(index)
+}
+fn read_event_aggregate(
+    batch: &RecordBatch,
+    row: usize,
+    metric: CorrelationType,
+) -> Result<Aggregate, OutputError> {
+    let index = event_metric_index(&batch.schema())?;
+    let column = batch.columns().get(index).ok_or(AlertError::MissingField)?;
+    if row >= column.len() {
+        return Err(AlertError::Bounds.into());
+    }
+    if column.is_null(row) {
+        return Err(AlertError::NullField.into());
+    }
+    let value = column
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .ok_or(AlertError::FieldType)?
+        .value(row);
+    let value = if value.is_nan() {
+        Number::Special(NonFinite::NaN)
+    } else if value == f64::INFINITY {
+        Number::Special(NonFinite::PositiveInfinity)
+    } else if value == f64::NEG_INFINITY {
+        Number::Special(NonFinite::NegativeInfinity)
+    } else {
+        Number::Scalar(value)
+    };
+    Ok(Aggregate {
+        kind: metric,
+        value,
+        first_seen_micros: None,
+        last_seen_micros: None,
     })
 }

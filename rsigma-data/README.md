@@ -242,6 +242,12 @@ their detections remain evidence and state-reset triggers; see the
 Compatibility is not a guarantee of matches, performance, complete Sigma
 conformance, row quality, source authorization or runner preparation limits.
 
+`qualify_events` checks the per-trigger correlation profile, including supported
+`rsigma.suppress` and `rsigma.action` attributes. Unsupported attributes still
+produce an incompatible report. Use the corresponding runner
+`data::prepare_qualified_scan_events` API with a complete retained history origin
+and immutable sources; qualification alone does not establish history completeness.
+
 ## Runner and tests
 
 `rsigma_antalya_runner::data::prepare_qualified` checks the contract before calling

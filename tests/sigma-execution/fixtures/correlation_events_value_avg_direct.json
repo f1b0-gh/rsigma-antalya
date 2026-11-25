@@ -1,0 +1,95 @@
+{
+  "id": "correlation_events_value_avg_direct",
+  "description": "Every value_avg root alert in sliding replay",
+  "family": "value_avg",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {gte: 1}}\n---\ntitle: corr\ncorrelation: {type: value_avg, rules: [a], group-by: [User], timespan: 10s, window: sliding, condition: {gte: 1, field: event_count}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "event_count": 1
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "event_count": 2
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "alice",
+      "event_count": 3
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "a",
+      "User": "alice",
+      "event_count": 4
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "event_count": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 103,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value",
+  "expected": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1.5
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 2.5
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1.5
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 2.5
+    }
+  ]
+}

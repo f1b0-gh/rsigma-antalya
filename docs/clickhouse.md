@@ -662,10 +662,11 @@ This bounded profile requires:
   merge into one parent still contribute separately. Missing group values exclude
   that projection. Detection field mappings remain supported.
 - Unique detection/event pairs, nonempty event IDs of at most 1024 bytes, and
-  signed whole-second event times. Pre-epoch tumbling windows align downward
-  to epoch multiples, including across zero. Fractional-second chain times remain
-  refused because the evaluator clock uses integer seconds. One event ID must have
-  one timestamp within a group. Duplicate copies and subsecond times fail execution.
+  signed event times at microsecond precision. Pre-epoch tumbling windows align
+  downward to epoch multiples, including across zero. One event ID must have one
+  timestamp within a group. Duplicate copies fail execution. The production Rust
+  daemon still uses whole seconds; subsecond SQL qualification uses an explicitly
+  scaled integer-tick oracle and independent expected boundary results.
 - At most 4096 hits per intermediate input group or directly referenced root
   detection group, ten correlation levels including the root, and 64 intermediate
   nodes per root. Overflow raises an error instead of truncating data. Host query
@@ -680,10 +681,11 @@ the daemon's displayed-event mode and display cap. Preserving original fields
 and bodies has a memory cost; these correctness checks establish no capacity
 or throughput guarantee.
 
-Cycles, ambiguous identities, custom `rsigma.*`/`clickhouse.*`
-behavior anywhere in the collection (including unreferenced rules), approximate
-sessions, correlation-window overrides and per-event output
-formats are rejected. References resolve against declared IDs or names, never
+Cycles, ambiguous identities, unknown runtime attributes, `clickhouse.*` overrides
+inside replay collections and approximate sessions are rejected. The
+`correlation_method` override applies to every correlation node. Supported
+`rsigma.suppress` and `rsigma.action` controls require `correlation_events` for
+roots; default/view output remains a checkpoint aggregate. References resolve against declared IDs or names, never
 titles; distinct declarations remain distinct even when they share an unused ID.
 Child IDs and names resolve to the same identity. Repeating either spelling
 contributes one occurrence per emitted group, event and wave. Temporal identifiers
@@ -691,10 +693,43 @@ and selectors use this same identity; selector patterns match declared reference
 before counting distinct resolved rules. Conflicting field aliases for the same
 child are rejected. When a temporal condition is omitted, its default requires all
 resolved child identities; an explicit numeric threshold keeps its stated value.
-Use `default` or `view`.
+Use `default`, `view` or `correlation_events`.
 A single-rule conversion call has no dependency context; use collection conversion
 or qualified runner preparation. `rsigma-data` propagates incompatible child
 contracts to their parents.
+
+### Per-trigger correlation output
+
+Use collection conversion with `-f correlation_events` to emit every satisfied
+root evaluation, for ordinary correlations and chains. All eight correlation
+kinds and sliding/tumbling/session windows use the same bounded replay.
+The format requires a fixed `as_of_unix_micros`, an `event_id_field` and complete
+preceding source history. Rows after the fixed clock are excluded before replay.
+Detection queries retain their ordinary SELECT output.
+
+Rows contain the declared groups, `correlation_timestamp`, `correlation_event_id`,
+`correlation_value`, `correlation_wave`, `correlation_order` and
+`correlation_dispatch`. Dispatch is a deterministic textual encoding of the wave
+and routing order. Include it with the rule revision, group, event ID and clock
+in alert identity: one physical event can trigger several distinct root alerts.
+Intermediate propagation still deduplicates each child group/event/wave.
+With `correlation_evidence_limit`, `__rsigma_contributions` carries the complete
+original detection evidence for that particular alert.
+
+`rsigma.suppress: 3s` suppresses another alert in the same group for three seconds;
+state continues to accumulate. `rsigma.action: reset` clears that group's state
+only after an emitted alert. Suppressed or unsatisfied evaluations do not reset
+state. The collection's declaration-order defaults and explicit per-correlation
+overrides follow the evaluator. Unreferenced declarations can set these defaults.
+Malformed values and unsupported attributes are refused. Suppression and reset
+need complete replay history; restarting a scan at an arbitrary recent cutoff
+cannot reproduce their retained state.
+
+SQL replay orders inputs by exact event time, textual event ID, propagation wave
+and dispatch path. It does not claim parity with an arbitrary arrival order.
+The production daemon's public clock remains whole-second; SQL retains up to six
+fractional digits. Default/view root aggregates and existing `sliding_window`
+output keep their previous contracts.
 
 ## Testing against ClickHouse
 

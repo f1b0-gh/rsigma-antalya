@@ -24,6 +24,8 @@ pub struct Case {
     pub target: String,
     #[serde(default)]
     pub as_of: i64,
+    #[serde(default)]
+    pub time_unit: TimeUnit,
     #[serde(default = "format")]
     pub format: String,
     #[serde(default = "select")]
@@ -38,6 +40,30 @@ pub struct Case {
     pub rejection: Option<Rejection>,
     #[serde(default)]
     pub data_contract: Option<Value>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeUnit {
+    #[default]
+    Seconds,
+    Microseconds,
+}
+
+impl TimeUnit {
+    pub fn sql_micros(self, value: i64) -> Result<i64> {
+        match self {
+            Self::Seconds => value.checked_mul(1_000_000).ok_or(Error::TimeOverflow),
+            Self::Microseconds => Ok(value),
+        }
+    }
+
+    pub fn reference_duration(self, seconds: u64) -> Result<u64> {
+        match self {
+            Self::Seconds => Ok(seconds),
+            Self::Microseconds => seconds.checked_mul(1_000_000).ok_or(Error::TimeOverflow),
+        }
+    }
 }
 fn detection() -> String {
     "detection".into()
@@ -88,7 +114,7 @@ pub fn load_cases() -> Result<Vec<Case>> {
             {
                 return Err(Error::EventField {
                     case: case.id.clone(),
-                    field: "sequential id and signed integer seconds t",
+                    field: "sequential id and signed integer timestamp t",
                 });
             }
         }

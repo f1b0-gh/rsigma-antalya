@@ -5,7 +5,6 @@
 use crate::{
     PreparationLimits, PreparedSelect,
     alerts::{HitAnchor, HitProfile},
-    prepare,
 };
 use antalya_rs::Parameter;
 use rsigma_convert::backends::clickhouse::{
@@ -881,12 +880,48 @@ pub fn prepare_scan(
     prepare_scan_backend(collection, source, window, ClickHouseBackend::new())
 }
 
+/// Replay all root alerts from an explicit retained history origin and publish
+/// only dispatches within the scan's emit interval. Frozen-source checks apply.
+pub fn prepare_scan_events(
+    collection: &SigmaCollection,
+    source: &SourceManifest,
+    window: ScanWindow,
+) -> Result<Vec<PreparedSelect>, SourceError> {
+    prepare_scan_backend_with_output(
+        collection,
+        source,
+        window,
+        ClickHouseBackend::new(),
+        crate::CorrelationOutput::Events,
+    )
+}
+
 pub(crate) fn prepare_scan_backend(
     collection: &SigmaCollection,
     source: &SourceManifest,
     window: ScanWindow,
-    mut backend: ClickHouseBackend,
+    backend: ClickHouseBackend,
 ) -> Result<Vec<PreparedSelect>, SourceError> {
+    prepare_scan_backend_with_output(
+        collection,
+        source,
+        window,
+        backend,
+        crate::CorrelationOutput::WindowAggregates,
+    )
+}
+
+pub(crate) fn prepare_scan_backend_with_output(
+    collection: &SigmaCollection,
+    source: &SourceManifest,
+    window: ScanWindow,
+    mut backend: ClickHouseBackend,
+    output: crate::CorrelationOutput,
+) -> Result<Vec<PreparedSelect>, SourceError> {
+    let events = output == crate::CorrelationOutput::Events;
+    if events && !collection.correlations.is_empty() && window.session_history.is_none() {
+        return Err(SourceError::InsufficientHistory);
+    }
     source.validate_carriers(
         backend
             .tagged_json
@@ -942,7 +977,8 @@ pub(crate) fn prepare_scan_backend(
             .checked_mul(1_000_000)
             .ok_or(SourceError::Bounds)?;
         let history = i64::try_from(micros).map_err(|_| SourceError::Bounds)?;
-        if correlation.window == WindowMode::Tumbling
+        if !events
+            && correlation.window == WindowMode::Tumbling
             && (history <= 0
                 || window.from.rem_euclid(history) != 0
                 || window.to.rem_euclid(history) != 0)
@@ -1024,14 +1060,14 @@ pub(crate) fn prepare_scan_backend(
     // The prefix already decoded each carrier before canonical deduplication.
     backend.tagged_json = None;
     backend.tagged_json_storage = TaggedJsonStorage::Json;
-    let mut prepared = prepare(collection, backend, settings)?;
+    let mut prepared = crate::prepare_with_output(collection, backend, settings, limits, output)?;
     let mut total = 0_usize;
     for draft in &mut prepared {
         let correlation = collection
             .correlations
             .iter()
             .find(|r| r.id.as_deref() == Some(draft.rule_id.as_str()));
-        if let Some(rule) = correlation.filter(|r| r.window == WindowMode::Session) {
+        if let Some(rule) = correlation.filter(|r| !events && r.window == WindowMode::Session) {
             let gap = rule
                 .gap
                 .as_ref()
@@ -1055,7 +1091,9 @@ pub(crate) fn prepare_scan_backend(
                 draft.sql
             );
         }
-        let suffix = if correlation.is_some_and(|r| r.window == WindowMode::Session) {
+        let suffix = if events && correlation.is_some() {
+            ") WHERE toUnixTimestamp64Micro(correlation_timestamp) >= {rsigma_emit_from:Int64} AND toUnixTimestamp64Micro(correlation_timestamp) <= {rsigma_as_of:Int64}"
+        } else if correlation.is_some_and(|r| r.window == WindowMode::Session) {
             ") WHERE isNotNull(first_seen) AND isNotNull(last_seen) AND __rsigma_session_closed >= {rsigma_emit_from:Int64} AND __rsigma_session_closed <= {rsigma_as_of:Int64}"
         } else if correlation.is_some_and(|r| r.window == WindowMode::Tumbling) {
             ") WHERE correlation_bucket >= {rsigma_emit_from:Int64} AND correlation_bucket <= {rsigma_as_of:Int64}"
@@ -1083,15 +1121,23 @@ pub(crate) fn prepare_scan_backend(
         draft.profile = Some(if let Some(rule) = correlation {
             HitProfile::Correlation {
                 groups: rule.group_by.clone(),
-                anchor: match rule.window {
-                    WindowMode::Tumbling => HitAnchor::Bucket {
-                        column: "correlation_bucket".into(),
-                    },
-                    WindowMode::Sliding => HitAnchor::Evaluation,
-                    WindowMode::Session => HitAnchor::Session {
-                        start: "first_seen".into(),
-                        closed: "__rsigma_session_closed".into(),
-                    },
+                anchor: if events {
+                    HitAnchor::Event {
+                        timestamp: "correlation_timestamp".into(),
+                        event_id: "correlation_event_id".into(),
+                        detection: "correlation_dispatch".into(),
+                    }
+                } else {
+                    match rule.window {
+                        WindowMode::Tumbling => HitAnchor::Bucket {
+                            column: "correlation_bucket".into(),
+                        },
+                        WindowMode::Sliding => HitAnchor::Evaluation,
+                        WindowMode::Session => HitAnchor::Session {
+                            start: "first_seen".into(),
+                            closed: "__rsigma_session_closed".into(),
+                        },
+                    }
                 },
             }
         } else {

@@ -82,10 +82,13 @@ Unicode scalars against Rust lowercase and case-fold closures in large lists.
 ## Semantic contract and limits
 
 The evaluator replays events by timestamp, then decimal textual event ID (so
-`10` sorts before `2`), matching SQL tie ordering, with integer-second clocks.
-This matrix does not establish parity for arbitrary late-arrival policies or
-subsecond event-time evaluation. Storage insertion order is deliberately separate
-from replay order.
+`10` sorts before `2`), matching SQL tie ordering. By default, clocks use signed
+integer seconds. A fixture may declare `time_unit: microseconds`; its `t` and
+`as_of` values then use exact integer microseconds, and the reference scales every
+rule duration and gap by 10^6. This dimensionally equivalent oracle tests SQL
+without rounding fractional timestamps. It does not give the production daemon
+a subsecond clock or establish arbitrary late-arrival parity. Storage insertion
+order is deliberately separate from replay order.
 
 `evaluation: last` checks evaluator emissions on the final processed event. Its
 fixtures choose that event as the probe for the selected group/window. SQL evaluates
@@ -116,4 +119,7 @@ snapshots, authorization, performance and durable scheduling have separate tests
 
 Signed-clock fixtures cover pre-epoch chains, epoch-aligned tumbling boundaries,
 sliding/session windows, nested child metrics and original-event evidence. Fixture
-`t` values are signed integer Unix seconds; subsecond chain parity is not claimed.
+`t` values use the declared unit. Microsecond fixtures include exact one-tick
+expiry, negative bucket and session-gap boundaries. `correlation_events` fixtures
+check every root alert across all eight kinds and three windows, same-event
+dispatch, transient conditions, original evidence and suppression/reset.

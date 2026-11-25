@@ -1,0 +1,64 @@
+{
+  "id": "micro_clock_session_gap",
+  "description": "Microsecond replay: Signed pre-epoch replay: chained session gap",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  timespan: 10s\n  window: session\n  gap: 3s\n  condition: {gte: 2}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [User]\n  timespan: 20s\n  condition: {gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": -499999999,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 1,
+      "t": -498999999,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 2,
+      "t": -489999999,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    },
+    {
+      "id": 3,
+      "t": -488999999,
+      "E": "a",
+      "User": "alice",
+      "Value": 1
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": -488999999,
+  "select": "User, event_count AS value",
+  "filter": "User='alice'",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "time_unit": "microseconds"
+}

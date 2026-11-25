@@ -83,3 +83,27 @@ fn temporal_summary_requires_both_ordered_timestamp_bounds() -> Result<(), TestE
     ));
     Ok(())
 }
+
+#[test]
+fn event_aggregates_decode_all_kinds_without_inventing_temporal_bounds() -> Result<(), TestError> {
+    let batch = RecordBatch::try_from_iter(vec![(
+        "correlation_value",
+        Arc::new(Float64Array::from(vec![2.0])) as ArrayRef,
+    )])?;
+    for metric in [
+        CorrelationType::EventCount,
+        CorrelationType::ValueCount,
+        CorrelationType::ValueSum,
+        CorrelationType::ValueAvg,
+        CorrelationType::ValueMedian,
+        CorrelationType::ValuePercentile,
+        CorrelationType::Temporal,
+        CorrelationType::TemporalOrdered,
+    ] {
+        let value = serde_json::to_value(read_event_aggregate(&batch, 0, metric)?)?;
+        assert_eq!(value["value"], 2.0);
+        assert!(value.get("first_seen_micros").is_none());
+        assert!(value.get("last_seen_micros").is_none());
+    }
+    Ok(())
+}

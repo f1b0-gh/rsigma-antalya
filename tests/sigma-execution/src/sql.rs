@@ -11,10 +11,7 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
     options.insert("event_id_field".into(), "id".into());
     options.insert(
         "as_of_unix_micros".into(),
-        case.as_of
-            .checked_mul(1_000_000)
-            .ok_or(Error::TimeOverflow)?
-            .to_string(),
+        case.time_unit.sql_micros(case.as_of)?.to_string(),
     );
     if profile == "json" {
         options.insert("json_field".into(), "data".into());
@@ -125,9 +122,9 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         "CREATE TABLE events (timestamp DateTime64(6,'UTC'), id UInt32, {defs}) ENGINE={storage};\n"
     ));
     for event in &case.events {
-        let ts = crate::fixture::timestamp(case, event)?
-            .checked_mul(1_000_000)
-            .ok_or(Error::TimeOverflow)?;
+        let ts = case
+            .time_unit
+            .sql_micros(crate::fixture::timestamp(case, event)?)?;
         let projected;
         let physical = if let Some(contract) = &contract {
             projected = contract.native_row(&contract.project(event)?)?;

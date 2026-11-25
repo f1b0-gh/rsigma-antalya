@@ -23,11 +23,12 @@ contribution identities. The same campaign checks the inclusive cutoff and
 historical snapshot restore. The expired occurrence at time 0 remains missing
 SQL evaluation coverage; agreeing alert outputs do not establish completeness.
 
-Signed whole-second clocks are covered by evaluator restart/eviction tests and
+Signed clocks are covered by evaluator restart/eviction tests and
 the `signed_clock` SQL matrix, including epoch-crossing windows and chained
-contribution evidence. Fractional chain clocks remain refused. General late-event
-parity remains unqualified: tumbling/session late policies, per-trigger chained
-outputs and replay corrections need separate contracts and tests. These finite
+contribution evidence. SQL microsecond clocks and per-trigger output also have
+explicit boundary/dispatch tests; the production daemon remains whole-second.
+General late-event parity remains unqualified: tumbling/session arrival policies
+and replay corrections need separate contracts and tests. These finite
 witnesses do not settle them. Do not rewrite timestamps or drop duplicate
 evidence to make outputs match.
 

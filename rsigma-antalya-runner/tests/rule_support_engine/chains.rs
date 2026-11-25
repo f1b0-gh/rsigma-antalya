@@ -49,3 +49,27 @@ fn qualified_chain_uses_emitted_group_aliases() -> Result<(), TestError> {
     assert_eq!(execute(&sql)?, "alice\t2\n");
     Ok(())
 }
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn frozen_event_scans_replay_reset_and_emit_only_the_requested_interval() -> Result<(), TestError> {
+    let yaml = RULE.replace("title: session", "title: session\nrsigma.action: reset");
+    let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
+    let setup = "CREATE DATABASE fixture;CREATE TABLE fixture.events(tenant String,id String,ts DateTime64(6,'UTC'),E String) ENGINE=Memory; INSERT INTO fixture.events VALUES ('a','0',fromUnixTimestamp64Micro(12000001),'a'),('a','1',fromUnixTimestamp64Micro(14000002),'a'),('a','2',fromUnixTimestamp64Micro(21000003),'a'),('a','3',fromUnixTimestamp64Micro(22000004),'a');";
+    for (from, to, expected) in [
+        (10_000_000, 20_000_000, "14000002\t1\t2\t[1,[0,0]]\n"),
+        (20_000_000, 30_000_000, "22000004\t3\t2\t[1,[0,0]]\n"),
+    ] {
+        let window = ScanWindow::with_session_history(from, to, 10_000_000, 0)?;
+        let draft = rsigma_antalya_runner::source::prepare_scan_events(&rules, &source()?, window)?
+            .pop()
+            .ok_or(TestError::Missing("event query"))?;
+        let sql = format!(
+            "{setup}{}SELECT toUnixTimestamp64Micro(correlation_timestamp),correlation_event_id,correlation_value,correlation_dispatch FROM ({}) ORDER BY correlation_timestamp;",
+            settings(&draft)?,
+            bound(&draft, window)
+        );
+        assert_eq!(execute(&sql)?, expected);
+    }
+    Ok(())
+}

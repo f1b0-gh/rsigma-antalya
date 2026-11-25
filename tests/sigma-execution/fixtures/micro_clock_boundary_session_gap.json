@@ -1,0 +1,52 @@
+{
+  "id": "micro_clock_boundary_session_gap",
+  "description": "One-microsecond boundary: session_gap",
+  "family": "value_sum",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, window: session, gap: 1s, condition: {gte: 1}}\n---\ntitle: corr\ncorrelation: {rules: [child], group-by: [User], timespan: 20s, type: value_sum, condition: {field: sigma_metric, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 1,
+      "t": 1000000,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 2,
+      "t": 2000001,
+      "E": "a",
+      "User": "alice"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 2000001,
+  "time_unit": "microseconds",
+  "select": "User, value_sum AS value",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 4
+    }
+  ]
+}

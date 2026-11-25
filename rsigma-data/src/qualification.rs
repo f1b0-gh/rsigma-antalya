@@ -119,7 +119,28 @@ pub fn qualify(
     contract: &Contract,
     collection: &SigmaCollection,
     columns: &BTreeMap<String, String>,
+    backend: ClickHouseBackend,
+) -> Result<Qualification> {
+    qualify_output(contract, collection, columns, backend, false)
+}
+
+/// Qualify the same input contract for bounded per-trigger correlation replay.
+/// Suppression/reset are validated by the converter; unknown behavior is refused.
+pub fn qualify_events(
+    contract: &Contract,
+    collection: &SigmaCollection,
+    columns: &BTreeMap<String, String>,
+    backend: ClickHouseBackend,
+) -> Result<Qualification> {
+    qualify_output(contract, collection, columns, backend, true)
+}
+
+fn qualify_output(
+    contract: &Contract,
+    collection: &SigmaCollection,
+    columns: &BTreeMap<String, String>,
     mut backend: ClickHouseBackend,
+    events: bool,
 ) -> Result<Qualification> {
     if collection.rules.len() + collection.correlations.len() + collection.filters.len() > 1024
         || columns.len() > 1024
@@ -322,11 +343,10 @@ pub fn qualify(
         if !contract.logsource().matches(&rule.logsource) {
             r.issue("logsource_mismatch", None);
         }
-        if rule
-            .custom_attributes
-            .keys()
-            .any(|k| k.starts_with("clickhouse.") || k.starts_with("rsigma."))
-        {
+        if rule.custom_attributes.keys().any(|k| {
+            (k.starts_with("clickhouse.") || k.starts_with("rsigma."))
+                && !(events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action"))
+        }) {
             r.issue("custom_behavior_not_qualified", None);
         }
         let required = &requirements[i];
@@ -377,11 +397,10 @@ pub fn qualify(
         let r = &mut report.rules[index];
         let mut deps = BTreeSet::new();
         let mut value_reads = BTreeSet::new();
-        if corr
-            .custom_attributes
-            .keys()
-            .any(|k| k.starts_with("clickhouse.") || k.starts_with("rsigma."))
-        {
+        if corr.custom_attributes.keys().any(|k| {
+            (k.starts_with("clickhouse.") || k.starts_with("rsigma."))
+                && !(events && matches!(k.as_str(), "rsigma.suppress" | "rsigma.action"))
+        }) {
             r.issue("custom_behavior_not_qualified", None);
         }
         if backend
@@ -469,7 +488,16 @@ pub fn qualify(
         apply_pipelines_to_correlation(&pipelines, c).map_err(Error::Mapping)?;
     }
     // Conversion errors can contain rule values: expose stable codes only.
-    match rsigma_convert::convert_collection(&backend, &mapped, &[], "default") {
+    match rsigma_convert::convert_collection(
+        &backend,
+        &mapped,
+        &[],
+        if events {
+            "correlation_events"
+        } else {
+            "default"
+        },
+    ) {
         Err(_) => report.issues.push(Issue {
             code: "backend_conversion_failed".into(),
             field: None,

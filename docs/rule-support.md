@@ -32,7 +32,8 @@ The Rust SDK's `ecspect-native-typed-v1` layout uses
 `Projection::compile_native_contract`: Parquet detection/count execution and
 manifest restoration are tested for tagged, JSON-text and flat outputs. Native
 hot-copy preserves canonical rows through receipt recovery. Native Iceberg
-tests cover eight detection/count rules on two snapshots with hot/cold overlap.
+tests cover eight detection/count rules, original-field chains and per-trigger
+traces on two snapshots with hot/cold overlap.
 Both layouts require original SDK admission and retained provenance; SQL cannot restore list validity erased by
 the analytical reader. The following sidecar restrictions concern the retained
 `ecspect.parquet.v1` layout.
@@ -149,7 +150,7 @@ describes the standard correlation model.
 ## Correlation boundaries
 
 Chained replay requires fixed `as_of_unix_micros`, stable event IDs (1–1024 bytes),
-signed whole-second timestamps (including dates before 1970), at most 4096 occurrences per intermediate
+signed microsecond timestamps (including dates before 1970), at most 4096 occurrences per intermediate
 group, ten correlation levels including the root and 64 intermediate nodes.
 Two detections may match one event, but their observations of its time and value
 must agree. Child emissions are deduplicated per emitted group, physical event and propagation
@@ -166,9 +167,10 @@ retain complete canonical original contributions through nested children and
 shared branches. Qualified frozen scans can execute these chains over retained
 hot sources and Iceberg snapshots under the same history and resource bounds.
 
-Per-event output formats, custom runtime attributes and window overrides remain
-unsupported. Final chain SQL returns checkpoint/window aggregates, not every
-transient streaming root alert. See the [backend chain contract](clickhouse.md)
+`correlation_events` emits every transient root alert, with distinct dispatch
+identities and optional original evidence. It supports suppression/reset and
+consistent window overrides across nodes. Default/view SQL returns checkpoint
+aggregates. Other runtime attributes remain restricted. See the [backend chain contract](clickhouse.md)
 for identity, source-history and evidence requirements.
 
 Exact ordinary sessions allow at most 4096 distinct timestamps per group and

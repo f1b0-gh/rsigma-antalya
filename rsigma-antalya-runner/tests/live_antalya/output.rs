@@ -325,6 +325,7 @@ pub(super) async fn qualify(
         drop(result);
         assert_eq!(runner.buffered_bytes(), 0);
     }
+    qualify_events(runner, endpoint, &source, detection).await?;
     super::dispatch::qualify(reader, endpoint, &source, detection).await?;
     Ok(())
 }
@@ -333,4 +334,107 @@ fn grant() -> AuthorizationContext {
         receipt_id: "output-grant".into(),
         expected_principal: "team_dmz".into(),
     }
+}
+
+async fn qualify_events(
+    runner: &mut Runner,
+    endpoint: &Endpoint,
+    source: &SourceManifest,
+    detection: &str,
+) -> TestResult {
+    use rsigma_antalya_runner::CorrelationOutput;
+    const ORIGIN: i64 = 1_794_312_000_000_000;
+    const ROOT: &str = "fefb414c-fd05-45ab-9008-71fd0530f12a";
+    for kind in ["event_count", "temporal"] {
+        let temporal = kind == "temporal";
+        let (other, refs, threshold) = if temporal {
+            (
+                "---\ntitle: other\nname: other\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n",
+                "selected, other",
+                2,
+            )
+        } else {
+            ("", "selected", 1)
+        };
+        let yaml = format!(
+            "{detection}\n{other}---\ntitle: trace\nid: {ROOT}\ncorrelation: {{type: {kind}, rules: [{refs}], timespan: 1s, group-by: [User], condition: {{gte: {threshold}}}}}\n"
+        );
+        let deployment = Deployment::compile_with_output(
+            DeploymentConfig {
+                tenant: "alice".into(),
+                stream: "event-output".into(),
+                release: "v1".into(),
+                rule_id: ROOT.into(),
+                compiler: [7; 32],
+                origin: ORIGIN,
+                cadence: 1_000_000,
+                allowed_lateness: 0,
+                page_limit: 1,
+                session_history: Some(ORIGIN - 2_000_000),
+            },
+            &yaml,
+            CorrelationOutput::Events,
+        )?;
+        let deployment =
+            Deployment::restore(&deployment.encode()?, deployment.revision(), [7; 32])?;
+        let interval = deployment
+            .schedule()
+            .due(ORIGIN, ORIGIN + 1_000_000)?
+            .next()
+            .ok_or(TestError::Fixture)??;
+        let approved = deployment
+            .prepare(source, interval)?
+            .authorize(endpoint.clone(), grant())?;
+        let run = MatchRun::new(&deployment, &approved, "event-output-fixture", None)?;
+        let id = runner.admit(approved)?;
+        let receipt = runner.prepare(id).await?;
+        runner.complete(id).await?;
+        let result = runner.take_verified(id)?;
+        let mut cursor = run.decode(&result, &receipt)?;
+        let mut rows = Vec::new();
+        let mut identities = std::collections::HashSet::new();
+        while let Some(draft) = cursor.next_draft()? {
+            assert!(
+                identities.insert(draft.id()),
+                "dispatches must remain distinct"
+            );
+            let mut bytes = Vec::new();
+            let manifest = draft
+                .contribution_manifest()
+                .ok_or(TestError::Fixture)?
+                .write(&mut bytes)?;
+            let reference = EvidenceRef::new(
+                draft.evidence_scope(),
+                "fixture:uncommitted",
+                manifest.digest(),
+                manifest.bytes(),
+                EvidenceKind::Contributions {
+                    events: manifest.events(),
+                },
+            )?;
+            let envelope = serde_json::to_value(draft.attach(reference)?)?;
+            assert!(envelope["aggregate"].get("first_seen_micros").is_none());
+            assert!(envelope["aggregate"].get("last_seen_micros").is_none());
+            rows.push((
+                envelope["aggregate"]["value"]
+                    .as_f64()
+                    .ok_or(TestError::Fixture)?,
+                manifest.events(),
+            ));
+        }
+        rows.sort_by_key(|a| a.1);
+        let expected = if temporal {
+            vec![(2.0, 2), (2.0, 3), (2.0, 4)]
+        } else {
+            vec![(1.0, 1), (2.0, 2)]
+        };
+        assert_eq!(rows, expected, "{kind}");
+        assert_eq!(
+            serde_json::to_value(cursor.completion()?)?["matches"],
+            expected.len()
+        );
+        drop(result);
+        assert_eq!(runner.buffered_bytes(), 0);
+    }
+    Ok(())
 }

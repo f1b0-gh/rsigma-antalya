@@ -439,3 +439,51 @@ fn tumbling_scans_require_and_emit_complete_requested_buckets() -> Result<(), Te
     );
     Ok(())
 }
+
+#[test]
+fn event_scan_requires_origin_and_binds_dispatch_with_frozen_sources() -> Result<(), TestError> {
+    let manifest = SourceManifest::new(
+        "events".into(),
+        "dmz".into(),
+        "host_group".into(),
+        "event_id".into(),
+        "ts".into(),
+        vec![source("hot", false)?, source("cold", true)?],
+    )?;
+    let rules = parse_sigma_yaml(&format!(
+        "{DETECTION}\n---\ntitle: repeat\nid: fefb414c-fd05-45ab-9008-71fd0530f12a\ncorrelation: {{type: event_count, rules: [selected], timespan: 1s, window: tumbling, group-by: [host_group], condition: {{gte: 1}}}}\n"
+    ))?;
+    assert!(matches!(
+        rsigma_antalya_runner::source::prepare_scan_events(
+            &rules,
+            &manifest,
+            ScanWindow::new(2_000_001, 3_000_001, 1_000_000)?
+        ),
+        Err(SourceError::InsufficientHistory)
+    ));
+    let window = ScanWindow::with_session_history(2_000_001, 3_000_001, 1_000_000, 0)?;
+    let drafts = rsigma_antalya_runner::source::prepare_scan_events(&rules, &manifest, window)?;
+    let root = drafts
+        .iter()
+        .find(|d| d.rule_id() == "fefb414c-fd05-45ab-9008-71fd0530f12a")
+        .ok_or(TestError::Missing)?;
+    assert!(root.sql().contains("correlation_dispatch"));
+    assert!(
+        root.sql()
+            .contains("toUnixTimestamp64Micro(correlation_timestamp) >= {rsigma_emit_from:Int64}")
+    );
+    assert!(!root.sql().contains("WHERE correlation_bucket"));
+    assert!(root.source_manifest().is_some());
+    assert!(
+        matches!(root.hit_profile(), Some(rsigma_antalya_runner::alerts::HitProfile::Correlation {
+        anchor: rsigma_antalya_runner::alerts::HitAnchor::Event { detection, .. }, ..
+    }) if detection == "correlation_dispatch")
+    );
+    assert_eq!(
+        root.settings()
+            .get("iceberg_snapshot_id")
+            .map(String::as_str),
+        Some("123")
+    );
+    Ok(())
+}
