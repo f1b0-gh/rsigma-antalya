@@ -6560,10 +6560,10 @@ index 0000000000000000000000000000000000000000..d553c229bf460c2f7c8345952ee45103
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3167352fb9f815792f17779f3f9c91249007d957
+index 0000000000000000000000000000000000000000..a1b4c11be5287550f44b1307062a8c8a28d90050
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
-@@ -0,0 +1,465 @@
+@@ -0,0 +1,474 @@
 +//! Read typed leaves from the logical JSON document. Native-incompatible numbers
 +//! follow serde admission; traversed fragments protect lexemes with reversible tags.
 +mod document;
@@ -6626,8 +6626,9 @@ index 0000000000000000000000000000000000000000..3167352fb9f815792f17779f3f9c9124
 +        format!("length({keys}) = length(arrayDistinct({keys}))")
 +    }
 +    fn typed(&self) -> String {
-+        // Dynamic inference otherwise turns date-like strings into Date or
-+        // DateTime. Numeric reads retain the original Float64/Int64 distinction.
++        // Dynamic inference is order-dependent: a Float64 in an earlier row
++        // can coerce later UInt64/Int64 values, losing their exact integer bits.
++        // Decode scalar types explicitly before putting them into Dynamic.
 +        let mut selected = self.clone();
 +        // Eager evaluation must not decode a whole inactive container once per
 +        // member (quadratic work for the scalar alternative of an array scope).
@@ -6636,12 +6637,20 @@ index 0000000000000000000000000000000000000000..3167352fb9f815792f17779f3f9c9124
 +        }
 +        let document = selected.document.clone();
 +        selected.document = "__rsigma_typed_document".into();
-+        format!(
-+            "arrayElement(arrayMap(__rsigma_typed_document -> if({}, if({} = 'String', CAST({}, 'Dynamic'), {}), CAST(NULL AS Dynamic)), [{document}]), 1)",
-+            self.present,
-+            selected.kind(),
++        let kind = "__rsigma_typed_kind";
++        let unsigned = selected.call("JSONExtractUInt", None);
++        let typed = format!(
++            "multiIf({kind}='String',CAST({},'Dynamic'),{kind}='UInt64' AND {unsigned}>9223372036854775807,CAST({unsigned},'Dynamic'),{kind} IN ('Int64','UInt64'),CAST({},'Dynamic'),{kind}='Double',CAST({},'Dynamic'),{kind}='Bool',CAST({},'Dynamic'),{})",
 +            selected.call("JSONExtractString", None),
-+            selected.call("JSONExtract", Some("'Dynamic'"))
++            selected.call("JSONExtractInt", None),
++            selected.call("JSONExtractFloat", None),
++            selected.call("JSONExtract", Some("'Bool'")),
++            selected.call("JSONExtract", Some("'Dynamic'")),
++        );
++        let typed = path::bind(kind, &selected.kind(), &typed);
++        format!(
++            "arrayElement(arrayMap(__rsigma_typed_document -> if({}, {typed}, CAST(NULL AS Dynamic)), [{document}]), 1)",
++            self.present,
 +        )
 +    }
 +    fn child(&self, op: &Op) -> Self {
@@ -8083,10 +8092,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8a69f25f4e820cb39046b50c8667f364d8cb38d6
+index 0000000000000000000000000000000000000000..27cd5f892497a9c4b3150419059707c8d231056b
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2266 @@
+@@ -0,0 +1,2277 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -9964,7 +9973,18 @@ index 0000000000000000000000000000000000000000..8a69f25f4e820cb39046b50c8667f364
 +        } else {
 +            "'false', '0', 'no'"
 +        };
-+        self.match_text(field, |f| Ok(format!("lower({f}) IN ({values})")))
++        if value {
++            return self.match_text(field, |f| Ok(format!("lower({f}) IN ({values})")));
++        }
++        // Rust boolean matching accepts numeric -0.0 as false, but not the
++        // string "-0". Normalize zero only for an actual floating scalar.
++        self.match_scalar(field, |f, dynamic| {
++            let text = scalar::text(f, dynamic);
++            let float = scalar::float_value(f);
++            Ok(format!(
++                "lower(if(ifNull({float} = 0, false), '0', {text})) IN ({values})"
++            ))
++        })
 +    }
 +
 +    fn convert_field_eq_null(&self, field: &str, _state: &mut ConversionState) -> Result<String> {
@@ -12028,10 +12048,10 @@ index 0000000000000000000000000000000000000000..edf3bbdddbb91e00ce40f95878199e27
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b9a3acf92935ad739943fdb53a0b3ad917f35591
+index 0000000000000000000000000000000000000000..9f6ca44181793fe75c000c86d43c457212d5260c
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,544 @@
 +//! Project original JSON tokens into the typed envelope entirely in SQL.
 +use super::super::{json_text::path, numeric};
 +use super::{
@@ -12495,7 +12515,7 @@ index 0000000000000000000000000000000000000000..b9a3acf92935ad739943fdb53a0b3ad9
 +                let is_signed = signed(token);
 +                let is_unsigned = unsigned(token);
 +                let is_float = floating(token);
-+                let number = numeric::parse_float(token);
++                let number = "__rsigma_encode_float";
 +                let float_ok =
 +                    format!("{is_float} AND isNotNull({number}) AND isFinite(ifNull({number},0))");
 +                let valid = match kind {
@@ -12529,14 +12549,23 @@ index 0000000000000000000000000000000000000000..b9a3acf92935ad739943fdb53a0b3ad9
 +                let checked = format!(
 +                    "if(throwIf({active} AND (NOT startsWith(JSONExtractString({node}),'n') OR NOT ({valid})),'RSigma: canonical numeric type mismatch')=0,{payload},'')"
 +                );
++                let result = bind(
++                    "__rsigma_encode_tag",
++                    &tag,
++                    &format!("({checked},toUInt64(256))"),
++                );
++                // Parse once for validation and IEEE-bit encoding. Duplicating
++                // the decimal parser makes nested number unions exceed the
++                // source SQL budget before any event can be evaluated.
++                let result = if matches!(kind, TaggedJsonKind::Float64 | TaggedJsonKind::Number) {
++                    bind(number, &numeric::parse_float(token), &result)
++                } else {
++                    result
++                };
 +                return Ok(bind(
 +                    token,
 +                    &format!("substring(JSONExtractString({node}),2)"),
-+                    &bind(
-+                        "__rsigma_encode_tag",
-+                        &tag,
-+                        &format!("({checked},toUInt64(256))"),
-+                    ),
++                    &result,
 +                ));
 +            }
 +        };
@@ -12569,10 +12598,10 @@ index 0000000000000000000000000000000000000000..b9a3acf92935ad739943fdb53a0b3ad9
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json/probe.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/probe.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..064a2d6e8e377a372b1d4ef4ea2febb7ecec25a0
+index 0000000000000000000000000000000000000000..1974280dcfd4d905ae99c5604f58bec3e65697d2
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/probe.rs
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,177 @@
 +//! Non-allocating shape selection over original token-preserving JSON. Results
 +//! are (matches UInt8, visited-shape charge UInt64); only active children count.
 +use super::super::numeric;
@@ -12725,9 +12754,13 @@ index 0000000000000000000000000000000000000000..064a2d6e8e377a372b1d4ef4ea2febb7
 +            | TaggedJsonKind::Number => {
 +                let token = format!("substring(JSONExtractString({node}),2)");
 +                let parsed = numeric::parse_float(&token);
-+                let float = format!(
-+                    "({}) AND isNotNull({parsed}) AND isFinite(ifNull({parsed},0))",
-+                    floating(&token)
++                let float = bind(
++                    "__rsigma_probe_float",
++                    &parsed,
++                    &format!(
++                        "({}) AND isNotNull(__rsigma_probe_float) AND isFinite(ifNull(__rsigma_probe_float,0))",
++                        floating(&token)
++                    ),
 +                );
 +                let valid = match shape.kind {
 +                    TaggedJsonKind::Int64 => signed(&token),
@@ -21475,10 +21508,10 @@ index 0000000000000000000000000000000000000000..89683e39ba1af972a355d2052ead4d9e
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/unsigned.rs b/crates/rsigma-convert/tests/clickhouse_regressions/unsigned.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2603642ab222c0971404ffd7f4bf766a06b4121c
+index 0000000000000000000000000000000000000000..36b7a2d219ce61cb5389e877a5b24a59f72df6b4
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/unsigned.rs
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,258 @@
 +use super::*;
 +use rsigma_convert::backends::clickhouse::str_literal;
 +use rsigma_eval::{Engine, JsonEvent};
@@ -21650,6 +21683,91 @@ index 0000000000000000000000000000000000000000..2603642ab222c0971404ffd7f4bf766a
 +            "{selection}"
 +        );
 +    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_numeric_types_do_not_depend_on_row_order() -> TestResult<()> {
++    let values = [
++        serde_json::json!(1.5),
++        serde_json::json!(u64::MAX),
++        serde_json::json!(i64::MAX),
++        serde_json::json!(0.0),
++        serde_json::json!(0),
++        serde_json::json!(-1),
++        serde_json::json!(-0.0),
++        serde_json::json!("18446744073709551615"),
++        serde_json::Value::Null,
++        serde_json::json!([u64::MAX, 1.5]),
++        serde_json::json!(true),
++        serde_json::json!(false),
++        serde_json::json!("-0"),
++    ];
++    for reverse in [false, true] {
++        let mut rows = values
++            .iter()
++            .enumerate()
++            .map(|(id, value)| {
++                format!(
++                    "({id},{})",
++                    str_literal(&serde_json::json!({"Value":value}).to_string())
++                )
++            })
++            .collect::<Vec<_>>();
++        if reverse {
++            rows.reverse();
++        }
++        for (selection, expected) in [
++            ("Value: 18446744073709551615", "1\n7\n9\n"),
++            ("Value: 9223372036854775807", "2\n"),
++            ("Value: -1", "5\n"),
++            ("Value: 1.5", "0\n9\n"),
++            ("Value: 0", "3\n4\n6\n12\n"),
++            ("Value: true", "10\n"),
++            ("Value: false", "3\n4\n6\n11\n"),
++        ] {
++            let yaml = format!(
++                "title: row order\nlogsource: {{category: test}}\ndetection:\n  s: {{{selection}}}\n  condition: s\n"
++            );
++            let mut engine = Engine::new();
++            engine.add_collection(&parse_sigma_yaml(&yaml)?)?;
++            let mut oracle = String::new();
++            for (id, value) in values.iter().enumerate() {
++                if !engine
++                    .evaluate(&JsonEvent::borrow(&serde_json::json!({"Value": value})))
++                    .is_empty()
++                {
++                    oracle.push_str(&format!("{id}\n"));
++                }
++            }
++            assert_eq!(oracle, expected, "Rust oracle: {selection}");
++            let query = one_query(&yaml, "default", &[("json_string_field", "data")])?;
++            assert_eq!(
++                execute(&format!(
++                    "CREATE TABLE security_events(id UInt64,data String) ENGINE=Memory; INSERT INTO security_events VALUES {}; SELECT id FROM ({query}) ORDER BY id FORMAT TSV;",
++                    rows.join(",")
++                ))?,
++                expected,
++                "reverse={reverse}, {selection}"
++            );
++        }
++    }
++    let yaml = "title: signed zero boolean\nlogsource: {category: test}\ndetection: {s: {Value: false}, condition: s}\n";
++    let query = one_query(yaml, "default", &[])?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(id UInt64,Value Nullable(Float64)) ENGINE=Memory; INSERT INTO security_events SELECT 0,toFloat64(0) UNION ALL SELECT 1,reinterpretAsFloat64(toUInt64(9223372036854775808)) UNION ALL SELECT 2,toFloat64(1) UNION ALL SELECT 3,NULL; SELECT id FROM ({query}) ORDER BY id FORMAT TSV;"
++        ))?,
++        "0\n1\n"
++    );
++    let query = one_query(yaml, "default", &[("json_field", "data")])?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(id UInt64,data JSON) ENGINE=Memory; INSERT INTO security_events VALUES (0,'{{\"Value\":0.0}}'),(1,'{{\"Value\":-0.0}}'),(2,'{{\"Value\":1.0}}'),(3,'{{\"Value\":null}}'),(4,'{{\"Value\":\"-0\"}}'); SELECT id FROM ({query}) ORDER BY id FORMAT TSV;"
++        ))?,
++        "0\n1\n"
++    );
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_tagged_options.rs b/crates/rsigma-convert/tests/clickhouse_tagged_options.rs

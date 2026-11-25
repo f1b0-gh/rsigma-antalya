@@ -1,5 +1,5 @@
 //! Type validation when an empty logical tuple selects no physical members.
-use super::{ProjectionError, Value, kind, object, sql_budget, str_literal, tuple};
+use super::{ProjectionError, Value, kind, list, object, original, sql_budget, str_literal, tuple};
 
 pub(super) fn types(
     layout: &Value,
@@ -42,6 +42,15 @@ pub(super) fn types(
                     .get("properties")
                     .and_then(Value::as_object)
                     .ok_or(ProjectionError::Field)?;
+                let fields = if kind(layout)? == "mixed_object" {
+                    tuple::field(value, "fields")
+                } else {
+                    value.to_owned()
+                };
+                out.push(format!(
+                    "arraySort(tupleNames({fields}))!=arraySort({})",
+                    list(&properties.keys().cloned().collect::<Vec<_>>())
+                ));
                 for (key, child) in properties {
                     let property = object::property(layout, value, key)?;
                     types(child, &property.value, out, depth + 1)?;
@@ -60,6 +69,26 @@ pub(super) fn types(
                     depth + 1,
                 )?;
             }
+        }
+        "variant" => {
+            let (arms, compact) = original::arms(layout)?;
+            let mut names = Vec::new();
+            if !compact {
+                names.push("tag".to_owned());
+                out.push(format!(
+                    "toTypeName({}) NOT IN ('String','Nullable(String)')",
+                    tuple::field(value, "tag")
+                ));
+            }
+            for (name, arm) in arms {
+                let key = if compact { kind(arm)? } else { name };
+                names.push(key.to_owned());
+                types(arm, &tuple::field(value, key), out, depth + 1)?;
+            }
+            out.push(format!(
+                "arraySort(tupleNames({value}))!=arraySort({})",
+                list(&names)
+            ));
         }
         scalar => {
             let ty = match scalar {

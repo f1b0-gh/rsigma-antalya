@@ -40,6 +40,8 @@ mod ecspect_recursive;
 mod ecspect_sequences;
 #[path = "rule_support_engine/ecspect_tuples.rs"]
 mod ecspect_tuples;
+#[path = "rule_support_engine/ecspect_variants.rs"]
+mod ecspect_variants;
 #[path = "rule_support_engine/mapping.rs"]
 mod mapping;
 #[path = "rule_support_engine/native_recursive.rs"]

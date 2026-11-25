@@ -280,10 +280,16 @@ singleton lists. Compatible physical scalars, lists and tuples also work with
 Numeric fields support `number` and checked Int64/UInt64 mappings.
 Number normalizes unsigned values in signed range to Int64, preserves larger
 UInt64 values, and retains Float64 bits. Range violations and float/string
-coercions are refused. This storage support does not change the upstream
-Float64 treatment of rule constants beyond Int64.
-Variants and shared tree fragments remain unsupported. Complete validation of unrelated paths
-still belongs to the host SDK publication gate.
+coercions are refused. Integer rule constants remain exact through UInt64 maximum.
+Compact scalar variants and tagged structural variants reconstruct original
+values before canonical union selection. Arm hashes, inactive payloads and
+presence markers are checked; ambiguous unions are refused even when the SDK
+selected one physical arm. This path also handles dictionaries, mixed objects,
+scalar/list wrappers and positional tuples. It reconstructs the whole retained
+document, so every layout in that document must be supported. Timestamp wrappers
+and shared tree fragments remain unsupported on this path.
+Use `RSIGMA_ICEBERG_ECSPECT_VARIANTS=1` and `qualified_variants_survive_` for the
+variant snapshot fixture. Original SDK publication admission remains required.
 The existing limits of 16 path components, 64 columns and 128 KiB of projection
 SQL still apply. Large presence sidecars can reach engine memory limits before
 the canonical row limits. Source preflight ignores formatting whitespace between type

@@ -91,7 +91,7 @@ impl Projection {
         let absents = raw("absent_paths");
         let scalars = raw("scalar_paths");
         for side in [&nulls, &absents, &scalars] {
-            invalid.push(format!("toTypeName({side}) != 'Array(String)' OR length(arrayDistinct({side})) != length({side}) OR has({side},'')"));
+            invalid.push(format!("toTypeName({side}) != 'Array(String)' OR length(arrayDistinct({side})) != length({side}) OR arrayExists(__rsigma_marker -> NOT startsWith(__rsigma_marker,'/'),{side})"));
         }
         invalid.push(format!("hasAny({nulls},{absents})"));
         // Identity and clock paths are always selected by the adapter, even

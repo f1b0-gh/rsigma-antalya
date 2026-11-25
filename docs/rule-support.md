@@ -63,7 +63,12 @@ fields support `number` and checked signed/unsigned integer contracts.
 Unsigned values within Int64 range use the canonical signed Number tag; larger
 values retain UInt64. Float64 retains its bits, including negative zero.
 Out-of-range integer mappings and implicit string/float coercions are refused.
-Variants and shared tree fragments remain separate restrictions.
+Compact and tagged variants reconstruct original values before union probing.
+Arm hashes, inactive payloads and sidecars are validated. An ambiguous original
+value is refused even if the SDK chose one physical arm. This reconstruction
+also supports dictionaries and mixed objects; it requires supported layouts
+throughout the retained document. Timestamp wrappers and shared tree fragments
+remain restrictions for this reconstruction path.
 
 Version 2 JSON text requires a physical nonnullable `String` payload. Recursive
 contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,

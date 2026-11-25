@@ -38,6 +38,8 @@ mod ecspect_sequences;
 mod ecspect_states;
 #[path = "projected_iceberg/ecspect_tuples.rs"]
 mod ecspect_tuples;
+#[path = "projected_iceberg/ecspect_variants.rs"]
+mod ecspect_variants;
 #[path = "projected_iceberg/native_json.rs"]
 mod native_json;
 #[path = "projected_iceberg/scheduled.rs"]

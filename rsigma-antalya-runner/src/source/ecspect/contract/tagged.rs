@@ -6,6 +6,7 @@ use rsigma_data::{Contract, ScalarType, Shape};
 use serde_json::Value;
 mod cardinality;
 mod object;
+mod original;
 mod physical;
 mod sequence;
 mod tuple;
@@ -196,6 +197,21 @@ fn physical_empty(layout: &Value, value: &str, depth: usize) -> Result<String, P
         }
         "string" | "bool" | "int64" | "uint64" | "uint64_decimal" | "float64" => {
             Ok(format!("isNull({value})"))
+        }
+        "variant" => {
+            let (arms, compact) = original::arms(layout)?;
+            let mut checks = Vec::new();
+            if !compact {
+                // Iceberg flattens the required tag of an absent/null parent to
+                // an empty String; direct Parquet can retain NULL. Neither is
+                // an active arm hash. Child payloads must still be empty.
+                checks.push(format!("empty(ifNull({},''))", tuple::field(value, "tag")));
+            }
+            for (name, arm) in arms {
+                let key = if compact { kind(arm)? } else { name };
+                checks.push(physical_empty(arm, &tuple::field(value, key), depth + 1)?);
+            }
+            Ok(joined(&checks, " AND ", "true"))
         }
         _ => Err(ProjectionError::Field),
     }
@@ -596,6 +612,9 @@ fn locate<'a>(
 }
 
 pub(super) fn payload(layout: &Value, contract: &Contract) -> Result<String, ProjectionError> {
+    if original::required(layout, contract) {
+        return original::payload(layout, contract);
+    }
     let mut compiler = Compiler { next: 0 };
     let mut checks = Vec::new();
     let mut nodes = Vec::new();
