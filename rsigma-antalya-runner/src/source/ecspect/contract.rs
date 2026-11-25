@@ -13,6 +13,7 @@ pub(super) struct ContractProjection {
     pub(super) id: String,
     values: Vec<String>,
     invalid: String,
+    tagged: Option<String>,
 }
 fn raw(name: &str) -> String {
     format!("{INPUT}.`{name}`")
@@ -107,14 +108,15 @@ impl Projection {
         }
         let mut names: BTreeSet<String> =
             projection.columns.iter().map(|(n, _)| n.clone()).collect();
+        let mut tagged = None;
         if let Some(column) = contract.tagged_json_column() {
             if !names.insert(column.into()) {
                 return Err(ProjectionError::Column);
             }
-            let (value, guard) = tagged::payload(layout, contract)?;
+            tagged = Some(tagged::payload(layout, contract)?);
             projection.columns.push((column.into(), "String".into()));
-            values.push(value);
-            invalid.push(guard);
+            values.push("tupleElement(__rsigma_ecspect_payload,1)".into());
+            invalid.push("tupleElement(__rsigma_ecspect_payload,2)".into());
         } else {
             for field in contract.fields().values() {
                 if field.kind == ScalarType::Object {
@@ -235,6 +237,7 @@ impl Projection {
         projection.contract = Some(ContractProjection {
             id,
             values,
+            tagged,
             invalid: invalid
                 .iter()
                 .map(|v| format!("({v})"))
@@ -252,8 +255,7 @@ impl Projection {
 impl ContractProjection {
     pub(super) fn select(
         &self,
-        database: &str,
-        table: &str,
+        relation: &str,
         columns: &[(String, String)],
     ) -> Result<String, ProjectionError> {
         let outputs = columns
@@ -267,14 +269,26 @@ impl ContractProjection {
                 ))
             })
             .collect::<Result<Vec<_>, ProjectionError>>()?;
-        let sql = format!(
-            "WITH arrayElement([tuple({})],1+throwIf({}, 'RSigma: invalid ECSpect contract row')) AS __rsigma_ecspect_row SELECT {} FROM {}.{} AS {INPUT}",
+        let mut row = format!(
+            "arrayElement([tuple({})],1+throwIf({}, 'RSigma: invalid ECSpect contract row'))",
             self.values.join(","),
-            self.invalid,
-            outputs.join(","),
-            quote_ident(database)?,
-            quote_ident(table)?
+            self.invalid
         );
+        if let Some(tagged) = &self.tagged {
+            // Bind value and validation together; duplicating the recursive
+            // encoder in both halves amplifies every downstream field read.
+            row = format!("arrayElement(arrayMap(__rsigma_ecspect_payload -> {row},[{tagged}]),1)");
+        }
+        let relation = format!("{relation} AS {INPUT}");
+        let outputs = outputs.join(",");
+        let sql = if self.tagged.is_some() {
+            // A singleton ARRAY JOIN preserves one output per publication and
+            // makes the checked row a pipeline column. A scalar WITH alias is
+            // inlined into each downstream tagged-field read by the analyzer.
+            format!("SELECT {outputs} FROM {relation} ARRAY JOIN [{row}] AS __rsigma_ecspect_row")
+        } else {
+            format!("WITH {row} AS __rsigma_ecspect_row SELECT {outputs} FROM {relation}")
+        };
         if sql.len() > MAX_SQL {
             return Err(ProjectionError::Limit);
         }

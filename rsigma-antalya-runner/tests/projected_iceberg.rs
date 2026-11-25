@@ -22,6 +22,8 @@ use uuid::Uuid;
 mod contributions;
 #[path = "projected_iceberg/ecspect_arrays.rs"]
 mod ecspect_arrays;
+#[path = "projected_iceberg/ecspect_maps.rs"]
+mod ecspect_maps;
 #[path = "projected_iceberg/ecspect_nested.rs"]
 mod ecspect_nested;
 #[path = "projected_iceberg/ecspect_states.rs"]
@@ -31,11 +33,15 @@ mod native_json;
 
 #[path = "support/ecspect_arrays.rs"]
 mod ecspect_arrays_fixture;
+#[path = "support/ecspect_maps.rs"]
+mod ecspect_maps_fixture;
 #[path = "support/ecspect_nested.rs"]
 mod ecspect_nested_fixture;
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[error(transparent)]
+    MapOracle(#[from] ecspect_maps_fixture::Error),
     #[error(transparent)]
     NestedOracle(#[from] ecspect_nested_fixture::Error),
     #[error(transparent)]

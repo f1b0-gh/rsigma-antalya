@@ -696,6 +696,34 @@ impl SourceManifest {
         }
         Ok(())
     }
+    fn shared_projected_relation(&self, enabled: bool) -> Result<Option<String>, SourceError> {
+        let [first, second] = self.sources.as_slice() else {
+            return Ok(None);
+        };
+        let (Some(left), Some(right)) = (&first.compiled, &second.compiled) else {
+            return Ok(None);
+        };
+        if !enabled
+            || left.id() != right.id()
+            || !ecspect::compatible_raw_types(&first.columns, &second.columns)
+            || first.column_mapping != second.column_mapping
+        {
+            return Ok(None);
+        }
+        // Decode the same physical recipe once. Check each branch before UNION
+        // can widen its types and conceal drift in one frozen source.
+        let inputs = self.sources.iter().map(|source| {
+            let columns = source.columns.iter().map(|(name, ty)| {
+                let column = quote_ident(name)?;
+                Ok(format!("arrayElement([{column}],1+throwIf(toTypeName({column}) != {}, 'RSigma: projected source physical column type mismatch')) AS {column}", str_literal(ty)))
+            }).collect::<Result<Vec<_>, SourceError>>()?;
+            Ok(format!("SELECT {} FROM {}.{}", columns.join(","), quote_ident(&source.database)?, quote_ident(&source.table)?))
+        }).collect::<Result<Vec<_>, SourceError>>()?;
+        let sql = left
+            .select_relation(&format!("({})", inputs.join(" UNION ALL ")))
+            .map_err(|e| SourceError::Projection(Box::new(e)))?;
+        Ok(Some(format!("({sql})")))
+    }
     fn prefix(&self, backend: &ClickHouseBackend) -> Result<String, SourceError> {
         let payload = backend.json_string_field.as_deref();
         let schema = &self.sources.first().ok_or(SourceError::Schema)?.logical;
@@ -704,25 +732,35 @@ impl SourceManifest {
             .keys()
             .map(|n| quote_ident(n))
             .collect::<Result<Vec<_>, _>>()?;
-        for source in &self.sources {
-            let relation = match &source.projection {
-                Some(_) => {
-                    let projection = source
-                        .compiled
-                        .as_ref()
-                        .ok_or(SourceError::ProjectionRequired)?;
-                    format!(
-                        "({})",
-                        projection
-                            .select(&source.database, &source.table)
-                            .map_err(|e| SourceError::Projection(Box::new(e)))?
-                    )
+        let shared = self.shared_projected_relation(backend.tagged_json.is_some())?;
+        let count = if shared.is_some() {
+            1
+        } else {
+            self.sources.len()
+        };
+        for source in self.sources.iter().take(count) {
+            let relation = if let Some(relation) = &shared {
+                relation.clone()
+            } else {
+                match &source.projection {
+                    Some(_) => {
+                        let projection = source
+                            .compiled
+                            .as_ref()
+                            .ok_or(SourceError::ProjectionRequired)?;
+                        format!(
+                            "({})",
+                            projection
+                                .select(&source.database, &source.table)
+                                .map_err(|e| SourceError::Projection(Box::new(e)))?
+                        )
+                    }
+                    None => format!(
+                        "{}.{}",
+                        quote_ident(&source.database)?,
+                        quote_ident(&source.table)?
+                    ),
                 }
-                None => format!(
-                    "{}.{}",
-                    quote_ident(&source.database)?,
-                    quote_ident(&source.table)?
-                ),
             };
             let relation = source.mapped_relation(relation)?;
             let projected = schema
@@ -737,12 +775,16 @@ impl SourceManifest {
                         .and_then(|fields| fields.get(name)).map(String::as_str)
                         .or_else(|| state.then_some("UInt8"));
                     let column = quote_ident(name)?;
-                    if let Some(decoder) = &backend.tagged_json
+                    if backend.tagged_json.is_some()
                         && payload == Some(name.as_str()) {
                         let physical = source.query_type(name).ok_or(SourceError::Schema)?;
                         let storage = TaggedJsonStorage::from_physical_type(physical)
                             .map_err(rsigma_convert::ConvertError::from)?;
-                        return Ok(format!("{} AS {column}", decoder.decode_column(name, storage)?));
+                        let value = match storage {
+                            TaggedJsonStorage::Json => format!("toJSONString({column})"),
+                            TaggedJsonStorage::Text => column.clone(),
+                        };
+                        return Ok(format!("if(throwIf(toTypeName({column}) != {}, 'RSigma: tagged JSON physical column type mismatch') = 0, {value}, '') AS {column}", str_literal(storage.physical_type())));
                     }
                     // Native JSON casts can serialize/reparse nested Dynamic values.
                     // Preserve the original payload and refuse physical type drift.
@@ -761,6 +803,32 @@ impl SourceManifest {
                 .collect::<Result<Vec<_>, SourceError>>()?;
             branches.push(format!("SELECT {} FROM {relation} WHERE toString({}) = {{rsigma_tenant:String}} AND toUnixTimestamp64Micro(toDateTime64({}, 6, 'UTC')) >= {{rsigma_scan_from:Int64}} AND toUnixTimestamp64Micro(toDateTime64({}, 6, 'UTC')) <= {{rsigma_as_of:Int64}}", projected.join(", "), quote_ident(&self.tenant_field)?, quote_ident(&self.timestamp)?, quote_ident(&self.timestamp)?));
         }
+        // Normalize physical carriers per source, then decode their shared
+        // contract once. Deduplication must still compare canonical documents,
+        // so JSON and String carriers of one event have identical identities.
+        let raw = if let (Some(decoder), Some(payload)) = (&backend.tagged_json, payload) {
+            let canonical = schema
+                .keys()
+                .map(|name| {
+                    let column = quote_ident(name)?;
+                    if name == payload {
+                        Ok(format!(
+                            "{} AS {column}",
+                            decoder.decode_column(name, TaggedJsonStorage::Text)?
+                        ))
+                    } else {
+                        Ok(column)
+                    }
+                })
+                .collect::<Result<Vec<_>, SourceError>>()?;
+            format!(
+                "SELECT {} FROM ({})",
+                canonical.join(", "),
+                branches.join(" UNION ALL ")
+            )
+        } else {
+            branches.join(" UNION ALL ")
+        };
         let fields = names
             .iter()
             .enumerate()
@@ -772,7 +840,7 @@ impl SourceManifest {
         let tuple = format!("tuple({})", names.join(", "));
         Ok(format!(
             "WITH __rsigma_raw AS ({}), __rsigma_input AS (SELECT {fields} FROM (SELECT arrayElement([any({tuple})], toUInt64(1) + throwIf(uniqExact({tuple}) != 1 OR empty({}), 'RSigma: conflicting or empty event identity')) AS __rsigma_row FROM __rsigma_raw GROUP BY {})) SELECT * FROM (",
-            branches.join(" UNION ALL "),
+            raw,
             quote_ident(&self.event_id)?,
             quote_ident(&self.event_id)?
         ))

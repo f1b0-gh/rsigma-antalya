@@ -1,4 +1,4 @@
-//! Explicit scalar and scalar-array projections of retained ECSpect analytical rows.
+//! Contract-aware projections of retained ECSpect analytical rows.
 //!
 //! The SELECT can project an immutable source or feed host-governed
 //! materialization. It supplies no authorization or retention. Bind the original
@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, fmt};
 
 mod binding;
 mod contract;
-pub(super) use binding::{ProjectionBinding, validate_raw_columns};
+pub(super) use binding::{ProjectionBinding, compatible_raw_types, validate_raw_columns};
 
 const MAX_DESCRIPTOR: usize = 4 * 1024 * 1024;
 const MAX_FIELDS: usize = 61; // Three mandatory columns in the 64-column source contract.
@@ -189,14 +189,24 @@ impl Projection {
     pub fn select(&self, database: &str, table: &str) -> Result<String, ProjectionError> {
         identifier(database)?;
         identifier(table)?;
-        if let Some(contract) = &self.contract {
-            return contract.select(database, table, &self.columns);
-        }
-        Ok(format!(
-            "SELECT {} FROM {}.{}",
-            self.expressions.join(", "),
+        self.select_relation(&format!(
+            "{}.{}",
             quote_ident(database)?,
             quote_ident(table)?
+        ))
+    }
+
+    // Only source preparation constructs these relations from quoted identifiers.
+    pub(in crate::source) fn select_relation(
+        &self,
+        relation: &str,
+    ) -> Result<String, ProjectionError> {
+        if let Some(contract) = &self.contract {
+            return contract.select(relation, &self.columns);
+        }
+        Ok(format!(
+            "SELECT {} FROM {relation}",
+            self.expressions.join(", ")
         ))
     }
 }

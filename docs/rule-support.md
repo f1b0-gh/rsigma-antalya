@@ -27,11 +27,15 @@ Explicit source column mappings allow hot and Iceberg inputs to use different
 physical names while presenting the same typed contract. Original metadata and
 mappings are retained together; restored scans reproduce the selection. Mapping
 performs no implicit casts and preserves ECSpect publication identity.
+The current ECSpect adapter targets the retained `ecspect.parquet.v1` format.
+The replacement native Rust SDK format is not yet qualified.
 Contract-aware ECSpect scalar and homogeneous scalar-array projections decode
 SDK presence sidecars and check physical types before conversion, including
 indexed null markers for array elements. Version 3 tagged projections also
 reconstruct declared objects and lists of objects, keeping typed numbers and
-nested presence through source overlap and restoration. Variants, maps, tuples,
+nested presence through source overlap and restoration. Dictionary and mixed-object
+keys can be selected by the contract, including paths through dynamic keys;
+missing keys and null entries remain distinct. Variants, positional tuples,
 shared tree fragments and broader typed normalization remain separate restrictions.
 
 Version 2 JSON text requires a physical nonnullable `String` payload. Recursive

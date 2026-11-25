@@ -1,8 +1,9 @@
 //! Descriptor-guided SQL reconstruction into the canonical tagged envelope.
-use super::{kind, list, path_expression, pointers, raw, resolve, str_literal};
+use super::{kind, list, pointers, raw, str_literal};
 use crate::source::ecspect::{MAX_SQL, ProjectionError};
 use rsigma_data::{Contract, ScalarType, Shape};
 use serde_json::Value;
+mod object;
 
 fn bind(name: &str, value: &str, body: &str) -> String {
     format!("arrayElement(arrayMap({name} -> {body},[{value}]),1)")
@@ -81,12 +82,6 @@ fn scalar_type(layout: &Value, shape: &Shape) -> Result<&'static str, Projection
         _ => return Err(ProjectionError::Field),
     })
 }
-fn child_layout<'a>(layout: &'a Value, key: &str) -> Result<&'a Value, ProjectionError> {
-    layout
-        .get("properties")
-        .and_then(|p| p.get(key))
-        .ok_or(ProjectionError::Field)
-}
 // Inspect types even when lists are empty or a parent is absent/null. Reading
 // a typed default element does not assert that the logical element exists.
 fn type_guards(
@@ -107,17 +102,10 @@ fn type_guards(
             out,
         )?;
     } else if shape.kind == ScalarType::Object {
-        if kind(layout)? != "object" {
-            return Err(ProjectionError::Field);
-        }
-        out.push(format!("NOT startsWith(toTypeName({value}),'Tuple(')"));
+        out.extend(object::types(layout, value)?);
         for (key, child) in &shape.properties {
-            type_guards(
-                child_layout(layout, key)?,
-                child,
-                &format!("tupleElement({value},{})", str_literal(key)),
-                out,
-            )?;
+            let property = object::property(layout, value, key)?;
+            type_guards(property.layout, child, &property.value, out)?;
         }
     } else {
         let ty = scalar_type(layout, shape)?;
@@ -136,22 +124,22 @@ fn physical_empty(layout: &Value, value: &str, depth: usize) -> Result<String, P
         return Err(ProjectionError::Limit);
     }
     match kind(layout)? {
-        "list" => Ok(format!("empty({value})")),
-        "object" => {
+        "list" | "map" => Ok(format!("empty({value})")),
+        "object" | "mixed_object" => {
             let properties = layout
                 .get("properties")
                 .and_then(Value::as_object)
                 .ok_or(ProjectionError::Field)?;
-            let checks = properties
+            let mut checks = properties
                 .iter()
                 .map(|(key, node)| {
-                    physical_empty(
-                        node,
-                        &format!("tupleElement({value},{})", str_literal(key)),
-                        depth + 1,
-                    )
+                    let property = object::property(layout, value, key)?;
+                    physical_empty(node, &property.value, depth + 1)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            if kind(layout)? == "mixed_object" {
+                checks.push(format!("empty(tupleElement({value},'extras'))"));
+            }
             Ok(joined(&checks, " AND ", "true"))
         }
         "string" | "bool" | "int64" | "uint64" | "uint64_decimal" | "float64" => {
@@ -173,6 +161,7 @@ impl Compiler {
         raw_value: &str,
         path: &str,
         ancestor_missing: &str,
+        physical_present: &str,
     ) -> Result<String, ProjectionError> {
         let id = self.next;
         self.next += 1;
@@ -213,6 +202,7 @@ impl Compiler {
                 &raw_item,
                 &format!("concat({prefix},toString({index}-1))"),
                 "false",
+                "true",
             )?;
             let nodes = format!(
                 "arrayMap(({raw_item},{index}) -> {child},{value},arrayEnumerate({value}))"
@@ -234,28 +224,20 @@ impl Compiler {
             let mut json = Vec::new();
             let mut bad = Vec::new();
             for (index, (key, child)) in shape.properties.iter().enumerate() {
+                let property = object::property(layout, &value, key)?;
                 nodes.push(self.node(
-                    child_layout(layout, key)?,
+                    property.layout,
                     child,
-                    &format!("tupleElement({value},{})", str_literal(key)),
+                    &property.value,
                     &format!("concat({prefix},{})", str_literal(&pointer_part(key))),
                     "false",
+                    &property.present,
                 )?);
                 let node = format!("tupleElement({children},{})", index + 1);
                 json.push((key.clone(), format!("tupleElement({node},1)")));
                 bad.push(format!("tupleElement({node},2)"));
             }
-            let keys = layout
-                .get("properties")
-                .and_then(Value::as_object)
-                .ok_or(ProjectionError::Field)?
-                .keys()
-                .map(|key| pointer_part(key))
-                .collect::<Vec<_>>();
-            let component = format!(
-                "arrayElement(splitByChar('/',substring(__rsigma_marker,length({path_value})+2)),1)"
-            );
-            bad.push(format!("arrayExists(__rsigma_marker -> startsWith(__rsigma_marker,{prefix}) AND NOT has({},{component}),{markers})",list(&keys)));
+            bad.extend(object::guards(layout, &value, &path_value)?);
             invalid.push(format!("{state}=2 AND ({})", joined(&bad, " OR ", "false")));
             (
                 format!("concat('{{\"t\":6,\"o\":',{},'}}')", object_json(json)),
@@ -313,6 +295,14 @@ impl Compiler {
             &body,
         );
         let result = bind(&input, &format!("tuple({raw_value},{path})"), &body);
+        let result = if physical_present == "true" {
+            result
+        } else {
+            format!(
+                "if({physical_present},{result},tuple('{{\"t\":0}}',toUInt8({})))",
+                !shape.optional
+            )
+        };
         if result.len() > MAX_SQL {
             return Err(ProjectionError::Limit);
         }
@@ -320,18 +310,73 @@ impl Compiler {
     }
 }
 
-pub(super) fn payload(
-    layout: &Value,
-    contract: &Contract,
-) -> Result<(String, String), ProjectionError> {
+fn locate<'a>(
+    mut layout: &'a Value,
+    path: &[&str],
+    checks: &mut Vec<String>,
+) -> Result<object::Property<'a>, ProjectionError> {
+    if path.is_empty() || path.len() > 16 {
+        return Err(ProjectionError::Field);
+    }
+    let mut value = raw("document");
+    let mut pointer = String::new();
+    let mut ancestry = vec![String::new()];
+    let mut present = Vec::new();
+    for key in path {
+        checks.extend(object::types(layout, &value)?);
+        let parents_present = joined(&present, " AND ", "true");
+        let guards = object::guards(layout, &value, &str_literal(&pointer))?;
+        checks.push(format!(
+            "({parents_present}) AND ({})",
+            joined(&guards, " OR ", "false")
+        ));
+        // Ancestor dictionaries must not retain entries beneath a null/absent
+        // marker. Do not decode unrelated fixed siblings just to reach a leaf:
+        // their descriptor kinds may legitimately need another adapter.
+        let entries = match kind(layout)? {
+            "map" => Some(value.clone()),
+            "mixed_object" => Some(format!("tupleElement({value},'extras')")),
+            _ => None,
+        };
+        if let Some(entries) = entries {
+            checks.push(format!(
+                "({parents_present}) AND (hasAny({},{}) OR hasAny({},{})) AND notEmpty({entries})",
+                raw("null_paths"),
+                list(&ancestry),
+                raw("absent_paths"),
+                list(&ancestry)
+            ));
+        }
+        let property = object::property(layout, &value, key)?;
+        if property.present != "true" {
+            present.push(property.present);
+        }
+        layout = property.layout;
+        value = property.value;
+        pointer.push('/');
+        pointer.push_str(&pointer_part(key));
+        ancestry.push(pointer.clone());
+        if value.len() > MAX_SQL || checks.iter().map(String::len).sum::<usize>() > MAX_SQL {
+            return Err(ProjectionError::Limit);
+        }
+    }
+    Ok(object::Property {
+        layout,
+        value,
+        present: joined(&present, " AND ", "true"),
+    })
+}
+
+pub(super) fn payload(layout: &Value, contract: &Contract) -> Result<String, ProjectionError> {
     let mut compiler = Compiler { next: 0 };
     let mut checks = Vec::new();
     let mut nodes = Vec::new();
     let mut json = Vec::new();
     for (index, (name, field)) in contract.fields().iter().enumerate() {
         let path = field.path.iter().map(String::as_str).collect::<Vec<_>>();
-        let descriptor = resolve(layout, &path)?;
-        let value = path_expression(&path);
+        let located = locate(layout, &path, &mut checks)?;
+        let descriptor = located.layout;
+        let value = located.value;
         let pointers = pointers(&path);
         let (leaf, ancestors) = pointers.split_last().ok_or(ProjectionError::Field)?;
         let shape = Shape {
@@ -358,7 +403,14 @@ pub(super) fn payload(
                 str_literal(ancestor)
             ));
         }
-        nodes.push(compiler.node(descriptor, &shape, &value, &str_literal(leaf), &missing)?);
+        nodes.push(compiler.node(
+            descriptor,
+            &shape,
+            &value,
+            &str_literal(leaf),
+            &missing,
+            &located.present,
+        )?);
         let node = format!("tupleElement(__rsigma_tagged,{})", index + 1);
         json.push((name.clone(), format!("tupleElement({node},1)")));
         checks.push(format!("tupleElement({node},2)"));
@@ -368,12 +420,19 @@ pub(super) fn payload(
         contract.id(),
         object_json(json)
     );
-    checks.push(format!("length({envelope})>1048576"));
+    checks.push("length(__rsigma_encoded_payload)>1048576".into());
     let input = format!("tuple({})", nodes.join(","));
-    let value = bind("__rsigma_tagged", &input, &envelope);
-    let invalid = bind("__rsigma_tagged", &input, &joined(&checks, " OR ", "false"));
-    if value.len().saturating_add(invalid.len()) > MAX_SQL {
+    let output = bind(
+        "__rsigma_encoded_payload",
+        &envelope,
+        &format!(
+            "tuple(__rsigma_encoded_payload,toUInt8({}))",
+            joined(&checks, " OR ", "false")
+        ),
+    );
+    let result = bind("__rsigma_tagged", &input, &output);
+    if result.len() > MAX_SQL {
         return Err(ProjectionError::Limit);
     }
-    Ok((value, invalid))
+    Ok(result)
 }

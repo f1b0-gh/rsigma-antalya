@@ -95,7 +95,7 @@ pub(in crate::source) fn validate_raw_columns<'a>(
     for (name, ty) in columns {
         identifier(name)?;
         // DESCRIBE formats nested types with line feeds. Keep the exact observed
-        // bytes for comparison; these descriptions are never inserted into SQL.
+        // bytes for comparison; these descriptions are data, never SQL type expressions.
         if ty.is_empty() || ty.len() > 8192 || ty.chars().any(|c| c.is_control() && c != '\n') {
             return Err(SourceError::ColumnType);
         }
@@ -130,4 +130,82 @@ pub(in crate::source) fn validate_raw_columns<'a>(
         return Err(SourceError::Schema);
     }
     Ok(())
+}
+
+// Parquet and Iceberg can disagree on String nullability (notably map keys).
+// Widening String to Nullable(String) preserves every value and presence bit.
+// Other type changes must keep independent projections. Quoted field names
+// are preserved literally, so a name resembling a type is never normalized.
+fn text_nullability_key(mut input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut quote = None;
+    let mut escaped = false;
+    let mut in_identifier = false;
+    while let Some(ch) = input.chars().next() {
+        if quote.is_none()
+            && !in_identifier
+            && let Some(rest) = input.strip_prefix("Nullable(String)")
+        {
+            output.push_str("String");
+            input = rest;
+            in_identifier = false;
+            continue;
+        }
+        input = &input[ch.len_utf8()..];
+        output.push(ch);
+        if let Some(delimiter) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == delimiter {
+                quote = None;
+            }
+        } else if matches!(ch, '\'' | '"' | '`') {
+            quote = Some(ch);
+        }
+        in_identifier = ch.is_alphanumeric() || ch == '_';
+    }
+    output
+}
+
+pub(in crate::source) fn compatible_raw_types(
+    left: &BTreeMap<String, String>,
+    right: &BTreeMap<String, String>,
+) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(name, ty)| {
+            right.get(name).is_some_and(|other| {
+                ty == other || text_nullability_key(ty) == text_nullability_key(other)
+            })
+        })
+}
+
+#[cfg(test)]
+mod type_tests {
+    use super::text_nullability_key;
+    #[test]
+    fn string_widening_preserves_names_and_numeric_type_distinctions() {
+        assert_eq!(
+            text_nullability_key("Array(Tuple(key Nullable(String), value Nullable(Int64)))"),
+            "Array(Tuple(key String, value Nullable(Int64)))"
+        );
+        for quoted in [
+            "`Nullable(String)`",
+            "'Nullable(String)'",
+            "\"Nullable(String)\"",
+            "`a\\`Nullable(String)`",
+            "NotNullable(String)",
+        ] {
+            assert_eq!(text_nullability_key(quoted), quoted);
+        }
+        assert_ne!(
+            text_nullability_key("Tuple(n Int64)"),
+            text_nullability_key("Tuple(n Float64)")
+        );
+        assert_ne!(
+            text_nullability_key("Tuple(`Nullable(String)` String)"),
+            text_nullability_key("Tuple(`String` String)")
+        );
+    }
 }

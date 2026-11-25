@@ -177,17 +177,26 @@ async fn live_nested_copy_preserves_canonical_payload_and_receipt_recovery() -> 
     live_copy(CopyFixture::Nested).await
 }
 
+#[tokio::test]
+#[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
+async fn live_maps_copy_preserves_canonical_payload_and_receipt_recovery() -> Result<(), TestError>
+{
+    live_copy(CopyFixture::Maps).await
+}
+
 enum CopyFixture {
     Legacy,
     Scalars,
     Arrays,
     Nested,
+    Maps,
 }
 
 async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
     let states = !matches!(fixture, CopyFixture::Legacy);
     let arrays = matches!(fixture, CopyFixture::Arrays);
-    let nested = matches!(fixture, CopyFixture::Nested);
+    let maps = matches!(fixture, CopyFixture::Maps);
+    let nested = matches!(fixture, CopyFixture::Nested | CopyFixture::Maps);
     use antalya_rs::{
         AntalyaClient, AuthorizationContext, AuthorizedRequest, Config, Credentials, Endpoint,
         Format, JwtReceiverProfile, Outcome, Query, RemoteTermination,
@@ -227,7 +236,9 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
     let client = AntalyaClient::new(config)?;
     let database = format!("rsigma_projected_{}", Uuid::new_v4().simple());
     let filename = format!("{database}.parquet");
-    let parquet = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(if nested {
+    let parquet = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(if maps {
+        "tests/fixtures/ecspect-maps/native.parquet"
+    } else if nested {
         "tests/fixtures/ecspect-nested/native.parquet"
     } else if arrays {
         "tests/fixtures/ecspect-arrays/native.parquet"
@@ -300,7 +311,13 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
         }
     }
     assert_eq!(read.outcome(), Outcome::Succeeded);
-    let selected = if nested {
+    let selected = if maps {
+        let descriptor = include_bytes!("../fixtures/ecspect-maps/descriptor.json");
+        let contract = rsigma_data::Contract::from_json(include_bytes!(
+            "../fixtures/ecspect-maps/contract.json"
+        ))?;
+        Projection::compile_contract(descriptor, Sha256::digest(descriptor).into(), &contract)?
+    } else if nested {
         let descriptor = include_bytes!("../fixtures/ecspect-nested/descriptor.json");
         let contract = rsigma_data::Contract::from_json(include_bytes!(
             "../fixtures/ecspect-nested/contract.json"
@@ -367,7 +384,9 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
     restored
         .verify_copy(&client, &receipt, &observation, &grant())
         .await?;
-    let state = if nested {
+    let state = if maps {
+        "multiIf(JSONExtractUInt(payload,'o','k4d6170','t')=0,0,JSONExtractUInt(payload,'o','k4d6170','t')=1,1,2)"
+    } else if nested {
         "multiIf(JSONExtractUInt(payload,'o','k4f626a656374','t')=0,0,JSONExtractUInt(payload,'o','k4f626a656374','t')=1,1,2)"
     } else {
         "E_state"
@@ -379,7 +398,9 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
     } else {
         String::new()
     };
-    let matches = if nested {
+    let matches = if maps {
+        "JSONExtractString(payload,'o','k53656c6563746564','s')='s:alice'"
+    } else if nested {
         "JSONExtractString(payload,'o','k4f626a656374','o','k6c6162656c','s')='s:alice'"
     } else if arrays {
         "has(E,'alice')"

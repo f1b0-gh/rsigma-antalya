@@ -62,7 +62,7 @@ python3 ../../antalya-rs/scripts/fixture.py \
   cargo test --locked --test live_antalya -- --ignored --test-threads=1
 RSIGMA_ICEBERG_ECSPECT=1 RSIGMA_ICEBERG_NATIVE=1 RSIGMA_ICEBERG_MAPPING=1 \
 RSIGMA_ICEBERG_ECSPECT_STATES=1 RSIGMA_ICEBERG_ECSPECT_ARRAYS=1 \
-RSIGMA_ICEBERG_ECSPECT_NESTED=1 \
+RSIGMA_ICEBERG_ECSPECT_NESTED=1 RSIGMA_ICEBERG_ECSPECT_MAPS=1 \
 python3 ../../antalya-rs/scripts/fixture.py \
   python3 scripts/iceberg_fixture.py \
   cargo test --locked --test hot_copy --test snapshot_plan \
@@ -150,9 +150,14 @@ array limit and 1 MiB encoded payload limit before accepting a row.
 That payload can be combined with existing tagged String/JSON sources; restore
 requires the same projection, and mappings cannot redirect its payload column.
 `RSIGMA_ICEBERG_ECSPECT_NESTED=1` enables the nested snapshot fixture.
+`RSIGMA_ICEBERG_ECSPECT_MAPS=1` enables dictionary and mixed-object fixtures.
+Version 3 projects contract-declared keys from SDK dictionaries and mixed
+objects, including field paths through dynamic keys. Missing keys remain
+distinct from null entries. Duplicate/invalid keys, declared/extras collisions
+and contradictory presence markers are rejected.
 
-The selected descriptor subtree must use objects, homogeneous lists and scalar
-nodes. Variants, maps, positional tuples, shared tree fragments and logical
+The selected descriptor subtree may use objects, dictionaries, mixed objects,
+homogeneous lists and scalar nodes. Variants, positional tuples, shared tree fragments and logical
 scalar/list unions remain unsupported. Complete validation of unrelated paths
 still belongs to the host SDK publication gate.
 The existing limits of 16 path components, 64 columns and 128 KiB of projection

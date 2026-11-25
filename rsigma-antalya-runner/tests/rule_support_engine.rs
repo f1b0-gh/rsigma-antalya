@@ -16,6 +16,10 @@ mod ecspect;
 mod ecspect_arrays;
 #[path = "support/ecspect_arrays.rs"]
 mod ecspect_arrays_fixture;
+#[path = "rule_support_engine/ecspect_maps.rs"]
+mod ecspect_maps;
+#[path = "support/ecspect_maps.rs"]
+mod ecspect_maps_fixture;
 #[path = "rule_support_engine/ecspect_nested.rs"]
 mod ecspect_nested;
 #[path = "support/ecspect_nested.rs"]
@@ -27,6 +31,8 @@ mod tagged;
 
 #[derive(Debug, thiserror::Error)]
 enum TestError {
+    #[error(transparent)]
+    MapOracle(#[from] ecspect_maps_fixture::Error),
     #[error(transparent)]
     NestedOracle(#[from] ecspect_nested_fixture::Error),
     #[error(transparent)]

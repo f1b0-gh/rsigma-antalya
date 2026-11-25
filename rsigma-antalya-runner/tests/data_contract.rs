@@ -322,7 +322,7 @@ fn tagged_scan_normalizes_mixed_carriers_and_requires_the_contract() -> Result<(
             .sql()
             .matches("invalid native JSON envelope or contract identity")
             .count(),
-        2
+        1 // Shared validation after physical-carrier normalization.
     );
     let (restored, window) = SourceManifest::restore(
         query

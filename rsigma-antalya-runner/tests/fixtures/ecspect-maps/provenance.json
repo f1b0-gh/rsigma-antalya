@@ -1,0 +1,42 @@
+{
+  "schema_id": "cc082fdeba4526af99818c0530e021f73f95cf057f66ddf26c2cb8a22d2c39a0",
+  "rows": 6,
+  "pyarrow_version": "26.0.1",
+  "native_sha256": "dfd45acfe13ba22d51845ecbc461c84bf96f39c560fa7eefd74a457f5b7019a6",
+  "roundtrip": "passed",
+  "states": [
+    0,
+    1,
+    2,
+    2,
+    2,
+    2
+  ],
+  "sdk_sources": {
+    "ecspect_sdk/__init__.py": "f678ba273fe9fbf33f2dd19f9d4f6d51c82bbc93412f6bf2a451b0f0f7f68ce8",
+    "ecspect_sdk/analytics.py": "f1e97698771d46da605881737db225cfd7de19b6f3c805dcb4c1226bdb2f0fc0",
+    "ecspect_sdk/analytics_encoding.py": "97de4176d9243352ed39358d25e2db23f95f9b8148f549743b8939396fecef68",
+    "ecspect_sdk/analytics_errors.py": "5c63e4bbca93596df5cb4b0a938fa45dcfbd78071e6276cae2b443d83df6ef3c",
+    "ecspect_sdk/analytics_families.py": "ac5e06a5bc4cc4cc558f104fc6920f001cd8733e7114d477953419d6dc677889",
+    "ecspect_sdk/analytics_generalized.py": "bca08be72e6798845a04127adde73d2e38f132bf1b09439b8c6216e4dd84e58d",
+    "ecspect_sdk/analytics_iceberg.py": "9f41e7096a12c5859aa9d1a34bbab49f72ce014a631d39d99cd194b11e1e80f2",
+    "ecspect_sdk/analytics_inspect.py": "e58e11ca0f5572402dd36801bc4c70f9191af20941d64d18e1438d2028af8f23",
+    "ecspect_sdk/analytics_layout.py": "a91f70cea50e23c57feb2677ed4ecd6c3dba6a50664c16a3fbb5bd041c0f0bd4",
+    "ecspect_sdk/analytics_package.py": "d3985743e22c67b32bda644f8cc984b3588f5c19d9561c4be2013ba49ef9c00e",
+    "ecspect_sdk/analytics_schema.py": "5b7876b2147728dcecd003ecb758bf8ea094195814a6f984bdcb727bf366791c",
+    "ecspect_sdk/analytics_storage.py": "33f8b691ba7a2d9232350b89f8145092b8d5d93a3cd49aed0adeb7ea07321315",
+    "ecspect_sdk/analytics_store.py": "07b77587c199d14e89ef8d0b47b58223ac361adc5dc76427aa9d7491c0017de4",
+    "ecspect_sdk/analytics_values.py": "932a3590e5b86a70f635133990af39e6d308bb48c14c7a3afb93d756f320b7ac",
+    "ecspect_sdk/analytics_vortex.py": "da6bfcb83f253ab3a8e847d5e57934b2ea6826f32d45f18ffbf69972f7a76f18",
+    "ecspect_sdk/client.py": "1377225dd453b525286c15e3b46dd1c4ed04fd25bf5f945ce4188893f411e20b",
+    "ecspect_sdk/models.py": "9393078b9a43ce05ef985d28fe0d06302b282c2c3d9f1056e375818b45b54c87",
+    "ecspect_sdk/observables.py": "59da4d485f5ef1ea57f82a8bb994e7cee68d3b11a577a428b47c7c5594160f71"
+  },
+  "files": {
+    "append.parquet": "6c90b9fc120f753b116a734c29d6ba73e2cefd86d843e6a90fa7776d2f0476bf",
+    "descriptor.json": "cc082fdeba4526af99818c0530e021f73f95cf057f66ddf26c2cb8a22d2c39a0",
+    "events.json": "9867f96a66b1ea008081a5d2f60aa0f5dd3f5e1480233a08dfaab202897bdfe7",
+    "native.parquet": "876db0ba1e38330ab18154700a92c91202bf4cadf088b2dd28fe3ec1fba23963",
+    "schema-id.txt": "0d06078dc8600bb80ce3dcd398f949a5805715417c7f4fdb86ea4d6048262c57"
+  }
+}

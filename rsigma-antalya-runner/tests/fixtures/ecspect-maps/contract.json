@@ -1,0 +1,156 @@
+{
+  "version": 3,
+  "dataset": "identity.events",
+  "tagged_json_column": "payload",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "Object": {
+      "path": [
+        "optional"
+      ],
+      "type": "object",
+      "optional": true,
+      "nullable": true,
+      "properties": {
+        "label": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        },
+        "items": {
+          "type": "object",
+          "optional": true,
+          "nullable": true,
+          "array": true,
+          "element_nullable": true,
+          "properties": {
+            "name": {
+              "type": "string",
+              "optional": true,
+              "nullable": true
+            },
+            "n": {
+              "type": "uint64",
+              "optional": true,
+              "nullable": true
+            },
+            "bits": {
+              "type": "float64",
+              "optional": true,
+              "nullable": true
+            }
+          }
+        },
+        "flags": {
+          "type": "bool",
+          "optional": true,
+          "nullable": true,
+          "array": true,
+          "element_nullable": true
+        },
+        "x/y~z": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        }
+      }
+    },
+    "Selected": {
+      "path": [
+        "labels",
+        "a.b/~",
+        "name"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    },
+    "Map": {
+      "path": [
+        "labels"
+      ],
+      "type": "object",
+      "optional": true,
+      "nullable": true,
+      "properties": {
+        "a.b/~": {
+          "type": "object",
+          "optional": true,
+          "nullable": true,
+          "properties": {
+            "name": {
+              "type": "string",
+              "optional": true,
+              "nullable": true
+            },
+            "n": {
+              "type": "uint64",
+              "optional": true,
+              "nullable": true
+            },
+            "bits": {
+              "type": "float64",
+              "optional": true,
+              "nullable": true
+            }
+          }
+        },
+        "alice": {
+          "type": "object",
+          "optional": true,
+          "nullable": true,
+          "properties": {
+            "name": {
+              "type": "string",
+              "optional": true,
+              "nullable": true
+            },
+            "n": {
+              "type": "uint64",
+              "optional": true,
+              "nullable": true
+            },
+            "bits": {
+              "type": "float64",
+              "optional": true,
+              "nullable": true
+            }
+          }
+        },
+        "absent": {
+          "type": "object",
+          "optional": true,
+          "nullable": true,
+          "properties": {
+            "name": {
+              "type": "string",
+              "optional": true,
+              "nullable": true
+            },
+            "n": {
+              "type": "uint64",
+              "optional": true,
+              "nullable": true
+            },
+            "bits": {
+              "type": "float64",
+              "optional": true,
+              "nullable": true
+            }
+          }
+        }
+      }
+    },
+    "Extra": {
+      "path": [
+        "optional",
+        "x/y~z"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    }
+  }
+}

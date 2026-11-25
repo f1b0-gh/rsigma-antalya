@@ -121,7 +121,7 @@ jobs:
           cargo clippy --locked --manifest-path rsigma-antalya-runner/Cargo.toml --all-targets --no-deps -- -D warnings
       - name: Qualified rule and completed-session engine tests
         env:
-          RSIGMA_CLICKHOUSE_LOCAL: docker run --rm -i --network none --memory 1g --cpus 2 -v ${{ github.workspace }}/rsigma-antalya-runner/tests/fixtures/ecspect-arrays:/fixture-arrays:ro -v ${{ github.workspace }}/rsigma-antalya-runner/tests/fixtures/ecspect-nested:/fixture-nested:ro altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf clickhouse local --multiquery --max_threads 1 --max_memory_usage 700000000
+          RSIGMA_CLICKHOUSE_LOCAL: docker run --rm -i --network none --memory 1g --cpus 2 -v ${{ github.workspace }}/rsigma-antalya-runner/tests/fixtures/ecspect-arrays:/fixture-arrays:ro -v ${{ github.workspace }}/rsigma-antalya-runner/tests/fixtures/ecspect-nested:/fixture-nested:ro -v ${{ github.workspace }}/rsigma-antalya-runner/tests/fixtures/ecspect-maps:/fixture-maps:ro altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf clickhouse local --multiquery --max_threads 1 --max_memory_usage 700000000
         run: cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml --test rule_support_engine -- --ignored --test-threads=1
       - name: ECSpect Parquet and scalar presence tests
         env:
