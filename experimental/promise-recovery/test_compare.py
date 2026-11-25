@@ -26,8 +26,11 @@ class ProcessExitTests(unittest.TestCase):
     def test_unexpected_completed_failure_is_not_a_successful_shutdown(self):
         process = self.process("raise SystemExit(7)")
         process.child.wait()
-        with self.assertRaises(compare.ExperimentError):
+        with self.assertRaises(compare.UnexpectedProcessExit) as caught:
             process.stop()
+        self.assertIsInstance(caught.exception.__cause__, subprocess.CalledProcessError)
+        self.assertEqual(caught.exception.__cause__.returncode, 7)
+        self.assertEqual(caught.exception.__cause__.cmd, process.child.args)
 
     def test_unexpected_early_success_is_not_a_running_server(self):
         process = self.process("pass")

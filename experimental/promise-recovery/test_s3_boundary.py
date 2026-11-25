@@ -1,25 +1,27 @@
 """Oracles reject missing effects and same-count effects with different data."""
 
 import unittest
-import hashlib
 from pathlib import Path
 import tempfile
 
 from compare import ExperimentError
-from s3_boundary import classify_effects, private_file, verify_payload, verify_task_input
+from contracts import canonical, verify_task_binding
+from s3_boundary import classify_effects, private_file, verify_payload
+from test_contracts import binding
 
 
 class EffectOracleTests(unittest.TestCase):
     def test_stage_input_is_bound_before_pending_or_resolved_recovery(self):
-        payload = b"required-output"
+        expected = binding()
+        payload = b'[{"source_id":"one"}]'
         for state in ("pending", "resolved"):
             with self.subTest(state=state):
-                retained = {"state": state, "param": {"data": hashlib.sha256(payload).hexdigest()}}
-                verify_task_input(retained, payload)
+                retained = {"state": state, "param": {"data": canonical(expected).decode("ascii")}}
+                verify_task_binding(retained, expected, payload)
                 with self.assertRaises(ExperimentError):
-                    verify_task_input(retained, b"different-output")
+                    verify_task_binding(retained, expected, b"different-output")
                 with self.assertRaises(ExperimentError):
-                    verify_task_input({"state": state}, payload)
+                    verify_task_binding({"state": state}, expected, payload)
 
     def test_credentials_are_private_and_never_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -29,11 +31,11 @@ class EffectOracleTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 private_file(path, "replacement")
 
-    def test_no_retained_effect_is_lost(self):
-        self.assertEqual(classify_effects([], b"expected"), "lost")
+    def test_pending_with_no_effect_does_not_prove_loss(self):
+        self.assertEqual(classify_effects([], b"expected"), "unexecuted_or_unconfirmed")
 
     def test_one_retained_effect_is_already_completed(self):
-        self.assertEqual(classify_effects([b"expected"], b"expected"), "already_completed")
+        self.assertEqual(classify_effects([b"expected"], b"expected", "resolved"), "already_completed")
 
     def test_two_retained_effects_are_repeated(self):
         self.assertEqual(classify_effects([b"expected", b"expected"], b"expected"), "repeated")
