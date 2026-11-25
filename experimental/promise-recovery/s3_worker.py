@@ -9,9 +9,10 @@ import uuid
 
 from compare import ExperimentError, require
 from contracts import (canonical, effect_id, effect_key, make_receipt, receipt_key, verify_receipt,
-                       verify_task_binding)
+                       verify_task_binding, validate_binding, work_id)
 from failure_support import Operation, record, scope, set_context
 from s3_boundary import client, promise, put_output, verify_object
+from s3_stage import load_output
 
 
 def work(config, payload, binding, task, prefix, policy, pause):
@@ -53,7 +54,9 @@ def work(config, payload, binding, task, prefix, policy, pause):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--payload", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--payload", type=Path)
+    source.add_argument("--plan", type=Path)
     parser.add_argument("--binding", type=Path, required=True)
     parser.add_argument("--task", required=True)
     parser.add_argument("--prefix", required=True)
@@ -63,8 +66,13 @@ def main():
     set_context(stage="worker.prepare", occurrence_id=args.task, object_ref=str(args.binding),
                 attempt_id=args.prefix, operation=Operation.READ)
     try:
-        work(json.loads(args.config.read_text()), args.payload.read_bytes(),
-             json.loads(args.binding.read_text()), args.task,
+        config = json.loads(args.config.read_text())
+        binding = json.loads(args.binding.read_text())
+        validate_binding(binding)
+        set_context(work_id=work_id(binding["work"]), effect_id=effect_id(binding))
+        payload = (load_output(client(config), config["bucket"], json.loads(args.plan.read_text()), binding)
+                   if args.plan else args.payload.read_bytes())
+        work(config, payload, binding, args.task,
              args.prefix, args.policy, args.pause_after_effect)
     except BaseException as error:
         failure = record(error)

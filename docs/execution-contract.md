@@ -5,6 +5,30 @@ The contract is executable in `tests/pipeline-comparison/contract.py`; changing
 its semantics requires a version change. It describes the tested interfaces,
 not a production orchestrator or universal equivalence between the engines.
 
+## Bucket-to-bucket stage boundaries
+
+The target chain uses a separate S3 bucket at each data boundary:
+source objects → decoding/adaptation → JSON objects → normalization → normalized
+JSON objects → detection → detection results → publication/comparison results.
+Each arrow through a processor reads the preceding bucket and writes the next;
+Normalizr receives JSON only. EVTX conversion and other source adapters, including
+Zeek inputs, are upstream work. A worker may use local scratch space internally,
+but a local filename or an in-memory response is not an inter-stage receipt.
+
+A stage's work identity must bind its input bucket/key and exact content digest,
+processor/rule/plan versions and output destination. Before passing work to the
+next stage, verify its committed output and retain the completion receipt.
+Acknowledgement, detector checkpointing and publication remain separate facts.
+Retain original inputs and failure records until the failed or uncertain work
+has been reconciled and replay has verified the missing stage. The target also
+requires durable error records; current fixture reports retain them locally.
+
+The S3 experiment exercises a finite four-bucket chain with RustFS: source
+NDJSON, transformed JSON artifacts, rsigma results and published alerts. Its
+fixture transformations do not execute debinarizr or Normalizr. The daemon/SQL
+comparison remains a separate fixture; this S3 experiment does not yet qualify
+the SQL path's bucket handoffs or a production completeness coordinator.
+
 ## Event identity and replay
 
 An event ID is the committed normalization object ID followed by its ordinal.

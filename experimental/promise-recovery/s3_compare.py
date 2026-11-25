@@ -20,7 +20,8 @@ from compare import ExperimentError, Promise, ResponseDecodeError, Rsigma, ident
 from contracts import canonical, effect_id, effect_key, make_binding, make_work, metadata, sha256, work_id
 from failure_support import Operation, annotate, fail_report, set_context
 from s3_boundary import (classify_effects, client, private_file, promise, read_object,
-                         retained_effects, verify_object)
+                         retained_effects, verify_object, put_output)
+from s3_stage import make_plan
 
 
 IMAGE = "rustfs/rustfs@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2"
@@ -116,10 +117,11 @@ class Rustfs:
 
 
 def invoke_worker(root, connection, payload_file, binding_file, task, prefix, policy,
-                  crash=False, expected_refusal=None):
+                  crash=False, expected_refusal=None, plan_file=None):
     command = [sys.executable, str(Path(__file__).with_name("s3_worker.py")),
-               "--config", str(connection), "--payload", str(payload_file), "--binding", str(binding_file),
+               "--config", str(connection), "--binding", str(binding_file),
                "--task", task, "--prefix", prefix, "--policy", policy]
+    command.extend(["--plan", str(plan_file)] if plan_file else ["--payload", str(payload_file)])
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("AWS_", "RSIGMA_", "LO_HA_"))}
     log = root / (task.replace(":", "-") + ".log")
@@ -176,7 +178,7 @@ def invoke_worker(root, connection, payload_file, binding_file, task, prefix, po
             child.stdout.close()
 
 
-def boundary(root, config, connection, durable, phase, policy, payload, binding):
+def boundary(root, config, connection, durable, phase, policy, payload, binding, plan=None):
     store = client(config)
     task = f"stage:{phase}:{policy}"
     prefix = f"{phase}/{policy}/"
@@ -187,6 +189,10 @@ def boundary(root, config, connection, durable, phase, policy, payload, binding)
     payload_file.write_bytes(payload)
     binding_file = root / f"{phase}-{policy}-binding.json"
     binding_file.write_bytes(canonical(binding))
+    plan_file = root / f"{phase}-{policy}-plan.json" if plan else None
+    if plan_file:
+        plan_file.write_bytes(canonical(plan))
+    connection.write_text(json.dumps(config))
     effects = lambda: retained_effects(store, config["bucket"], prefix)
     initial = classify_effects([data for _, data in effects()], payload)
     require("unexecuted effect oracle", initial, "unexecuted_or_unconfirmed")
@@ -194,7 +200,8 @@ def boundary(root, config, connection, durable, phase, policy, payload, binding)
         promise(durable.base, "promise.create", {"id": task, "timeoutAt": 4102444800000,
                 "param": {"data": canonical(binding).decode("ascii")},
                 "tags": {"resonate:external": "true"}})
-        committed = invoke_worker(root, connection, payload_file, binding_file, task, prefix, policy, crash=True)
+        committed = invoke_worker(root, connection, payload_file, binding_file, task, prefix, policy,
+                                  crash=True, plan_file=plan_file)
         pending = promise(durable.base, "promise.get", {"id": task})
         require("S3 committed but orchestration completion absent", pending["state"], "pending")
         require("S3 effect after worker crash", classify_effects([data for _, data in effects()], payload),
@@ -203,7 +210,8 @@ def boundary(root, config, connection, durable, phase, policy, payload, binding)
     with durable.process():
         require("completion absent after Promise restart",
                 promise(durable.base, "promise.get", {"id": task})["state"], "pending")
-        resumed = invoke_worker(root, connection, payload_file, binding_file, task, prefix, policy)
+        resumed = invoke_worker(root, connection, payload_file, binding_file, task, prefix, policy,
+                                plan_file=plan_file)
         resumed_effects = effects()
         require("exact resumed S3 effect count", len(resumed_effects), 2 if policy == "baseline" else 1)
         observed = classify_effects([data for _, data in resumed_effects], payload, "resolved")
@@ -216,7 +224,8 @@ def boundary(root, config, connection, durable, phase, policy, payload, binding)
     # A further restart must use the retained completion without creating output.
     before = effects()
     with durable.process():
-        completed = invoke_worker(root, connection, payload_file, binding_file, task, prefix, policy)
+        completed = invoke_worker(root, connection, payload_file, binding_file, task, prefix, policy,
+                                  plan_file=plan_file)
         require("resolved stage resume", completed["outcome"], "already_completed")
         require("resolved stage has no new effect", effects(), before)
     return {"initial_oracle": initial, "after_effect_before_ack": "effect_committed_completion_pending",
@@ -225,7 +234,8 @@ def boundary(root, config, connection, durable, phase, policy, payload, binding)
             "completed_resume": completed["outcome"], "key": resumed["key"],
             "crashed_effect_key": committed["key"], "work_id": work_id(binding["work"]),
             "effect_id": effect_id(binding), "input_sha256": binding["work"]["input_sha256"],
-            "output_sha256": binding["output_sha256"], "window": binding["work"]["window"]}
+            "output_sha256": binding["output_sha256"], "window": binding["work"]["window"],
+            "output_bucket": config["bucket"], "input": plan["input"] if plan else None}
 
 
 def refusal_cases(root, config, connection, durable, binding, payload, result=None):
@@ -298,12 +308,47 @@ def refusal_cases(root, config, connection, durable, binding, payload, result=No
     return result
 
 
+def input_refusals(root, config, connection, durable, source_bucket, rules_bytes, window, result):
+    store = client(config)
+    for name, expected, actual, error_type in (
+            ("input_changed", b'{"id":"original"}\n', b'{"id":"changed"}\n', "ObservationMismatch"),
+            ("input_invalid", b"{broken}\n", b"{broken}\n", "StageDecodeError")):
+        key, prefix, task = f"refusals/{name}.ndjson", f"refusals/{name}/", f"refusal:{name}"
+        plan = make_plan(source_bucket, key, config["bucket"], "ndjson-to-array")
+        work = make_work(expected, "fixture-json/2", rules_bytes, plan, window)
+        binding = make_binding(work, "artifact", name, b'[{"id":"original"}]')
+        set_context(stage=f"refusal.{name}", occurrence_id=task, attempt_id=prefix,
+                    object_ref=f"s3://{source_bucket}/{key}", operation=Operation.WRITE,
+                    work_id=work_id(work), effect_id=effect_id(binding))
+        store.put_object(Bucket=source_bucket, Key=key, Body=actual)
+        plan_file, binding_file = root / f"{name}-plan.json", root / f"{name}-binding.json"
+        plan_file.write_bytes(canonical(plan))
+        binding_file.write_bytes(canonical(binding))
+        with durable.process():
+            promise(durable.base, "promise.create", {"id": task, "timeoutAt": 4102444800000,
+                    "param": {"data": canonical(binding).decode("ascii")},
+                    "tags": {"resonate:external": "true"}})
+            refusal = invoke_worker(root, connection, None, binding_file, task, prefix, "idempotent",
+                                    expected_refusal=error_type, plan_file=plan_file)
+            require("input refusal leaves Promise pending", promise(durable.base, "promise.get", {"id": task})["state"], "pending")
+        require("input refusal has no output", retained_effects(store, config["bucket"], prefix), [])
+        require("rejected source remains available", read_object(store, source_bucket, key), actual)
+        result[name] = {"status": "refused", "promise_state": "pending", "output_objects": 0,
+                        "input": plan["input"], "retained_input_sha256": sha256(actual),
+                        "failure": refusal["failure"]}
+
+
 def run(root, rsigma_binary, promise_binary, result=None):
     set_context(stage="s3.prepare", operation=Operation.WRITE)
     durable = Promise(promise_binary, root)
     result = {} if result is None else result
     with Rustfs(root) as lab:
         config = dict(lab.config, promise=durable.base)
+        buckets = {stage: "recovery-" + stage for stage in ("sources", "artifacts", "detections", "publications")}
+        store = client(config)
+        for bucket in buckets.values():
+            store.create_bucket(Bucket=bucket)
+        result["buckets"] = buckets
         connection = root / "connection.json"
         private_file(connection, json.dumps(config))
         now = int(time.time())
@@ -315,21 +360,43 @@ def run(root, rsigma_binary, promise_binary, result=None):
         rules_bytes = Path(__file__).with_name("rules.yml").read_bytes()
         window = {"clock": "event_time", "field": "timestamp", "unit": "unix_seconds",
                   "start": now + 1 - 3600, "end": now + 1, "bounds": "closed"}
-        artifact_work = make_work(source_bytes, "fixture-json/1", rules_bytes,
-                                  {"format": "fixture-plan/1", "transform": "ndjson-to-array",
-                                   "correlation_timespan_seconds": 3600}, window)
+        source_plan = {"format": "fixture-plan/1", "transform": "retain-source"}
+        source_work = make_work(source_bytes, "fixture-source/1", rules_bytes, source_plan, window)
+        source_binding = make_binding(source_work, "artifact", "source-one", source_bytes)
+        source_key = effect_key(source_binding, "input/")
+        (root / "source-plan.json").write_bytes(canonical(source_plan))
+        (root / "source-binding.json").write_bytes(canonical(source_binding))
+        set_context(stage="source.commit", occurrence_id="source-one", attempt_id="input/",
+                    object_ref=f"s3://{buckets['sources']}/{source_key}", operation=Operation.WRITE,
+                    work_id=work_id(source_work), effect_id=effect_id(source_binding))
+        put_output(store, buckets["sources"], source_key, source_bytes, source_binding, True)
+        artifact_plan = make_plan(buckets["sources"], source_key, buckets["artifacts"], "ndjson-to-array")
+        artifact_work = make_work(source_bytes, "fixture-json/2", rules_bytes, artifact_plan, window)
         artifact_binding = make_binding(artifact_work, "artifact", "batch-one", payload)
         require("fixture input/output hashes are distinct",
                 artifact_work["input_sha256"] != artifact_binding["output_sha256"], True)
         for policy in ("baseline", "idempotent"):
             result["artifact_" + policy] = boundary(
-                root, config, connection, durable, "artifact", policy, payload, artifact_binding)
+                root, dict(config, bucket=buckets["artifacts"]), connection, durable, "artifact", policy,
+                payload, artifact_binding, artifact_plan)
         # Actual second stage consumes the S3 object, evaluates it in rsigma, and
         # produces the alert payload subsequently handed to the publication worker.
-        verify_object(client(config), config["bucket"], result["artifact_idempotent"]["key"],
+        detector_plan = {"format": "fixture-detector/1", "input_bucket": buckets["artifacts"],
+                         "input_key": result["artifact_idempotent"]["key"],
+                         "output_bucket": buckets["detections"], "engine": "rsigma"}
+        detector_work = make_work(payload, "fixture-rsigma/1", rules_bytes, detector_plan, window)
+        (root / "detector-plan.json").write_bytes(canonical(detector_plan))
+        # Effect identity does not depend on the output digest, which is only
+        # known after evaluation. Record it before reading or evaluating input.
+        detector_identity = make_binding(detector_work, "artifact", "detector-one", b"")
+        set_context(stage="detector.evaluate", occurrence_id="detector-one", attempt_id="results/",
+                    object_ref=f"s3://{buckets['artifacts']}/{result['artifact_idempotent']['key']}",
+                    operation=Operation.READ, work_id=work_id(detector_work), effect_id=effect_id(detector_identity))
+        verify_object(store, buckets["artifacts"], result["artifact_idempotent"]["key"],
                       payload, artifact_binding, resolved=True)
-        recovered = json.loads(read_object(client(config), config["bucket"],
-                                          result["artifact_idempotent"]["key"]))
+        detector_input = read_object(store, buckets["artifacts"], result["artifact_idempotent"]["key"])
+        require("detector input bytes match committed artifact", sha256(detector_input), artifact_binding["output_sha256"])
+        recovered = json.loads(detector_input)
         require("stage handoff retains event identity and timestamps", recovered, events)
         require("stage events are inside the declared closed window",
                 all(window["start"] <= event[window["field"]] <= window["end"] for event in recovered), True)
@@ -343,20 +410,30 @@ def run(root, rsigma_binary, promise_binary, result=None):
         require("S3-fed correlation rule", alerts[0]["rule_id"], "19000000-0000-0000-0000-000000000002")
         require("S3-fed correlation group", alerts[0]["group_key"], [["host", "fixture"]])
         require("S3-fed correlation aggregate", alerts[0]["aggregated_value"], 2.0)
+        detector_bytes = detector.output.read_bytes()
+        detector_binding = make_binding(detector_work, "artifact", "detector-one", detector_bytes)
+        detector_key = effect_key(detector_binding, "results/")
+        set_context(stage="detector.commit", object_ref=f"s3://{buckets['detections']}/{detector_key}",
+                    operation=Operation.WRITE)
+        put_output(store, buckets["detections"], detector_key, detector_bytes, detector_binding, True)
+        (root / "detector-binding.json").write_bytes(canonical(detector_binding))
         result["detector_stage"] = {"input_events": len(recovered), "alerts": len(alerts),
-                                    "input": result["artifact_idempotent"]["key"]}
+                                    "input": {"bucket": buckets["artifacts"], "key": result["artifact_idempotent"]["key"]},
+                                    "output": {"bucket": buckets["detections"], "key": detector_key},
+                                    "input_sha256": sha256(payload), "output_sha256": sha256(detector_bytes)}
         alert_payload = canonical(alerts[0])
-        publication_work = make_work(detector.output.read_bytes(), "s3-alert-publication/1", rules_bytes,
-                                     {"format": "fixture-plan/1", "transform": "single-alert-json",
-                                      "correlation_timespan_seconds": 3600}, window)
+        publication_plan = make_plan(buckets["detections"], detector_key, buckets["publications"], "single-alert-json")
+        publication_work = make_work(detector_bytes, "s3-alert-publication/2", rules_bytes, publication_plan, window)
         publication_binding = make_binding(publication_work, "alert", "count-rule:fixture", alert_payload)
         for policy in ("baseline", "idempotent"):
             result["publication_" + policy] = boundary(
-                root, config, connection, durable, "publication", policy,
-                alert_payload, publication_binding)
+                root, dict(config, bucket=buckets["publications"]), connection, durable, "publication", policy,
+                alert_payload, publication_binding, publication_plan)
         result["refusals"] = {}
-        refusal_cases(root, config, connection, durable, publication_binding, alert_payload,
+        refusal_cases(root, dict(config, bucket=buckets["publications"]), connection, durable, publication_binding, alert_payload,
                       result["refusals"])
+        input_refusals(root, dict(config, bucket=buckets["publications"]), connection, durable,
+                       buckets["sources"], rules_bytes, window, result["refusals"])
     return result
 
 
