@@ -50,11 +50,11 @@ checkpoint gaps, durable replay and duplicate alert delivery.
 - Detection predicates, nested events, count/numeric/temporal correlations,
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
 - Local validation: **1,713 SQL executions and 2 expected refusals**, plus
-  **18 SQL/daemon scenarios and 3 clock-boundary cases** using actual Normalizr
-  output. Six periodic scenarios retain explicit coverage gaps. Runner tests
+  **21 Unicode/CRLF regex profiles**, **18 SQL/daemon scenarios and 3 clock-boundary
+  cases** using actual Normalizr output. Six periodic scenarios retain explicit coverage gaps. Runner tests
   cover native ECSpect Parquet and Iceberg snapshots with hot/cold overlap.
-- Support is still incomplete: raw flat/native JSON keywords, Unicode/CRLF regex
-  assertions, per-event chain output, incremental state and late arrivals retain
+- Support is still incomplete: raw flat/native JSON keywords, per-event chain
+  output, runtime correlation options, incremental state and late arrivals retain
   restrictions. See the
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).
 - No production throughput or pySigma/Elasticsearch performance comparison has

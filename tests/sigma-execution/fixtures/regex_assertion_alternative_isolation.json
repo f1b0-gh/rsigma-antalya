@@ -1,0 +1,83 @@
+{
+  "id": "regex_assertion_alternative_isolation",
+  "description": "A repetition cannot jump into a sibling alternative after consuming input",
+  "family": "detection",
+  "rule": "title: isolated alternative\nlogsource: {category: test}\ndetection:\n  sel: {E|re: '\\A(?:a*|b)\\b\\z'}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "E": ""
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "E": "a"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "E": "aa"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "E": "b"
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "E": "ab"
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "E": "aab"
+    },
+    {
+      "id": 6,
+      "t": 6,
+      "E": "aba"
+    },
+    {
+      "id": 7,
+      "t": 7,
+      "E": "ba"
+    },
+    {
+      "id": 8,
+      "t": 8,
+      "E": "c"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ]
+}

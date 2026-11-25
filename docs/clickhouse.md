@@ -92,7 +92,7 @@ converts UInt64 values above Int64's maximum through Float64 as the evaluator do
 | `contains` list | `multiSearchAny(lowerUTF8(text_expr(field)), ['a', 'b', ...])` with Rust-lowercased needles, one call per 255 values. Large lists share text conversion and lowercase across chunks. |
 | `cased` | Plain strings skip lowercase; wildcard patterns skip simple case folding. |
 | wildcards `*`, `?` | `LIKE` after explicit `translateUTF8` simple case folding of values and pattern literals. The mapping comes from the evaluator’s Unicode regex tables and is shared across large lists; anchors follow the substring modifier. |
-| `re` | `match(text_expr(field), translated_pattern)`. A parsed translation resolves Unicode classes, case folding and inline flags into explicit code-point ranges and assertions. Unsupported semantics fail conversion with typed errors. |
+| `re` | `match` for RE2-compatible expressions; a bounded SQL automaton for Unicode, directional and CRLF assertions. Both use the evaluator’s parsed Unicode classes, case folding and inline flags. Syntax and compilation-budget errors remain typed. |
 | `cidr` | `toIPv4OrNull(text_expr(field)) BETWEEN toIPv4('lo') AND toIPv4('hi')` (or `toIPv6OrNull` / `toIPv6`), with the range computed at conversion time. `isIPAddressInRange` is not used because it throws on a value that is not an address, failing the whole query. |
 | number, `lt`, `lte`, `gt`, `gte` | Integer literals use checked Int64 parsing and an integer comparison, falling back to a Float64 comparison for fractional or exponent values. The comparison branches remain separate to preserve all Int64 bits, including near 2^53. String parsing preserves signed underflow/overflow and rejects non-Rust syntax; invalid strings do not match. Physical Float64/Float32 values retain their bits; float rule literals (including parsed NaN/infinities) use `reinterpretAsFloat64(toUInt64(bits))` to avoid SQL decimal-parser rounding; floating-literal equality follows the evaluator's absolute epsilon tolerance. |
 | boolean | Case-insensitive `true`/`1`/`yes` and `false`/`0`/`no`, matching the evaluator. |
@@ -241,13 +241,28 @@ Unicode classes (`\w`, `\d`, `\s`, properties and class set operations) and
 case folding become explicit ranges, avoiding RE2's different class definitions.
 Dot/newline and multiline behavior are resolved before SQL rendering.
 
-Unicode word boundaries and CRLF-specific assertions remain unsupported by the
-SQL translator. An explicit ASCII boundary such as `(?-u:\b)` is supported when
-ASCII semantics are intended. Look-around and backreferences are rejected by the
-shared Rust syntax parser, including during evaluator compilation.
+Unicode word boundaries (`\b`, `\B`), directional and half-word boundaries,
+and CRLF-specific line assertions execute through a bounded SQL character
+automaton. Its Unicode word table comes from the same pinned Rust parser; it does
+not substitute ASCII or consume neighboring characters. Captures, alternatives,
+nullable loops and repeated assertions retain Boolean match semantics. Compatible
+expressions, including ordinary ASCII boundaries, keep the native RE2 path.
+Look-around and backreferences remain rejected by the shared Rust syntax parser,
+including during evaluator compilation.
 
-Counted repetitions above 1000, including nested products, are decomposed into
-equivalent RE2-compatible pieces. Exact counts, bounded ranges and unbounded tails
+The assertion program permits at most 4096 states, 16384 graph edges and guarded
+routes, and 65536 epsilon-closure processing/traversal steps during compilation.
+Its generated expression shares the 128 KiB translation budget. Execution requires
+valid UTF-8 and at most 1 MiB per evaluated value. The number of character positions
+(including EOF) times `(guarded routes + character classes + 1)` must not exceed
+8,388,608. These checks feed the character allocator directly, including when the
+server disables conditional short-circuit evaluation. Excess input or work fails
+the query; matching is never truncated. This path can cost more than native RE2;
+host memory/time/query-size budgets still apply. The limits bound work and retained
+state, not production throughput.
+
+On the native RE2 path, counted repetitions above 1000, including nested products,
+are decomposed into equivalent RE2-compatible pieces. Exact counts, bounded ranges and unbounded tails
 retain Boolean match semantics, including alternatives and nullable operands.
 Each emitted quantifier and nested product stays within RE2's limit of 1000.
 Input and translated patterns each retain a 128 KiB size limit; large counts or

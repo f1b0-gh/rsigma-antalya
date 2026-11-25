@@ -6,7 +6,7 @@ checks succeed. Unsupported or ambiguous cases are refused rather than approxima
 
 | Area | Supported behavior | Conditions and limits |
 | --- | --- | --- |
-| Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier/regex subset; field references support nullable scalars and declared native scalar arrays when presence is preserved |
+| Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier and regex resource bounds; field references support nullable scalars and declared native scalar arrays when presence is preserved |
 | Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String or version 3 tagged JSON contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar/structured `fieldref` inside scopes; implicit key traversal through arrays |
 | Whole-event keywords | Recursive string/numeric leaves, independent values, Unicode casing, wildcard search, lists and negation | JSON-text, tagged JSON or declared native scalar/array columns; qualified search excludes undeclared fields and physical metadata; raw flat/native JSON semantics remain restricted |
 | Displayed fields | Literal mapped columns or canonical paths | Names resembling SQL expressions, aliases or `*` are treated literally; each displayed field must be declared |
