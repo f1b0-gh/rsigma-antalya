@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Events>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Sysmon" Guid="{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"/>
+    <EventID>1</EventID>
+    <Version>5</Version>
+    <Level>4</Level>
+    <Task>1</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2024-05-27T12:01:07.6182852Z"/>
+    <EventRecordID>351191</EventRecordID>
+    <Correlation/>
+    <Execution ProcessID="2620" ThreadID="3200"/>
+    <Channel>Microsoft-Windows-Sysmon/Operational</Channel>
+    <Computer>WS-01.office.example</Computer>
+    <Security UserID="S-1-5-18"/>
+  </System>
+  <EventData>
+    
+    <Data Name="RuleName">-</Data>
+    <Data Name="UtcTime">2024-05-27 12:01:07.618</Data>
+    <Data Name="ProcessGuid">{641a7f09-7603-6654-6202-0000a605061a}</Data>
+    <Data Name="ProcessId">5440</Data>
+    <Data Name="Image">C:\Windows\System32\cmd.exe</Data>
+    <Data Name="FileVersion">10.0.22621.1</Data>
+    <Data Name="Description">Windows Command Processor</Data>
+    <Data Name="Product">Microsoft Windows Operating System</Data>
+    <Data Name="Company">Microsoft Corporation</Data>
+    <Data Name="OriginalFileName">cmd.exe</Data>
+    <Data Name="CommandLine">cmd.exe /c systeminfo</Data>
+    <Data Name="CurrentDirectory">C:\Users\operator02\</Data>
+    <Data Name="User">OFFICE\operator02</Data>
+    <Data Name="LogonGuid">{2cbae228-dee1-470e-98d3-797fc4f7afe2}</Data>
+    <Data Name="LogonId">0x9fa7000</Data>
+    <Data Name="TerminalSessionId">0</Data>
+    <Data Name="IntegrityLevel">Medium</Data>
+    <Data Name="Hashes">SHA1=F9860F7FC25B0F42386E0118548F371E15B16DEB,MD5=5AAF15FF68BC2E480F61CBE03D3B10B7,SHA256=14BABC605992C278056054785DAA2DAB15C61F517D6A1BC36F0247C9017366A1,IMPHASH=9BB6A16E1531775B157692FD3CCEE25E</Data>
+    <Data Name="ParentProcessGuid">{641a7f09-00c9-6642-af00-00108bf960fe}</Data>
+    <Data Name="ParentProcessId">4824</Data>
+    <Data Name="ParentImage">C:\Windows\System32\svchost.exe</Data>
+    <Data Name="ParentCommandLine">svchost.exe -k netsvcs</Data>
+    <Data Name="ParentUser">NT AUTHORITY\NETWORK SERVICE</Data>
+    
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Sysmon" Guid="{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"/>
+    <EventID>10</EventID>
+    <Version>3</Version>
+    <Level>4</Level>
+    <Task>10</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2024-05-27T12:08:24.2802928Z"/>
+    <EventRecordID>351217</EventRecordID>
+    <Correlation/>
+    <Execution ProcessID="2620" ThreadID="3200"/>
+    <Channel>Microsoft-Windows-Sysmon/Operational</Channel>
+    <Computer>WS-01.office.example</Computer>
+    <Security UserID="S-1-5-18"/>
+  </System>
+  <EventData>
+    
+    <Data Name="RuleName">-</Data>
+    <Data Name="UtcTime">2024-05-27 12:08:24.279</Data>
+    <Data Name="SourceProcessGUID">{641a7f09-00db-6642-b802-0000bdd30a7d}</Data>
+    <Data Name="SourceProcessId">5088</Data>
+    <Data Name="SourceThreadId">19916</Data>
+    <Data Name="SourceImage">C:\Windows\System32\taskhostw.exe</Data>
+    <Data Name="TargetProcessGUID">{641a7f09-00e5-6642-e402-00007722be88}</Data>
+    <Data Name="TargetProcessId">5196</Data>
+    <Data Name="TargetImage">C:\Windows\System32\RuntimeBroker.exe</Data>
+    <Data Name="GrantedAccess">0x1000</Data>
+    <Data Name="CallTrace">C:\Windows\SYSTEM32\ntdll.dll+9E3AD|C:\Windows\SYSTEM32\KERNELBASE.dll+2D8F6|C:\Windows\SYSTEM32\advapi32.dll+4AD36</Data>
+    <Data Name="SourceUser">NT AUTHORITY\SYSTEM</Data>
+    <Data Name="TargetUser">OFFICE\operator01</Data>
+    
+  </EventData>
+</Event>
+<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Sysmon" Guid="{5770385f-c22a-43e0-bf4c-06f5698ffbd9}"/>
+    <EventID>10</EventID>
+    <Version>3</Version>
+    <Level>4</Level>
+    <Task>10</Task>
+    <Opcode>0</Opcode>
+    <Keywords>0x8000000000000000</Keywords>
+    <TimeCreated SystemTime="2024-05-27T12:15:57.6989291Z"/>
+    <EventRecordID>351234</EventRecordID>
+    <Correlation/>
+    <Execution ProcessID="2620" ThreadID="3200"/>
+    <Channel>Microsoft-Windows-Sysmon/Operational</Channel>
+    <Computer>WS-01.office.example</Computer>
+    <Security UserID="S-1-5-18"/>
+  </System>
+  <EventData>
+    
+    <Data Name="RuleName">-</Data>
+    <Data Name="UtcTime">2024-05-27 12:15:57.698</Data>
+    <Data Name="SourceProcessGUID">{641a7f09-00c3-6642-7f00-0010f41267ea}</Data>
+    <Data Name="SourceProcessId">4684</Data>
+    <Data Name="SourceThreadId">19108</Data>
+    <Data Name="SourceImage">C:\Windows\System32\csrss.exe</Data>
+    <Data Name="TargetProcessGUID">{641a7f09-00c7-6642-a102-0000a8b22a58}</Data>
+    <Data Name="TargetProcessId">4736</Data>
+    <Data Name="TargetImage">C:\Windows\System32\lsass.exe</Data>
+    <Data Name="GrantedAccess">0x1000</Data>
+    <Data Name="CallTrace">C:\Windows\SYSTEM32\ntdll.dll+9E8E1</Data>
+    <Data Name="SourceUser">NT AUTHORITY\SYSTEM</Data>
+    <Data Name="TargetUser">NT AUTHORITY\SYSTEM</Data>
+    
+  </EventData>
+</Event>
+</Events>
