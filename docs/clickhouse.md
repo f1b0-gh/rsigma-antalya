@@ -84,7 +84,7 @@ converts UInt64 values above Int64's maximum through Float64 as the evaluator do
 | wildcards `*`, `?` | `%`, `_` in a `LIKE` pattern. |
 | `re` | `match(text_expr(field), translated_pattern)`. A parsed translation resolves Unicode classes, case folding and inline flags into explicit code-point ranges and assertions. Unsupported semantics fail conversion with typed errors. |
 | `cidr` | `toIPv4OrNull(text_expr(field)) BETWEEN toIPv4('lo') AND toIPv4('hi')` (or `toIPv6OrNull` / `toIPv6`), with the range computed at conversion time. `isIPAddressInRange` is not used because it throws on a value that is not an address, failing the whole query. |
-| number, `lt`, `lte`, `gt`, `gte` | Integer literals use checked Int64 parsing and an integer comparison, falling back to a Float64 comparison for fractional or exponent values. The comparison branches remain separate to preserve all Int64 bits, including near 2^53. Invalid strings compare as NULL. Physical Float64/Float32 values retain their bits; float rule literals use `reinterpretAsFloat64(toUInt64(bits))` to avoid SQL decimal-parser rounding; equality follows the evaluator's absolute epsilon tolerance. |
+| number, `lt`, `lte`, `gt`, `gte` | Integer literals use checked Int64 parsing and an integer comparison, falling back to a Float64 comparison for fractional or exponent values. The comparison branches remain separate to preserve all Int64 bits, including near 2^53. String parsing preserves signed underflow/overflow and rejects non-Rust syntax; invalid strings do not match. Physical Float64/Float32 values retain their bits; float rule literals (including parsed NaN/infinities) use `reinterpretAsFloat64(toUInt64(bits))` to avoid SQL decimal-parser rounding; floating-literal equality follows the evaluator's absolute epsilon tolerance. |
 | boolean | Case-insensitive `true`/`1`/`yes` and `false`/`0`/`no`, matching the evaluator. |
 | `null` value | `field IS NULL` |
 | `exists` | `field IS NOT NULL` / `field IS NULL` |
@@ -104,6 +104,22 @@ instead of reparsing its printed value. Native/JSON scalar and array regressions
 cover large integer boundaries, subnormal values, Nullable and LowCardinality
 wrappers, and explicit JSON path types. Separate Float64/Float32 bit-pattern
 field-reference checks exercise the text conversion against Rust's formatting.
+
+Numeric strings use the evaluator's integer-first parsing. Decimal underflow is
+signed zero and overflow is signed infinity; NaN satisfies no numeric comparison.
+For a floating rule literal, equality uses absolute `f64::EPSILON`, so infinity
+is not equal to itself under that operation. Ordering comparisons still retain
+infinity's normal meaning. These semantics also apply inside scalar arrays,
+JSON-text object scopes and positional paths. Numeric keyword matching retains
+the separate limitations described below.
+
+Numeric terms in `AnyOf` and `AllOf` lists share SQL conversion expressions instead
+of duplicating the numeric parser for every literal. Integer and floating literal
+lists remain separate to avoid rounding large integers. `AnyOf` requires one
+matching value; `AllOf` permits different array members to satisfy its terms.
+Mixed terms retain their own predicates; whole-item negation retains grouping.
+Nested lists are combined only when their quantifiers agree. Host query size,
+execution time and memory budgets still apply.
 
 These guarantees start with the stored value. Query settings cannot repair bits
 lost during ingestion; mixed numeric JSON arrays may already have promoted large

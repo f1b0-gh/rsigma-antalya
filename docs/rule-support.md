@@ -36,6 +36,14 @@ nullable fields support `exists`; optional nonnullable fields support distinct
 counts without extra state. A native JSON column is supported by the raw
 converter but is not a qualified data-contract profile.
 
+Numeric detection predicates preserve integer-first parsing and exact Int64
+comparisons, including against typed floating values. Decimal strings preserve
+signed underflow and overflow; invalid strings do not match, and NaN satisfies
+no comparison. Floating rule literals use the evaluator's epsilon equality and
+are rendered by their bits, including parsed infinities/NaN. Numeric lists keep
+integer and float literals separate; `all` may match distinct array members.
+These field-predicate guarantees do not establish numeric keyword parity.
+
 Grouping excludes missing, null and container values. Distinct counts exclude
 missing and container values, but include a whole-field null as the key `null`.
 The string `"null"` shares that key. These semantics apply to JSON-text

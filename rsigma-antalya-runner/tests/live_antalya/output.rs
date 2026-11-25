@@ -68,6 +68,20 @@ pub(super) async fn qualify(
         ),
         (empty, "49f487da-7466-4025-9ee0-55ac847e418c", 0, None),
     ];
+    for (selection, expected) in [
+        ("E: a, n_tiny: 0", 2),
+        ("E: a, n_inf|gte: .inf", 2),
+        ("E: a, n_inf: .inf", 0),
+        ("E: a, n_tiny|all: [0, 0.0]", 2),
+        ("E: a, n_tiny|neq: [1, 'invalid']", 2),
+    ] {
+        cases.push((
+            detection.replace("E: a", selection),
+            "49f487da-7466-4025-9ee0-55ac847e418c",
+            expected,
+            None,
+        ));
+    }
     for (kind, condition, value) in [
         ("event_count", "gte: 2", serde_json::json!(2)),
         ("value_count", "gte: 1, field: n", serde_json::json!(1)),
