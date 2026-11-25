@@ -35,6 +35,11 @@ cargo run --locked --manifest-path tests/sigma-execution/Cargo.toml -- \
 
 The output directory must be new. See [test details](tests/sigma-execution/README.md).
 
+The [execution contract](docs/execution-contract.md) defines occurrence identity,
+window clocks, replay policies and acknowledgement boundaries.
+The [completeness audit](docs/completeness.md) records each source occurrence's
+stage outcomes and verified replay selections; [open issues](docs/known-issues.md)
+retain observed failures and qualification limits.
 For a real streaming-versus-SQL interface campaign, see the
 [pipeline comparison](tests/pipeline-comparison/README.md). The separate
 [Promise recovery experiment](experimental/promise-recovery/README.md) tests

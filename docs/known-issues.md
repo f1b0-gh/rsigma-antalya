@@ -1,0 +1,78 @@
+# Open execution issues
+
+These entries describe current qualification limits and reproducible failures.
+A successful narrower test does not close an issue. Execution reports and logs
+remain in ignored local evidence; the commands below reproduce the cases.
+
+## RSIGMA-WINDOW-001: out-of-order correlation expiry
+
+**Component:** the pinned upstream daemon's sliding correlation state.
+
+The daemon appends matching timestamps in arrival order and evicts only from
+the front, using the incoming matching hit's timestamp. SQL filters all rows
+against an explicit inclusive trailing interval. An older timestamp behind a
+newer queue-front timestamp can remain in daemon state.
+
+Reproduction: the `late-outside-window` case in
+`tests/pipeline-comparison/window_cases.py`, with a five-second `event_count == 2`
+rule. Deliver matching events at event times `10, 0, 11`; evaluate SQL at
+`10, 10, 11`. The declared boundary expectations are daemon alert `(10,0)` and
+SQL alert `(10,11)`. The boundary campaign must retain both traces and their
+contribution identities. It does not treat this divergence as equivalence.
+
+Before enabling general late-event parity, define a common clock/watermark and
+ordering policy, then change and qualify expiry. Do not silently rewrite event
+timestamps or drop duplicate evidence to make the outputs match.
+
+## PIPELINE-COVERAGE-001: gaps between periodic evaluation windows
+
+**Component:** the comparison fixture's periodic correlation schedule.
+
+Correct alert snapshots do not establish complete input evaluation. The literal
+periodic schedule can ingest an occurrence after one query and evaluate the next
+query after that occurrence has expired. Six of the eighteen declared cases
+expect this gap: count and ordered correlation, each with nominal, late and
+restart delivery. Detection is unwindowed and has a different coverage contract.
+
+Reproduction: run `tests/pipeline-comparison/run.py` in the disposable Antalya
+fixture. Inspect each periodic correlation case's `coverage.json` and
+`replay.json`; source ordinal 2 is missing SQL evaluation for nominal/restart,
+and ordinal 0 for late delivery. The report must distinguish matched semantic
+expectations from `all_data_processed=false`.
+
+Before claiming continuous coverage, choose an event-time watermark and lateness
+policy, make the scheduled intervals cover the accepted inventory, and reconcile
+per-occurrence receipts. A wider query alone does not settle duplicate alert
+publication or unbounded late arrivals. Preserve gap identities until replay has
+verified the missing stage under a declared evaluation contract.
+
+## LO-PROMISE-SHUTDOWN-001: graceful shutdown deadline
+
+**Component:** the explicit `lo-promise-server` binary exercised by the recovery
+fixture; the executable hash is recorded in each report.
+
+The combined S3 recovery campaign can finish its worker/refusal steps and then
+fail the final server shutdown with exit status 1 and
+`service shutdown exceeded five seconds`. This occurred on two unchanged runs.
+An earlier narrower campaign and a later full campaign passed. The failure remains open; resource load
+is a possible investigation variable, not an established cause.
+
+Reproduction: run `experimental/promise-recovery/s3_compare.py` with its pinned
+RustFS fixture and explicit server binaries. Retain `report.json`, the Promise
+server log, worker logs and completion receipts. The process-exit check must
+remain enabled. Do not increase the fixture's wait or classify the shutdown
+failure as an expected content refusal to obtain a passing report.
+
+Investigate the server's shutdown tasks and persistence completion at the
+five-second boundary. Already verified S3 effects and resolved tasks must remain
+accounted for even when shutdown fails; the failed campaign is not globally
+complete.
+
+## Qualification and accounting
+
+Conflicting event payloads, conflicting S3 work identities, conditional-write
+collisions, and missing outputs referenced by resolved tasks are separate typed
+refusals. Deliberately injected refusals are not automatically product defects.
+Unexpected errors remain open with their stage, source/effect identity, cause,
+recovery decision and evidence reference. See the
+[execution contract](execution-contract.md).

@@ -10,60 +10,83 @@ import time
 import urllib.parse
 import uuid
 
-from contract import compare_rows
+from contract import DeliveryLedger, canonical_json, compare_rows, execution_contract
+from audit import CaseAudit
+from failures import (FailureContext, IdentityFailure, Operation, PipelineFailure,
+                      ProtocolFailure, SchemaFailure, UnexpectedFailure, from_exception)
 from normalization import digest, normalize
-from runtime import CampaignError, Daemon, command, http
+from runtime import CampaignError, Daemon, command, http, json_response
 from scenarios import SCENARIOS, deliveries, expected_sql, expected_trace
 
 
 def write(path, value):
-    Path(path).write_text(json.dumps(value, indent=2, allow_nan=False)+'\n')
+    target = Path(path)
+    temporary = target.with_suffix(target.suffix + '.tmp')
+    try:
+        temporary.write_text(json.dumps(value, indent=2, allow_nan=False)+'\n')
+        temporary.replace(target)
+    except BaseException as error:
+        if isinstance(error, PipelineFailure):
+            raise
+        raise from_exception(error, FailureContext('report_write', object_ref=str(target),
+                                                  operation=Operation.WRITE)) from error
 
 
 def fixture():
     endpoint = os.environ.get('ANTALYA_TEST_URL', '')
     container = os.environ.get('ANTALYA_TEST_CONTAINER', '')
-    url = urllib.parse.urlsplit(endpoint)
     try:
+        url = urllib.parse.urlsplit(endpoint)
+        port = url.port
         address = ipaddress.IPv4Address(url.hostname)
     except (ValueError, TypeError) as error:
-        raise CampaignError('run inside the pinned Antalya disposable fixture') from error
+        raise SchemaFailure('run inside the pinned Antalya disposable fixture', context=FailureContext('fixture_config')) from error
     suffix = container.removeprefix('antalya-rs-')
-    if (url.scheme != 'http' or url.port != 8123 or url.path != '/' or url.query or url.fragment
+    if (url.scheme != 'http' or port != 8123 or url.path != '/' or url.query or url.fragment
             or url.username or url.password or not (address.is_private or address.is_loopback)
             or not container.startswith('antalya-rs-') or not suffix
             or any(c not in '0123456789abcdef' for c in suffix)
             or not os.environ.get('ANTALYA_TEST_TOKEN')):
-        raise CampaignError('refusing endpoint outside disposable fixture profile')
+        raise SchemaFailure('refusing endpoint outside disposable fixture profile', context=FailureContext('fixture_config'))
     return endpoint, os.environ['ANTALYA_TEST_TOKEN']
 
 
-def sql(endpoint, token, query):
-    return http(endpoint, query.encode(), token)
+def sql(endpoint, token, query, *, context=None):
+    context = context or FailureContext('sql_fixture_command', operation=Operation.WRITE)
+    return http(endpoint, query.encode(), token, context=context)
 
 
 def canonical_daemon(alerts, scenario, rows):
+    try:
+        return _canonical_daemon(alerts, scenario, rows)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
+        raise ProtocolFailure(FailureContext('daemon_result', work_id=scenario.rule_id),
+                              cause=error) from error
+
+
+def _canonical_daemon(alerts, scenario, rows):
+    context = FailureContext('daemon_result', work_id=scenario.rule_id)
     labels = {row['event_id']: f'e{i}' for i, row in enumerate(rows)}
     stamps = {row['event_id']: row['timestamp'] for row in rows}
     result = []
     for alert in alerts:
         if alert.get('rule_id') != scenario.rule_id:
-            raise CampaignError('unexpected emitted daemon rule')
+            raise IdentityFailure('unexpected emitted daemon rule', context=context)
         if scenario.name == 'detection':
             event = alert['event']
             if event not in rows:
-                raise CampaignError('daemon returned a modified or unknown event')
+                raise IdentityFailure('daemon returned a modified or unknown event', context=context)
             result.append({'event': labels[event['event_id']]})
         else:
             references = alert['event_refs']
             for ref in references:
                 if ref['timestamp'] != stamps[ref['id']]:
-                    raise CampaignError('daemon evidence timestamp differs from observation')
+                    raise IdentityFailure('daemon evidence timestamp differs from observation', context=context)
             if alert['timespan_secs'] != 5 or len(alert['group_key']) != 1:
-                raise CampaignError('unexpected daemon correlation window/group')
+                raise ProtocolFailure('unexpected daemon correlation window/group', context=context)
             value = alert['aggregated_value']
             if type(value) not in (int, float) or not math.isfinite(value) or value != int(value):
-                raise CampaignError('daemon aggregate must be a finite integral number')
+                raise ProtocolFailure('daemon aggregate must be a finite integral number', context=context)
             result.append({'group': dict(alert['group_key'])['host'],
                            'value': int(value),
                            'events': sorted(labels[ref['id']] for ref in references)})
@@ -71,11 +94,20 @@ def canonical_daemon(alerts, scenario, rows):
 
 
 def canonical_sql(response, scenario, rows):
+    try:
+        return _canonical_sql(response, scenario, rows)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
+        raise ProtocolFailure(FailureContext('sql_result', work_id=scenario.rule_id),
+                              cause=error) from error
+
+
+def _canonical_sql(response, scenario, rows):
+    context = FailureContext('sql_result', work_id=scenario.rule_id)
     labels = {row['event_id']: f'e{i}' for i, row in enumerate(rows)}
     stamps = {row['event_id']: row['timestamp']*1_000_000 for row in rows}
     queries = response['queries']
     if len(queries) != 1 or queries[0]['rule_id'] != scenario.rule_id or queries[0]['completed'] is not True:
-        raise CampaignError('SQL result lacks the expected completed root query')
+        raise ProtocolFailure('SQL result lacks the expected completed root query', context=context)
     result = []
     for row in queries[0]['rows']:
         if scenario.name == 'detection':
@@ -84,13 +116,186 @@ def canonical_sql(response, scenario, rows):
             refs = row['__rsigma_contributions']
             for ref in refs:
                 if ref['timestamp'] != stamps[ref['event_id']]:
-                    raise CampaignError('SQL evidence timestamp differs from observation')
+                    raise IdentityFailure('SQL evidence timestamp differs from observation', context=context)
             value_keys = [key for key in ('event_count', 'distinct_rules') if key in row]
             if len(value_keys) != 1:
-                raise CampaignError('unknown SQL aggregate output')
+                raise ProtocolFailure('unknown SQL aggregate output', context=context)
             result.append({'group': row['host'], 'value': row[value_keys[0]],
                            'events': sorted(labels[ref['event_id']] for ref in refs)})
     return result
+
+
+
+def assess_coverage(coverage, expected_missing_ids=()):
+    context = FailureContext('coverage_assessment')
+    if (not isinstance(coverage, dict)
+            or any(type(coverage.get(key)) is not bool
+                   for key in ('manifest_ready', 'all_accounted', 'all_successful'))
+            or not isinstance(coverage.get('problems'), list)
+            or any(not isinstance(item, dict) for item in coverage['problems'])):
+        raise ProtocolFailure('invalid completeness report', context=context)
+    if coverage['all_successful'] and (not coverage['manifest_ready']
+                                      or not coverage['all_accounted'] or coverage['problems']):
+        raise ProtocolFailure('inconsistent completeness success', context=context)
+    expected = [{'event_id': identity, 'stage': 'sql_evaluation',
+                 'failure_code': 'completeness.missing_receipt'} for identity in expected_missing_ids]
+    actual = [{key: item.get(key) for key in ('event_id', 'stage', 'failure_code')}
+              for item in coverage.get('problems', [])]
+    comparison = compare_rows(actual, expected)
+    complete = coverage.get('all_successful') is True
+    return {'matched': coverage.get('manifest_ready') is True and comparison['matched']
+            and complete == (not expected),
+            'all_data_processed': complete, 'expected_gaps': expected,
+            'problems': comparison}
+
+
+def finalize_case(case, report, directory, output, audit, cleanup_actions, primary_error=None):
+    """Attempt every cleanup and retain failures before rethrowing incomplete work."""
+    failures = [] if primary_error is None else [primary_error]
+    cleanup_errors = []
+
+    def capture(error, stage):
+        failure = from_exception(error, FailureContext(stage, object_ref=str(directory),
+                                                       operation=Operation.WRITE))
+        failures.append(failure)
+        return failure.to_record().to_dict()
+
+    def mark_incomplete():
+        if failures:
+            case['matched'] = False
+            case['status'] = report['status'] = 'incomplete'
+            report['all_data_processed'] = False
+            case['error'] = failures[0].to_record().to_dict()
+            case['errors'] = [failure.to_record().to_dict() for failure in failures]
+
+    for stage, cleanup in cleanup_actions:
+        try:
+            cleanup()
+        except BaseException as error:
+            cleanup_errors.append(capture(error, stage))
+    if cleanup_errors:
+        case['cleanup_errors'] = cleanup_errors
+    try:
+        case['coverage'] = audit.report()
+    except BaseException as error:
+        capture(error, 'coverage_report')
+        case['coverage'] = {'manifest_ready': False, 'all_accounted': False,
+                            'all_successful': False, 'problems': []}
+    mark_incomplete()
+    for path, value in ((Path(directory) / 'comparison.json', case),
+                        (Path(output) / 'report.json', report)):
+        try:
+            write(path, value)
+        except BaseException as error:
+            capture(error, 'report_write')
+            mark_incomplete()
+    if len(failures) == 1:
+        raise failures[0]
+    if failures:
+        combined = UnexpectedFailure(FailureContext('case_finalization', object_ref=str(directory),
+                                                    operation=Operation.WRITE), cause=failures[0])
+        combined.exceptions = tuple(failures[1:])
+        raise combined from failures[0]
+
+
+def run_case(args, endpoint, token, scenario, variant, mode, report):
+    name = f'{scenario.name}-{variant}-{mode}'
+    directory = args.output / name
+    directory.mkdir()
+    base = int(time.time()) + 600
+    rules = directory / 'rules.yml'
+    rules.write_text(scenario.rules)
+    kind = 'detection' if scenario.name == 'detection' else 'correlation'
+    ledger = DeliveryLedger(profile='exploratory', kind=kind)
+    audit = CaseAudit(directory)
+    database = 'pipeline_' + uuid.uuid4().hex
+    daemon = Daemon(args.rsigma, directory, rules)
+    case = {'name': name, 'scenario': scenario.name, 'variant': variant,
+            'mode': mode, 'base_event_time': base,
+            'execution_contract': execution_contract(digest(rules), kind=kind),
+            'checkpoints': [], 'matched': False}
+    report['cases'].append(case)
+    database_attempted = False
+    delivered = []
+    primary_failure = None
+    try:
+        rows = normalize(args.normalizr, scenario, directory, base, audit=audit)
+        database_attempted = True
+        sql(endpoint, token, f'CREATE DATABASE {database}')
+        sql(endpoint, token, f"CREATE TABLE {database}.deliveries (event_id String, timestamp DateTime64(6, 'UTC'), data String) ENGINE=MergeTree ORDER BY event_id")
+        sql(endpoint, token, f'CREATE VIEW {database}.events AS SELECT DISTINCT event_id,timestamp,data FROM {database}.deliveries')
+        daemon.start()
+        expectations = expected_sql(scenario.name, variant)
+        for step, (index, offset, restart, checkpoint) in enumerate(deliveries(variant)):
+            if restart:
+                daemon.stop()
+                daemon.start()
+            event, attempt = rows[index], f'd{step}'
+            admission = ledger.admit(event, base+offset)
+            context = audit.begin('daemon_evaluation', index, attempt)
+            try:
+                timing = daemon.send(event, context=context)
+                proof = directory / f'processed-{step}.json'
+                write(proof, {'event_id': event['event_id'], 'generation': daemon.generation, **timing})
+                audit.verified('daemon_evaluation', index, attempt, proof,
+                               'isolated_single_event_processing_counter')
+            except BaseException as error:
+                audit.failed('daemon_evaluation', index, attempt, error)
+                raise
+            record = {'event_id': event['event_id'], 'timestamp': event['timestamp']*1_000_000,
+                      'data': canonical_json(event)}
+            context = audit.begin('sql_ingestion', index, attempt)
+            try:
+                sql(endpoint, token, f'INSERT INTO {database}.deliveries FORMAT JSONEachRow\n'+json.dumps(record)+'\n', context=context)
+                proof = directory / f'insert-{step}.json'
+                write(proof, record)
+                audit.verified('sql_ingestion', index, attempt, proof, 'successful_isolated_insert_response')
+                delivered.append(event)
+            except BaseException as error:
+                audit.failed('sql_ingestion', index, attempt, error)
+                raise
+            current = {'step': step, 'event': f'e{index}', 'evaluation_offset': offset,
+                       'admission': admission, **timing, 'sql_executed': mode == 'paired' or checkpoint}
+            if current['sql_executed']:
+                request = {'rules': scenario.rules, 'database': database,
+                           'as_of_unix_micros': (base+offset)*1_000_000}
+                context = FailureContext('sql_evaluation', attempt_id=f'q{step}', operation=Operation.READ)
+                try:
+                    raw = command([args.query], directory / f'query-{step}',
+                                  stdin=json.dumps(request).encode(), timeout=90, context=context)
+                    actual = canonical_sql(json_response(raw, context), scenario, rows)
+                    audit.sql_completed(step, base+offset, kind, delivered)
+                except BaseException as error:
+                    audit.sql_failed(error, step, base+offset, kind, delivered)
+                    raise
+                current.update({'sql': compare_rows(actual, expectations[step]),
+                                'sql_rows': actual, 'expected_sql_rows': expectations[step]})
+            case['checkpoints'].append(current)
+        daemon.stop()
+        alerts = daemon.alerts()
+        write(directory / 'alerts.json', alerts)
+        trace = canonical_daemon(alerts, scenario, rows)
+        case['daemon'] = compare_rows(trace, expected_trace(scenario.name, variant))
+        case['daemon_rows'] = trace
+        coverage = audit.report()
+        # Literal schedule coverage: the unqueried positive event has expired
+        # by the second periodic correlation snapshot. Detection is unwindowed.
+        expected_missing = []
+        if mode == 'periodic' and kind == 'correlation':
+            expected_missing = [audit.raw_id(0 if variant == 'late' else 2)]
+        case['coverage_check'] = assess_coverage(coverage, expected_missing)
+        case['matched'] = case['daemon']['matched'] and case['coverage_check']['matched'] and all(
+            point.get('sql', {'matched': True})['matched'] for point in case['checkpoints'])
+    except BaseException as error:
+        primary_failure = from_exception(error, FailureContext('case', object_ref=str(directory),
+                                                               operation=Operation.WRITE))
+    finally:
+        cleanup = [('daemon_shutdown', daemon.stop)]
+        if database_attempted:
+            cleanup.append(('sql_cleanup', lambda: sql(endpoint, token, f'DROP DATABASE IF EXISTS {database}')))
+        case['transient_failures'] = daemon.transient_failures
+        finalize_case(case, report, directory, args.output, audit, cleanup, primary_failure)
+    print(name, 'PASS' if case['matched'] else 'FAIL', flush=True)
 
 
 def campaign(args, report):
@@ -104,65 +309,13 @@ def campaign(args, report):
     for scenario in SCENARIOS:
         for variant in ('nominal', 'late', 'restart'):
             for mode in ('paired', 'periodic'):
-                name = f'{scenario.name}-{variant}-{mode}'
-                directory = args.output / name
-                directory.mkdir()
-                base = int(time.time()) + 600
-                rows = normalize(args.normalizr, scenario, directory, base)
-                rules = directory / 'rules.yml'
-                rules.write_text(scenario.rules)
-                database = 'pipeline_' + uuid.uuid4().hex
-                daemon = Daemon(args.rsigma, directory, rules)
-                case = {'name': name, 'scenario': scenario.name, 'variant': variant,
-                        'mode': mode, 'base_event_time': base, 'checkpoints': [], 'matched': False}
-                report['cases'].append(case)
-                try:
-                    sql(endpoint, token, f'CREATE DATABASE {database}')
-                    sql(endpoint, token, f"CREATE TABLE {database}.deliveries (event_id String, timestamp DateTime64(6, 'UTC'), data String) ENGINE=MergeTree ORDER BY event_id")
-                    sql(endpoint, token, f'CREATE VIEW {database}.events AS SELECT DISTINCT event_id,timestamp,data FROM {database}.deliveries')
-                    daemon.start()
-                    expectations = expected_sql(scenario.name, variant)
-                    for step, (index, offset, restart, checkpoint) in enumerate(deliveries(variant)):
-                        if restart:
-                            daemon.stop()
-                            daemon.start()
-                        event = rows[index]
-                        timing = daemon.send(event)
-                        record = {'event_id': event['event_id'], 'timestamp': event['timestamp']*1_000_000,
-                                  'data': json.dumps(event, separators=(',', ':'))}
-                        sql(endpoint, token, f'INSERT INTO {database}.deliveries FORMAT JSONEachRow\n'+json.dumps(record)+'\n')
-                        current = {'step': step, 'event': f'e{index}', 'evaluation_offset': offset, **timing,
-                                   'sql_executed': mode == 'paired' or checkpoint}
-                        if current['sql_executed']:
-                            request = {'rules': scenario.rules, 'database': database,
-                                       'as_of_unix_micros': (base+offset)*1_000_000}
-                            raw = command([args.query], directory / f'query-{step}', stdin=json.dumps(request).encode(), timeout=90)
-                            response = json.loads(raw)
-                            actual = canonical_sql(response, scenario, rows)
-                            current['sql'] = compare_rows(actual, expectations[step])
-                            current['sql_rows'] = actual
-                            current['expected_sql_rows'] = expectations[step]
-                        case['checkpoints'].append(current)
-                    daemon.stop()
-                    alerts = daemon.alerts()
-                    write(directory / 'alerts.json', alerts)
-                    trace = canonical_daemon(alerts, scenario, rows)
-                    case['daemon'] = compare_rows(trace, expected_trace(scenario.name, variant))
-                    case['daemon_rows'] = trace
-                    case['matched'] = case['daemon']['matched'] and all(
-                        point.get('sql', {'matched': True})['matched'] for point in case['checkpoints'])
-                finally:
-                    try:
-                        daemon.stop()
-                    finally:
-                        sql(endpoint, token, f'DROP DATABASE IF EXISTS {database}')
-                write(directory / 'comparison.json', case)
-                write(args.output / 'report.json', report)
-                print(name, 'PASS' if case['matched'] else 'FAIL', flush=True)
+                run_case(args, endpoint, token, scenario, variant, mode, report)
     report['summary'] = {'executed': len(report['cases']),
                          'passed': sum(case['matched'] for case in report['cases']),
                          'failed': sum(not case['matched'] for case in report['cases']),
+                         'cases_with_coverage_gaps': sum(not case['coverage']['all_successful'] for case in report['cases']),
                          'expected_refusals': 0, 'ignored': 0, 'unavailable': 0}
+    report['all_data_processed'] = report['summary']['cases_with_coverage_gaps'] == 0
     return 0 if report['summary']['failed'] == 0 else 1
 
 
@@ -172,14 +325,16 @@ def main():
         parser.add_argument('--'+flag, type=lambda value: Path(value).resolve(), required=True)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    report = {'schema': 'pipeline-comparison/1', 'cases': [], 'status': 'running'}
+    report = {'schema': 'pipeline-comparison/3', 'cases': [], 'status': 'running'}
     try:
         result = campaign(args, report)
-        report['status'] = 'passed' if result == 0 else 'failed'
+        report['status'] = ('passed' if report['all_data_processed'] else 'qualified_with_coverage_gaps') if result == 0 else 'failed'
         return result
-    except (CampaignError, OSError, ValueError, KeyError, TypeError) as error:
+    except BaseException as error:
+        failure = from_exception(error, FailureContext('controller', object_ref=str(args.output), operation=Operation.WRITE))
         report['status'] = 'incomplete'
-        report['error'] = str(error)
+        report['all_data_processed'] = False
+        report['error'] = failure.to_record().to_dict()
         report['summary'] = {'executed': sum('daemon' in case for case in report['cases']),
                              'failed': 1, 'ignored': 0, 'unavailable': int(not report['cases'])}
         raise
