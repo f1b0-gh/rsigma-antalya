@@ -18,7 +18,7 @@ from conversion import error_record
 def run(args):
     args.output.mkdir(parents=True,exist_ok=False)
     snapshot_sources(args.output)
-    report={'complete':False,'sessions':[],'images':{'s3':fixture.S3_IMAGE,'catalog':fixture.CATALOG_IMAGE,'importer':fixture.ICE_IMAGE},
+    report={'complete':False,'sessions':[],'query_storage_profiles':{'40':'iceberg_cold','41':'mergetree_hot_plus_iceberg_cold'},'deployment':'single local query server with local S3-compatible storage and REST catalogue; no swarm','images':{'s3':fixture.S3_IMAGE,'catalog':fixture.CATALOG_IMAGE,'importer':fixture.ICE_IMAGE},
             'scope':'Immutable four-file unpartitioned Iceberg snapshots; contiguous integer ids and identical overlap. No partition evolution, deletes, multi-snapshot or general Sigma claim.',
             'sources':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in Path(__file__).parent.glob('*.py')}}
     try:

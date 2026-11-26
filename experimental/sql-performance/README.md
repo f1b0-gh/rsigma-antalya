@@ -34,13 +34,51 @@ warmups and seven samples with rotating route order. Every sample must match its
 oracle. Owned services have bounded memory/CPU and are removed on exit. No shared
 images or unrelated directories are pruned. The small Rust probe has no dependencies.
 
+## Storage profiles
+
+The hot audit compares two converter binaries against pySigma and handwritten
+fixture-specific SQL, retaining query IDs, server CPU/read/memory counters,
+part/merge state and processor profiles. It also isolates native transport,
+charged part consolidation, a Memory-table diagnostic and selective primary-key
+pruning. Every timed result passes its oracle; identical SQL/settings share one
+explicitly aliased sample series.
+
+```sh
+python experimental/sql-performance/audit_hot.py \
+  --baseline "$RSIGMA_BASELINE" --rust "$RSIGMA_PROBE" \
+  --output local/hot-audit
+```
+
+`RSIGMA_BASELINE` is a hash-verified optimized converter from the comparison revision.
+Defaults are two fresh sessions, 0/10k/100k/1M rows and seven samples after two
+warmups. Native correlation queries are restricted to this fixture's complete
+bucket and unique events; they are diagnostic lower-complexity references, not
+general replacements for generated correlation SQL. The
+[hot design contract](../../docs/clickhouse.md#hot-mergetree-design-contract)
+defines production integration boundaries.
+
+| Measurements | Storage and execution |
+|---|---|
+| Probes 1–38 and SQL in 42 | Hot MergeTree tables, one local query server; physical layouts vary only when explicitly tested |
+| Probe 39 | Host compilation cache; no storage-query speed claim |
+| Probe 40 | Cold Iceberg snapshots: Parquet files over local S3-compatible RustFS, with a REST catalogue |
+| Probe 41 | Hot MergeTree plus the same cold Iceberg snapshot, with checked identical overlap |
+
+All query engines run locally in bounded containers, without Antalya swarm
+execution. “Cold” identifies the Iceberg storage tier, not a cold OS cache:
+measurements include warmups. Local S3 transport does not reproduce a production
+object store's latency. File/row-group pruning and combined-source filtering are
+separate from MergeTree primary-key pruning; gains cannot be transferred between
+these profiles without measurement.
+
 ## Results
 
 On the controlled Int64 fixture at one million events, the native predicate
 prototype is **3.0–3.3× faster** than generic RSigma SQL across two paired sessions,
 and within 3% of pySigma ClickHouse. Shared-expression aliases and the two tested
 optimizer settings show no repeatable gain. These are query timings on validated
-immutable synthetic sources, not a production optimization enabled by this project.
+immutable synthetic sources. They measure standalone probes; maintained backend
+results are reported separately in the [performance comparison](../../docs/performance.md).
 
 Live integer/NULL/list qualification passes **428 cases**, with **20 expected
 parser refusals** for literals outside Sigma's integer domain. Fresh Elastic
@@ -79,5 +117,7 @@ python experimental/sql-performance/summarize.py --logical local/sql-logical \
 ```
 
 Detailed hypotheses, per-probe outcomes and execution evidence belong in ignored
-`local/sql-experiments/`; they are not production support promises. No experiment
-is enabled automatically or promoted into the backend.
+`local/sql-experiments/`; they are not production support promises. Running the laboratory never changes backend behavior. The maintained backend
+integrates qualified numeric simplification separately, with schema guards and
+regression tests; see its [current limits and measurements](../../docs/performance.md).
+Storage layout and persistent-state prototypes remain experimental.

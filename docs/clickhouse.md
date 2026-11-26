@@ -897,3 +897,52 @@ Preflight schema validation remains required, including for empty tables. Nullab
 and LowCardinality wrappers remain part of that exact type check. Unsupported types
 and arrays retain automatic dispatch; fields are never typed from their Sigma
 literal alone. CLI/MCP conversion without source metadata keeps generic behavior.
+
+Validated flat scalar integers also use bounded interval algebra: redundant bounds,
+duplicate literals, impossible conjunctions and overlapping alternatives are
+simplified before SQL rendering. NULL remains a non-match. Identity casts preserve
+the native column width and primary-key pruning; the schema guard's successful
+branch folds during analysis. Small qualified numeric groups (up to eight distinct
+literals) use direct comparisons while preserving floating equality tolerance.
+
+Interval algebra is limited to 256 matcher nodes and 64 disjoint ranges; larger
+expressions use the general converter. It does not combine constraints across
+named condition blocks, arrays, JSON, floating domains or fields with explicit
+field-state profiles. These cases remain supported through their existing conversion paths.
+The optimizer never infers physical layout, creates indexes or persists
+correlation state. See the [measured comparison](performance.md).
+
+## Hot MergeTree design contract
+
+The converter owns faithful predicates and correlation semantics; the source owner
+owns table layout and ingestion. A qualified source supplies observed types before
+conversion. Numeric qualification currently specializes scalar numeric predicates;
+it does not yet remove all generic string or correlation normalization. The
+benchmark's `ORDER BY id` table is a comparison fixture, not a recommended hot schema.
+
+| Concern | Integration contract | Evidence required |
+|---|---|---|
+| Hot columns | Store frequently filtered fields in native typed columns; preserve original payload and missing/NULL state | Qualified metadata and exact rule results, including schema drift |
+| Ordering | Choose leading keys from common selective source/tenant filters and event-time ranges; retain occurrence identity separately | `EXPLAIN indexes=1`, selected marks and read rows on representative distributions |
+| Time filtering | Read the complete dependency history required by each correlation; the publication window alone is insufficient for chained or session rules | Boundary, late-event and retained-history fixtures |
+| Early filtering | Keep key predicates visible to the optimizer; verify automatic PREWHERE before forcing it | Read bytes and plans; filtering must preserve deduplication semantics |
+| Alternative access | Add projections or skipping indexes only for demonstrated query patterns | Actual index selection, ingestion/storage overhead and query gain |
+| Ingestion | Batch inserts and monitor active parts and merges | Insert latency, part counts and query latency with concurrent ingestion |
+| Correlation state | Preserve exact windows, event identity, replay and expiry semantics | Full alert equivalence; aggregate-only witnesses are insufficient |
+
+An incremental materialized view processes inserted blocks. It cannot replace a
+general sliding/session/chain correlation without a state and replay contract.
+Likewise, collapsing NULL or missing fields into default values to simplify a
+schema changes Sigma behavior. These decisions belong to source qualification,
+not silent SQL rewriting.
+
+The hot audit separates query generation, physical pruning, part consolidation,
+transport and engine execution. `OPTIMIZE FINAL` is a charged diagnostic on a
+disposable table, not routine production maintenance. Memory-engine diagnostics
+and Iceberg tests are separate profiles; neither establishes hot MergeTree parity.
+
+These contracts follow ClickHouse guidance on
+[ordering keys](https://clickhouse.com/docs/best-practices/choosing-a-primary-key),
+[PREWHERE](https://clickhouse.com/docs/optimize/prewhere),
+[insertion](https://clickhouse.com/docs/best-practices/selecting-an-insert-strategy)
+and [materialized views](https://clickhouse.com/docs/best-practices/use-materialized-views).

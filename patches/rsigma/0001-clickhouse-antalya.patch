@@ -8095,10 +8095,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..18e8e124f2cb6930f9ed692cf284b3bb26e41e63
+index 0000000000000000000000000000000000000000..0e05f5626d38a065878a34e9a2e300a76f36f0b3
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2359 @@
+@@ -0,0 +1,2400 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -8152,6 +8152,7 @@ index 0000000000000000000000000000000000000000..18e8e124f2cb6930f9ed692cf284b3bb
 +mod keyword;
 +pub use field_state::FieldState;
 +mod numeric;
++mod numeric_ranges;
 +mod scalar;
 +#[cfg(test)]
 +mod tests;
@@ -9525,6 +9526,11 @@ index 0000000000000000000000000000000000000000..18e8e124f2cb6930f9ed692cf284b3bb
 +        if groups.is_empty() && !others.iter().any(|m| contains_numeric(m)) {
 +            return Ok(None);
 +        }
++        // Literal duplication is idempotent even for scalar-array all matching.
++        for literals in groups.values_mut() {
++            literals.sort_unstable();
++            literals.dedup();
++        }
 +        let binding = numeric::literal_binding(&self.field_expr(field)?);
 +        let mut conditions = Vec::with_capacity(groups.len());
 +        let native_groups = groups
@@ -9540,6 +9546,29 @@ index 0000000000000000000000000000000000000000..18e8e124f2cb6930f9ed692cf284b3bb
 +            })
 +            .collect::<Vec<_>>();
 +        for group in &native_groups {
++            if all
++                && self.numeric_schema.contains_key(field)
++                && !self.has_json_storage()
++                && !self.array_fields.contains(field)
++                && group.literals.len() <= 8
++            {
++                for literal in group.literals {
++                    let predicate = numeric::Predicate {
++                        op: group.op,
++                        literal,
++                        kind: group.kind,
++                    };
++                    conditions.push(format!(
++                        "ifNull({}, false)",
++                        self.match_numeric(
++                            field,
++                            &predicate.generic(),
++                            numeric::Condition::Single(predicate),
++                        )?
++                    ));
++                }
++                continue;
++            }
 +            let literals = numeric::list_literals(group.literals, group.kind);
 +            let predicate = numeric::Predicate {
 +                op: group.op,
@@ -9937,6 +9966,9 @@ index 0000000000000000000000000000000000000000..18e8e124f2cb6930f9ed692cf284b3bb
 +        if let Some(field) = item.field.as_deref()
 +            && (!field_has_positional_index(field) || self.supports_field_index())
 +        {
++            if let Some(query) = self.integer_matcher(field, &item.matcher)? {
++                return Ok(query);
++            }
 +            // ClickHouse leaves are inline. Preserve whole-item negation while
 +            // allowing the enclosed list to use the same numeric grouping.
 +            if let IrMatcher::Not(inner) = &item.matcher
@@ -10000,6 +10032,15 @@ index 0000000000000000000000000000000000000000..18e8e124f2cb6930f9ed692cf284b3bb
 +            && self.keyword_field.is_none()
 +        {
 +            return self.value_keyword_matcher(matcher, state);
++        }
++        if let rsigma_ir::IrDetection::AllOf(items) = det
++            && let Some(items) = self.grouped_integer_items(items)
++        {
++            return crate::ir_convert::default_convert_ir_detection(
++                self,
++                &rsigma_ir::IrDetection::AllOf(items),
++                state,
++            );
 +        }
 +        crate::ir_convert::default_convert_ir_detection(self, det, state)
 +    }
@@ -10460,10 +10501,10 @@ index 0000000000000000000000000000000000000000..18e8e124f2cb6930f9ed692cf284b3bb
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/numeric.rs b/crates/rsigma-convert/src/backends/clickhouse/numeric.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f0edc2b8908f840fa5dd99f629cd0f7f3a79ad8d
+index 0000000000000000000000000000000000000000..f9abf06c675c81882dbafdf3b38d1e792d428a11
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/numeric.rs
-@@ -0,0 +1,358 @@
+@@ -0,0 +1,415 @@
 +//! Rust-compatible decimal parsing for numeric predicates and state, including signed
 +//! underflow and overflow. Invalid syntax remains SQL NULL, distinct from NaN.
 +
@@ -10717,9 +10758,48 @@ index 0000000000000000000000000000000000000000..f0edc2b8908f840fa5dd99f629cd0f7f
 +pub(super) struct PhysicalType {
 +    pub name: String,
 +    float: bool,
++    native: String,
 +}
 +
 +impl PhysicalType {
++    pub fn integer_bounds(&self) -> Option<super::numeric_ranges::Range> {
++        let bounds = match self.native.as_str() {
++            "Int8" => (i128::from(i8::MIN), i128::from(i8::MAX)),
++            "Int16" => (i128::from(i16::MIN), i128::from(i16::MAX)),
++            "Int32" => (i128::from(i32::MIN), i128::from(i32::MAX)),
++            "Int64" => (i128::from(i64::MIN), i128::from(i64::MAX)),
++            "UInt8" => (0, i128::from(u8::MAX)),
++            "UInt16" => (0, i128::from(u16::MAX)),
++            "UInt32" => (0, i128::from(u32::MAX)),
++            "UInt64" => (0, i128::from(u64::MAX)),
++            _ => return None,
++        };
++        Some(bounds)
++    }
++
++    pub fn qualified(
++        &self,
++        value: &str,
++        original: &str,
++        render: impl FnOnce(&str) -> String,
++    ) -> String {
++        let matches = format!(
++            "toTypeName({original}) = {}",
++            super::str_literal(&self.name)
++        );
++        // Preserve the column width and keep unsupported drift types analyzable.
++        let value = format!(
++            "accurateCastOrNull({value}, if({matches}, '{}', 'Nothing'))",
++            self.native
++        );
++        let result = render(&value);
++        // The valid branch folds at analysis time; the rejecting branch remains
++        // safe under eager evaluation as well as engine short-circuit modes.
++        format!(
++            "if({matches}, ({result}), throwIf(NOT ({matches}), 'RSigma: numeric source schema changed'))"
++        )
++    }
++
 +    pub fn parse(name: &str) -> Option<Self> {
 +        let mut inner = name;
 +        for _ in 0..2 {
@@ -10736,11 +10816,13 @@ index 0000000000000000000000000000000000000000..f0edc2b8908f840fa5dd99f629cd0f7f
 +                Some(Self {
 +                    name: name.into(),
 +                    float: false,
++                    native: inner.into(),
 +                })
 +            }
 +            "Float32" | "Float64" => Some(Self {
 +                name: name.into(),
 +                float: true,
++                native: "Float64".into(),
 +            }),
 +            _ => None,
 +        }
@@ -10764,36 +10846,52 @@ index 0000000000000000000000000000000000000000..f0edc2b8908f840fa5dd99f629cd0f7f
 +
 +impl Condition<'_> {
 +    pub fn qualified(self, value: &str, original: &str, ty: &PhysicalType) -> String {
-+        let matches = format!("toTypeName({original}) = {}", super::str_literal(&ty.name));
-+        let target = if ty.float { "Float64" } else { "Int128" };
-+        let value = format!("accurateCastOrNull({value}, if({matches}, '{target}', 'Nothing'))");
-+        let binding = literal_binding(&value);
-+        let result = match self {
-+            Self::Single(predicate) => predicate.qualified(&value, ty.float),
-+            Self::Any(groups) => groups
-+                .iter()
-+                .map(|group| {
-+                    let literals = list_literals(group.literals, group.kind);
-+                    if !ty.float && group.op == "=" && matches!(group.kind, LiteralKind::Integer) {
-+                        format!("ifNull(({value}) IN ({literals}), false)")
-+                    } else {
-+                        let predicate = Predicate {
-+                            op: group.op,
-+                            literal: &binding,
-+                            kind: group.kind,
-+                        };
-+                        let condition = predicate.qualified(&value, ty.float);
-+                        format!(
-+                            "arrayExists({binding} -> ifNull({condition}, false), [{literals}])"
-+                        )
-+                    }
-+                })
-+                .collect::<Vec<_>>()
-+                .join(" OR "),
-+        };
-+        format!(
-+            "if(throwIf(NOT ({matches}), 'RSigma: numeric source schema changed') = 0, ({result}), false)"
-+        )
++        ty.qualified(value, original, |value| {
++            let binding = literal_binding(value);
++            match self {
++                Self::Single(predicate) => predicate.qualified(value, ty.float),
++                Self::Any(groups) => groups
++                    .iter()
++                    .map(|group| {
++                        let literals = list_literals(group.literals, group.kind);
++                        if !ty.float
++                            && group.op == "="
++                            && matches!(group.kind, LiteralKind::Integer)
++                        {
++                            format!("ifNull(({value}) IN ({literals}), false)")
++                        } else if group.literals.len() <= 8 {
++                            group
++                                .literals
++                                .iter()
++                                .map(|literal| {
++                                    let predicate = Predicate {
++                                        op: group.op,
++                                        literal,
++                                        kind: group.kind,
++                                    };
++                                    format!(
++                                        "ifNull({}, false)",
++                                        predicate.qualified(value, ty.float)
++                                    )
++                                })
++                                .collect::<Vec<_>>()
++                                .join(" OR ")
++                        } else {
++                            let predicate = Predicate {
++                                op: group.op,
++                                literal: &binding,
++                                kind: group.kind,
++                            };
++                            let condition = predicate.qualified(value, ty.float);
++                            format!(
++                                "arrayExists({binding} -> ifNull({condition}, false), [{literals}])"
++                            )
++                        }
++                    })
++                    .collect::<Vec<_>>()
++                    .join(" OR "),
++            }
++        })
 +    }
 +}
 +
@@ -10820,6 +10918,323 @@ index 0000000000000000000000000000000000000000..f0edc2b8908f840fa5dd99f629cd0f7f
 +        result
 +    } else {
 +        values.join(",")
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/numeric_ranges.rs b/crates/rsigma-convert/src/backends/clickhouse/numeric_ranges.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..926ddd72cbb452cf0c6644f39d00b45a9eff05ec
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/numeric_ranges.rs
+@@ -0,0 +1,311 @@
++//! Bounded set algebra for validated scalar integer columns only.
++//!
++//! NULL is outside every set. No float, NOT, dynamic reference, JSON or array
++//! rewrite is inferred here: those have different coercion/quantifier rules.
++use rsigma_ir::{IrMatcher, IrNumber, NumericLiteral};
++
++pub(super) type Range = (i128, i128);
++const MAX_RANGES: usize = 64;
++const MAX_NODES: usize = 256;
++
++pub(super) fn ranges(matcher: &IrMatcher, domain: Range) -> Option<Vec<Range>> {
++    let mut remaining = MAX_NODES;
++    parse(matcher, domain, &mut remaining)
++}
++
++fn parse(matcher: &IrMatcher, domain: Range, remaining: &mut usize) -> Option<Vec<Range>> {
++    *remaining = remaining.checked_sub(1)?;
++    let (number, op) = match matcher {
++        IrMatcher::NumericEq(n) => (n, "="),
++        IrMatcher::NumericGt(n) => (n, ">"),
++        IrMatcher::NumericGte(n) => (n, ">="),
++        IrMatcher::NumericLt(n) => (n, "<"),
++        IrMatcher::NumericLte(n) => (n, "<="),
++        IrMatcher::AllOf(children) | IrMatcher::AnyOf(children) if !children.is_empty() => {
++            let all = matches!(matcher, IrMatcher::AllOf(_));
++            let mut result = if all { vec![domain] } else { Vec::new() };
++            for child in children {
++                // Visit even a dead branch: unsupported leaves must stay on the
++                // general conversion path with their original errors/semantics.
++                let next = parse(child, domain, remaining)?;
++                result = if all {
++                    result
++                        .iter()
++                        .flat_map(|a| {
++                            next.iter().filter_map(move |b| {
++                                let range = (a.0.max(b.0), a.1.min(b.1));
++                                (range.0 <= range.1).then_some(range)
++                            })
++                        })
++                        .collect()
++                } else {
++                    result.extend(next);
++                    result
++                };
++                normalize(&mut result);
++                if result.len() > MAX_RANGES {
++                    return None;
++                }
++            }
++            return Some(result);
++        }
++        _ => return None,
++    };
++    let value = match number {
++        IrNumber::Literal(NumericLiteral::Integer(n)) => i128::from(*n),
++        IrNumber::Literal(NumericLiteral::Unsigned(n)) => i128::from(*n),
++        _ => return None,
++    };
++    let range = match op {
++        "=" => (value.max(domain.0), value.min(domain.1)),
++        ">" => (value.checked_add(1)?.max(domain.0), domain.1),
++        ">=" => (value.max(domain.0), domain.1),
++        "<" => (domain.0, value.checked_sub(1)?.min(domain.1)),
++        "<=" => (domain.0, value.min(domain.1)),
++        _ => return None,
++    };
++    Some(if range.0 <= range.1 {
++        vec![range]
++    } else {
++        Vec::new()
++    })
++}
++
++fn normalize(ranges: &mut Vec<Range>) {
++    ranges.sort_unstable();
++    let mut merged: Vec<Range> = Vec::with_capacity(ranges.len());
++    for &(low, high) in ranges.iter() {
++        if let Some(last) = merged.last_mut()
++            && low <= last.1.saturating_add(1)
++        {
++            last.1 = last.1.max(high);
++        } else {
++            merged.push((low, high));
++        }
++    }
++    *ranges = merged;
++}
++
++fn render(
++    value: &str,
++    ranges: &[Range],
++    domain: Range,
++    literal: impl Fn(i128) -> String,
++) -> String {
++    if ranges.is_empty() {
++        return "false".into();
++    }
++    if ranges.len() > 1 && ranges.iter().all(|(low, high)| low == high) {
++        let literals = ranges
++            .iter()
++            .map(|(low, _)| literal(*low))
++            .collect::<Vec<_>>()
++            .join(",");
++        return format!("ifNull(({value}) IN ({literals}), false)");
++    }
++    ranges
++        .iter()
++        .map(|&(low, high)| {
++            let predicate = if (low, high) == domain {
++                format!("isNotNull({value})")
++            } else if low == high {
++                format!("({value}) = {}", literal(low))
++            } else if low == domain.0 {
++                format!("({value}) <= {}", literal(high))
++            } else if high == domain.1 {
++                format!("({value}) >= {}", literal(low))
++            } else {
++                format!(
++                    "({value}) >= {} AND ({value}) <= {}",
++                    literal(low),
++                    literal(high)
++                )
++            };
++            format!("ifNull(({predicate}), false)")
++        })
++        .collect::<Vec<_>>()
++        .join(" OR ")
++}
++
++impl super::ClickHouseBackend {
++    fn integer_domain(&self, field: &str) -> Option<Range> {
++        if self.has_json_storage()
++            || self.json_scope.is_some()
++            || self.array_fields.contains(field)
++            || self.state_fields.contains_key(field)
++            || super::field_has_positional_index(field)
++        {
++            return None;
++        }
++        self.numeric_schema.get(field)?.integer_bounds()
++    }
++
++    pub(super) fn integer_matcher(
++        &self,
++        field: &str,
++        matcher: &IrMatcher,
++    ) -> super::Result<Option<String>> {
++        let Some(domain) = self.integer_domain(field) else {
++            return Ok(None);
++        };
++        let Some(intervals) = ranges(matcher, domain) else {
++            return Ok(None);
++        };
++        let Some(ty) = self.numeric_schema.get(field) else {
++            return Ok(None);
++        };
++        let original = super::quote_literal_ident(field)?;
++        let value = self.field_expr(field)?;
++        let matches = format!("toTypeName({original}) = {}", super::str_literal(&ty.name));
++        // Identity CAST is monotonic and keeps the primary-key predicate visible.
++        // Both operands become nullable text on schema drift, solely to keep the
++        // dead predicate analyzable (including Tuple/String/Array drift). The
++        // mismatched schema always takes the rejecting branch below.
++        let value =
++            format!("CAST({value}, if({matches}, toTypeName({value}), 'Nullable(String)'))");
++        let expression = render(&value, &intervals, domain, |number| {
++            format!("CAST({number}, if({matches}, toTypeName({number}), 'Nullable(String)'))")
++        });
++        Ok(Some(format!(
++            "if({matches}, ({expression}), throwIf(NOT ({matches}), 'RSigma: numeric source schema changed'))"
++        )))
++    }
++
++    /// Intersect modifiers on the same scalar field before emitting SQL. Leave
++    /// independent fields and unsupported leaves in their original order.
++    pub(super) fn grouped_integer_items(
++        &self,
++        items: &[rsigma_ir::IrDetectionItem],
++    ) -> Option<Vec<rsigma_ir::IrDetectionItem>> {
++        // Most detections cannot be grouped. Avoid cloning their matcher trees.
++        if items.len() < 2
++            || self.numeric_schema.is_empty()
++            || self.has_json_storage()
++            || self.json_scope.is_some()
++        {
++            return None;
++        }
++        let mut result: Vec<rsigma_ir::IrDetectionItem> = Vec::with_capacity(items.len());
++        let mut positions: std::collections::BTreeMap<String, usize> =
++            std::collections::BTreeMap::new();
++        for item in items {
++            if let Some(field) = item.field.as_deref()
++                && item.exists.is_none()
++                && let Some(domain) = self.integer_domain(field)
++                && ranges(&item.matcher, domain).is_some()
++            {
++                if let Some(&index) = positions.get(field) {
++                    if let Some(previous) = result.get_mut(index) {
++                        if let IrMatcher::AllOf(children) = &mut previous.matcher {
++                            children.push(item.matcher.clone());
++                        } else {
++                            let first = std::mem::replace(
++                                &mut previous.matcher,
++                                IrMatcher::AllOf(Vec::new()),
++                            );
++                            previous.matcher = IrMatcher::AllOf(vec![first, item.matcher.clone()]);
++                        }
++                        continue;
++                    }
++                } else {
++                    positions.insert(field.to_owned(), result.len());
++                }
++            }
++            result.push(item.clone());
++        }
++        (result.len() < items.len()).then_some(result)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn eq(value: i64) -> IrMatcher {
++        IrMatcher::NumericEq(IrNumber::Literal(NumericLiteral::Integer(value)))
++    }
++    #[test]
++    fn bounded_sets_preserve_integer_predicates() {
++        for a in -130..=130 {
++            let lower = IrMatcher::NumericGte(IrNumber::Literal(NumericLiteral::Integer(a)));
++            let upper = IrMatcher::NumericLt(IrNumber::Literal(NumericLiteral::Integer(-a)));
++            for (matcher, union) in [
++                (IrMatcher::AllOf(vec![lower.clone(), upper.clone()]), false),
++                (IrMatcher::AnyOf(vec![lower.clone(), upper.clone()]), true),
++            ] {
++                let actual = ranges(&matcher, (-128, 127));
++                assert!(actual.is_some());
++                for value in -128..=127 {
++                    let expected = if union {
++                        value >= a || value < -a
++                    } else {
++                        value >= a && value < -a
++                    };
++                    assert_eq!(
++                        actual.as_ref().is_some_and(|rs| rs
++                            .iter()
++                            .any(|&(lo, hi)| lo <= i128::from(value) && i128::from(value) <= hi)),
++                        expected
++                    );
++                }
++            }
++        }
++    }
++    #[test]
++    fn large_flat_groups_stay_flat_and_fall_back() {
++        let mut backend = super::super::ClickHouseBackend::new();
++        backend.set_numeric_schema(&std::collections::BTreeMap::from([(
++            "Value".into(),
++            "Int64".into(),
++        )]));
++        let items = vec![
++            rsigma_ir::IrDetectionItem {
++                field: Some("Value".into()),
++                matcher: eq(4),
++                exists: None
++            };
++            4096
++        ];
++        let grouped = backend.grouped_integer_items(&items);
++        assert!(grouped.is_some());
++        if let Some(grouped) = grouped {
++            assert_eq!(grouped.len(), 1);
++            for item in grouped {
++                assert!(
++                    matches!(&item.matcher, IrMatcher::AllOf(children) if children.len() == items.len() && children.iter().all(|m| matches!(m, IrMatcher::NumericEq(_))))
++                );
++                assert_eq!(
++                    ranges(&item.matcher, (i128::from(i64::MIN), i128::from(i64::MAX))),
++                    None
++                );
++            }
++        }
++    }
++
++    #[test]
++    fn duplicate_empty_unsupported_and_budget_boundaries() {
++        assert_eq!(
++            ranges(&IrMatcher::AllOf(vec![eq(4), eq(4)]), (0, 255)),
++            Some(vec![(4, 4)])
++        );
++        assert_eq!(
++            ranges(&IrMatcher::AllOf(vec![eq(4), eq(5)]), (0, 255)),
++            Some(vec![])
++        );
++        assert_eq!(ranges(&IrMatcher::AllOf(vec![]), (0, 255)), None);
++        assert_eq!(
++            ranges(&IrMatcher::AllOf(vec![eq(-1), IrMatcher::Null]), (0, 255)),
++            None
++        );
++        assert_eq!(
++            ranges(&IrMatcher::AnyOf(vec![eq(4); MAX_NODES]), (0, 255)),
++            None
++        );
++        assert_eq!(
++            ranges(
++                &IrMatcher::AnyOf((0..=128).step_by(2).map(eq).collect()),
++                (0, 255)
++            ),
++            None
++        );
 +    }
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/re2.rs b/crates/rsigma-convert/src/backends/clickhouse/re2.rs
@@ -20524,10 +20939,10 @@ index 0000000000000000000000000000000000000000..2a9682162eb1a678ad8e44d0bbbb3052
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs b/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..579e0688393b81e7b6ca55d9017be8b69e05e509
+index 0000000000000000000000000000000000000000..271b3a5f722e539bb8fea5fd05aadac103dd5636
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs
-@@ -0,0 +1,452 @@
+@@ -0,0 +1,682 @@
 +use super::*;
 +
 +#[test]
@@ -20734,12 +21149,16 @@ index 0000000000000000000000000000000000000000..579e0688393b81e7b6ca55d9017be8b6
 +        let yaml = format!(
 +            "title: special\nlogsource: {{category: test}}\ndetection:\n  s: {{{selection}}}\n  condition: s\n"
 +        );
-+        let query = one_query(&yaml, "default", &[])?;
-+        sql.push_str(&format!(
-+            "SELECT {index},id FROM ({query}) ORDER BY id FORMAT TSV;"
-+        ));
-+        for id in *ids {
-+            expected.push_str(&format!("{index}\t{id}\n"));
++        for query in [
++            one_query(&yaml, "default", &[])?,
++            qualified_query(&yaml, "Value", "Nullable(Float64)")?,
++        ] {
++            sql.push_str(&format!(
++                "SELECT {index},id FROM ({query}) ORDER BY id FORMAT TSV;"
++            ));
++            for id in *ids {
++                expected.push_str(&format!("{index}\t{id}\n"));
++            }
 +        }
 +    }
 +    assert_eq!(execute(&sql)?, expected);
@@ -20978,6 +21397,232 @@ index 0000000000000000000000000000000000000000..579e0688393b81e7b6ca55d9017be8b6
 +        ))?,
 +        "1\n2\n"
 +    );
++    Ok(())
++}
++
++#[test]
++fn qualified_numeric_short_lists_are_direct_predicates() -> TestResult<()> {
++    for selection in ["Value|gte: 4", "Value: [4,4.5,8]", "Value|gte|all: [1,4,4]"] {
++        let yaml = format!(
++            "title: direct qualified\nlogsource: {{category: test}}\ndetection:\n  s: {{{selection}}}\n  condition: s\n"
++        );
++        let query = qualified_query(&yaml, "Value", "Nullable(Int64)")?;
++        assert!(!query.contains("'Int128'"), "widens the column: {query}");
++        assert!(
++            !query.contains("arrayExists(") && !query.contains("arrayAll("),
++            "short scalar list still uses lambdas: {query}"
++        );
++        assert!(query.contains("numeric source schema changed"));
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_numeric_plans_fold_successful_schema_guard() -> TestResult<()> {
++    let yaml = "title: direct qualified\nlogsource: {category: test}\ndetection:\n  s: {Value|gte: 4}\n  condition: s\n";
++    for ty in ["Int64", "Nullable(Int64)", "UInt64", "Nullable(Float32)"] {
++        let query = qualified_query(yaml, "Value", ty)?;
++        let plan = execute(&format!(
++            "SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(Value {ty}) ENGINE=Memory; EXPLAIN actions=1 SELECT count() FROM ({query});"
++        ))?;
++        assert!(
++            !plan.contains("FUNCTION throwIf("),
++            "successful guard still runs: {plan}"
++        );
++        assert!(!plan.contains("Int128"), "native column widened: {plan}");
++    }
++    Ok(())
++}
++
++#[test]
++fn qualified_integer_constraints_intersect_before_sql() -> TestResult<()> {
++    for (selection, required) in [
++        ("Value|gte: 4, Value|gt: 7, Value|lte: 10", "CAST(8,"),
++        ("Value|all: [4,5]", "(false)"),
++        ("Value|all: [4,4]", "CAST(4,"),
++        ("Value|gt: 18446744073709551615", "(false)"),
++    ] {
++        let yaml = format!(
++            "title: integer algebra\nlogsource: {{category: test}}\ndetection:\n  s: {{{selection}}}\n  condition: s\n"
++        );
++        let query = qualified_query(&yaml, "Value", "Nullable(Int64)")?;
++        assert!(query.contains(required), "missing {required}: {query}");
++        assert!(
++            !query.contains(">= 4") && !query.contains("> 7"),
++            "redundant bound: {query}"
++        );
++        assert!(query.contains("numeric source schema changed"));
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_integer_algebra_matches_evaluator_at_boundaries() -> TestResult<()> {
++    use rsigma_eval::{Engine, JsonEvent};
++    use serde_json::json;
++    for (ty, values) in [
++        (
++            "Nullable(Int64)",
++            vec![
++                json!(i64::MIN),
++                json!(-1),
++                json!(0),
++                json!(4),
++                json!(5),
++                json!(8),
++                json!(10),
++                json!(9007199254740993i64),
++                json!(i64::MAX),
++                json!(null),
++            ],
++        ),
++        (
++            "Nullable(UInt64)",
++            vec![
++                json!(0),
++                json!(4),
++                json!(5),
++                json!(8),
++                json!(10),
++                json!(9007199254740993u64),
++                json!(i64::MAX),
++                json!(u64::MAX),
++                json!(null),
++            ],
++        ),
++        (
++            "Nullable(Int8)",
++            vec![
++                json!(-128),
++                json!(-1),
++                json!(0),
++                json!(4),
++                json!(5),
++                json!(8),
++                json!(10),
++                json!(127),
++                json!(null),
++            ],
++        ),
++        (
++            "Nullable(UInt8)",
++            vec![
++                json!(0),
++                json!(4),
++                json!(5),
++                json!(8),
++                json!(10),
++                json!(255),
++                json!(null),
++            ],
++        ),
++    ] {
++        let rows = values
++            .iter()
++            .enumerate()
++            .map(|(id, value)| format!("({id},{})", sql_value(value)))
++            .collect::<Vec<_>>()
++            .join(",");
++        let mut sql = format!(
++            "SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(id UInt8,Value {ty}) ENGINE=Memory; INSERT INTO security_events VALUES {rows};"
++        );
++        let mut expected = String::new();
++        for (index, selection) in [
++            "Value|gte: 4, Value|gt: 7, Value|lte: 10",
++            "Value|all: [4,5]",
++            "Value|all: [4,4]",
++            "Value|gte: -9223372036854775808",
++            "Value|gt: 18446744073709551615",
++            "Value|lt: -9223372036854775808",
++            "Value|lte: 18446744073709551615",
++            "Value: [-1,4,5,18446744073709551615]",
++            "Value|gte: [4,8,9007199254740993]",
++            "Value|gte|all: [4,8,9007199254740993]",
++            "Value: [4,4.0,5.5]",
++            "Value|all: [4,4.0]",
++        ]
++        .iter()
++        .enumerate()
++        {
++            for (negated, condition) in ["s", "not s", "not (not s)"].iter().enumerate() {
++                let yaml = format!(
++                    "title: algebra oracle\nlogsource: {{category: test}}\ndetection:\n  s: {{{selection}}}\n  condition: {condition}\n"
++                );
++                let mut engine = Engine::new();
++                engine.add_collection(&parse_sigma_yaml(&yaml)?)?;
++                for (id, value) in values.iter().enumerate() {
++                    if !engine
++                        .evaluate(&JsonEvent::borrow(&json!({"Value":value})))
++                        .is_empty()
++                    {
++                        expected.push_str(&format!("{index}\t{negated}\t{id}\n"));
++                    }
++                }
++                let query = qualified_query(&yaml, "Value", ty)?;
++                sql.push_str(&format!(
++                    "SELECT {index},{negated},id FROM ({query}) ORDER BY id FORMAT TSV;"
++                ));
++            }
++        }
++        assert_eq!(execute(&sql)?, expected, "{ty}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_integer_predicates_keep_primary_key_pruning() -> TestResult<()> {
++    for selection in [
++        "Value|gte: 999990",
++        "Value: [999990,999992]",
++        "Value|gte: 999990, Value|lte: 999999",
++    ] {
++        let yaml = format!(
++            "title: primary key\nlogsource: {{category: test}}\ndetection:\n  s: {{{selection}}}\n  condition: s\n"
++        );
++        let query = qualified_query(&yaml, "Value", "Int64")?;
++        let plan = execute(&format!(
++            "CREATE TABLE security_events(Value Int64) ENGINE=MergeTree ORDER BY Value; INSERT INTO security_events SELECT toInt64(number) FROM numbers(1000000); EXPLAIN indexes=1 SELECT count() FROM ({query});"
++        ))?;
++        assert!(
++            plan.contains("Granules: 1/122"),
++            "index lost selective bound: {plan}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_folded_integer_sets_still_reject_schema_drift() -> TestResult<()> {
++    for selection in [
++        "Value: [2,4]",
++        "Value|all: [2,4]",
++        "Value|gte: -9223372036854775808",
++    ] {
++        let yaml = format!(
++            "title: guarded sets\nlogsource: {{category: test}}\ndetection:\n  s: {{{selection}}}\n  condition: s\n"
++        );
++        let query = qualified_query(&yaml, "Value", "Nullable(Int64)")?;
++        for (ty, value) in [
++            ("String", "'4'"),
++            ("Array(Int64)", "[2,4]"),
++            ("Tuple(x Int64)", "tuple(4)"),
++            ("UInt64", "4"),
++            ("Nullable(Float64)", "NULL"),
++        ] {
++            let sql = format!(
++                "SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(Value {ty}) ENGINE=Memory; INSERT INTO security_events VALUES ({value}); {query};"
++            );
++            let result = execute(&sql);
++            assert!(
++                matches!(result, Err(TestError::Engine { ref stderr, .. }) if stderr.contains("numeric source schema changed")),
++                "{selection}/{ty}: {result:?}"
++            );
++        }
++    }
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs b/crates/rsigma-convert/tests/clickhouse_regressions/ordinary_numeric.rs

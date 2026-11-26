@@ -88,6 +88,8 @@ def main():
         "rust_binary_sha256": hashlib.sha256(args.rust.read_bytes()).hexdigest(),
         "source_files": source_hashes(root, Path(__file__).parent),
         "schema": {"elasticsearch": MAPPING, "antalya": DDL},
+        "storage_profiles": {"antalya": "hot_mergetree", "elasticsearch": "indexed_documents"},
+        "deployment": "single local server per engine; no Iceberg and no Antalya swarm",
         "scope": "Synthetic complete fixed event-time bucket; ASCII caseless keyword mapping; indexed Elasticsearch versus MergeTree ordered by occurrence ID; warmed OS/page caches; result/query caches disabled; no production sizing claim",
         "arguments": dict(
             sizes=sizes,

@@ -49,7 +49,8 @@ def run(args):
     sizes=list(map(int,args.sizes.split(',')))
     if not sizes or any(n<8 or n>1_000_000 for n in sizes):
         raise ValueError('Sizes must be within 8..1000000')
-    meta={'base_commit':'d1713cb30376c2a5779d86068338e354ff120ccf',
+    meta={'storage_profile':'hot_mergetree','deployment':'single local query server; no Iceberg or swarm',
+          'base_commit':'d1713cb30376c2a5779d86068338e354ff120ccf',
           'rust_binary_sha256':hashlib.sha256(args.rust.read_bytes()).hexdigest(),
           'python':platform.python_version(),'load':os.getloadavg(),
           'sources':{str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest()
