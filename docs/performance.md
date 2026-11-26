@@ -1,9 +1,10 @@
 # Performance comparison
 
-Current measurements use **hot MergeTree**, Antalya **26.6.8.20004**,
+The Elasticsearch comparisons use **hot MergeTree**, Antalya **26.6.8.20004**,
 Elasticsearch **9.5.6**, pySigma **1.5.1**, ClickHouse backend **1.1.1** and
-Elasticsearch backend **2.1.1**. They do not measure Iceberg, Antalya swarm or
-end-to-end runner throughput.
+Elasticsearch backend **2.1.1**. A separate [Iceberg source-window comparison](#iceberg-source-window-pruning)
+measures the runner-generated SQL on pinned snapshots. Neither profile measures
+Antalya swarm or end-to-end runner throughput.
 
 The query comparison checks required outputs against fixture oracles before
 admitting a route to timing. Each Elasticsearch comparison series has two
@@ -272,9 +273,9 @@ suffixes bound each group's occurrence count. The isolated
 index profile includes both repeated and unique text, but still is synthetic.
 These results establish no universal engine ranking, production ingestion rate,
 concurrency limit, late-event behavior or Iceberg latency. They do not recreate
-the original large event dataset discussed in `tests.txt`. The existing Iceberg
-probes use four unpartitioned files and handwritten predicates; they do not yet
-qualify min/max pushdown for the current generated Sigma SQL.
+the original large event dataset discussed in `tests.txt`. The Iceberg comparison
+below qualifies native source-window bounds on the actual runner-generated SQL
+for its separate unpartitioned fixture.
 
 The separate [libwildcard implementation](https://github.com/f1b0-gh/pg_wildcard/tree/main/libwildcard)
 provides bounded fragment filters, indexed rule dispatch, selective staging and
@@ -290,3 +291,73 @@ RSigma. Production conversion defaults to hybrid HyperLogLog for `value_count`.
 The [separate cardinality probe](optimizations.md#distinct-cardinality-policy)
 reports estimate error and memory as well as latency; its results must not be
 substituted into the exact comparison or interpreted as Iceberg performance.
+
+## Iceberg source-window pruning
+
+The runner retains native timestamp comparisons against typed microsecond bounds
+for flat and column-mapped sources. This exposes Parquet statistics that the old
+`toUnixTimestamp64Micro(toDateTime64(ts,6,'UTC'))` predicate could not use.
+Derived ECSpect timestamps and explicit logical rule clocks retain their existing
+validation paths. Tenant filtering, pinned snapshots, canonical duplicate
+validation and complete correlation lookbacks are unchanged.
+
+The comparison executes SQL exported by the previous and current runner against
+the same snapshot: 1,048,576 events, four unpartitioned Parquet files, one local
+Antalya **26.6.8.20004** server with **4 GiB / two CPUs**, local RustFS and a REST
+catalogue. The runner's **512 MiB**, two-thread and 30-second query limits remain
+in force. Two fresh service sessions use two warmups and five rotating samples
+per route. Query/result, condition, uncompressed and filesystem caches are
+disabled; metadata and OS caches can remain warm. Other host workloads remain
+active. The timer includes HTTP and JSON decoding, excluding fixture preparation,
+Rust query export, oracle checks and result sorting.
+
+Detection returns original rows. Correlation returns the full event-count output
+and every contribution identity, timestamp and detection ID. Every warmup and
+sample must match both the previous runner and an independent fixture oracle.
+Appending a conflicting row in a later snapshot must not affect the pinned scan;
+conflicting hot duplicates must fail in both versions, including a duplicate
+whose payload does not match the rule. A pruning-disabled control checks result
+equivalence. See the [reproduction command](../experimental/sql-performance/README.md#runner-generated-iceberg-scans).
+
+Client median milliseconds, sessions **A / B**:
+
+| Query | Previous runner | Native bounds |
+|---|---:|---:|
+| Detection, 512 ms window | 421.55 / 384.36 | 180.62 / 164.82 |
+| Detection, 512 ms window, mixed hot/cold | 455.09 / 470.05 | 299.98 / 260.15 |
+| Event count, 512 ms checkpoint + 1 s lookback | 423.54 / 429.71 | 211.42 / 209.51 |
+| Event count, same window, mixed hot/cold | 482.28 / 547.71 | 278.66 / 307.88 |
+| Detection, empty window after the data | 464.65 / 399.51 | 168.29 / 150.98 |
+| Event count, after-data window with retained lookback | 418.84 / 452.90 | 228.88 / 236.33 |
+| Detection, 65.536 s window | 693.65 / 727.08 | 526.03 / 564.60 |
+| Event count, 65.536 s checkpoint + 1 s lookback | 655.38 / 797.82 | 547.65 / 560.65 |
+
+For selective detection, both sessions read **1 / 116** Parquet row groups instead
+of **116 / 116**, reducing S3 read-buffer bytes **32.72 → 4.20 MB** and S3 read
+requests **14 → 11**. The eight matches retain their original payloads. Mixed
+sources overlap on half the Iceberg event IDs and produce the same eight findings.
+The empty detection window decodes zero row groups; a correlation after the data
+still reads its required lookback. The 65.536 s window covers 6.25% of the dataset,
+not a full-source scan. All 160 timed executions pass output admission, all have
+query-log counters, and eight deliberate conflict cases refuse as expected.
+
+These results qualify Parquet row-group pruning, not partition evolution,
+position/equality deletes, remote object-store latency or swarm execution. File
+metadata still returns four candidates; no file-level pruning gain is claimed.
+`read_rows` can count rows after Parquet filtering: use `ParquetReadRowGroups`,
+`ParquetPrunedRowGroups` and object-store counters to assess physical work.
+A 65,536-event full-span control retains all eight row groups; its latency varies
+and does not establish a broad-scan speedup. A separate PyArrow 20.0.0 fixture
+writes four row groups without timestamp statistics and verifies their input
+footers. With reader pruning enabled, both generated routes must retain all
+matching payloads and return an empty result for the outside window. This is a
+finite fallback check, not qualification of every writer or statistics encoding.
+
+Two additional coverage cases remain: fractional stored timestamps in the engine
+boundary inventory, and a cold-only match in the mixed performance control.
+The boundary inventory currently uses integral-second rows with fractional bounds;
+all mixed benchmark matches occur in the hot overlap. Cold-only queries are
+measured separately.
+
+This is a separate Iceberg before/after comparison, not a new Elasticsearch
+ranking: the hot comparison above has different output and storage contracts.

@@ -77,7 +77,11 @@ In a separate **server-time** probe with 1 million unique values, HLL reduces
 error**. At 2,500 distinct values per group it takes 136 ms versus 125 ms exact:
 the gain is not universal, and observed error is not a guaranteed bound.
 
-These measurements cover hot queries, not Iceberg or end-to-end runner throughput.
+A separate **Iceberg** comparison executes full runner-generated results on
+1,048,576 events. Native time bounds reduce selective detection from
+**422 / 384 ms to 181 / 165 ms** across two sessions, decoding **1 instead of
+116 Parquet row groups**. This is a before/after comparison on pinned snapshots;
+it does not compare Iceberg with Elasticsearch or measure end-to-end runner throughput.
 See [methodology and full comparisons](docs/performance.md) and
 [optimizations, eligibility and exact confirmation](docs/optimizations.md).
 Physical layouts, shared scans and incremental state remain

@@ -99,19 +99,21 @@ def decode_count_tsv(text):
 
 class Client:
     """Same fixed resource limits as the published benchmark; counters are optional."""
+    query_size_limit = 1024**2
+
     def __init__(self, services):
         self.services = services
         self.ids = []
 
     def raw(self, sql, settings=None, body=None):
         options = {'max_threads': '2', 'max_memory_usage': str(1024**3),
-                   'max_execution_time': '60', 'max_query_size': str(1024**2),
+                   'max_execution_time': '60', 'max_query_size': str(self.query_size_limit),
                    'use_query_cache': '0', 'use_query_condition_cache': '0',
                    'use_uncompressed_cache': '0', 'enable_filesystem_cache': '0',
                    'use_skip_indexes': '0', 'optimize_use_projections': '0',
                    'output_format_json_quote_64bit_integers': '0', 'log_queries': '1'}
         options.update(settings or {})
-        for key,limit in [('max_memory_usage',1024**3),('max_threads',2),('max_execution_time',60),('max_query_size',1024**2)]:
+        for key,limit in [('max_memory_usage',1024**3),('max_threads',2),('max_execution_time',60),('max_query_size',self.query_size_limit)]:
             if not 1 <= int(options[key]) <= limit:
                 raise ValueError('Experiment cannot disable or raise the benchmark resource cap: '+key)
         query_id = 'rsigma-experiment-' + uuid.uuid4().hex

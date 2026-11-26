@@ -164,3 +164,61 @@ The staged harness's fixed 1,536 MiB service envelope activates automatic immedi
 allocator purging on the pinned Antalya image. Treat its output as a constrained
 memory profile, not a general engine ranking. The [performance comparison](../../docs/performance.md)
 separates this profile from the 4 GiB follow-up and records the allocator diagnostic.
+
+## Runner-generated Iceberg scans
+
+`run_iceberg_runner.py` compares the actual SQL, settings and typed parameters
+exported by two runner revisions on the same pinned Iceberg snapshot. It uses a
+4 GiB / two-CPU Antalya container, local RustFS and the pinned REST catalogue.
+It returns full detection rows or complete correlation results with contribution
+evidence; the timer includes HTTP and JSON decoding. Preparation, Rust query
+export, admission checks and result ordering are outside that timer. This is
+query execution, not end-to-end runner throughput or a new Elasticsearch comparison.
+
+Build the `iceberg_queries` test helper against each reviewed runner revision:
+
+```sh
+cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml \
+  --test iceberg_queries --no-run
+```
+
+Keep the two executable paths printed by Cargo as `BASELINE_EXPORTER` and
+`CURRENT_EXPORTER`; copy them under `local/` before rebuilding the same target.
+Use the same test helper in both workspaces when the baseline predates it.
+The executables export queries only; they do not grant dispatch authority.
+
+```sh
+local/performance-venv/bin/python experimental/sql-performance/run_iceberg_runner.py \
+  --baseline "$BASELINE_EXPORTER" --current "$CURRENT_EXPORTER" \
+  --rows 1048576 --sessions 2 --samples 5 --output local/iceberg-runner
+```
+
+The output directory must be new. The campaign checks detection payloads,
+correlation counts and complete contribution identities on cold-only and mixed
+hot/cold inputs. It appends a conflicting row in a new Iceberg snapshot after
+pinning, then verifies that the pinned results remain stable. After timing, a
+conflicting hot duplicate must fail even when its payload does not match the rule.
+A separate control disables pruning and must return the same complete result.
+
+Read `ParquetReadRowGroups`, `ParquetPrunedRowGroups`, object-store bytes/requests
+and file metadata counters together. The reader can report post-filter
+`read_rows`, so identical row counts do not establish identical decoding work.
+Files are unpartitioned; this fixture does not qualify partition evolution,
+position/equality deletes or swarm execution. It preserves existing source
+integrity checks and does not infer a new production table layout.
+
+A separate untimed control writes four Parquet row groups **without timestamp
+statistics**, verifies their footers, and compares old/current generated detection
+queries with pruning enabled. It needs the optional `pyarrow==20.0.0` fixture
+writer in the same Python environment:
+
+```sh
+local/performance-venv/bin/python -m pip install pyarrow==20.0.0
+local/performance-venv/bin/python experimental/sql-performance/run_iceberg_missing_stats.py \
+  --baseline "$BASELINE_EXPORTER" --current "$CURRENT_EXPORTER" \
+  --output local/iceberg-missing-statistics
+```
+
+It checks full matching payloads and an empty window. All measured nonempty-file
+scans must retain query-log evidence of either decoded or pruned row groups;
+a query ID with no physical activity counters cannot qualify a campaign.

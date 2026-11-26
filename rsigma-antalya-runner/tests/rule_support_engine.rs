@@ -48,6 +48,8 @@ mod ecspect_variants;
 mod mapping;
 #[path = "rule_support_engine/native_recursive.rs"]
 mod native_recursive;
+#[path = "rule_support_engine/source_bounds.rs"]
+mod source_bounds;
 #[path = "rule_support_engine/tagged.rs"]
 mod tagged;
 

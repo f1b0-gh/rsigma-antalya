@@ -12,6 +12,13 @@ backend. Its LO/GNAP bindings preserve task and authorization ownership.
 See the [consumer contract](../docs/runner-consumer.md) for prepared recovery
 receipts, complete decoding, zero-match completion and partial job failures.
 
+For flat or column-mapped sources, scan windows compare native timestamps with
+typed microsecond bounds so Iceberg/Parquet statistics can eliminate unrelated
+row groups. Snapshot pinning, tenant isolation, exact duplicate checks and full
+correlation lookbacks remain part of the source contract. Derived ECSpect
+projections and explicit logical rule clocks retain their existing validation
+paths. See [Iceberg measurements and limits](../docs/performance.md#iceberg-source-window-pruning).
+
 ## Setup
 
 First run `python3 scripts/upstream.py prepare` from the repository root.

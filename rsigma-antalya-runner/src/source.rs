@@ -891,6 +891,16 @@ impl SourceManifest {
                 .collect::<Result<Vec<_>, SourceError>>()?;
             let time_filter = if backend.timestamp_clock.is_some() {
                 String::new()
+            } else if source.projection.is_none() {
+                // Keep the admitted native timestamp visible to Iceberg/Parquet
+                // range pruning. Cast the bound, not each row. The SELECT still
+                // normalizes values and preflight still checks physical types.
+                // Derived ECSpect timestamps retain their validation expression.
+                format!(
+                    " AND {} >= fromUnixTimestamp64Micro({{rsigma_scan_from:Int64}}) AND {} <= fromUnixTimestamp64Micro({{rsigma_as_of:Int64}})",
+                    quote_ident(&self.timestamp)?,
+                    quote_ident(&self.timestamp)?
+                )
             } else {
                 format!(
                     " AND toUnixTimestamp64Micro(toDateTime64({},6,'UTC')) >= {{rsigma_scan_from:Int64}} AND toUnixTimestamp64Micro(toDateTime64({},6,'UTC')) <= {{rsigma_as_of:Int64}}",
