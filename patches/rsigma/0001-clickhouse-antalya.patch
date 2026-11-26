@@ -2207,10 +2207,10 @@ index 5148846dc4116833aab86989d55b07590eaa2a4a..c2a74328a08237b1a2aee8331657ffb8
      ///
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/clock.rs b/crates/rsigma-convert/src/backends/clickhouse/clock.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2ce2d3ec75bcec40e15c70dacebac9d65bbf47ab
+index 0000000000000000000000000000000000000000..41a893e077959ef7f02c25385de0c574d253539c
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/clock.rs
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,211 @@
 +//! Scalar event-clock extraction matching the pinned RSigma/chrono reader.
 +use super::{ClickHouseBackend, CorrelationError, scalar, str_literal};
 +use crate::error::Result;
@@ -2240,8 +2240,18 @@ index 0000000000000000000000000000000000000000..2ce2d3ec75bcec40e15c70dacebac9d6
 +    let supported = format!(
 +        "{ty} = 'DateTime' OR startsWith({ty}, 'DateTime(') OR (startsWith({ty}, 'DateTime64(') AND substring({ty}, 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))"
 +    );
++    if nullable {
++        return format!(
++            "if(throwIf(NOT ({supported}), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64({field}, 6, 'UTC'), toDateTime64(0, 6, 'UTC'))"
++        );
++    }
++    // A schema-constant successful branch and an identity CAST expose native
++    // microsecond columns to primary-key pruning. toDateTime64 plus a throwing
++    // condition obscures that column on Antalya. Keep drift rejection in the
++    // failure branch and retain the nullable logical-clock contract above.
++    let target = str_literal("DateTime64(6, 'UTC')");
 +    format!(
-+        "if(throwIf(NOT ({supported}), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64({field}, 6, 'UTC'), toDateTime64(0, 6, 'UTC'))"
++        "if({supported}, CAST({field}, {target}), CAST(throwIf(NOT ({supported}), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6'), {target}))"
 +    )
 +}
 +
@@ -3009,10 +3019,10 @@ index 0000000000000000000000000000000000000000..48fbe9aba5ada04ef5f8d17e00344ee1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cb3c659c7d3de90fde9c1fedfc0af70d3064993d
+index 0000000000000000000000000000000000000000..913b5944335a8e52fb6dff8e6259142089547c0a
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1669 @@
+@@ -0,0 +1,1683 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -3020,7 +3030,7 @@ index 0000000000000000000000000000000000000000..cb3c659c7d3de90fde9c1fedfc0af70d
 +//!
 +//! - `sliding` (default): the aggregate over a trailing window ending now
 +//!   (`ts >= now() - INTERVAL n SECOND`); with `-f sliding_window`,
-+//!   `event_count` becomes a per-row `count() OVER (... RANGE n PRECEDING)`.
++//!   `event_count` uses prefix counts and a strict ASOF lower-cutoff lookup.
 +//! - `tumbling`: epoch-aligned buckets with `toStartOfInterval`.
 +//! - `session`: bounded exact greedy gap/span splitting; explicitly opted-in
 +//!   approximation uses gaps-and-islands with `lagInFrame` and a running `sum`.
@@ -3041,6 +3051,7 @@ index 0000000000000000000000000000000000000000..cb3c659c7d3de90fde9c1fedfc0af70d
 +use crate::error::{ConvertError, Result};
 +
 +mod chain;
++mod chain_count;
 +mod chain_display;
 +pub use chain_display::{CorrelationDisplayPolicy, Mode as CorrelationDisplayMode};
 +mod chain_payload;
@@ -4569,6 +4580,16 @@ index 0000000000000000000000000000000000000000..cb3c659c7d3de90fde9c1fedfc0af70d
 +    )
 +}
 +
++/// Inclusive lower cutoff, saturating only below the representable clock.
++/// Antalya's compiled greatest(Int128, Int128) can return the wrong operand;
++/// keep the comparison explicit and widen before subtracting.
++fn sliding_cutoff(micros: &str, window: i64) -> String {
++    let difference = format!("toInt128({micros}) - {window}");
++    format!(
++        "accurateCast(if({difference} < toInt128(-9223372036854775808), toInt128(-9223372036854775808), {difference}), 'Int64')"
++    )
++}
++
 +/// `event_count` as a per-row trailing window: every event whose window
 +/// crosses the threshold is returned with its running count.
 +fn sliding_window_rows(
@@ -4612,7 +4633,7 @@ index 0000000000000000000000000000000000000000..cb3c659c7d3de90fde9c1fedfc0af70d
 +    Ok(format!(
 +        "{source}, __rsigma_checked AS (SELECT *, count() OVER (PARTITION BY {peers}) AS __rsigma_peers FROM combined_events), \
 +         __rsigma_prefixes AS (SELECT *, toUInt8(1) AS __rsigma_key, toUnixTimestamp64Micro({ts}) AS __rsigma_time, \
-+         accurateCast(greatest(toInt128(-9223372036854775808), toInt128(toUnixTimestamp64Micro({ts})) - {window}), 'Int64') AS __rsigma_cutoff, \
++         {cutoff} AS __rsigma_cutoff, \
 +         if({guard} = 0, count() OVER ({partition}ORDER BY {ts}, __rsigma_event_id, rule_name ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), toUInt64(0)) AS __rsigma_prefix \
 +         FROM __rsigma_checked), __rsigma_history AS (SELECT {groups}__rsigma_time, toUInt8(1) AS __rsigma_key, max(__rsigma_prefix) AS __rsigma_before \
 +         FROM __rsigma_prefixes GROUP BY {groups}__rsigma_time), \
@@ -4623,7 +4644,10 @@ index 0000000000000000000000000000000000000000..cb3c659c7d3de90fde9c1fedfc0af70d
 +        source = source.trim_end(),
 +        peers = peer_keys.join(", "),
 +        ts = ctx.ts,
-+        window = ctx.window_micros,
++        cutoff = sliding_cutoff(
++            &format!("toUnixTimestamp64Micro({})", ctx.ts),
++            ctx.window_micros
++        ),
 +        partition = ctx.partition(),
 +        group_select = ctx.group_select(),
 +    ))
@@ -5293,6 +5317,77 @@ index 0000000000000000000000000000000000000000..6850be2b1d71e93e2fe9d0244306a481
 +        group_by_clause(groups)
 +    )
 +}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_count.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_count.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ec2d3f9093d0b433ad3c3cd0645a12e2779d007a
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_count.rs
+@@ -0,0 +1,65 @@
++//! Direct sliding counts without copying an ever-growing replay alert array.
++use super::{quote_ident, sliding_cutoff, threshold};
++use crate::error::Result;
++use rsigma_parser::CorrelationRule;
++
++/// Consume the same bounded, identity-checked entries as replay. Only the
++/// stateless direct count profile reaches here; evidence, display, retention,
++/// suppression, reset and child inputs retain their existing replay path.
++pub(super) fn events(
++    rule: &CorrelationRule,
++    guarded: &str,
++    groups: &[String],
++    window: i64,
++) -> Result<String> {
++    let group_prefix = if groups.is_empty() {
++        String::new()
++    } else {
++        format!("{}, ", groups.join(", "))
++    };
++    let partition = if groups.is_empty() {
++        String::new()
++    } else {
++        format!("PARTITION BY {} ", groups.join(", "))
++    };
++    let selected_groups = groups
++        .iter()
++        .map(|group| format!("p.{group} AS {group}, "))
++        .collect::<String>();
++    let join_groups = groups
++        .iter()
++        .map(|group| format!(" AND p.{group} = h.{group}"))
++        .collect::<String>();
++    let labels = rule
++        .group_by
++        .iter()
++        .enumerate()
++        .map(|(index, label)| {
++            Ok(format!(
++                "__rsigma_group_{index} AS {}, ",
++                quote_ident(label)?
++            ))
++        })
++        .collect::<Result<Vec<_>>>()?
++        .join("");
++    let cutoff = sliding_cutoff("__chain_entry.1", window);
++    let filter = threshold(&rule.condition, "correlation_value")?;
++    // Preserve replay's complete tie order, including reference priority before
++    // rule name. The strict ASOF subtracts every event before the inclusive
++    // cutoff, while the prefix includes only entries dispatched so far.
++    Ok(format!(
++        "SELECT {labels}fromUnixTimestamp64Micro(__rsigma_counted.__chain_entry.1) AS correlation_timestamp, \
++         __rsigma_counted.__chain_entry.2 AS correlation_event_id, toFloat64(__rsigma_counted.__chain_count) AS correlation_value, \
++         toUInt32(__rsigma_counted.__chain_entry.3 + 1) AS correlation_wave, arrayPushBack(__rsigma_counted.__chain_entry.9,toUInt32(0)) AS correlation_order, \
++         toJSONString(tuple(correlation_wave,correlation_order)) AS correlation_dispatch FROM (\
++         WITH __chain_count_input AS (SELECT {group_prefix}__chain_entry FROM ({guarded}) ARRAY JOIN __chain_entries AS __chain_entry), \
++         __chain_prefixes AS (SELECT *, toUInt8(1) AS __chain_key, __chain_entry.1 AS __chain_time, {cutoff} AS __chain_cutoff, \
++         count() OVER ({partition}ORDER BY (__chain_entry.1,__chain_entry.2,__chain_entry.3,__chain_entry.9,__chain_entry.4,__chain_entry.5) \
++         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS __chain_prefix FROM __chain_count_input), \
++         __chain_history AS (SELECT {group_prefix}__chain_time,toUInt8(1) AS __chain_key,max(__chain_prefix) AS __chain_before \
++         FROM __chain_prefixes GROUP BY {group_prefix}__chain_time) \
++         SELECT {selected_groups}p.__chain_entry AS __chain_entry,p.__chain_prefix - ifNull(h.__chain_before,toUInt64(0)) AS __chain_count \
++         FROM __chain_prefixes AS p ASOF LEFT JOIN __chain_history AS h ON p.__chain_key = h.__chain_key{join_groups} \
++         AND p.__chain_cutoff > h.__chain_time) AS __rsigma_counted WHERE {filter}"
++    ))
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_display.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_display.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..9f94e0d47f1c6a09536f933dfe2edaa8e5ccabb0
@@ -5578,10 +5673,10 @@ index 0000000000000000000000000000000000000000..faff614dbe8afe806de05a76150e3c2d
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..badcf4da2491b14bedce56fa7dbead16a90d97bd
+index 0000000000000000000000000000000000000000..5ae1c6fc94448daff9f0feb0262195eccb22dda6
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,464 @@
 +//! Replay intermediate count/distinct/numeric state before emitting child occurrences.
 +use super::chain_payload::Layout;
 +use super::{
@@ -5756,6 +5851,16 @@ index 0000000000000000000000000000000000000000..badcf4da2491b14bedce56fa7dbead16
 +        seconds: rule.timespan.seconds,
 +        source,
 +    })?;
++    if count
++        && rule.window == WindowMode::Sliding
++        && matches!(output, Output::Events { chained: false })
++        && !runtime.requires_replay()
++        && !payload.enabled()
++        && !payload.evidence
++        && backend.direct_count_asof_compatible()
++    {
++        return super::chain_count::events(rule, &guarded, groups, window);
++    }
 +    let empty = if payload.enabled() {
 +        format!(
 +            "CAST([] AS Array(Tuple(Int64,String,Float64,Array({}){evidence_type})))",
@@ -8102,10 +8207,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0a0055a86c367864b520d65a033ab3a91c39fa30
+index 0000000000000000000000000000000000000000..015ec605daa3416c2abe06bd4b399d9fc8761b5a
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2433 @@
+@@ -0,0 +1,2455 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -8711,6 +8816,8 @@ index 0000000000000000000000000000000000000000..0a0055a86c367864b520d65a033ab3a9
 +    numeric_schema: BTreeMap<String, numeric::PhysicalType>,
 +    configuration_error: Option<Arc<ConfigurationError>>,
 +    emit_required_settings: bool,
++    // Preserve algorithm eligibility when settings move to the execution host.
++    transported_asof_compatible: bool,
 +}
 +
 +impl ClickHouseBackend {
@@ -8922,6 +9029,7 @@ index 0000000000000000000000000000000000000000..0a0055a86c367864b520d65a033ab3a9
 +            allow_approximate_session: false,
 +            configuration_error: None,
 +            emit_required_settings: true,
++            transported_asof_compatible: true,
 +        }
 +    }
 +
@@ -9203,6 +9311,7 @@ index 0000000000000000000000000000000000000000..0a0055a86c367864b520d65a033ab3a9
 +                source,
 +            )))
 +        })?;
++        self.transported_asof_compatible = self.direct_count_asof_compatible();
 +        let mut settings = std::mem::take(&mut self.settings);
 +        settings.retain(|(key, _)| key != "precise_float_parsing");
 +        settings.insert(0, ("precise_float_parsing".into(), "1".into()));
@@ -9220,6 +9329,24 @@ index 0000000000000000000000000000000000000000..0a0055a86c367864b520d65a033ab3a9
 +        }
 +        self.emit_required_settings = false;
 +        Ok(settings)
++    }
++
++    /// Keep replay when a caller selects an algorithm outside the qualified
++    /// ASOF profile. Do not silently replace its memory/algorithm policy.
++    fn direct_count_asof_compatible(&self) -> bool {
++        let mut explicit = self
++            .settings
++            .iter()
++            .filter(|(key, _)| key == "join_algorithm")
++            .peekable();
++        if explicit.peek().is_none() {
++            return self.transported_asof_compatible;
++        }
++        explicit.all(|(_, value)| {
++            value
++                .split(',')
++                .all(|algorithm| matches!(algorithm.trim(), "hash" | "full_sorting_merge"))
++        })
 +    }
 +
 +    /// Transfer query settings for a collection containing correlations.
@@ -14955,10 +15082,10 @@ index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c
                  .into_iter()
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d520465b5ab1a227fdba62b06ac54ae567daf3a9
+index 0000000000000000000000000000000000000000..3bf7efeb165b6b8a5ac8b8b2d2d4ea099dae46d4
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2743 @@
+@@ -0,0 +1,2745 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -15012,6 +15139,8 @@ index 0000000000000000000000000000000000000000..d520465b5ab1a227fdba62b06ac54ae5
 +mod correlation_planning;
 +#[path = "clickhouse_regressions/field_state.rs"]
 +mod field_state;
++#[path = "clickhouse_regressions/hot_execution.rs"]
++mod hot_execution;
 +#[path = "clickhouse_regressions/json_text.rs"]
 +mod json_text;
 +#[path = "clickhouse_regressions/keywords.rs"]
@@ -20124,6 +20253,384 @@ index 0000000000000000000000000000000000000000..2af5c73dc471d01ca507550e10952648
 +            .err()
 +            .ok_or(TestError::Missing("array count column refusal"))?;
 +        assert!(error.to_string().contains("UNKNOWN_IDENTIFIER"), "{error}");
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/hot_execution.rs b/crates/rsigma-convert/tests/clickhouse_regressions/hot_execution.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2132b7299b0e031270037e1049c534592e074f3c
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/hot_execution.rs
+@@ -0,0 +1,372 @@
++use super::*;
++
++const COUNT: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: count\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1s, condition: {gte: 1}}";
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn sliding_counts_preserve_results_after_expression_compilation() -> TestResult<()> {
++    for settings in [
++        "compile_expressions=0",
++        "compile_expressions=1,min_count_to_compile_expression=0",
++        "compile_expressions=1,min_count_to_compile_expression=3",
++    ] {
++        let query = one_query(
++            COUNT,
++            "sliding_window",
++            &[
++                ("table", "events"),
++                ("event_id_field", "id"),
++                ("as_of_unix_micros", "1000000000"),
++                ("settings", settings),
++            ],
++        )?;
++        let mut sql = "CREATE TABLE events (id String, `timestamp` DateTime64(6,'UTC'), E String, User String) ENGINE=Memory; INSERT INTO events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000-2000000),'a','alice' FROM numbers(64);".to_owned();
++        for _ in 0..6 {
++            sql.push_str(&format!("SELECT count(), countIf(correlation_event_count != if(correlation_event_id='0',1,2)) FROM ({query}) SETTINGS {settings};"));
++        }
++        assert_eq!(execute(&sql)?, "64\t0\n".repeat(6), "{settings}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn physical_clock_exposes_selective_primary_key_bounds() -> TestResult<()> {
++    let query = one_query(
++        COUNT,
++        "default",
++        &[("table", "events"), ("as_of_unix_micros", "100050000")],
++    )?;
++    let plan = execute(&format!(
++        "CREATE TABLE events (`timestamp` DateTime64(6,'UTC'), E String, User String) ENGINE=MergeTree ORDER BY `timestamp`; INSERT INTO events SELECT fromUnixTimestamp64Micro(toInt64(100000000+number*1000)),'a','alice' FROM numbers(1000000); EXPLAIN indexes=1 {query}; SELECT sum(event_count) FROM ({query});"
++    ))?;
++    assert!(plan.contains("Granules: 1/123"), "{plan}");
++    assert!(plan.ends_with("51\n"), "{plan}");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn physical_clock_fast_path_preserves_precision_zone_and_refusals() -> TestResult<()> {
++    let query = one_query(
++        COUNT,
++        "sliding_window",
++        &[
++            ("table", "events"),
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "1000000000"),
++        ],
++    )?;
++    for (ty, value, expected) in [
++        (
++            "DateTime64(6,'UTC')",
++            "fromUnixTimestamp64Micro(toInt64(-1))",
++            "-1\n",
++        ),
++        (
++            "DateTime64(3,'UTC')",
++            "toDateTime64('1970-01-01 00:00:00.123',3,'UTC')",
++            "123000\n",
++        ),
++        (
++            "DateTime('Europe/Paris')",
++            "toDateTime(100,'Europe/Paris')",
++            "100000000\n",
++        ),
++        (
++            "DateTime64(6,'Europe/Paris')",
++            "fromUnixTimestamp64Micro(toInt64(-1))",
++            "-1\n",
++        ),
++    ] {
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE events (id String, `timestamp` {ty}, E String, User String) ENGINE=Memory; INSERT INTO events SELECT 'id',{value},'a','alice'; SELECT toUnixTimestamp64Micro(correlation_timestamp) FROM ({query});"
++            ))?,
++            expected,
++            "{ty}"
++        );
++    }
++    for (ty, value) in [
++        ("DateTime64(9,'UTC')", "toDateTime64(100,9,'UTC')"),
++        ("String", "'1970-01-01 00:00:00'"),
++    ] {
++        let error = execute(&format!(
++            "CREATE TABLE events (id String, `timestamp` {ty}, E String, User String) ENGINE=Memory; INSERT INTO events SELECT 'id',{value},'a','alice'; SELECT * FROM ({query});"
++        ));
++        assert!(
++            matches!(error,Err(TestError::Engine {ref stderr,..}) if stderr.contains("RSigma: timestamp requires")),
++            "{error:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn direct_count_uses_prefix_with_replay_for_stateful_payload_profiles() -> TestResult<()> {
++    let fast = one_query(
++        COUNT,
++        "correlation_events",
++        &[
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "1000000000"),
++        ],
++    )?;
++    assert!(fast.contains("ASOF LEFT JOIN"), "{fast}");
++    assert!(!fast.contains("arrayFold"));
++    for attribute in [
++        "rsigma.action: reset",
++        "rsigma.suppress: 1s",
++        "rsigma.max_group_entries: '3'",
++        "rsigma.correlation_event_mode: refs",
++        "rsigma.correlation_event_mode: full",
++    ] {
++        let rules = COUNT.replace("title: count", &format!("title: count\n{attribute}"));
++        let query = one_query(
++            &rules,
++            "correlation_events",
++            &[
++                ("event_id_field", "id"),
++                ("as_of_unix_micros", "1000000000"),
++                ("correlation_event_field", "original"),
++            ],
++        )?;
++        assert!(query.contains("arrayFold"), "{attribute}");
++    }
++    let evidence = one_query(
++        COUNT,
++        "correlation_events",
++        &[
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "1000000000"),
++            ("correlation_evidence_limit", "10"),
++        ],
++    )?;
++    assert!(evidence.contains("arrayFold"));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn direct_count_matches_complete_replay_dispatch_with_ties_and_repeated_matches() -> TestResult<()>
++{
++    let rules = "title: z\nname: z\nlogsource: {category: test}\ndetection: {s: {E: [a,b]}, condition: s}\n---\ntitle: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: count\ncorrelation: {type: event_count, rules: [z,a], group-by: [User], timespan: 1s, condition: {gte: 1}}";
++    for grouping in [true, false] {
++        let rules = if grouping {
++            rules.to_owned()
++        } else {
++            rules.replace("group-by: [User], ", "")
++        };
++        let baseline = rules.replace(
++            "title: count",
++            "title: count\nrsigma.max_group_entries: '10000'",
++        );
++        let mut results = Vec::new();
++        for yaml in [&rules, &baseline] {
++            let query = one_query(
++                yaml,
++                "correlation_events",
++                &[
++                    ("table", "events"),
++                    ("event_id_field", "id"),
++                    ("as_of_unix_micros", "1000000000"),
++                    (
++                        "settings",
++                        "compile_expressions=1,min_count_to_compile_expression=0",
++                    ),
++                ],
++            )?;
++            let sql = format!(
++                "CREATE TABLE events (id String, `timestamp` DateTime64(6,'UTC'), E String, User String) ENGINE=Memory; INSERT INTO events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(intDiv(number,3))*500000-2000000),if(number%2=0,'a','b'),if(number%5=0,'bob','alice') FROM numbers(128); SELECT * FROM ({query}) ORDER BY ALL SETTINGS compile_expressions=1,min_count_to_compile_expression=0 FORMAT JSONEachRow;"
++            );
++            results.push(execute(&sql)?);
++        }
++        assert_eq!(results[0], results[1], "grouping={grouping}");
++        assert!(!results[0].is_empty());
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn direct_count_retains_capacity_and_identity_refusals() -> TestResult<()> {
++    let query = one_query(
++        COUNT,
++        "correlation_events",
++        &[
++            ("table", "events"),
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "10000000000"),
++        ],
++    )?;
++    for insert in [
++        "SELECT NULL,fromUnixTimestamp64Micro(toInt64(0)),'a','alice'",
++        "SELECT '',fromUnixTimestamp64Micro(toInt64(0)),'a','alice'",
++        "SELECT repeat('x',1025),fromUnixTimestamp64Micro(toInt64(0)),'a','alice'",
++        "SELECT 'same',fromUnixTimestamp64Micro(toInt64(number)*1000000),'a','alice' FROM numbers(2)",
++        "SELECT 'same',fromUnixTimestamp64Micro(toInt64(0)),'a','alice' FROM numbers(2)",
++        "SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000),'a','alice' FROM numbers(4097)",
++    ] {
++        let result = execute(&format!(
++            "CREATE TABLE events (id Nullable(String), `timestamp` DateTime64(6,'UTC'), E String, User String) ENGINE=Memory; INSERT INTO events {insert}; SELECT * FROM ({query});"
++        ));
++        assert!(
++            matches!(result,Err(TestError::Engine {ref stderr,..}) if stderr.contains("RSigma: chain input exceeds capacity or has invalid replay identity/time")),
++            "{result:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn sliding_cutoff_saturates_at_signed_clock_boundaries() -> TestResult<()> {
++    for compiled in [0, 1] {
++        let query = one_query(
++            COUNT,
++            "sliding_window",
++            &[
++                ("table", "events"),
++                ("event_id_field", "id"),
++                ("as_of_unix_micros", "9223372036854775807"),
++            ],
++        )?;
++        let points = [
++            i64::MIN,
++            i64::MIN + 1,
++            i64::MIN + 1_000_000,
++            -1,
++            0,
++            1,
++            i64::MAX - 1,
++            i64::MAX,
++        ];
++        let values = points
++            .iter()
++            .enumerate()
++            .map(|(id, time)| {
++                format!("('{id}',fromUnixTimestamp64Micro(toInt64('{time}')),'a','alice')")
++            })
++            .collect::<Vec<_>>()
++            .join(",");
++        let sql = format!(
++            "CREATE TABLE events(id String, timestamp DateTime64(6,'UTC'), E String, User String) ENGINE=Memory; INSERT INTO events VALUES {values}; SELECT correlation_event_count FROM ({query}) ORDER BY correlation_event_id SETTINGS compile_expressions={compiled},min_count_to_compile_expression=0;"
++        );
++        assert_eq!(
++            execute(&sql)?,
++            "1\n2\n3\n1\n2\n3\n1\n2\n",
++            "compiled={compiled}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn direct_count_preserves_group_labels_matching_private_column_names() -> TestResult<()> {
++    for label in ["__chain_count", "__chain_entry"] {
++        let rules = COUNT.replace("group-by: [User]", &format!("group-by: [{label}]"));
++        let replay = rules.replace(
++            "title: count",
++            "title: count\nrsigma.max_group_entries: '10000'",
++        );
++        let mut rows = Vec::new();
++        for rules in [&rules, &replay] {
++            let query = one_query(
++                rules,
++                "correlation_events",
++                &[
++                    ("table", "events"),
++                    ("event_id_field", "id"),
++                    ("as_of_unix_micros", "1000000000"),
++                ],
++            )?;
++            rows.push(execute(&format!("CREATE TABLE events (id String, timestamp DateTime64(6,'UTC'), E String, `{label}` String) ENGINE=Memory; INSERT INTO events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000),'a','99' FROM numbers(2); SELECT * FROM ({query}) ORDER BY ALL FORMAT JSONEachRow;"))?);
++        }
++        assert_eq!(rows[0], rows[1], "label {label}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn direct_count_preserves_explicit_join_algorithm_after_settings_transfer() -> TestResult<()> {
++    for transported in [false, true] {
++        let mut backend = ClickHouseBackend::from_options(&HashMap::from([
++            ("table".into(), "events".into()),
++            ("event_id_field".into(), "id".into()),
++            ("as_of_unix_micros".into(), "1000000000".into()),
++            ("settings".into(), "join_algorithm=partial_merge".into()),
++        ]));
++        if transported {
++            let settings = backend.take_correlation_query_settings()?;
++            assert!(
++                settings
++                    .iter()
++                    .any(|(key, value)| key == "join_algorithm" && value == "partial_merge")
++            );
++        }
++        let output = convert_collection(
++            &backend,
++            &parse_sigma_yaml(COUNT)?,
++            &[],
++            "correlation_events",
++        )?;
++        assert!(output.errors.is_empty(), "{:?}", output.errors);
++        let query = output
++            .queries
++            .first()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("count query"))?;
++        let sql = format!(
++            "CREATE TABLE events (id String, timestamp DateTime64(6,'UTC'), E String, User String) ENGINE=Memory; INSERT INTO events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000),'a','alice' FROM numbers(2); SELECT correlation_value FROM ({query}) ORDER BY correlation_timestamp SETTINGS join_algorithm='partial_merge';"
++        );
++        assert_eq!(execute(&sql)?, "1\n2\n", "transported={transported}");
++    }
++    Ok(())
++}
++
++#[test]
++fn direct_count_join_eligibility_survives_repeated_settings_transfer() -> TestResult<()> {
++    let collection = parse_sigma_yaml(COUNT)?;
++    for (algorithm, fast) in [
++        ("hash", true),
++        ("full_sorting_merge", true),
++        ("partial_merge", false),
++        ("direct", false),
++        ("auto", false),
++    ] {
++        let mut backend = ClickHouseBackend::from_options(&HashMap::from([
++            ("event_id_field".into(), "id".into()),
++            ("as_of_unix_micros".into(), "1000000000".into()),
++            ("settings".into(), format!("join_algorithm={algorithm}")),
++        ]));
++        for transfer in 0..3 {
++            let result = convert_collection(&backend, &collection, &[], "correlation_events")?;
++            assert!(result.errors.is_empty(), "{:?}", result.errors);
++            let query = result
++                .queries
++                .first()
++                .and_then(|q| q.queries.first())
++                .ok_or(TestError::Missing("count query"))?;
++            assert_eq!(
++                query.contains("ASOF LEFT JOIN"),
++                fast,
++                "{algorithm}, transfer {transfer}"
++            );
++            backend.take_correlation_query_settings()?;
++        }
++        backend
++            .settings
++            .push(("join_algorithm".into(), "hash".into()));
++        let result = convert_collection(&backend, &collection, &[], "correlation_events")?;
++        assert!(result.errors.is_empty(), "{:?}", result.errors);
++        let query = result
++            .queries
++            .first()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("count query"))?;
++        assert!(query.contains("ASOF LEFT JOIN"));
 +    }
 +    Ok(())
 +}
@@ -26416,12 +26923,12 @@ index 0000000000000000000000000000000000000000..227df0a0d369326402a9943e6415012f
 +    timespan: 1h
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation_generate.sql b/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation_generate.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..0256d151f5f40f4063d3db03e9c8ef5c10235ecf
+index 0000000000000000000000000000000000000000..52d45289e47121ebaa48e75a1df902e2c18bfc84
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation_generate.sql
 @@ -0,0 +1,3 @@
 +SELECT * FROM security_events WHERE lowerUTF8(if(replaceAll(replaceAll(replaceAll(toTypeName(EventType), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(EventType)], [CAST(CAST(EventType, if(startsWith(toTypeName(EventType), 'LowCardinality('), substring(toTypeName(EventType), 16, greatest(0, toInt64(length(toTypeName(EventType))) - 16)), toTypeName(EventType))), 'Dynamic')]), 1), toString(EventType))) = 'login_success' SETTINGS precise_float_parsing = 1
-+WITH combined_events AS (SELECT * FROM (SELECT if(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64(__rsigma_source.timestamp, 6, 'UTC'), toDateTime64(0, 6, 'UTC')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'failed_login' AS rule_name FROM (SELECT * FROM security_events WHERE lowerUTF8(if(replaceAll(replaceAll(replaceAll(toTypeName(EventType), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(EventType)], [CAST(CAST(EventType, if(startsWith(toTypeName(EventType), 'LowCardinality('), substring(toTypeName(EventType), 16, greatest(0, toInt64(length(toTypeName(EventType))) - 16)), toTypeName(EventType))), 'Dynamic')]), 1), toString(EventType))) = 'login_failure') AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL) SELECT __rsigma_group_0 AS User, count() AS event_count FROM combined_events WHERE toInt128(toUnixTimestamp64Micro(__rsigma_timestamp)) >= toInt128(toUnixTimestamp64Micro(now64(6, 'UTC'))) - 300000000 AND toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) GROUP BY __rsigma_group_0 HAVING count() >= 5 AND count() > 0 SETTINGS precise_float_parsing = 1, optimize_group_by_function_keys = 0, optimize_and_compare_chain = 0
++WITH combined_events AS (SELECT * FROM (SELECT if(toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6')), CAST(__rsigma_source.timestamp, 'DateTime64(6, \'UTC\')'), CAST(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6'), 'DateTime64(6, \'UTC\')')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'failed_login' AS rule_name FROM (SELECT * FROM security_events WHERE lowerUTF8(if(replaceAll(replaceAll(replaceAll(toTypeName(EventType), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(EventType)], [CAST(CAST(EventType, if(startsWith(toTypeName(EventType), 'LowCardinality('), substring(toTypeName(EventType), 16, greatest(0, toInt64(length(toTypeName(EventType))) - 16)), toTypeName(EventType))), 'Dynamic')]), 1), toString(EventType))) = 'login_failure') AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL) SELECT __rsigma_group_0 AS User, count() AS event_count FROM combined_events WHERE toInt128(toUnixTimestamp64Micro(__rsigma_timestamp)) >= toInt128(toUnixTimestamp64Micro(now64(6, 'UTC'))) - 300000000 AND toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) GROUP BY __rsigma_group_0 HAVING count() >= 5 AND count() > 0 SETTINGS precise_float_parsing = 1, optimize_group_by_function_keys = 0, optimize_and_compare_chain = 0
 +-- conversion error for Brute Force Then Login: chained correlation profile: fixed evaluation time and event_id_field are required
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation_generate.yml b/crates/rsigma-convert/tests/golden/clickhouse/chained_correlation_generate.yml
 new file mode 100644
@@ -26799,11 +27306,11 @@ index 0000000000000000000000000000000000000000..e1317d3ce39a2196698af35deaa7837e
 +    condition: selection
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/temporal_default_condition.sql b/crates/rsigma-convert/tests/golden/clickhouse/temporal_default_condition.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..ce2a577b489fcba11326ade26a869d234d600069
+index 0000000000000000000000000000000000000000..242be94b0ce3ee22514778a981cf933adb7edb91
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/golden/clickhouse/temporal_default_condition.sql
 @@ -0,0 +1 @@
-+WITH matched AS (SELECT * FROM (SELECT * FROM (SELECT if(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64(__rsigma_source.timestamp, 6, 'UTC'), toDateTime64(0, 6, 'UTC')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-whoami' AS rule_name FROM (SELECT * FROM security_events WHERE position(lowerUTF8(if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine))), 'whoami') > 0) AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL UNION ALL SELECT * FROM (SELECT if(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64(__rsigma_source.timestamp, 6, 'UTC'), toDateTime64(0, 6, 'UTC')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-ipconfig' AS rule_name FROM (SELECT * FROM security_events WHERE position(lowerUTF8(if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine))), 'ipconfig') > 0) AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL) WHERE toInt128(toUnixTimestamp64Micro(__rsigma_timestamp)) >= toInt128(toUnixTimestamp64Micro(now64(6, 'UTC'))) - 300000000 AND toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC'))) SELECT __rsigma_group_0 AS User, count(DISTINCT rule_name) AS distinct_rules, min(__rsigma_timestamp) AS first_seen, max(__rsigma_timestamp) AS last_seen FROM matched GROUP BY __rsigma_group_0 HAVING count(DISTINCT rule_name) >= 2 AND count() > 0 SETTINGS precise_float_parsing = 1, optimize_group_by_function_keys = 0, optimize_and_compare_chain = 0
++WITH matched AS (SELECT * FROM (SELECT * FROM (SELECT if(toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6')), CAST(__rsigma_source.timestamp, 'DateTime64(6, \'UTC\')'), CAST(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6'), 'DateTime64(6, \'UTC\')')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-whoami' AS rule_name FROM (SELECT * FROM security_events WHERE position(lowerUTF8(if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine))), 'whoami') > 0) AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL UNION ALL SELECT * FROM (SELECT if(toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6')), CAST(__rsigma_source.timestamp, 'DateTime64(6, \'UTC\')'), CAST(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6'), 'DateTime64(6, \'UTC\')')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-ipconfig' AS rule_name FROM (SELECT * FROM security_events WHERE position(lowerUTF8(if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine))), 'ipconfig') > 0) AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL) WHERE toInt128(toUnixTimestamp64Micro(__rsigma_timestamp)) >= toInt128(toUnixTimestamp64Micro(now64(6, 'UTC'))) - 300000000 AND toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC'))) SELECT __rsigma_group_0 AS User, count(DISTINCT rule_name) AS distinct_rules, min(__rsigma_timestamp) AS first_seen, max(__rsigma_timestamp) AS last_seen FROM matched GROUP BY __rsigma_group_0 HAVING count(DISTINCT rule_name) >= 2 AND count() > 0 SETTINGS precise_float_parsing = 1, optimize_group_by_function_keys = 0, optimize_and_compare_chain = 0
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/temporal_default_condition.yml b/crates/rsigma-convert/tests/golden/clickhouse/temporal_default_condition.yml
 new file mode 100644
 index 0000000000000000000000000000000000000000..888e07b524e95a775756916805df4f82fc42e913
@@ -26841,11 +27348,11 @@ index 0000000000000000000000000000000000000000..888e07b524e95a775756916805df4f82
 +    timespan: 5m
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/temporal_ordered.sql b/crates/rsigma-convert/tests/golden/clickhouse/temporal_ordered.sql
 new file mode 100644
-index 0000000000000000000000000000000000000000..77471791db7626a40ad808210fadd6c3527faef9
+index 0000000000000000000000000000000000000000..3d4c89d23bfff12ba842a2e8fa3111017ef84b0c
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/golden/clickhouse/temporal_ordered.sql
 @@ -0,0 +1 @@
-+WITH matched AS (SELECT * FROM (SELECT * FROM (SELECT if(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64(__rsigma_source.timestamp, 6, 'UTC'), toDateTime64(0, 6, 'UTC')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-whoami' AS rule_name FROM (SELECT * FROM security_events WHERE position(lowerUTF8(if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine))), 'whoami') > 0) AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL UNION ALL SELECT * FROM (SELECT if(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6') = 0, toDateTime64(__rsigma_source.timestamp, 6, 'UTC'), toDateTime64(0, 6, 'UTC')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-ipconfig' AS rule_name FROM (SELECT * FROM security_events WHERE position(lowerUTF8(if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine))), 'ipconfig') > 0) AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL) WHERE toInt128(toUnixTimestamp64Micro(__rsigma_timestamp)) >= toInt128(toUnixTimestamp64Micro(now64(6, 'UTC'))) - 300000000 AND toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC'))), ordered_1 AS (SELECT *, min(if(rule_name = 'recon-whoami', __rsigma_timestamp, NULL)) OVER (PARTITION BY __rsigma_group_0) AS __step_1 FROM matched), ordered_2 AS (SELECT *, min(if(rule_name = 'recon-ipconfig' AND __rsigma_timestamp >= __step_1, __rsigma_timestamp, NULL)) OVER (PARTITION BY __rsigma_group_0) AS __step_2 FROM ordered_1) SELECT __rsigma_group_0 AS User, if(isNotNull(max(__step_2)), count(DISTINCT rule_name), toUInt64(0)) AS distinct_rules, min(__rsigma_timestamp) AS first_seen, max(__rsigma_timestamp) AS last_seen FROM ordered_2 GROUP BY __rsigma_group_0 HAVING if(isNotNull(max(__step_2)), count(DISTINCT rule_name), toUInt64(0)) >= 2 AND count() > 0 SETTINGS precise_float_parsing = 1, optimize_group_by_function_keys = 0, optimize_and_compare_chain = 0
++WITH matched AS (SELECT * FROM (SELECT * FROM (SELECT if(toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6')), CAST(__rsigma_source.timestamp, 'DateTime64(6, \'UTC\')'), CAST(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6'), 'DateTime64(6, \'UTC\')')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-whoami' AS rule_name FROM (SELECT * FROM security_events WHERE position(lowerUTF8(if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine))), 'whoami') > 0) AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL UNION ALL SELECT * FROM (SELECT if(toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6')), CAST(__rsigma_source.timestamp, 'DateTime64(6, \'UTC\')'), CAST(throwIf(NOT (toTypeName(__rsigma_source.timestamp) = 'DateTime' OR startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime(') OR (startsWith(toTypeName(__rsigma_source.timestamp), 'DateTime64(') AND substring(toTypeName(__rsigma_source.timestamp), 12, 1) IN ('0', '1', '2', '3', '4', '5', '6'))), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6'), 'DateTime64(6, \'UTC\')')) AS __rsigma_timestamp, CAST(if(replaceAll(replaceAll(replaceAll(toTypeName(__rsigma_source.User), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(__rsigma_source.User)], [CAST(CAST(__rsigma_source.User, if(startsWith(toTypeName(__rsigma_source.User), 'LowCardinality('), substring(toTypeName(__rsigma_source.User), 16, greatest(0, toInt64(length(toTypeName(__rsigma_source.User))) - 16)), toTypeName(__rsigma_source.User))), 'Dynamic')]), 1), toString(__rsigma_source.User)) AS Nullable(String)) AS __rsigma_group_0, CAST(NULL AS Nullable(String)) AS __rsigma_event_id, 'recon-ipconfig' AS rule_name FROM (SELECT * FROM security_events WHERE position(lowerUTF8(if(replaceAll(replaceAll(replaceAll(toTypeName(CommandLine), 'LowCardinality(', ''), 'Nullable(', ''), ')', '') IN ('Float32', 'Float64'), arrayElement(arrayMap((__rsigma_original_text, __rsigma_scalar) -> arrayElement(arrayMap((__rsigma_text, __rsigma_float) -> if(isNotNull(__rsigma_float), arrayElement(arrayMap(__rsigma_decimal -> if(modulo(abs(ifNull(__rsigma_float, toFloat64(0))) * exp2(toFloat64(if(position(__rsigma_decimal, '.') = 0, 0, length(__rsigma_decimal) - position(__rsigma_decimal, '.')))), 2) = 0.5, concat(substring(__rsigma_decimal, 1, greatest(0, toInt64(length(__rsigma_decimal)) - 1)), char(ascii(right(__rsigma_decimal, 1)) + 1)), __rsigma_decimal), [arrayElement(arrayMap(__rsigma_parts -> if(length(__rsigma_parts) = 1, if(arrayElement(__rsigma_parts, 1) = 'nan', 'NaN', arrayElement(__rsigma_parts, 1)), arrayElement(arrayMap((__rsigma_digits, __rsigma_point) -> concat(if(startsWith(arrayElement(__rsigma_parts, 1), '-'), '-', ''), if(__rsigma_point <= 0, concat('0.', repeat('0', toUInt32(least(324, greatest(0, -__rsigma_point)))), __rsigma_digits), if(__rsigma_point >= length(__rsigma_digits), concat(__rsigma_digits, repeat('0', toUInt32(least(309, greatest(0, __rsigma_point - toInt32(length(__rsigma_digits))))))), concat(substring(__rsigma_digits, 1, greatest(1, __rsigma_point)), '.', substring(__rsigma_digits, greatest(1, __rsigma_point + 1)))))), [replaceAll(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.', '')], [toInt32OrZero(arrayElement(__rsigma_parts, 2)) + toInt32(if(position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.') = 0, length(replaceAll(arrayElement(__rsigma_parts, 1), '-', '')), greatest(1, position(replaceAll(arrayElement(__rsigma_parts, 1), '-', ''), '.')) - 1))]), 1)), [splitByChar('e', toString(ifNull(__rsigma_float, toFloat64(0))))]), 1)]), 1), __rsigma_text), [__rsigma_original_text], [coalesce(dynamicElement(__rsigma_scalar, 'Float64'), toFloat64(dynamicElement(__rsigma_scalar, 'Float32')))]), 1), [toString(CommandLine)], [CAST(CAST(CommandLine, if(startsWith(toTypeName(CommandLine), 'LowCardinality('), substring(toTypeName(CommandLine), 16, greatest(0, toInt64(length(toTypeName(CommandLine))) - 16)), toTypeName(CommandLine))), 'Dynamic')]), 1), toString(CommandLine))), 'ipconfig') > 0) AS __rsigma_source) WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC')) AND __rsigma_group_0 IS NOT NULL) WHERE toInt128(toUnixTimestamp64Micro(__rsigma_timestamp)) >= toInt128(toUnixTimestamp64Micro(now64(6, 'UTC'))) - 300000000 AND toUnixTimestamp64Micro(__rsigma_timestamp) <= toUnixTimestamp64Micro(now64(6, 'UTC'))), ordered_1 AS (SELECT *, min(if(rule_name = 'recon-whoami', __rsigma_timestamp, NULL)) OVER (PARTITION BY __rsigma_group_0) AS __step_1 FROM matched), ordered_2 AS (SELECT *, min(if(rule_name = 'recon-ipconfig' AND __rsigma_timestamp >= __step_1, __rsigma_timestamp, NULL)) OVER (PARTITION BY __rsigma_group_0) AS __step_2 FROM ordered_1) SELECT __rsigma_group_0 AS User, if(isNotNull(max(__step_2)), count(DISTINCT rule_name), toUInt64(0)) AS distinct_rules, min(__rsigma_timestamp) AS first_seen, max(__rsigma_timestamp) AS last_seen FROM ordered_2 GROUP BY __rsigma_group_0 HAVING if(isNotNull(max(__step_2)), count(DISTINCT rule_name), toUInt64(0)) >= 2 AND count() > 0 SETTINGS precise_float_parsing = 1, optimize_group_by_function_keys = 0, optimize_and_compare_chain = 0
 diff --git a/crates/rsigma-convert/tests/golden/clickhouse/temporal_ordered.yml b/crates/rsigma-convert/tests/golden/clickhouse/temporal_ordered.yml
 new file mode 100644
 index 0000000000000000000000000000000000000000..36d94e35eb1b5f2c95d08167dc21457f5c5f59c3

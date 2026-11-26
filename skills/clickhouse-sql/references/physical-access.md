@@ -29,6 +29,10 @@ Moving a throwing check into the failure branch is not by itself proof of primar
 key pruning: the tested DateTime64 wrapper still selected every mark. Use a raw
 typed-column witness to isolate that cost; removing its guard is only admissible
 when the surrounding schema-validation contract preserves required errors.
+On the same pinned build, a schema-constant success branch with `CAST` to
+`DateTime64(6, 'UTC')` folds for an already matching physical column, while the
+`toDateTime64` wrapper does not. Verify selected granules on selective data and
+retain drift refusals, lower-precision/timezone conversions and logical fallback.
 
 Order keys, projections and PREWHERE follow actual tenant/source/time access and
 payload selectivity. Keep occurrence identity as a separate contract. State whether

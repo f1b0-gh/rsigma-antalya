@@ -505,6 +505,12 @@ publication, not already deduplicated public alerts.
 
 ## Correlations
 
+Physical correlation clocks retain signed microsecond precision and reject
+unsupported types or finer precision. For non-nullable physical columns, a
+schema-constant guard and `CAST` expose compatible time predicates to MergeTree
+primary-key pruning. Nullable logical-clock fallback keeps its separate contract;
+index use still depends on the table's ordering and predicate selectivity.
+
 Rules may declare `rsigma.timestamp_field` to use the evaluator's logical event
 clock. String declarations are processed in collection order (detections, then
 correlations); each new name is prepended to the default priority list
@@ -655,6 +661,8 @@ event time, textual event ID, then referenced detection identity. This is event-
 replay, not reproduction of arbitrary arrival order. A prefix count and a strict
 ASOF lookup below the window's lower endpoint preserve inclusive bounds without
 counting later peers at the same timestamp.
+The lower cutoff uses an explicit saturating Int128 comparison, avoiding the
+pinned Antalya build's compiled `greatest(Int128, Int128)` result defect.
 
 Configure `event_id_field` for replayable alert processing. With it, missing IDs
 and duplicate `(event ID, detection identity)` pairs fail the scan, so hot/cold
@@ -763,8 +771,17 @@ remove runtime resource limits.
 ### Per-trigger correlation output
 
 Use collection conversion with `-f correlation_events` to emit every satisfied
-root evaluation, for ordinary correlations and chains. All eight correlation
-kinds and sliding/tumbling/session windows use the same bounded replay.
+root evaluation, for ordinary correlations and chains. Direct sliding event counts
+without active runtime controls, retention, evidence or event display use prefix
+counts and strict ASOF subtraction. They preserve replay's complete dispatch
+order, output columns, identity validation and 4096-input group ceiling.
+Other profiles use bounded replay, including chained inputs, distinct/numeric/
+temporal correlations and tumbling/session windows.
+Explicit join algorithms outside `hash` and `full_sorting_merge` also retain
+replay; this choice survives transferring settings to the execution host.
+Hosts using a non-default join policy must pass that policy in backend settings.
+The runner requests complete contribution evidence for publishable correlations;
+this direct-count specialization does not apply to that output contract.
 The format requires a fixed `as_of_unix_micros`, an `event_id_field` and complete
 preceding source history. Rows after the fixed clock are excluded before replay.
 Detection queries retain their ordinary SELECT output.

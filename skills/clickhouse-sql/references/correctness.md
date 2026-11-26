@@ -45,6 +45,13 @@ outputs. Likewise, a prefix result with matching `(time, id, group, count)` does
 not establish equivalence for evidence payloads, reset behavior or suppression.
 Keep fallback routes for profiles outside a specialization's proof.
 
+An ASOF specialization must respect the caller's join policy. Preserve eligibility
+when query settings are transferred separately to the execution host; an explicit
+incompatible algorithm should retain the supported fallback rather than fail later
+or silently override resource policy. Qualify internal columns in outer projections:
+permitted user labels can otherwise shadow tuple/metric aliases and silently change
+results. Exercise adversarial labels and transferred settings in live controls.
+
 Exercise dense groups as well as total volume. Vary events per group, active
 window width, simultaneous timestamps and emitted findings. Inspect `arrayFold`
 state for repeated queue filtering, distinct rebuilding and growing output arrays.

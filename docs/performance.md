@@ -5,25 +5,24 @@ Elasticsearch **9.5.6**, pySigma **1.5.1**, ClickHouse backend **1.1.1** and
 Elasticsearch backend **2.1.1**. They do not measure Iceberg, Antalya swarm or
 end-to-end runner throughput.
 
-The [staged harness](../experimental/sql-performance/README.md#staged-hot-promotion-checks)
-compares the maintained converter with its preceding qualified numeric version.
-The staged cohort uses 1.5 GiB per service and exercises ClickHouse's automatic
-low-memory mode. It must not be treated as the normal-memory engine baseline.
-Two fresh service sessions cover 0, 10k, 100k and 1M events, plus eight-event
-identity controls. Each series has two warmups and seven rotating samples;
-every execution must match its oracle. Exact SQL/settings, source and binary
-hashes, plans, read counters, raw samples, preparation/storage costs and service
-cleanup receipts stay in ignored local evidence. Conversion is outside query
-clocks; the [standard harness](../tests/performance/README.md) measures it separately.
+The query comparison checks exact outputs before admitting a route to timing.
+Each series has two warmups and seven rotating samples. SQL/settings, source and
+binary hashes, plans, read counters, raw samples, preparation/storage costs and
+service cleanup receipts stay in ignored local evidence. Conversion is outside
+query clocks; the [standard harness](../tests/performance/README.md) measures it
+separately. The [experimental laboratory](../experimental/sql-performance/README.md)
+contains the isolated layout, indexing and shared-scan profiles.
 
 ## Matched comparison at 4 GiB
 
-Two additional fresh service sessions give **each engine 4 GiB and two CPUs**;
+Two fresh service sessions give **each engine 4 GiB and two CPUs**;
 Elasticsearch uses a 2 GiB heap. Antalya retains two query threads and the 1 GiB
-query cap. Both sessions confirm actual allocator decay of 5,000 ms. The logical
-fixture hashes and admitted SQL/settings are identical to the constrained cohort.
+query cap. Both sessions confirm actual allocator decay of 5,000 ms. Detection
+SQL/settings/warnings are unchanged from the scalar-qualified baseline.
+Correlation SQL is regenerated, with preceding SQL retained as a paired control.
+Admitted pySigma query text is freshly reconverted and verified unchanged.
 Eight-event identity controls precede the one-million-event measurements. All
-42 series / 294 measured samples pass exact output admission, with two warmups
+46 series / 322 measured samples pass exact output admission, with two warmups
 and seven rotating samples per series.
 
 Reference MergeTree ordered by occurrence ID, no text index; client wall median
@@ -31,22 +30,67 @@ milliseconds, session A / B, including HTTP and decoding:
 
 | Case | RSigma | Native witness | pySigma CH | ES\|QL | Lucene |
 |---|---:|---:|---:|---:|---:|
-| contains | 74.71 / 53.84 | — | 124.74 / 92.97 | 95.51 / 73.74 | 38.82 / 35.27 |
-| cased | 40.13 / 28.51 | — | — | — | — |
-| regex | 62.91 / 54.03 | — | 57.38 / 50.79 | — | — |
-| empty_string | 51.19 / 37.40 | — | 49.34 / 46.54 | 80.43 / 61.93 | 18.68 / 17.04 |
-| numeric_mixed_list | 42.34 / 32.53 | — | 34.03 / 26.69 | 71.11 / 60.87 | 28.71 / 31.37 |
-| count | 163.12 / 168.43 | 119.53 / 135.23 | — | 148.05 / 141.18 | — |
-| distinct | 230.06 / 253.63 | 152.47 / 160.59 | — | 159.89 / 157.40 | — |
-
+| contains | 45.83 / 50.61 | — | 80.09 / 84.32 | 70.82 / 62.62 | 29.97 / 25.99 |
+| cased | 30.84 / 119.21 | — | — | — | — |
+| regex | 41.54 / 267.55 | — | 40.39 / 230.56 | — | — |
+| empty_string | 35.27 / 160.57 | — | 34.43 / 175.50 | 55.74 / 289.24 | 11.31 / 62.90 |
+| numeric_mixed_list | 31.16 / 174.97 | — | 27.10 / 155.21 | 50.31 / 184.02 | 22.92 / 89.74 |
+| count | 121.21 / 384.23 | 89.54 / 254.53 | — | 134.94 / 333.05 | — |
+| distinct | 146.12 / 451.70 | 93.38 / 286.16 | — | 107.45 / 342.73 | — |
 
 Detection queries return counts; correlations return complete bucket/group/count
 triples. Native witnesses are valid for this fixture's unique events and complete
-buckets; they are not general correlation rewrites. Both cohorts use a shared,
+buckets; they are not general correlation rewrites. The comparisons use a shared,
 unpinned host and post-ingestion warmups, not a dedicated throughput environment.
-The much smaller correlation gap here changes the interpretation of the
-constrained results below. It does not remove the distinct-aggregation overhead,
-establish a universal engine ranking, or qualify Iceberg.
+Session B has substantial timing variation across both engines; a contemporaneous
+host sample records CPU PSI `avg10=44.97%`. This is an observation of contention,
+not an attribution of every difference. Count changes ranking against ES|QL
+between sessions; distinct remains about 30–40% slower. Lucene remains faster on
+several admitted detection counts. These results do not establish a universal
+engine ranking or qualify Iceberg.
+
+The paired pre-fix count medians are **122.68 / 369.88 ms**, versus
+**121.21 / 384.23 ms** currently. Distinct changes from
+**148.95 / 479.63 ms** to **146.12 / 451.70 ms**.
+The corrections show no consistent speedup for these broad fixed-bucket counts;
+the substantial gains below concern selective timestamp access and direct
+per-trigger sliding counts.
+
+## Timestamp pruning and direct sliding counts
+
+The maintained clock expression exposes matching non-null `DateTime64(6, 'UTC')`
+columns to primary-key pruning while preserving type/precision refusals. A
+conditional saturating cutoff also preserves correct window boundaries with
+expression compilation enabled on the pinned Antalya build.
+
+A separate before/after probe uses the same hot service at 4 GiB / two CPUs,
+two query threads and a 1 GiB query limit. Each case has two warmups and five
+rotating measured samples. Every output, including warmups, matches an independent
+oracle. These are **server median milliseconds**, not the client wall timings in
+the Elasticsearch table.
+
+| Workload | Before | Current | Rows read, before → current |
+|---|---:|---:|---:|
+| Timestamp-ordered million rows, 51 qualifying events | 79 | 24 | 1,000,000 → 8,192 |
+| Timestamp-ordered million rows, recent 10,000 events | 68 | 21 | 1,000,000 → 16,960 |
+| Complete bucket aggregation over the million rows | 116 | 113 | 1,000,000 → 1,000,000 |
+| Direct count, 4,096 events, one-second sliding window | 1,820 | 145 | 4,096 → 8,192 |
+| Direct count, 4,096 events, 4,096-second sliding window | 2,333 | 162 | 4,096 → 8,192 |
+
+The selective plan reads one of 123 granules in the first case. The broad scan
+shows no substantial improvement. Direct counts return 4,095 complete trigger
+rows, including timestamp, event ID, value, propagation wave and dispatch order.
+Their prefix/ASOF route reads the input twice but avoids accumulating and copying
+replay arrays; measured query memory falls from about 159 MB to 8 MB. The observed
+12.6× / 14.4× gains apply to this bounded dense-group fixture.
+
+This specialization requires direct sliding `event_count` output without evidence,
+event display, retention or active runtime controls. It preserves the 4,096-input
+group cap and identity checks. Chained/stateful/evidence profiles retain replay;
+the runner's publishable correlations require contribution evidence and do not use
+this specialization. The fixed-bucket Elasticsearch comparison does not establish
+an Elasticsearch equivalent for these per-trigger outputs. Neither probe qualifies
+Iceberg pruning or end-to-end runner throughput.
 
 ## Memory-policy diagnostic
 
@@ -74,53 +118,6 @@ parallel execution prevent attributing every latency difference to it. Disabling
 profiler sampling did not improve the earlier probe, and smaller query blocks
 were slower. No allocator override is promoted. Retaining pages trades latency
 for memory and requires a separate deployment memory budget.
-
-## Remaining generated-SQL cost
-
-A separate 4 GiB, one-part expression probe verifies complete outputs for seven
-variants, two warmups and seven rotating samples each. Current count takes
-133 ms server median; replacing only its bucket expression takes 118 ms.
-Current distinct takes 168 ms; retaining its physical Int64 aggregate value
-takes 155 ms. Native witnesses take 100 / 108 ms respectively. These values
-belong to this separate probe, not the matched Elasticsearch table.
-
-The rewrites explain only part of the gap. Bucket user CPU changes little while
-scheduler wait also changes, so that latency gain needs replication. Native-value
-distinct reduces user CPU more clearly. The fixture admits these rewrites, but
-arbitrary timestamps, mixed canonical values and source drift still require
-semantic qualification. No such rewrite is promoted from this probe. Removing
-CTEs, guards or SELECT * by text inspection alone is not a performance proof:
-the analyzer can fold expressions and prune columns.
-
-## Generated SQL under the constrained memory profile
-
-One million events, client wall **median milliseconds, session A / session B**,
-including HTTP and decoding. The reference table is ordered by occurrence ID,
-without a text index. Qualified RSigma receives observed numeric and scalar
-column types. Detection timings return counts; correlation timings return complete
-bucket/group/count triples. These are not full alert/evidence delivery timings.
-
-| Case | Preceding RSigma | Current RSigma | pySigma CH | ES\|QL | Lucene |
-|---|---:|---:|---:|---:|---:|
-| contains | 187.65 / 170.65 | 147.49 / 133.34 | 222.05 / 192.82 | 50.62 / 44.18 | 18.46 / 20.97 |
-| cased | 107.54 / 103.97 | 83.93 / 87.30 | — | — | — |
-| regex | 147.74 / 158.46 | 126.88 / 133.30 | 129.05 / 133.73 | — | — |
-| empty_string | 110.68 / 99.04 | 93.99 / 79.05 | 90.12 / 78.26 | 54.64 / 36.19 | 13.81 / 10.85 |
-| numeric_mixed_list | 129.33 / 119.90 | 57.17 / 56.16 | 53.41 / 52.35 | 40.00 / 33.66 | 17.73 / 13.88 |
-| count | 730.06 / 654.02 | 582.68 / 534.29 | — | 148.39 / 130.35 | — |
-| distinct | 866.70 / 847.20 | 680.57 / 655.98 | — | 123.78 / 115.34 | — |
-
-The current path specializes supported scalar text and correlation-key rendering,
-and exact integral floating literals in integer equality lists. Generic conversion
-without source metadata retains its existing behavior. The experiment also measures
-an intermediate scalar-only emitter and group-only qualification, so independent
-changes can be inspected without multiplying their speed ratios.
-
-Native `count()` and `uniqExact()` were already present. Handwritten native queries
-remain diagnostic witnesses for this fixture's unique events and complete buckets;
-they do not replace general window or chain semantics. Native count medians are
-430.28 / 427.66 ms; native distinct
-medians are 427.57 / 455.04 ms.
 
 ## Inverted text indexes
 
@@ -198,11 +195,14 @@ pySigma CH admits an extra case-sensitive value and lacks the correlation bucket
 Elasticsearch routes refuse `cased` and fail the regex oracle; Lucene cannot emit
 these bucketed correlations. ES\|QL passes the complete fixed buckets here, which
 does not establish arbitrary sliding-window equivalence. The broader standard
-fixture retains 63/76 route/case combinations; its 19 generic SQL/settings/warnings
-remain byte-identical. See the [functional support matrix](rule-support.md).
+fixture documents 63/76 admitted route/case combinations;
+this comparison reruns the routes shown in its table. See the
+[functional support matrix](rule-support.md).
 
-Each service has two CPUs and 1,536 MiB RAM; Antalya queries use at most two threads
-and 1 GiB, and Elasticsearch has a 768 MiB heap. Relevant query/result, condition,
+The historical staged profiles explicitly labelled **1.5 GiB** give each service
+two CPUs and 1,536 MiB RAM; Antalya queries use at most two threads and 1 GiB,
+and Elasticsearch has a 768 MiB heap. The main comparison uses the 4 GiB
+configuration stated above. Relevant query/result, condition,
 uncompressed and filesystem caches are disabled by the harness. OS, mark and
 text-index caches can remain warm. The 12-logical-CPU Ryzen 5 PRO 4650U host is
 shared and unpinned; other projects remained active, although no task-owned
