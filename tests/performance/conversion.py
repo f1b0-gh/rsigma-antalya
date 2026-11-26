@@ -69,7 +69,9 @@ def python_conversion(route, rules):
     return result
 
 
-def convert(case, route, binary, warmups=3, repeats=25, numeric_schema=None):
+def convert(
+    case, route, binary, warmups=3, repeats=25, numeric_schema=None, scalar_schema=None
+):
     if route == "rsigma_ch":
         request = dict(
             rules=case.rule(),
@@ -86,6 +88,8 @@ def convert(case, route, binary, warmups=3, repeats=25, numeric_schema=None):
         )
         if numeric_schema is not None:
             request["numeric_schema"] = numeric_schema
+        if scalar_schema is not None:
+            request["scalar_schema"] = scalar_schema
         proc = subprocess.run(
             [str(binary)],
             input=json.dumps(request),

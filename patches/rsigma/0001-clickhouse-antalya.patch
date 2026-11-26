@@ -3009,10 +3009,10 @@ index 0000000000000000000000000000000000000000..48fbe9aba5ada04ef5f8d17e00344ee1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..40cae4435cd21dd2ff7fc410de468943d64003b7
+index 0000000000000000000000000000000000000000..cb3c659c7d3de90fde9c1fedfc0af70d3064993d
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1663 @@
+@@ -0,0 +1,1669 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -3614,6 +3614,7 @@ index 0000000000000000000000000000000000000000..40cae4435cd21dd2ff7fc410de468943
 +                true,
 +            ));
 +        }
++        let logical_field = field;
 +        let field = if self.json_string_field.is_some() {
 +            self.text_json_value(field, Some("__rsigma_source"))?
 +        } else if !self.has_json_storage() {
@@ -3621,6 +3622,11 @@ index 0000000000000000000000000000000000000000..40cae4435cd21dd2ff7fc410de468943
 +        } else {
 +            format!("__rsigma_source.{}", self.field_expr(field)?)
 +        };
++        if let Some(text) =
++            self.qualified_scalar_text(logical_field, &field, Some("__rsigma_source"))?
++        {
++            return Ok(text);
++        }
 +        if self.has_json_storage() {
 +            Ok(super::scalar::text(
 +                &format!("CAST({field}, 'Dynamic')"),
@@ -6448,10 +6454,10 @@ index 0000000000000000000000000000000000000000..b9e99523e23960c094c90f97833f3498
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_state.rs b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..67c96150d98b89e016f5c728bbefaa53c869674a
+index 0000000000000000000000000000000000000000..95452e8721a87e56c9feca6dd097626d80bc0a1e
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,110 @@
 +//! Explicit flat-column missing/null/value metadata. Never infer presence from NULL.
 +use super::{ClickHouseBackend, ConfigurationError, quote_ident, quote_literal_ident};
 +use crate::error::{ConvertError, Result};
@@ -6470,6 +6476,7 @@ index 0000000000000000000000000000000000000000..67c96150d98b89e016f5c728bbefaa53
 +            || self.literal_select_fields
 +            || self.keyword_fields.is_some()
 +            || self.numeric_schema.contains_key(name)
++            || self.scalar_schema.contains_key(name)
 +        {
 +            quote_literal_ident(name)
 +        } else {
@@ -8095,10 +8102,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0e05f5626d38a065878a34e9a2e300a76f36f0b3
+index 0000000000000000000000000000000000000000..0a0055a86c367864b520d65a033ab3a91c39fa30
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2400 @@
+@@ -0,0 +1,2433 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -8133,6 +8140,7 @@ index 0000000000000000000000000000000000000000..0e05f5626d38a065878a34e9a2e300a7
 +)]
 +
 +mod clock;
++mod scalar_schema;
 +pub use clock::{CorrelationClock, TimestampFallback};
 +mod correlation;
 +mod field_ref;
@@ -8699,6 +8707,7 @@ index 0000000000000000000000000000000000000000..0e05f5626d38a065878a34e9a2e300a7
 +    pub as_of_unix_micros: Option<i64>,
 +    /// Explicit opt-in to the legacy session cap approximation.
 +    pub allow_approximate_session: bool,
++    scalar_schema: BTreeMap<String, String>,
 +    numeric_schema: BTreeMap<String, numeric::PhysicalType>,
 +    configuration_error: Option<Arc<ConfigurationError>>,
 +    emit_required_settings: bool,
@@ -8755,6 +8764,7 @@ index 0000000000000000000000000000000000000000..0e05f5626d38a065878a34e9a2e300a7
 +        let columns: Vec<_> = columns.into_iter().collect();
 +        self.validate_keyword_schema(&columns)?;
 +        self.validate_numeric_schema(columns.iter().copied())?;
++        self.validate_scalar_schema(columns.iter().copied())?;
 +        if let Some(field) = &self.correlation_event_field {
 +            let ty = columns
 +                .iter()
@@ -8875,6 +8885,7 @@ index 0000000000000000000000000000000000000000..0e05f5626d38a065878a34e9a2e300a7
 +
 +    pub fn new() -> Self {
 +        Self {
++            scalar_schema: BTreeMap::new(),
 +            numeric_schema: BTreeMap::new(),
 +            config: &CLICKHOUSE_CONFIG,
 +            table: DEFAULT_TABLE.to_string(),
@@ -9369,7 +9380,12 @@ index 0000000000000000000000000000000000000000..0e05f5626d38a065878a34e9a2e300a7
 +        predicate: impl FnOnce(&str) -> Result<String>,
 +    ) -> Result<String> {
 +        self.match_scalar(field, |value, dynamic| {
-+            predicate(&scalar::text(value, dynamic))
++            let text = if dynamic {
++                None
++            } else {
++                self.qualified_scalar_text(field, value, None)?
++            };
++            predicate(&text.unwrap_or_else(|| scalar::text(value, dynamic)))
 +        })
 +    }
 +
@@ -9408,7 +9424,8 @@ index 0000000000000000000000000000000000000000..0e05f5626d38a065878a34e9a2e300a7
 +        Ok(if self.has_json_storage() {
 +            scalar::text(&format!("CAST({f}, 'Dynamic')"), true)
 +        } else {
-+            scalar::text(&f, false)
++            self.qualified_scalar_text(field, &f, None)?
++                .unwrap_or_else(|| scalar::text(&f, false))
 +        })
 +    }
 +
@@ -10075,6 +10092,29 @@ index 0000000000000000000000000000000000000000..0e05f5626d38a065878a34e9a2e300a7
 +        reject_nul_pattern("ClickHouse", pattern)?;
 +        // Match the canonical scalar text, avoiding SQL's implicit conversion
 +        // of string literals such as '004624' to numeric column values.
++        if op == IrStrOp::Contains
++            && self.qualified_string(field)
++            && let Some(plain) = pattern.as_plain()
++        {
++            let plain = if case_insensitive {
++                plain.to_lowercase()
++            } else {
++                plain
++            };
++            let escaped = like_body(&IrPattern {
++                parts: vec![IrPatternPart::Literal(plain)],
++            });
++            return self
++                .match_text(field, |value| {
++                    let value = if case_insensitive {
++                        format!("lowerUTF8({value})")
++                    } else {
++                        value.to_owned()
++                    };
++                    Ok(format!("{value} LIKE '%{escaped}%'"))
++                })
++                .map(ConvertResult::Query);
++        }
 +        self.match_text(field, |f| text_pattern(f, op, pattern, case_insensitive))
 +            .map(ConvertResult::Query)
 +    }
@@ -10922,13 +10962,14 @@ index 0000000000000000000000000000000000000000..f9abf06c675c81882dbafdf3b38d1e79
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/numeric_ranges.rs b/crates/rsigma-convert/src/backends/clickhouse/numeric_ranges.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..926ddd72cbb452cf0c6644f39d00b45a9eff05ec
+index 0000000000000000000000000000000000000000..c854fa30d96a0bc9a228d167129c7dc59864ff11
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/numeric_ranges.rs
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,345 @@
 +//! Bounded set algebra for validated scalar integer columns only.
 +//!
-+//! NULL is outside every set. No float, NOT, dynamic reference, JSON or array
++//! NULL is outside every set. Only uniquely represented integral floats are admitted.
++//! No NOT, dynamic reference, JSON or array
 +//! rewrite is inferred here: those have different coercion/quantifier rules.
 +use rsigma_ir::{IrMatcher, IrNumber, NumericLiteral};
 +
@@ -10982,6 +11023,16 @@ index 0000000000000000000000000000000000000000..926ddd72cbb452cf0c6644f39d00b45a
 +    let value = match number {
 +        IrNumber::Literal(NumericLiteral::Integer(n)) => i128::from(*n),
 +        IrNumber::Literal(NumericLiteral::Unsigned(n)) => i128::from(*n),
++        // On integer sources, float equality compares rounded f64 values with
++        // an absolute epsilon. Within this conservative bound every integer
++        // has a unique f64 preimage; adjacent integers are at least 1 apart.
++        // Larger values, fractions (including sub-epsilon values) and other
++        // operators retain their original floating semantics.
++        IrNumber::Literal(NumericLiteral::Float(n))
++            if op == "=" && n.is_finite() && n.fract() == 0.0 && n.abs() <= 4503599627370496.0 =>
++        {
++            format!("{n:.0}").parse::<i128>().ok()?
++        }
 +        _ => return None,
 +    };
 +    let range = match op {
@@ -11151,6 +11202,29 @@ index 0000000000000000000000000000000000000000..926ddd72cbb452cf0c6644f39d00b45a
 +    fn eq(value: i64) -> IrMatcher {
 +        IrMatcher::NumericEq(IrNumber::Literal(NumericLiteral::Integer(value)))
 +    }
++    #[test]
++    fn exact_integral_floats_join_integer_sets_only_with_unique_preimages() {
++        let domain = (i128::from(i64::MIN), i128::from(u64::MAX));
++        for value in [
++            -4503599627370496.0,
++            -4.0,
++            -0.0,
++            0.0,
++            4.0,
++            4503599627370496.0,
++        ] {
++            let matcher = IrMatcher::AnyOf(vec![
++                eq(2),
++                IrMatcher::NumericEq(IrNumber::Literal(NumericLiteral::Float(value))),
++            ]);
++            assert!(ranges(&matcher, domain).is_some(), "{value}");
++        }
++        for value in [4.5, 1e-16, 9007199254740992.0, f64::NAN, f64::INFINITY] {
++            let matcher = IrMatcher::NumericEq(IrNumber::Literal(NumericLiteral::Float(value)));
++            assert_eq!(ranges(&matcher, domain), None, "{value}");
++        }
++    }
++
 +    #[test]
 +    fn bounded_sets_preserve_integer_predicates() {
 +        for a in -130..=130 {
@@ -12175,6 +12249,123 @@ index 0000000000000000000000000000000000000000..045bb98d727d8ec7218484e1fbef029a
 +pub(super) fn dynamic_text(value: &str) -> String {
 +    format!(
 +        "if(dynamicType({value}) IN ('String', 'Int64', 'UInt64', 'Float64', 'Bool'), toString({value}), NULL)"
++    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/scalar_schema.rs b/crates/rsigma-convert/src/backends/clickhouse/scalar_schema.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9136706c456048e1c18de5c2775c352f26ed08e
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/scalar_schema.rs
+@@ -0,0 +1,111 @@
++//! Observed non-floating scalar types allow exact native text rendering.
++use super::{ArrayProfileError, ClickHouseBackend, Result, str_literal};
++use std::collections::BTreeMap;
++
++impl ClickHouseBackend {
++    /// Bind observed scalar types. Other types retain generic normalization.
++    /// Validate before execution; generated expressions also reject type drift.
++    pub fn set_scalar_schema(&mut self, columns: &BTreeMap<String, String>) {
++        self.scalar_schema = columns
++            .iter()
++            .filter(|(_, ty)| supported(ty))
++            .map(|(name, ty)| (name.clone(), ty.clone()))
++            .collect();
++    }
++
++    /// Check existing metadata before requalifying a source.
++    pub fn validate_scalar_schema<'a>(
++        &self,
++        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
++    ) -> std::result::Result<(), ArrayProfileError> {
++        let columns: BTreeMap<_, _> = columns.into_iter().collect();
++        for (field, expected) in &self.scalar_schema {
++            let actual =
++                columns
++                    .get(field.as_str())
++                    .ok_or_else(|| ArrayProfileError::MissingField {
++                        field: field.clone(),
++                    })?;
++            if *actual != expected {
++                return Err(ArrayProfileError::UnsupportedType {
++                    field: field.clone(),
++                    actual: (*actual).into(),
++                });
++            }
++        }
++        Ok(())
++    }
++
++    pub(super) fn qualified_scalar_text(
++        &self,
++        field: &str,
++        value: &str,
++        qualifier: Option<&str>,
++    ) -> Result<Option<String>> {
++        if self.has_json_storage()
++            || self.json_scope.is_some()
++            || self.array_fields.contains(field)
++            || self.state_fields.contains_key(field)
++        {
++            return Ok(None);
++        }
++        let Some(expected) = self.scalar_schema.get(field) else {
++            return Ok(None);
++        };
++        let original = self.source_ident(field)?;
++        let original = qualifier.map_or_else(|| original.clone(), |q| format!("{q}.{original}"));
++        let matches = format!("toTypeName({original}) = {}", str_literal(expected));
++        let rendered = if base_type(expected) == "String" {
++            // An identity CAST is removed by analysis, unlike toString(String).
++            // On drift, convert to nullable text so Array/Tuple/numeric operands
++            // remain analyzable and the explicit schema refusal wins.
++            format!("CAST({value}, if({matches}, toTypeName({value}), 'Nullable(String)'))")
++        } else {
++            format!("toString({value})")
++        };
++        Ok(Some(format!(
++            "if({matches}, {rendered}, toString(throwIf(NOT ({matches}), 'RSigma: scalar source schema changed')))"
++        )))
++    }
++
++    pub(super) fn qualified_string(&self, field: &str) -> bool {
++        !self.has_json_storage()
++            && self.json_scope.is_none()
++            && !self.array_fields.contains(field)
++            && !self.state_fields.contains_key(field)
++            && self
++                .scalar_schema
++                .get(field)
++                .is_some_and(|ty| base_type(ty) == "String")
++    }
++}
++
++fn base_type(name: &str) -> &str {
++    let mut inner = name;
++    for _ in 0..2 {
++        if let Some(value) = inner
++            .strip_prefix("Nullable(")
++            .or_else(|| inner.strip_prefix("LowCardinality("))
++            .and_then(|s| s.strip_suffix(')'))
++        {
++            inner = value;
++        }
++    }
++    inner
++}
++
++fn supported(name: &str) -> bool {
++    matches!(
++        base_type(name),
++        "String"
++            | "Bool"
++            | "Int8"
++            | "Int16"
++            | "Int32"
++            | "Int64"
++            | "UInt8"
++            | "UInt16"
++            | "UInt32"
++            | "UInt64"
 +    )
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
@@ -14764,10 +14955,10 @@ index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c
                  .into_iter()
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..db95cba316d03b0840071a0fffef8a326080feab
+index 0000000000000000000000000000000000000000..d520465b5ab1a227fdba62b06ac54ae567daf3a9
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2741 @@
+@@ -0,0 +1,2743 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -14829,6 +15020,8 @@ index 0000000000000000000000000000000000000000..db95cba316d03b0840071a0fffef8a32
 +mod numeric_native;
 +#[path = "clickhouse_regressions/ordinary_numeric.rs"]
 +mod ordinary_numeric;
++#[path = "clickhouse_regressions/qualified_scalar.rs"]
++mod qualified_scalar;
 +#[path = "clickhouse_regressions/unsigned.rs"]
 +mod unsigned;
 +
@@ -20939,10 +21132,10 @@ index 0000000000000000000000000000000000000000..2a9682162eb1a678ad8e44d0bbbb3052
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs b/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..271b3a5f722e539bb8fea5fd05aadac103dd5636
+index 0000000000000000000000000000000000000000..dca6f5fd2148594fb8b76dd65aafedc14fc2e181
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/numeric_native.rs
-@@ -0,0 +1,682 @@
+@@ -0,0 +1,694 @@
 +use super::*;
 +
 +#[test]
@@ -20980,8 +21173,12 @@ index 0000000000000000000000000000000000000000..271b3a5f722e539bb8fea5fd05aadac1
 +    let signed = vec![
 +        json!(i64::MIN),
 +        json!(-9007199254740993i64),
++        json!(-4503599627370496i64),
 +        json!(-1),
 +        json!(0),
++        json!(4503599627370495i64),
++        json!(4503599627370496i64),
++        json!(4503599627370497i64),
 +        json!(9007199254740992i64),
 +        json!(9007199254740993i64),
 +        json!(i64::MAX),
@@ -20990,6 +21187,9 @@ index 0000000000000000000000000000000000000000..271b3a5f722e539bb8fea5fd05aadac1
 +    let unsigned = vec![
 +        json!(0u64),
 +        json!(1u64),
++        json!(4503599627370495u64),
++        json!(4503599627370496u64),
++        json!(4503599627370497u64),
 +        json!(9007199254740992u64),
 +        json!(9007199254740993u64),
 +        json!(9223372036854775807u64),
@@ -21079,6 +21279,11 @@ index 0000000000000000000000000000000000000000..271b3a5f722e539bb8fea5fd05aadac1
 +            "Value: 0.0",
 +            "Value: [-1,18446744073709551615]",
 +            "Value|all: [0,4]",
++            "Value: [2,4.0,-0.0]",
++            "Value: [-4503599627370496.0,4503599627370496.0]",
++            "Value: [2,9007199254740992.0]",
++            "Value: [2,1e-16]",
++            "Value|all: [0,-0.0]",
 +        ]
 +        .iter()
 +        .enumerate()
@@ -21817,6 +22022,325 @@ index 0000000000000000000000000000000000000000..c70d7003c879dd0d2387ecd5840cdbc5
 +                    "{window}/{kind}/{values:?}: {error}"
 +                );
 +            }
++        }
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/qualified_scalar.rs b/crates/rsigma-convert/tests/clickhouse_regressions/qualified_scalar.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c1a71e3fb67dac4349f3eef858b25abce08fa06
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/qualified_scalar.rs
+@@ -0,0 +1,313 @@
++use super::*;
++use std::collections::BTreeMap;
++
++fn qualified_query(yaml: &str, schema: &[(&str, &str)]) -> TestResult<String> {
++    let mut backend = ClickHouseBackend::from_options(&HashMap::from([
++        ("table".into(), "security_events".into()),
++        ("timestamp_field".into(), "ts".into()),
++        ("event_id_field".into(), "id".into()),
++        ("as_of_unix_micros".into(), "108000000".into()),
++    ]));
++    backend.set_scalar_schema(
++        &schema
++            .iter()
++            .map(|(k, v)| (k.to_string(), v.to_string()))
++            .collect(),
++    );
++    let rules = parse_sigma_yaml(yaml)?;
++    let mut output = convert_collection(&backend, &rules, &[], "default")?;
++    if let Some((_, error)) = output.errors.pop() {
++        return Err(error.into());
++    }
++    output
++        .queries
++        .last()
++        .and_then(|q| q.queries.first())
++        .cloned()
++        .ok_or(TestError::Missing("qualified scalar SQL"))
++}
++
++const COUNT: &str = "title: selected\nname: selected\nlogsource: {category: test}\ndetection:\n  s: {E: attack}\n  condition: s\n---\ntitle: count\ncorrelation:\n  type: event_count\n  rules: [selected]\n  group-by: [User]\n  timespan: 10s\n  window: tumbling\n  condition: {gte: 1}\n";
++
++#[test]
++fn qualified_correlation_groups_omit_impossible_float_normalization() -> TestResult<()> {
++    let sql = qualified_query(COUNT, &[("User", "String")])?;
++    assert!(sql.contains("scalar source schema changed"), "{sql}");
++    assert!(!sql.contains("CAST(CAST(__rsigma_source.User"), "{sql}");
++    Ok(())
++}
++
++#[test]
++fn qualified_scalar_preflight_preserves_exact_wrappers_and_rejects_absent_columns() {
++    let mut backend = ClickHouseBackend::new();
++    backend.set_scalar_schema(&BTreeMap::from([(
++        "User".into(),
++        "LowCardinality(Nullable(String))".into(),
++    )]));
++    assert!(
++        backend
++            .validate_schema([("User", "LowCardinality(Nullable(String))")])
++            .is_ok()
++    );
++    assert!(backend.validate_schema([("User", "String")]).is_err());
++    assert!(backend.validate_schema([]).is_err());
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_scalar_correlations_keep_null_unicode_and_bucket_outputs() -> TestResult<()> {
++    for ty in [
++        "String",
++        "Nullable(String)",
++        "LowCardinality(Nullable(String))",
++    ] {
++        let sql = qualified_query(COUNT, &[("User", ty)])?;
++        let nullable = ty.contains("Nullable");
++        let extra = if nullable {
++            ",(4,toDateTime64(102,6), 'attack',NULL)"
++        } else {
++            ""
++        };
++        let actual = execute(&format!(
++            "CREATE TABLE security_events(id UInt64,ts DateTime64(6),E String,User {ty}) ENGINE=Memory; INSERT INTO security_events VALUES (1,toDateTime64(100,6),'attack','Éva'),(2,toDateTime64(101,6),'ATTACK','Éva'),(3,toDateTime64(103,6),'attack',''){extra}; SELECT correlation_bucket,User,event_count FROM ({sql}) ORDER BY User;"
++        ))?;
++        assert_eq!(
++            actual.trim(),
++            "100000000\t\t1\n100000000\tÉva\t2",
++            "{ty}: {actual}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_scalar_drift_is_rejected_even_with_short_circuit_disabled() -> TestResult<()> {
++    let sql = qualified_query(COUNT, &[("User", "String")])?;
++    for ty in ["Float64", "Int64", "Array(String)", "Tuple(String)"] {
++        let result = execute(&format!(
++            "SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(id UInt64,ts DateTime64(6),E String,User {ty}) ENGINE=Memory; INSERT INTO security_events(id,ts,E) VALUES (1,toDateTime64(100,6),'attack'); {sql};"
++        ));
++        match result {
++            Err(TestError::Engine { stderr, .. }) => assert!(
++                stderr.contains("scalar source schema changed"),
++                "{ty}: {stderr}"
++            ),
++            other => {
++                return Err(TestError::Missing(if other.is_ok() {
++                    "schema drift refusal"
++                } else {
++                    "engine drift error"
++                }));
++            }
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn qualified_scalar_text_predicates_skip_float_rendering() -> TestResult<()> {
++    for selection in [
++        "{User|contains: éVA}",
++        "{User|cased: Éva}",
++        "{User|re: '^É.*$'}",
++        "{User|fieldref: Other}",
++    ] {
++        let sql = qualified_query(
++            &format!(
++                "title: scalar\nlogsource: {{category: test}}\ndetection:\n  s: {selection}\n  condition: s\n"
++            ),
++            &[("User", "String"), ("Other", "String")],
++        )?;
++        assert!(!sql.contains("__rsigma_float"), "{selection}: {sql}");
++        assert!(sql.contains("scalar source schema changed"), "{sql}");
++    }
++    Ok(())
++}
++
++#[test]
++fn qualified_scalar_unsupported_types_keep_generic_rendering() -> TestResult<()> {
++    for ty in [
++        "Float32",
++        "Float64",
++        "Decimal(18,2)",
++        "Array(String)",
++        "Dynamic",
++    ] {
++        let sql = qualified_query(COUNT, &[("User", ty)])?;
++        assert!(!sql.contains("scalar source schema changed"), "{ty}: {sql}");
++        assert!(sql.contains("__rsigma_float"), "{ty}: {sql}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_scalar_text_matches_rust_for_unicode_nulls_and_fieldrefs() -> TestResult<()> {
++    use rsigma_eval::{Engine, JsonEvent};
++    use serde_json::json;
++    for ty in ["Nullable(String)", "LowCardinality(Nullable(String))"] {
++        let values = [
++            Some("Éva"),
++            Some("éVA"),
++            Some("İ"),
++            Some("ß"),
++            Some(""),
++            Some("4"),
++            None,
++        ];
++        let rows = values
++            .iter()
++            .enumerate()
++            .map(|(i, v)| {
++                format!(
++                    "({i},{},'Éva')",
++                    v.map_or_else(
++                        || "NULL".into(),
++                        rsigma_convert::backends::clickhouse::str_literal
++                    )
++                )
++            })
++            .collect::<Vec<_>>()
++            .join(",");
++        let mut sql = format!(
++            "SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(id UInt64,User {ty},Other String) ENGINE=Memory; INSERT INTO security_events VALUES {rows};"
++        );
++        let mut expected = String::new();
++        for (index, selection) in [
++            "User: éVA",
++            "User|contains: É",
++            "User|cased: Éva",
++            "User|re: '^É.*$'",
++            "User|fieldref: Other",
++            "User: ''",
++            "User: null",
++        ]
++        .iter()
++        .enumerate()
++        {
++            for (negative, condition) in [(false, "s"), (true, "not s")] {
++                let yaml = format!(
++                    "title: scalar\nlogsource: {{category: test}}\ndetection:\n  s: {{{selection}}}\n  condition: {condition}\n"
++                );
++                let mut engine = Engine::new();
++                engine.add_collection(&parse_sigma_yaml(&yaml)?)?;
++                for (id, value) in values.iter().enumerate() {
++                    if !engine
++                        .evaluate(&JsonEvent::borrow(&json!({"User":value,"Other":"Éva"})))
++                        .is_empty()
++                    {
++                        expected.push_str(&format!("{index}\t{}\t{id}\n", u8::from(negative)));
++                    }
++                }
++                let query = qualified_query(&yaml, &[("User", ty), ("Other", "String")])?;
++                sql.push_str(&format!(
++                    "SELECT {index},{},id FROM ({query}) ORDER BY id FORMAT TSV;",
++                    u8::from(negative)
++                ));
++            }
++        }
++        assert_eq!(execute(&sql)?, expected, "{ty}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_string_contains_exposes_the_text_index() -> TestResult<()> {
++    let yaml = "title: indexed\nlogsource: {category: test}\ndetection:\n  s: {User|contains: needle}\n  condition: s\n";
++    let query = qualified_query(yaml, &[("User", "String")])?;
++    let plan = execute(&format!(
++        "CREATE TABLE security_events(User String,INDEX idx lowerUTF8(User) TYPE text(tokenizer=ngrams(3))) ENGINE=MergeTree ORDER BY tuple(); INSERT INTO security_events SELECT if(number=123,'xxNeEdLeYy','ordinary') FROM numbers(100000); EXPLAIN indexes=1,actions=1 SELECT count() FROM ({query});"
++    ))?;
++    assert!(
++        plan.contains("__text_index_idx"),
++        "generated predicate hides the index: {plan}"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_contains_like_keeps_literal_metacharacters_and_empty_needles() -> TestResult<()> {
++    use rsigma_eval::{Engine, JsonEvent};
++    use serde_json::json;
++    let values = [
++        Some("a%b"),
++        Some("a_b"),
++        Some(r"a\b"),
++        Some("a\nb"),
++        Some("éVA"),
++        Some("İ"),
++        Some(""),
++        None,
++    ];
++    let rows = values
++        .iter()
++        .enumerate()
++        .map(|(i, v)| {
++            format!(
++                "({i},{})",
++                v.map_or_else(
++                    || "NULL".into(),
++                    rsigma_convert::backends::clickhouse::str_literal
++                )
++            )
++        })
++        .collect::<Vec<_>>()
++        .join(",");
++    let mut sql = format!(
++        "CREATE TABLE security_events(id UInt64,User Nullable(String)) ENGINE=Memory; INSERT INTO security_events VALUES {rows};"
++    );
++    let mut expected = String::new();
++    for (index, needle) in ["%", "_", r"\", "\n", "éV", "i\u{307}", ""]
++        .iter()
++        .enumerate()
++    {
++        let literal = serde_json::to_string(needle)?;
++        for condition in ["s", "not s"] {
++            let yaml = format!(
++                "title: literal\nlogsource: {{category: test}}\ndetection:\n  s: {{User|contains: {literal}}}\n  condition: {condition}\n"
++            );
++            let mut engine = Engine::new();
++            engine.add_collection(&parse_sigma_yaml(&yaml)?)?;
++            for (id, value) in values.iter().enumerate() {
++                if !engine
++                    .evaluate(&JsonEvent::borrow(&json!({"User":value})))
++                    .is_empty()
++                {
++                    expected.push_str(&format!("{index}\t{id}\n"));
++                }
++            }
++            let query = qualified_query(&yaml, &[("User", "Nullable(String)")])?;
++            sql.push_str(&format!(
++                "SELECT {index},id FROM ({query}) ORDER BY id FORMAT TSV;"
++            ));
++        }
++    }
++    assert_eq!(execute(&sql)?, expected);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn qualified_scalar_integer_and_bool_groups_keep_exact_text() -> TestResult<()> {
++    for (base, value, text) in [
++        ("Int64", "-9223372036854775808", "-9223372036854775808"),
++        ("UInt64", "18446744073709551615", "18446744073709551615"),
++        ("Bool", "true", "true"),
++    ] {
++        for ty in [
++            base.to_owned(),
++            format!("Nullable({base})"),
++            format!("LowCardinality(Nullable({base}))"),
++        ] {
++            let query = qualified_query(COUNT, &[("User", &ty)])?;
++            let actual = execute(&format!(
++                "SET allow_suspicious_low_cardinality_types=1; CREATE TABLE security_events(id UInt64,ts DateTime64(6),E String,User {ty}) ENGINE=Memory; INSERT INTO security_events VALUES (1,toDateTime64(100,6),'attack',{value}); SELECT User,event_count FROM ({query}) FORMAT TSV;"
++            ))?;
++            assert_eq!(actual, format!("{text}\t1\n"), "{ty}");
 +        }
 +    }
 +    Ok(())
