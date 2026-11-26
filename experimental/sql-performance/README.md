@@ -4,7 +4,10 @@ This laboratory tests 42 performance opportunities without changing the producti
 RSigma converter. It separates predicate simplification, physical data design,
 correlation reuse, execution settings, Iceberg reads and SQL/Rust execution.
 The [production benchmark](../../tests/performance/README.md) remains the source
-for general RSigma/pySigma comparison and backend admission rules.
+for general RSigma/pySigma comparison and backend admission rules. The maintained
+converter probe selects `distinct_mode=exact` for oracle comparisons. HLL has a
+[separate cardinality measurement](../../docs/optimizations.md#distinct-cardinality-policy);
+these exact benchmarks do not measure the default HLL policy.
 
 ## Run
 

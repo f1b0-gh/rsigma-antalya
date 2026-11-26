@@ -130,9 +130,29 @@ controls. Frozen event scans replay the retained history before filtering output
 so adjacent publication intervals preserve session anchors and exact contributions
 after truncation. The policy is retained in the deployment's original rule bundle.
 
+`value_count` defaults to hybrid HyperLogLog (`DistinctMode::Hll`,
+`uniqCombined64(17)`). Use `Deployment::compile_with_distinct_mode` to select
+`DistinctMode::Exact`; ordinary counts remain exact. Prepared/approved requests
+expose their actual mode, including estimated dependencies. Run descriptors use
+version 2 for estimates or exact confirmations and version 1 for ordinary exact
+outputs. The known estimate diagnostic is accepted with retained provenance;
+all other conversion warnings remain refusals. Versions 1–3 of retained bundles
+always restore exact mode, independently of the current default.
+
+`deployment.prepare_exact_confirmation(&estimated, &retained_source, interval)`
+prepares a full exact replay, checks deployment/rule/source/window/clock and retains
+the original display column. It links the new fingerprint to the estimated request
+through `confirmation_of`. The host supplies the unchanged retained source,
+authorizes the new request and creates a separate logical invocation. Reusing the
+old run's retained intent is rejected. This API does not freeze a mutable table or
+infer a completed run from an approved query. Exact replay may add or remove
+findings; it must cover the complete dependency graph, not estimated positives.
+See [estimation guarantees and measurements](../docs/optimizations.md#distinct-cardinality-policy).
+
 For structured publication, use `Deployment::compile_with_output` with
 `CorrelationOutput::Events`. The mode is part of the deployment revision and is
-retained in bundle version 3; existing aggregate bundles keep versions 1/2.
+retained alongside the distinct policy in bundle version 4. Exact bundles retain
+versions 1/2 (aggregates) or 3 (events).
 `Deployment::prepare` and `MatchRun` then retain dispatch identity, decode
 `correlation_value`, and expose the complete contribution manifest. Event values
 use Float64, including counts, as in the bounded replay evaluator. Temporal
@@ -327,10 +347,12 @@ evidence without extending the bounds. Empty epochs have NULL anchors and are
 not published because they have no finite closure. Only closures in the scheduled
 half-open interval are published, after allowed lateness. Identity uses the
 session start and grouping keys; the emission time is closure. Retained source
-manifest versions 5/6 and deployment bundle version 2 bind the history origin.
+manifest versions 5/6 bind the history origin. Exact deployment bundles use
+version 2 for session history (version 3 with per-trigger output); HLL deployments
+use version 4 and retain the same history binding.
 Retained hot-copy plans use version 3 and snapshot-retention plans version 2
-when a session origin is present. Non-session bundles retain their existing format. Restart and explicit backfill
-reuse the same interval/source contract. Late events outside the allowed-lateness
+when a session origin is present; plans without a session origin retain their
+existing format. Restart and explicit backfill reuse the same interval/source contract. Late events outside the allowed-lateness
 policy require host reconciliation; this is not an arrival-order streaming engine.
 
 Validated Sigma Filters are expanded before mapping or deployment preparation.

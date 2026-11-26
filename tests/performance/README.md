@@ -8,6 +8,11 @@ queries through an Antalya swarm. Reports identify the storage and deployment
 profiles explicitly. The [experimental laboratory](../../experimental/sql-performance/README.md)
 keeps cold Iceberg and combined hot/cold measurements separate.
 
+The RSigma routes explicitly select `distinct_mode=exact`; Elasticsearch
+`COUNT_DISTINCT` remains approximate. The small-set oracle verifies the measured
+fixture, not a general estimation bound. See the [current results](../../docs/performance.md)
+and the separate [HLL measurements](../../docs/optimizations.md#distinct-cardinality-policy).
+
 Conversion time includes parsing and backend construction. Query time includes
 HTTP and JSON decoding; process startup and ingestion are outside those intervals.
 

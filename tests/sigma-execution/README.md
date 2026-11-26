@@ -143,3 +143,7 @@ anchors, original-field projection batches, exact contribution IDs, invalid and
 nonfinite inputs, repeated distinct keys, pipeline attributes and suppression/reset.
 A separate checkpoint case verifies that a non-published capped child remains a
 valid input to an uncapped aggregate parent.
+
+The differential oracle explicitly selects `distinct_mode=exact`. Approximate
+cardinality, threshold divergence and estimate provenance have separate converter
+and runner regressions; passing this matrix is not an HLL error bound.

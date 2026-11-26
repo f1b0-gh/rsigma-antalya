@@ -345,3 +345,12 @@ index-visible String expressions. Prebound metadata must match the observed
 schema exactly; typed errors retain the schema mismatch cause. Missing or changed
 columns require requalification. JSON, arrays and explicit field-state profiles
 keep their respective conversion paths. See the [backend reference](../docs/clickhouse.md).
+
+Qualification accepts the backend's explicit hybrid-HLL distinct policy while
+retaining per-rule `distinct_mode: "hll"` provenance, including estimated
+dependencies. These reports use version 2; exact-only reports keep version 1 and
+omit that field. Compatibility means the declared schema and selected policy can
+execute, not that estimated thresholds equal the exact evaluator. All other
+conversion warnings still block qualification. Set the backend's `distinct_mode`
+to `exact` for strict cardinality comparisons; see the
+[cardinality policy](../docs/optimizations.md#distinct-cardinality-policy).

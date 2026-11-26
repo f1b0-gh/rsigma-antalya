@@ -85,6 +85,8 @@ impl OccurrenceId {
 /// hashed from the retained YAML bundle; the compiler/deployment revision remains
 /// separate. The logical run ID must come from LO's retained invocation.
 pub struct MatchRun {
+    distinct_mode: crate::DistinctMode,
+    confirmation_of: Option<[u8; 32]>,
     scope: HitScope,
     dataset: String,
     source: Arc<SourceBinding>,
@@ -127,6 +129,8 @@ impl MatchRun {
             .ok_or(OutputError::Context)?;
         label(dataset)?;
         Ok(Self {
+            distinct_mode: approved.distinct_mode(),
+            confirmation_of: approved.confirmation_of().copied(),
             scope: HitScope::new(
                 copy(deployment.tenant())?,
                 copy(deployment.rule_id())?,
@@ -160,7 +164,17 @@ impl MatchRun {
     /// LO must retain the referenced source manifest before accepting matches.
     pub fn descriptor(&self) -> RunDescriptor<'_> {
         RunDescriptor {
-            version: 1,
+            version: if self.distinct_mode.is_exact() && self.confirmation_of.is_none() {
+                1
+            } else {
+                2
+            },
+            distinct_mode: if self.distinct_mode.is_exact() && self.confirmation_of.is_none() {
+                None
+            } else {
+                Some(self.distinct_mode)
+            },
+            confirmation_of: self.confirmation_of.as_ref(),
             logical_run: self.scope.run_id(),
             tenant: self.scope.tenant(),
             dataset: &self.dataset,
@@ -296,6 +310,10 @@ impl MatchRun {
 /// Serialize once per logical run; individual occurrences refer to its identity.
 #[derive(Serialize)]
 pub struct RunDescriptor<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distinct_mode: Option<crate::DistinctMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confirmation_of: Option<&'a [u8; 32]>,
     version: u8,
     logical_run: &'a str,
     tenant: &'a str,

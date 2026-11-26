@@ -2,9 +2,9 @@
 //! The host retains encoded bundles and supplies the trusted running compiler's
 //! artifact digest. This module does not discover binaries or authorize requests.
 use crate::{
-    CorrelationOutput, PreparedSelect,
+    ApprovedSelect, CorrelationOutput, DistinctMode, PreparedSelect,
     scheduler::{Schedule, ScheduleError, ScheduledInterval},
-    source::{ScanWindow, SourceManifest, prepare_scan, prepare_scan_events},
+    source::{ScanWindow, SourceManifest},
 };
 use rsigma_parser::SigmaCollection;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,10 @@ pub const MAX_BUNDLE_BYTES: usize = 2_097_152;
 
 #[derive(thiserror::Error)]
 pub enum DeploymentError {
+    #[error(
+        "exact confirmation requires the original estimated deployment, rule, source and window"
+    )]
+    ConfirmationContext,
     #[error("deployment input exceeds its byte or document limit")]
     Limit,
     #[error("invalid deployment identity")]
@@ -81,6 +85,7 @@ pub(crate) struct Binding {
     pub(crate) revision: String,
 }
 pub struct Deployment {
+    distinct_mode: DistinctMode,
     output: CorrelationOutput,
     config: DeploymentConfig,
     yaml: Box<str>,
@@ -90,6 +95,8 @@ pub struct Deployment {
 }
 #[derive(Serialize)]
 struct Encoded<'a> {
+    #[serde(skip_serializing_if = "DistinctMode::is_exact")]
+    distinct_mode: DistinctMode,
     #[serde(skip_serializing_if = "CorrelationOutput::is_default")]
     output: CorrelationOutput,
     version: u8,
@@ -99,6 +106,8 @@ struct Encoded<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
+    #[serde(default = "DistinctMode::exact")]
+    distinct_mode: DistinctMode,
     #[serde(default)]
     output: CorrelationOutput,
     version: u8,
@@ -115,16 +124,26 @@ impl Deployment {
         yaml: &str,
         output: CorrelationOutput,
     ) -> Result<Self, DeploymentError> {
+        Self::compile_with_distinct_mode(config, yaml, output, DistinctMode::default())
+    }
+    /// Bind the configured cardinality policy to the retained revision.
+    pub fn compile_with_distinct_mode(
+        config: DeploymentConfig,
+        yaml: &str,
+        output: CorrelationOutput,
+        distinct_mode: DistinctMode,
+    ) -> Result<Self, DeploymentError> {
         if yaml.len() > MAX_YAML_BYTES {
             return Err(DeploymentError::Limit);
         }
-        Self::build(config, yaml.into(), None, output)
+        Self::build(config, yaml.into(), None, output, distinct_mode)
     }
     fn build(
         config: DeploymentConfig,
         yaml: Box<str>,
         expected: Option<&str>,
         output: CorrelationOutput,
+        distinct_mode: DistinctMode,
     ) -> Result<Self, DeploymentError> {
         if yaml.len() > MAX_YAML_BYTES {
             return Err(DeploymentError::Limit);
@@ -162,6 +181,9 @@ impl Deployment {
         }
         if output == CorrelationOutput::Events {
             hash.update(b"correlation-events-v1");
+        }
+        if distinct_mode == DistinctMode::Hll {
+            hash.update(b"distinct-combined64-17-v1");
         }
         let mut revision = String::with_capacity(REVISION_PREFIX.len() + 64);
         revision.push_str(REVISION_PREFIX);
@@ -228,6 +250,7 @@ impl Deployment {
             revision,
         });
         Ok(Self {
+            distinct_mode,
             output,
             config,
             yaml,
@@ -235,6 +258,9 @@ impl Deployment {
             schedule,
             binding,
         })
+    }
+    pub fn distinct_mode(&self) -> DistinctMode {
+        self.distinct_mode
     }
     pub fn correlation_output(&self) -> CorrelationOutput {
         self.output
@@ -281,8 +307,11 @@ impl Deployment {
     /// contains rule literals: it is confidential deployment data, not a log.
     pub fn encode(&self) -> Result<Vec<u8>, DeploymentError> {
         let bytes = serde_json::to_vec(&Encoded {
+            distinct_mode: self.distinct_mode,
             output: self.output,
-            version: if self.output == CorrelationOutput::Events {
+            version: if self.distinct_mode == DistinctMode::Hll {
+                4
+            } else if self.output == CorrelationOutput::Events {
                 3
             } else if self.config.session_history.is_some() {
                 2
@@ -312,11 +341,21 @@ impl Deployment {
             (
                 saved.version,
                 saved.config.session_history.is_some(),
-                saved.output
+                saved.output,
+                saved.distinct_mode,
             ),
-            (1, false, CorrelationOutput::WindowAggregates)
-                | (2, true, CorrelationOutput::WindowAggregates)
-                | (3, _, CorrelationOutput::Events)
+            (
+                1,
+                false,
+                CorrelationOutput::WindowAggregates,
+                DistinctMode::Exact
+            ) | (
+                2,
+                true,
+                CorrelationOutput::WindowAggregates,
+                DistinctMode::Exact
+            ) | (3, _, CorrelationOutput::Events, DistinctMode::Exact)
+                | (4, _, _, DistinctMode::Hll)
         ) {
             return Err(DeploymentError::Version);
         }
@@ -328,6 +367,7 @@ impl Deployment {
             saved.yaml.into_boxed_str(),
             Some(revision),
             saved.output,
+            saved.distinct_mode,
         )
     }
     fn bind(&self, mut draft: PreparedSelect) -> Result<PreparedSelect, DeploymentError> {
@@ -359,9 +399,31 @@ impl Deployment {
         interval: ScheduledInterval,
         original_event_column: &str,
     ) -> Result<PreparedSelect, DeploymentError> {
+        self.prepare_mode(
+            source,
+            interval,
+            self.distinct_mode,
+            Some(original_event_column),
+        )
+    }
+    pub fn prepare(
+        &self,
+        source: &SourceManifest,
+        interval: ScheduledInterval,
+    ) -> Result<PreparedSelect, DeploymentError> {
+        self.prepare_mode(source, interval, self.distinct_mode, None)
+    }
+    fn prepare_mode(
+        &self,
+        source: &SourceManifest,
+        interval: ScheduledInterval,
+        distinct_mode: DistinctMode,
+        original: Option<&str>,
+    ) -> Result<PreparedSelect, DeploymentError> {
         self.validate_window(interval.window())?;
         let mut backend = rsigma_convert::backends::clickhouse::ClickHouseBackend::new();
-        backend.correlation_event_field = Some(original_event_column.into());
+        backend.distinct_mode = distinct_mode;
+        backend.correlation_event_field = original.map(str::to_owned);
         let queries = crate::source::prepare_scan_backend_with_output(
             &self.rules,
             source,
@@ -376,24 +438,38 @@ impl Deployment {
                 .ok_or(DeploymentError::Rule)?,
         )
     }
-    pub fn prepare(
+    /// Prepare full exact replay of an estimated request against its retained source.
+    /// The host must keep that source immutable and use fresh authorization and
+    /// a separate logical invocation. This does not recheck only positive matches.
+    pub fn prepare_exact_confirmation(
         &self,
+        estimated: &ApprovedSelect,
         source: &SourceManifest,
         interval: ScheduledInterval,
     ) -> Result<PreparedSelect, DeploymentError> {
-        self.validate_window(interval.window())?;
-        let queries = match self.output {
-            CorrelationOutput::WindowAggregates => {
-                prepare_scan(&self.rules, source, interval.window())?
-            }
-            CorrelationOutput::Events => {
-                prepare_scan_events(&self.rules, source, interval.window())?
-            }
-        };
-        let draft = queries
-            .into_iter()
-            .find(|draft| draft.rule_id() == self.config.rule_id)
-            .ok_or(DeploymentError::Rule)?;
-        self.bind(draft)
+        if self.distinct_mode != DistinctMode::Hll
+            || estimated.distinct_mode() != DistinctMode::Hll
+            || estimated.deployment_revision() != Some(self.revision())
+            || estimated.rule_id() != self.rule_id()
+            || estimated
+                .source
+                .as_ref()
+                .is_none_or(|s| s.window != interval.window())
+        {
+            return Err(DeploymentError::ConfirmationContext);
+        }
+        let mut draft = self.prepare_mode(
+            source,
+            interval,
+            DistinctMode::Exact,
+            estimated.original_event_column.as_deref(),
+        )?;
+        if draft.source_id() != estimated.source_id()
+            || draft.evaluation_time_micros != estimated.evaluation_time_micros()
+        {
+            return Err(DeploymentError::ConfirmationContext);
+        }
+        draft.confirmation_of = Some(*estimated.fingerprint());
+        Ok(draft)
     }
 }

@@ -2,7 +2,9 @@
 
 This describes the supported Antalya integration, not universal Sigma compliance.
 A parsed rule is executable only after its schema, conversion, source and runtime
-checks succeed. Unsupported or ambiguous cases are refused rather than approximated.
+checks succeed. Unsupported or ambiguous cases are refused. `value_count` uses
+explicitly marked HLL estimation by default; select `distinct_mode=exact` for
+strict cardinality comparisons. See the [cardinality policy](optimizations.md#distinct-cardinality-policy).
 
 | Area | Supported behavior | Conditions and limits |
 | --- | --- | --- |
@@ -151,6 +153,13 @@ Wildcard patterns use the evaluator's distinct Unicode regex case-fold semantics
 These guarantees are qualified on the pinned engine. Wildcards retain a compact
 SQL representation; explicit `re` patterns keep their separate translation limits.
 
+`value_count` defaults to hybrid-HLL estimation (`distinct_mode=hll`). Strict
+cardinality comparisons against the evaluator use `distinct_mode=exact`.
+Estimation preserves the following key rules but can change threshold decisions,
+including dependent alerts and suppression/reset trajectories. Estimated outputs
+are marked; confirmation requires full exact replay of the retained source/window.
+See [cardinality guarantees](optimizations.md#distinct-cardinality-policy).
+
 Grouping excludes missing, null and container values. Distinct counts exclude
 missing and container values, but include a whole-field null as the key `null`.
 The string `"null"` shares that key. These semantics apply to JSON-text
@@ -281,11 +290,10 @@ time. A large valid rule can exceed those operational limits. See the detailed
 
 The [supplied SQL corpus](../scripts/clickhouse-corpus/README.md) is already a
 checked-in fixture derived from `sql_and_sql_mv`. Its 300 predicates and regression
-cases are the existing baseline; remaining functional limitations concern rule
-execution and data semantics, not obtaining a replacement dataset.
+cases exercise SQL execution and data semantics with generated control events.
 
-The executable matrix compares independent expected results with the pinned Rust
-evaluator and actual Antalya SQL. Engine guard tests check explicit refusals;
+The executable matrix uses `distinct_mode=exact` and compares independent expected
+results with the pinned Rust evaluator and actual Antalya SQL. Engine guard tests check explicit refusals;
 runner fixtures separately test transport, authorization and retained sources.
 Passing these tests does not establish production throughput or arbitrary
 late-arrival semantics. The [pinned pySigma/Elasticsearch comparison](performance.md)

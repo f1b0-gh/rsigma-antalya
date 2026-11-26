@@ -252,7 +252,12 @@ fn session_history_is_part_of_retained_revision_and_manifest_version() -> Result
     c.origin = 20_000_000;
     c.cadence = 5_000_000;
     c.session_history = Some(0);
-    let deployment = Deployment::compile(c.clone(), &yaml)?;
+    let deployment = Deployment::compile_with_distinct_mode(
+        c.clone(),
+        &yaml,
+        rsigma_antalya_runner::CorrelationOutput::WindowAggregates,
+        rsigma_antalya_runner::DistinctMode::Exact,
+    )?;
     let saved = deployment.encode()?;
     let mut value: serde_json::Value = serde_json::from_slice(&saved)?;
     assert_eq!(value["version"], 2);
@@ -260,7 +265,13 @@ fn session_history_is_part_of_retained_revision_and_manifest_version() -> Result
     assert_eq!(deployment.revision(), restored.revision());
     c.session_history = Some(-1);
     assert_ne!(
-        Deployment::compile(c, &yaml)?.revision(),
+        Deployment::compile_with_distinct_mode(
+            c,
+            &yaml,
+            rsigma_antalya_runner::CorrelationOutput::WindowAggregates,
+            rsigma_antalya_runner::DistinctMode::Exact
+        )?
+        .revision(),
         deployment.revision()
     );
     value["version"] = serde_json::json!(1);

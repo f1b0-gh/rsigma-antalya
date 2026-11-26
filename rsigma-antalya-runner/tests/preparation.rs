@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
+    Data(#[from] rsigma_data::Error),
+    #[error(transparent)]
     Parser(#[from] rsigma_parser::SigmaParserError),
     #[error(transparent)]
     Prepare(#[from] Error),
@@ -549,6 +551,45 @@ fn explicit_query_parser_bound_is_enforced_before_authorization() -> Result<(), 
     assert!(
         std::error::Error::source(&error)
             .is_some_and(|cause| cause.downcast_ref::<std::num::ParseIntError>().is_some())
+    );
+    Ok(())
+}
+
+#[test]
+fn approximate_distinct_is_prepared_with_explicit_provenance() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(
+        &CORRELATION_RULES
+            .replace("type: event_count", "type: value_count")
+            .replace("condition: {gte: 2}", "condition: {field: Value, gte: 2}"),
+    )?;
+    let prepared = prepare(&rules, backend(), BTreeMap::new())?;
+    let query = prepared
+        .iter()
+        .find(|q| q.rule_id() == "49f487da-7466-4025-9ee0-55ac847e418d")
+        .ok_or(TestError::Missing)?;
+    assert!(query.sql().contains("uniqCombined64(17)("));
+    Ok(())
+}
+
+#[test]
+fn approximate_distinct_qualification_keeps_supported_contracts() -> Result<(), TestError> {
+    let rules = rsigma_parser::parse_sigma_yaml(
+        &CORRELATION_RULES
+            .replace("type: event_count", "type: value_count")
+            .replace("condition: {gte: 2}", "condition: {field: User, gte: 2}"),
+    )?;
+    let contract = rsigma_data::Contract::from_json(br#"{"version":1,"dataset":"test","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"E","type":"string"},"User":{"path":["User"],"column":"User","type":"string"}}}"#)?;
+    let columns = BTreeMap::from([
+        ("E".into(), "String".into()),
+        ("User".into(), "String".into()),
+        ("timestamp".into(), "DateTime64(6, 'UTC')".into()),
+        ("event_id".into(), "String".into()),
+    ]);
+    let qualified = rsigma_data::qualify(&contract, &rules, &columns, backend())?;
+    assert!(
+        qualified.report().is_compatible(),
+        "{:?}",
+        qualified.report()
     );
     Ok(())
 }

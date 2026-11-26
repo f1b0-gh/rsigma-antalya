@@ -34,6 +34,7 @@ Pass options via `-O key=value`. Unknown keys are ignored.
 
 | Option | Default | Effect |
 |--------|---------|--------|
+| `distinct_mode` | `hll` | `value_count` uses hybrid `uniqCombined64(17)`; `exact` uses `uniqExact`. Event and temporal identity counts stay exact. Estimated dependencies propagate provenance; [exact confirmation](optimizations.md#distinct-cardinality-policy) requires full replay. |
 | `table` | `security_events` | Events table. Quoted as one identifier, so an Iceberg table name such as `security.windows` stays whole. Overridden by pipeline `set_state` (`table`) and the per-rule `clickhouse.table` custom attribute. |
 | `database` | unset | Database qualifying the table (`database.table`), typically a `DataLakeCatalog` database on Antalya. Overridden by pipeline state (`database`, or `schema`) and the `clickhouse.database` custom attribute. |
 | `timestamp_field` | `timestamp` | `DateTime`/`DateTime64` column used by correlation windows. |
@@ -50,14 +51,14 @@ Pass options via `-O key=value`. Unknown keys are ignored.
 | `keyword_field` | unset | Column searched by keyword detections, such as a raw `message` column; see [Keywords](#keywords). |
 | `object_storage_cluster` | unset | Antalya swarm cluster: appends `SETTINGS object_storage_cluster = '<name>'` so scans of Iceberg/Parquet data run on the swarm. |
 | `settings` | unset | Extra query settings as comma-separated `name=value` pairs, for example `settings=use_iceberg_metadata_files_cache=1,max_threads=8`. Numbers and booleans are emitted bare, anything else quoted. Setting names must be identifiers. |
-| `alert_table` | unset | Target table of the [`materialized_view`](#materializedview) format (`TO <table>`). |
+| `alert_table` | unset | Target table of the [`materialized_view`](#materialized_view) format (`TO <table>`). |
 | `correlation_method` | unset | `sliding`, `tumbling`, or `session`, overriding each correlation rule's own `window`. |
 | `gap` | unset | Default session gap (for example `5m`) when a session window is requested and the rule declares none. |
 | `allow_approximate_session` | `false` | Explicitly permit session SQL that drops oversized sessions instead of splitting them. This approximation is unsuitable for publishing qualified alerts. |
 
 Identifiers that are not plain (`[A-Za-z_][A-Za-z0-9_]*`) are backtick-quoted with backslash escaping, so any field or table name is safe to emit.
 
-Malformed evaluation times, gaps, session opt-ins and settings return typed
+Malformed cardinality policies, evaluation times, gaps, session opt-ins and settings return typed
 configuration errors. The compatibility constructor `from_options` retains these
 errors; execution hosts should call `validate_options` before authorization.
 Conversion also checks them, so invalid values never silently select a default.
@@ -175,23 +176,12 @@ iterator stack proportional to nesting depth; it does not clone the matcher tree
 `all` remains outside this rewrite because its terms may match different array
 elements. Small lists retain their previous SQL shape.
 
-A 133-pattern regression shrank from 315,534 SQL bytes to below 32 KiB. All fifteen
-formerly oversized corpus rules now fit the default 256 KiB limit in native and
-JSON modes; the largest checked query is 236,497 bytes. The pinned differential
-passes for 1,588 selected rules in both modes. A separate release-profile probe
-retaining 64 outputs of a 133-pattern suffix rule measured converter peak RSS at
-25,268-25,392 KiB before sharing and 5,424-5,488 KiB after in native mode;
-JSON mode fell from 43,216-43,252 KiB to 5,696-5,760 KiB. On one million
-String rows, tracked server query memory fell from 160,073,490 to 8,415,333 bytes
-(native) and 265,563,080 to 20,955,303 bytes (JSON). Both large-rule variants used
-identically raised parser/AST ceilings so the old oversized query could execute;
-the default-limit corpus gate remains separate.
-
-The small-rule probe shows no demonstrated RSS or throughput gain. These figures
-measure converter process RSS and server query-tracker memory separately; they do
-not establish server process RSS or transport/Arrow buffering costs. The runner's
-`qualification.md` records inputs, build settings, small-input variation, a
-deliberately interrupted slow baseline repeat and the remaining resource gates.
+The maintained large-list regressions check generated SQL size and execution
+under the pinned engine's resource limits. Converter process RSS and server
+query-tracker memory are different measurements; neither establishes transport
+buffering costs or end-to-end runner throughput. See the
+[optimization measurements](optimizations.md#what-the-measurements-establish) for the measured
+large-list gains and their scope.
 
 ### Scalar arrays and schema profiles
 
@@ -505,6 +495,12 @@ publication, not already deduplicated public alerts.
 
 ## Correlations
 
+Physical correlation clocks retain signed microsecond precision and reject
+unsupported types or finer precision. For non-nullable physical columns, a
+schema-constant guard and `CAST` expose compatible time predicates to MergeTree
+primary-key pruning. Nullable logical-clock fallback keeps its separate contract;
+index use still depends on the table's ordering and predicate selectivity.
+
 Rules may declare `rsigma.timestamp_field` to use the evaluator's logical event
 clock. String declarations are processed in collection order (detections, then
 correlations); each new name is prepended to the default priority list
@@ -655,6 +651,8 @@ event time, textual event ID, then referenced detection identity. This is event-
 replay, not reproduction of arbitrary arrival order. A prefix count and a strict
 ASOF lookup below the window's lower endpoint preserve inclusive bounds without
 counting later peers at the same timestamp.
+The lower cutoff uses an explicit saturating Int128 comparison, avoiding the
+pinned Antalya build's compiled `greatest(Int128, Int128)` result defect.
 
 Configure `event_id_field` for replayable alert processing. With it, missing IDs
 and duplicate `(event ID, detection identity)` pairs fail the scan, so hot/cold
@@ -763,8 +761,17 @@ remove runtime resource limits.
 ### Per-trigger correlation output
 
 Use collection conversion with `-f correlation_events` to emit every satisfied
-root evaluation, for ordinary correlations and chains. All eight correlation
-kinds and sliding/tumbling/session windows use the same bounded replay.
+root evaluation, for ordinary correlations and chains. Direct sliding event counts
+without active runtime controls, retention, evidence or event display use prefix
+counts and strict ASOF subtraction. They preserve replay's complete dispatch
+order, output columns, identity validation and 4096-input group ceiling.
+Other profiles use bounded replay, including chained inputs, distinct/numeric/
+temporal correlations and tumbling/session windows.
+Explicit join algorithms outside `hash` and `full_sorting_merge` also retain
+replay; this choice survives transferring settings to the execution host.
+Hosts using a non-default join policy must pass that policy in backend settings.
+The runner requests complete contribution evidence for publishable correlations;
+this direct-count specialization does not apply to that output contract.
 The format requires a fixed `as_of_unix_micros`, an `event_id_field` and complete
 preceding source history. Rows after the fixed clock are excluded before replay.
 Detection queries retain their ordinary SELECT output.
@@ -881,6 +888,9 @@ see the [runner](../rsigma-antalya-runner/README.md#scheduled-sessions-and-filte
 
 ## Numeric SQL specialization
 
+The [optimization overview](optimizations.md) connects maintained rewrites to
+their activation conditions, fallbacks and measured results.
+
 Numeric predicates keep integer and floating literal intent through SQL rendering.
 Native scalar comparisons avoid singleton array/lambda bindings. Homogeneous integer
 equality lists use exact Int128 set membership when the physical source is integer;
@@ -905,6 +915,17 @@ Text predicates, correlation keys and the default flat scalar field-reference
 path then omit impossible floating-point formatting. Canonical typed field
 references retain their separate Dynamic normalization. Float, JSON, arrays and explicit field-state profiles
 retain their general normalization.
+
+Direct single-field `value_count` checkpoints with sliding/tumbling windows
+preserve native plain Int/UInt8–64 or Bool keys when scalar qualification proves
+the domain. The selected distinct mode uses explicit `uniqCombined64(17)` (default)
+or `uniqExact` (`distinct_mode=exact`), independently of the server's
+`count_distinct_implementation` setting, and retains schema-drift refusals and
+contribution evidence. Nullable/LowCardinality wrappers, floats, JSON, arrays,
+optional/state-tagged fields, multi-field keys, sessions, per-trigger outputs and
+chains keep canonical keys. Native-key specialization preserves distinct equality; estimation is a separate policy
+(see [cardinality guarantees and confirmation](optimizations.md#distinct-cardinality-policy));
+source preflight remains required even for empty inputs.
 
 For qualified String columns, identity casts retain the original column in the
 analyzed expression. Plain `contains` uses escaped `LIKE` on that column (or

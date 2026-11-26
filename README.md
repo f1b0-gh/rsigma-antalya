@@ -35,21 +35,17 @@ cargo run --locked --manifest-path tests/sigma-execution/Cargo.toml -- \
 
 The output directory must be new. See [test details](tests/sigma-execution/README.md).
 
-The [execution contract](docs/execution-contract.md) defines occurrence identity,
-window clocks, replay policies and acknowledgement boundaries.
-The [completeness audit](docs/completeness.md) records each source occurrence's
-stage outcomes and verified replay selections; [open issues](docs/known-issues.md)
-retain observed failures and qualification limits.
-For a real streaming-versus-SQL interface campaign, see the
-[pipeline comparison](tests/pipeline-comparison/README.md). The separate
-[Promise recovery experiment](experimental/promise-recovery/README.md) tests
-checkpoint gaps, durable replay and duplicate alert delivery.
+The [execution contract](docs/execution-contract.md),
+[completeness audit](docs/completeness.md) and [qualification limits](docs/known-issues.md)
+define source coverage, replay and publication guarantees.
 
 ## Results and limits
 
 - Detection predicates, nested events, count/numeric/temporal correlations,
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
-- Correctness matrix: **2,302 executable SQL profiles and 2 expected refusals** across
+- Distinct counts use hybrid HyperLogLog by default; `distinct_mode=exact` selects
+  exact cardinality. [Guarantees and measured impact](docs/optimizations.md#distinct-cardinality-policy).
+- Correctness matrix (exact mode): **2,302 executable SQL profiles and 2 expected refusals** across
   **1,180 fixtures**, plus targeted recursive-array, clock, source-state and replay regressions.
   Real HTTP and Iceberg fixtures verify retained sources, alert identities and
   evidence. The SQL/daemon comparison retains six explicit periodic coverage gaps.
@@ -58,12 +54,33 @@ checkpoint gaps, durable replay and duplicate alert delivery.
   correlation output supports suppression/reset, per-group retention, original-event
   display and microsecond clocks. See the
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).
-- The [hot MergeTree comparison with pySigma/Elasticsearch](docs/performance.md)
-  measures qualified scalar/numeric SQL, actual inverted-index use and complete
-  correlation buckets up to one million events. Results distinguish indexed
-  search from full scans and retain non-equivalent reference routes as exclusions.
-  Physical layouts, shared scans and incremental state remain in the
-  [experimental laboratory](experimental/sql-performance/README.md); replay
-  double counting blocks promotion of the append-count prototype.
+
+## Performance summary
+
+**Hot MergeTree, 1 million events, 4 GiB and 2 CPUs per engine.** Client median
+milliseconds (HTTP and decoding included), two fresh sessions A / B; RSigma uses
+qualified scalar columns without a text index. Detection returns counts;
+correlations return complete bucket/group/count results.
+
+| Workload | RSigma | pySigma → ES\|QL | pySigma → Lucene |
+|---|---:|---:|---:|
+| Substring detection | 45.83 / 50.61 | 70.82 / 62.62 | 29.97 / 25.99 |
+| Event count | 121.21 / 384.23 | 134.94 / 333.05 | — |
+| Distinct count | 198.66 / 137.13 (exact) | 215.44 / 129.24 (HLL++) | — |
+
+All displayed routes match the fixture oracle; ES\|QL distinct is approximate
+in general. Shared-host variation reverses some rankings, so these results do
+not establish a universal winner. Distinct uses a separate measurement cohort.
+
+In a separate **server-time** probe with 1 million unique values, HLL reduces
+**241 → 163 ms** and query memory **48.55 → 4.26 MB**, with **0.1148% observed
+error**. At 2,500 distinct values per group it takes 136 ms versus 125 ms exact:
+the gain is not universal, and observed error is not a guaranteed bound.
+
+These measurements cover hot queries, not Iceberg or end-to-end runner throughput.
+See [methodology and full comparisons](docs/performance.md) and
+[optimizations, eligibility and exact confirmation](docs/optimizations.md).
+Physical layouts, shared scans and incremental state remain
+[experimental](experimental/sql-performance/README.md).
 
 MIT — [LICENSE](LICENSE). Regular code updates; no packaged releases.
