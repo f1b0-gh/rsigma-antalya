@@ -34,6 +34,7 @@ Pass options via `-O key=value`. Unknown keys are ignored.
 
 | Option | Default | Effect |
 |--------|---------|--------|
+| `distinct_mode` | `hll` | `value_count` uses hybrid `uniqCombined64(17)`; `exact` uses `uniqExact`. Event and temporal identity counts stay exact. Estimated dependencies propagate provenance; [exact confirmation](optimizations.md#distinct-cardinality-policy) requires full replay. |
 | `table` | `security_events` | Events table. Quoted as one identifier, so an Iceberg table name such as `security.windows` stays whole. Overridden by pipeline `set_state` (`table`) and the per-rule `clickhouse.table` custom attribute. |
 | `database` | unset | Database qualifying the table (`database.table`), typically a `DataLakeCatalog` database on Antalya. Overridden by pipeline state (`database`, or `schema`) and the `clickhouse.database` custom attribute. |
 | `timestamp_field` | `timestamp` | `DateTime`/`DateTime64` column used by correlation windows. |
@@ -57,7 +58,7 @@ Pass options via `-O key=value`. Unknown keys are ignored.
 
 Identifiers that are not plain (`[A-Za-z_][A-Za-z0-9_]*`) are backtick-quoted with backslash escaping, so any field or table name is safe to emit.
 
-Malformed evaluation times, gaps, session opt-ins and settings return typed
+Malformed cardinality policies, evaluation times, gaps, session opt-ins and settings return typed
 configuration errors. The compatibility constructor `from_options` retains these
 errors; execution hosts should call `validate_options` before authorization.
 Conversion also checks them, so invalid values never silently select a default.
@@ -928,11 +929,13 @@ retain their general normalization.
 
 Direct single-field `value_count` checkpoints with sliding/tumbling windows
 preserve native plain Int/UInt8–64 or Bool keys when scalar qualification proves
-the domain. They use explicit `uniqExact`, independently of the server's
+the domain. The selected distinct mode uses explicit `uniqCombined64(17)` (default)
+or `uniqExact` (`distinct_mode=exact`), independently of the server's
 `count_distinct_implementation` setting, and retain schema-drift refusals and
 contribution evidence. Nullable/LowCardinality wrappers, floats, JSON, arrays,
 optional/state-tagged fields, multi-field keys, sessions, per-trigger outputs and
-chains keep canonical keys. This changes representation, not distinct equality;
+chains keep canonical keys. Native-key specialization preserves distinct equality; estimation is a separate policy
+(see [cardinality guarantees and confirmation](optimizations.md#distinct-cardinality-policy));
 source preflight remains required even for empty inputs.
 
 For qualified String columns, identity casts retain the original column in the

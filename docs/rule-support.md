@@ -151,6 +151,13 @@ Wildcard patterns use the evaluator's distinct Unicode regex case-fold semantics
 These guarantees are qualified on the pinned engine. Wildcards retain a compact
 SQL representation; explicit `re` patterns keep their separate translation limits.
 
+`value_count` defaults to hybrid-HLL estimation (`distinct_mode=hll`). Strict
+cardinality comparisons against the evaluator use `distinct_mode=exact`.
+Estimation preserves the following key rules but can change threshold decisions,
+including dependent alerts and suppression/reset trajectories. Estimated outputs
+are marked; confirmation requires full exact replay of the retained source/window.
+See [cardinality guarantees](optimizations.md#distinct-cardinality-policy).
+
 Grouping excludes missing, null and container values. Distinct counts exclude
 missing and container values, but include a whole-field null as the key `null`.
 The string `"null"` shares that key. These semantics apply to JSON-text

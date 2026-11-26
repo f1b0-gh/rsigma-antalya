@@ -58,7 +58,7 @@ per-trigger sliding counts.
 
 ## Native exact distinct
 
-Direct single-field `value_count` now retains qualified plain integer/Bool keys
+With `distinct_mode=exact`, direct single-field `value_count` retains qualified plain integer/Bool keys
 instead of rendering them as strings before hashing. The observed plan changes
 from `uniqExact(String)` to `uniqExact(Int64)`; valid-schema guards reduce to
 identity casts. `uniqExact` is explicit, so the specialized route remains exact
@@ -282,3 +282,11 @@ Puffin lake pruning. RSigma does not currently depend on it. Its ASCII-derived
 views are not interchangeable with Sigma Unicode semantics, and its multi-rule
 benchmark uses another engine version, mapping and resource profile. Reusing those
 mechanisms requires preserving RSigma's exact predicates and occurrence contracts.
+
+## Cardinality modes
+
+The maintained pySigma comparison explicitly uses `distinct_mode=exact` for
+RSigma. Production conversion defaults to hybrid HyperLogLog for `value_count`.
+The [separate cardinality probe](optimizations.md#distinct-cardinality-policy)
+reports estimate error and memory as well as latency; its results must not be
+substituted into the exact comparison or interpreted as Iceberg performance.

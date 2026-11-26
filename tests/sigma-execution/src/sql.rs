@@ -7,6 +7,8 @@ use std::collections::HashMap;
 pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
     let collection = rsigma_parser::parse_sigma_yaml(&case.rule)?;
     let mut options: HashMap<String, String> = case.options.clone().into_iter().collect();
+    // Differential oracle requires exact cardinality, independently of the production default.
+    options.insert("distinct_mode".into(), "exact".into());
     options.insert("table".into(), "events".into());
     options.insert("event_id_field".into(), "id".into());
     options.insert(

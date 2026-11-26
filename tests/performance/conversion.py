@@ -76,6 +76,7 @@ def convert(
         request = dict(
             rules=case.rule(),
             options=dict(
+                distinct_mode="exact",
                 table="events",
                 event_id_field="id",
                 timestamp_field="@timestamp",

@@ -875,3 +875,71 @@ fn conflicting_prebound_scalar_schema_is_rejected() -> TestResult {
     ));
     Ok(())
 }
+
+#[test]
+fn distinct_estimate_policy_is_qualified_without_losing_provenance() -> TestResult {
+    use rsigma_convert::backends::clickhouse::DistinctMode;
+    let yaml = format!(
+        "{RULE}---\ntitle: distinct\nname: distinct\ncorrelation: {{type: value_count, rules: [a], timespan: 10s, condition: {{field: User, gte: 1}}}}\n---\ntitle: parent\ncorrelation: {{type: event_count, rules: [distinct], timespan: 10s, condition: {{gte: 1}}}}\n"
+    );
+    for mode in [DistinctMode::Hll, DistinctMode::Exact] {
+        let mut backend = backend();
+        backend.distinct_mode = mode;
+        let q = qualify(
+            &contract(false)?,
+            &rsigma_parser::parse_sigma_yaml(&yaml)?,
+            &schema(),
+            backend,
+        )?;
+        assert!(q.report().is_compatible(), "{:?}", q.report());
+        assert_eq!(q.report().version, if mode.is_exact() { 1 } else { 2 });
+        for row in &q.report().rules {
+            assert_eq!(
+                row.distinct_mode,
+                if row.rule == "distinct" || row.rule == "parent" {
+                    mode
+                } else {
+                    DistinctMode::Exact
+                }
+            );
+        }
+        let (mapped, backend) = q
+            .into_executable()
+            .map_err(|r| TestError::Qualification(Box::new(r)))?;
+        assert_eq!(backend.distinct_mode, mode);
+        let result = rsigma_convert::convert_collection(&backend, &mapped, &[], "default")?;
+        assert!(result.errors.is_empty());
+        assert_eq!(
+            result
+                .queries
+                .iter()
+                .filter(|q| !q.warnings.is_empty())
+                .count(),
+            if mode.is_exact() { 0 } else { 1 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn same_titles_do_not_transfer_estimate_provenance() -> TestResult {
+    use rsigma_convert::backends::clickhouse::DistinctMode;
+    let yaml = format!(
+        "{RULE}---\ntitle: shared\nname: distinct\ncorrelation: {{type: value_count, rules: [a], timespan: 10s, condition: {{field: User, gte: 1}}}}\n---\ntitle: shared\nname: independent\nlogsource: {{category: test}}\ndetection: {{s: {{E: attack}}, condition: s}}\n"
+    );
+    let q = qualify(
+        &contract(false)?,
+        &rsigma_parser::parse_sigma_yaml(&yaml)?,
+        &schema(),
+        backend(),
+    )?;
+    assert!(q.report().is_compatible(), "{:?}", q.report());
+    let independent = q
+        .report()
+        .rules
+        .iter()
+        .find(|r| r.rule == "independent")
+        .ok_or(TestError::Missing("independent rule"))?;
+    assert_eq!(independent.distinct_mode, DistinctMode::Exact);
+    Ok(())
+}

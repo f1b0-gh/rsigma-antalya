@@ -115,7 +115,12 @@ impl From<antalya_rs::Error> for Error {
     }
 }
 
+pub use rsigma_convert::backends::clickhouse::DistinctMode;
+
 pub struct PreparedSelect {
+    distinct_mode: DistinctMode,
+    confirmation_of: Option<[u8; 32]>,
+    original_event_column: Option<String>,
     deployment: Option<Arc<deployment::Binding>>,
     sql: String,
     query_id: String,
@@ -130,6 +135,9 @@ pub struct PreparedSelect {
 
 /// Immutable approved SELECT, with the rule identity retained for its result.
 pub struct ApprovedSelect {
+    distinct_mode: DistinctMode,
+    confirmation_of: Option<[u8; 32]>,
+    original_event_column: Option<String>,
     deployment: Option<Arc<deployment::Binding>>,
     request: AuthorizedRequest,
     endpoint: Endpoint,
@@ -141,6 +149,13 @@ pub struct ApprovedSelect {
 }
 
 impl ApprovedSelect {
+    /// Actual output accuracy, including estimated dependencies.
+    pub fn distinct_mode(&self) -> DistinctMode {
+        self.distinct_mode
+    }
+    pub fn confirmation_of(&self) -> Option<&[u8; 32]> {
+        self.confirmation_of.as_ref()
+    }
     pub fn deployment_revision(&self) -> Option<&str> {
         self.deployment.as_ref().map(|d| d.revision.as_str())
     }
@@ -180,6 +195,13 @@ impl fmt::Debug for PreparedSelect {
 }
 
 impl PreparedSelect {
+    /// Actual output accuracy, including estimated dependencies.
+    pub fn distinct_mode(&self) -> DistinctMode {
+        self.distinct_mode
+    }
+    pub fn confirmation_of(&self) -> Option<&[u8; 32]> {
+        self.confirmation_of.as_ref()
+    }
     pub fn deployment_revision(&self) -> Option<&str> {
         self.deployment.as_ref().map(|d| d.revision.as_str())
     }
@@ -280,6 +302,13 @@ impl PreparedSelect {
                 field(&mut hash, value.as_bytes())?;
             }
         }
+        if self.distinct_mode == DistinctMode::Hll {
+            hash.update(b"distinct-combined64-17-v1");
+        }
+        if let Some(original) = self.confirmation_of {
+            hash.update(b"exact-confirmation-v1");
+            hash.update(original);
+        }
         let fingerprint = hash.finalize().into();
         let mut query = Query::new(self.sql, self.query_id)?;
         if let Some(database) = self.database {
@@ -295,6 +324,9 @@ impl PreparedSelect {
             query = query.parameter(&name, value)?;
         }
         Ok(ApprovedSelect {
+            distinct_mode: self.distinct_mode,
+            confirmation_of: self.confirmation_of,
+            original_event_column: self.original_event_column,
             deployment: self.deployment,
             endpoint: endpoint.clone(),
             source: self.source,
@@ -488,8 +520,15 @@ pub fn prepare_with_output(
     let mut prepared = Vec::with_capacity(output.queries.len());
     let mut total_sql_bytes = 0_usize;
     for mut result in output.queries {
-        if !result.warnings.is_empty() {
-            return Err(Error::ConversionWarning);
+        let mut distinct_mode = DistinctMode::Exact;
+        for warning in &result.warnings {
+            if backend.distinct_mode == DistinctMode::Hll
+                && warning == rsigma_convert::backends::clickhouse::DISTINCT_ESTIMATE_WARNING
+            {
+                distinct_mode = DistinctMode::Hll;
+            } else {
+                return Err(Error::ConversionWarning);
+            }
         }
         let rule_id = result
             .rule_id
@@ -510,6 +549,9 @@ pub fn prepare_with_output(
         )?;
         statement::validate(&sql)?;
         prepared.push(PreparedSelect {
+            distinct_mode,
+            confirmation_of: None,
+            original_event_column: backend.correlation_event_field.clone(),
             deployment: None,
             source: None,
             profile: None,

@@ -21,13 +21,60 @@ converter. Sigma literals alone do not establish physical column types.
 | Visible timestamp column | Conversion wrappers that prevent key pruning | The identity cast folds for matching non-null microsecond UTC timestamps. Other admitted timestamp precisions/time zones retain conversion. The table's ordering determines whether pruning helps. |
 | Compiled window cutoff | Incorrect saturating arithmetic on the pinned engine's JIT path | Conditional saturation preserves inclusive bounds with expression compilation enabled. This is a correctness prerequisite, not a reason to disable compilation globally. |
 | Direct sliding event counts | Repeated replay-array growth and copying | Prefix counts plus strict ASOF subtraction for direct stateless `event_count`, without evidence/display/retention controls. Input caps, timestamp ties and occurrence identity remain checked. Chained/stateful/evidence outputs retain replay. |
-| Native exact distinct keys | Integer-to-string conversion and string hashing | Direct single-field `value_count`, sliding or tumbling checkpoint output, observed plain Int/UInt8–64 or Bool. Uses `uniqExact`; fixed output types and explicit drift refusal protect UNION inputs. Nullable/wrapped, floating, JSON, optional/state-tagged, multi-field, session and per-trigger/chained profiles retain canonical keys. Direct contribution evidence remains available. |
+| Native distinct keys | Integer-to-string conversion and string hashing | Direct single-field `value_count`, sliding or tumbling checkpoint output, observed plain Int/UInt8–64 or Bool. Uses the selected distinct mode; fixed output types and explicit drift refusal protect UNION inputs. Nullable/wrapped, floating, JSON, optional/state-tagged, multi-field, session and per-trigger/chained profiles retain canonical keys. Direct contribution evidence remains available. |
 
 Detailed contracts, public metadata APIs and option names are in the
 [backend reference](clickhouse.md#numeric-sql-specialization). Hosts must forward
 the generated settings on every execution. CLI/MCP conversion without observed
 metadata uses generic SQL; deploying a typed table alone does not activate a
 metadata-dependent specialization.
+
+## Distinct cardinality policy
+
+`distinct_mode=hll` is the default for `value_count`: ClickHouse
+[`uniqCombined64(17)`](https://clickhouse.com/docs/reference/functions/aggregate-functions/uniqCombined64)
+combines a small array, a hash table and HyperLogLog with 64-bit hashes. It uses
+bounded sketch storage at high cardinality. `distinct_mode=exact` selects
+`uniqExact`. Ordinary event counts and temporal rule-identity counts stay exact.
+Both modes preserve the same key normalization, NULL handling, windows and input
+limits. Per-event and chained replay reduce the current queue using the selected
+algorithm; this is not an incremental sketch and does not remove replay costs.
+
+Estimated outputs carry `DISTINCT_ESTIMATE_WARNING`, including parents of estimated
+children. The runner accepts that diagnostic specifically and binds the actual
+mode to the approved request and run descriptor. Other warnings remain refusals.
+Small-set equality does not constitute an exact guarantee: hashing and estimation
+can change threshold decisions in either direction, including reset/suppression
+and downstream trajectories. There is no universal error bound or recall promise.
+Pin the engine, schema and query for reproducible estimates: native integer and
+canonical string keys preserve exact equality but need not produce identical HLL
+estimates. A change of storage representation requires qualification.
+
+Use exact mode for a strict Sigma cardinality oracle. To confirm an estimated run,
+replay the **entire retained source, time window and dependency graph** in exact
+mode, with fresh authorization and a separate logical invocation. Rechecking only
+estimated positives misses possible false negatives. A manifest does not freeze a
+mutable hot table: the host must retain the original source. The runner's
+`Deployment::prepare_exact_confirmation` checks that retained context. Old deployment
+bundles restore exact mode; new bundles bind the selected mode to their revision.
+
+A bounded hot MergeTree probe (one million rows, 2 CPUs, 4 GiB service, two warmups
+and five rotating samples per route) compared `uniqExact`, `uniqCombined64(17)`,
+`uniq` and `uniqHLL12` on identical generated keys and buckets:
+
+| Cardinality profile | Exact median | Combined64 median | Largest observed relative error |
+|---|---:|---:|---:|
+| Repeated small sets | 123 ms | 114 ms | 0% |
+| Four groups of 2,500 values | 125 ms | 136 ms | 0% |
+| One group of 1,000,000 unique values | 241 ms | 163 ms | 0.1148% |
+
+At one million unique values, tracked query memory fell from 48.55 MB to 4.26 MB;
+server user CPU fell from 317 to 253 ms. `uniq` took 191 ms with 0.1943% error;
+`uniqHLL12` took 168 ms but reached 6.32% error on the intermediate profile.
+These observations motivate the hybrid choice, not a universal speedup or error
+bound. This is a hot aggregate measurement, not Iceberg, end-to-end runner
+throughput or a new Elasticsearch comparison. The maintained pySigma comparison
+and differential matrix explicitly request exact mode.
 
 ## What the measurements establish
 
@@ -72,7 +119,7 @@ changes the memory tradeoff and requires independent capacity qualification.
 Elasticsearch's [`COUNT_DISTINCT`](https://www.elastic.co/docs/reference/query-languages/esql/functions-operators/aggregation-functions/count_distinct)
 uses HyperLogLog++. Matching a small fixture does not give it a universal exact
 cardinality guarantee. Exact and approximate routes must be identified separately
-in comparisons; HLL is not activated by the native-key optimization above.
+in comparisons; native-key specialization and estimator choice are independent.
 
 Raw SQL, plans, samples, rejected candidates and execution history belong in
 ignored `local/`; maintained documentation describes the current implementation

@@ -1,5 +1,7 @@
 use crate::{Contract, Error, Result};
-use rsigma_convert::backends::clickhouse::{ClickHouseBackend, TaggedJsonStorage};
+use rsigma_convert::backends::clickhouse::{
+    ClickHouseBackend, DISTINCT_ESTIMATE_WARNING, DistinctMode, TaggedJsonStorage,
+};
 use rsigma_eval::pipeline::{apply_pipelines, apply_pipelines_to_correlation, parse_pipeline};
 use rsigma_parser::{CorrelationCondition, CorrelationType, SigmaCollection};
 use serde::Serialize;
@@ -14,6 +16,9 @@ pub struct Issue {
 pub struct RuleReport {
     pub rule: String,
     pub compatible: bool,
+    /// Cardinality policy for this rule, including its dependencies.
+    #[serde(skip_serializing_if = "DistinctMode::is_exact")]
+    pub distinct_mode: DistinctMode,
     pub fields: BTreeMap<String, String>,
     pub issues: Vec<Issue>,
 }
@@ -378,6 +383,7 @@ fn qualify_output(
         report.rules.push(RuleReport {
             rule: label(id, name, title),
             compatible: true,
+            distinct_mode: DistinctMode::Exact,
             fields: BTreeMap::new(),
             issues: Vec::new(),
         });
@@ -676,7 +682,10 @@ fn qualify_output(
                 }
             }
             for query in output.queries {
-                if !query.warnings.is_empty() {
+                if query.warnings.iter().any(|warning| {
+                    backend.distinct_mode != DistinctMode::Hll
+                        || warning != DISTINCT_ESTIMATE_WARNING
+                }) {
                     for (i, title) in mapped
                         .rules
                         .iter()
@@ -692,9 +701,26 @@ fn qualify_output(
             }
         }
     }
+    // Conversion omits standalone outputs for suppressed children. Seed policy
+    // from the typed rules and propagate through the resolved graph, never titles.
+    if backend.distinct_mode == DistinctMode::Hll {
+        for (offset, rule) in mapped.correlations.iter().enumerate() {
+            if rule.correlation_type == CorrelationType::ValueCount {
+                report.rules[mapped.rules.len() + offset].distinct_mode = DistinctMode::Hll;
+            }
+        }
+    }
     for _ in 0..=dependencies.len() {
         let mut changed = false;
         for (index, deps) in &dependencies {
+            if report.rules[*index].distinct_mode.is_exact()
+                && deps
+                    .iter()
+                    .any(|i| report.rules[*i].distinct_mode == DistinctMode::Hll)
+            {
+                report.rules[*index].distinct_mode = DistinctMode::Hll;
+                changed = true;
+            }
             if deps.iter().any(|i| !report.rules[*i].compatible) && report.rules[*index].compatible
             {
                 report.rules[*index].issue("dependency_incompatible", None);
@@ -704,6 +730,13 @@ fn qualify_output(
         if !changed {
             break;
         }
+    }
+    if report
+        .rules
+        .iter()
+        .any(|rule| rule.distinct_mode == DistinctMode::Hll)
+    {
+        report.version = 2;
     }
     Ok(Qualification {
         report,
