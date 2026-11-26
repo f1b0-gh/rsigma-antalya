@@ -3019,10 +3019,10 @@ index 0000000000000000000000000000000000000000..48fbe9aba5ada04ef5f8d17e00344ee1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..913b5944335a8e52fb6dff8e6259142089547c0a
+index 0000000000000000000000000000000000000000..25d2737a717443187cf656ca9cc45903b8fdf204
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1683 @@
+@@ -0,0 +1,1708 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -3059,6 +3059,7 @@ index 0000000000000000000000000000000000000000..913b5944335a8e52fb6dff8e62591420
 +mod chain_retention;
 +mod chain_runtime;
 +mod chain_temporal;
++mod distinct;
 +
 +pub(super) fn validate_display_dependency(rule: &CorrelationRule) -> Result<()> {
 +    chain_runtime::Runtime::parse(&rule.custom_attributes).map(|_| ())
@@ -3418,11 +3419,19 @@ index 0000000000000000000000000000000000000000..913b5944335a8e52fb6dff8e62591420
 +                _ => self.temporal_sliding(rule, &ctx, &matched, &having),
 +            }
 +        } else {
++            let native_value = if input.is_none() && window != WindowMode::Session {
++                self.native_distinct_value(rule)?
++            } else {
++                None
++            };
 +            let source = match input {
 +                Some(sql) => format!("WITH combined_events AS ({sql}) "),
-+                None => self.combined_events(rule, pipeline_state)?,
++                None => self.combined_events(rule, pipeline_state, native_value.as_deref())?,
 +            };
-+            let (agg, alias) = self.aggregate(rule)?;
++            let (mut agg, alias) = self.aggregate(rule)?;
++            if native_value.is_some() {
++                agg = "uniqExact(__rsigma_value_0)".into();
++            }
 +            let numeric = matches!(
 +                rule.correlation_type,
 +                CorrelationType::ValueSum
@@ -3753,7 +3762,7 @@ index 0000000000000000000000000000000000000000..913b5944335a8e52fb6dff8e62591420
 +    /// Explicit semantic columns give every UNION arm the same order and types.
 +    /// Invalid group keys are excluded just as GroupKey::extract does in eval.
 +    fn normalized_events(&self, rule: &CorrelationRule, state: &PipelineState) -> Result<String> {
-+        self.normalized_events_with_originals(rule, state, &[], false, false)
++        self.normalized_events_with_originals(rule, state, &[], false, false, None)
 +    }
 +
 +    fn normalized_events_with_originals(
@@ -3763,6 +3772,7 @@ index 0000000000000000000000000000000000000000..913b5944335a8e52fb6dff8e62591420
 +        originals: &[(String, bool)],
 +        evidence: bool,
 +        display: bool,
++        native_distinct_value: Option<&str>,
 +    ) -> Result<String> {
 +        let fields = self.value_fields(rule)?;
 +        // ARRAY JOIN of one element establishes one admitted String per source
@@ -3835,10 +3845,13 @@ index 0000000000000000000000000000000000000000..913b5944335a8e52fb6dff8e62591420
 +                ));
 +            }
 +            for (index, field) in fields.iter().enumerate() {
-+                let value = input.correlation_value(
-+                    field,
-+                    rule.correlation_type == CorrelationType::ValueCount,
-+                )?;
++                let value = match native_distinct_value {
++                    Some(value) => value.to_owned(),
++                    None => input.correlation_value(
++                        field,
++                        rule.correlation_type == CorrelationType::ValueCount,
++                    )?,
++                };
 +                columns.push(format!("{value} AS __rsigma_value_{index}"));
 +            }
 +            let identity = match &self.event_id_field {
@@ -3942,10 +3955,22 @@ index 0000000000000000000000000000000000000000..913b5944335a8e52fb6dff8e62591420
 +            .collect()
 +    }
 +
-+    fn combined_events(&self, rule: &CorrelationRule, state: &PipelineState) -> Result<String> {
++    fn combined_events(
++        &self,
++        rule: &CorrelationRule,
++        state: &PipelineState,
++        native_distinct_value: Option<&str>,
++    ) -> Result<String> {
 +        Ok(format!(
 +            "WITH combined_events AS ({}) ",
-+            self.normalized_events(rule, state)?
++            self.normalized_events_with_originals(
++                rule,
++                state,
++                &[],
++                false,
++                false,
++                native_distinct_value
++            )?
 +        ))
 +    }
 +
@@ -4708,10 +4733,10 @@ index 0000000000000000000000000000000000000000..913b5944335a8e52fb6dff8e62591420
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..6850be2b1d71e93e2fe9d0244306a4819430ef49
+index 0000000000000000000000000000000000000000..6cf8064b09273e09c22cd475b1598526dc7d05fd
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,606 @@
 +//! Bounded, deterministic count-alert replay for correlation dependencies.
 +//! Final root aggregates still use the ordinary ClickHouse window strategies.
 +use std::collections::{HashMap, HashSet};
@@ -5170,6 +5195,7 @@ index 0000000000000000000000000000000000000000..6850be2b1d71e93e2fe9d0244306a481
 +                    &self.payload.fields,
 +                    self.payload.evidence,
 +                    self.payload.display,
++                    None,
 +                )?;
 +                // Intermediate replay validates its complete input stream:
 +                // capacity, time/ID validity, detection occurrence uniqueness and
@@ -6424,6 +6450,64 @@ index 0000000000000000000000000000000000000000..ba5df11999830b41864ae0ea2b7429c0
 +                "length(arrayDistinct(arrayMap(t -> t.2, arrayFilter(t -> t.2 IN ({names}), q)))) >= {threshold}"
 +            )
 +        }
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/distinct.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/distinct.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c75a3df1ad76a58686049e8535f461c313aa7d19
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/distinct.rs
+@@ -0,0 +1,52 @@
++//! Exact native keys for qualified, direct single-field cardinality.
++use super::*;
++
++impl ClickHouseBackend {
++    pub(super) fn native_distinct_value(&self, rule: &CorrelationRule) -> Result<Option<String>> {
++        if rule.correlation_type != CorrelationType::ValueCount {
++            return Ok(None);
++        }
++        let [field] = self.value_fields(rule)? else {
++            return Ok(None);
++        };
++        if self.has_json_storage()
++            || self.json_string_field.is_some()
++            || self.json_scope.is_some()
++            || self.array_fields.contains(field)
++            || self.state_fields.contains_key(field)
++            || self.optional_fields.contains(field)
++        {
++            return Ok(None);
++        }
++        let Some(expected) = self.scalar_schema.get(field) else {
++            return Ok(None);
++        };
++        // Canonical rendering is injective within each of these non-null
++        // domains. Nullable/wrapped, floating and mixed keys retain text.
++        if !matches!(
++            expected.as_str(),
++            "Int8"
++                | "Int16"
++                | "Int32"
++                | "Int64"
++                | "UInt8"
++                | "UInt16"
++                | "UInt32"
++                | "UInt64"
++                | "Bool"
++        ) {
++            return Ok(None);
++        }
++        let value = self.state_value(field, Some("__rsigma_source"))?;
++        let expected = str_literal(expected);
++        let matches = format!("toTypeName({value}) = {expected}");
++        let target = format!("if({matches}, {expected}, 'String')");
++        // Valid inputs fold to the native column. On drift both branches have
++        // String type (even for Array/Tuple inputs), so the explicit refusal
++        // wins before the outer cast fixes the type shared by UNION arms.
++        Ok(Some(format!(
++            "CAST(if({matches}, CAST({value}, {target}), CAST(throwIf(NOT ({matches}), \
++             'RSigma: scalar source schema changed'), {target})), {expected})"
++        )))
 +    }
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs b/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs
@@ -15082,10 +15166,10 @@ index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c
                  .into_iter()
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3bf7efeb165b6b8a5ac8b8b2d2d4ea099dae46d4
+index 0000000000000000000000000000000000000000..770e655552d6b1c21a6fbaca97a278deae4fb16d
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2745 @@
+@@ -0,0 +1,2748 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -17831,6 +17915,9 @@ index 0000000000000000000000000000000000000000..3bf7efeb165b6b8a5ac8b8b2d2d4ea09
 +    }
 +    Ok(())
 +}
++
++#[path = "clickhouse_regressions/distinct_native.rs"]
++mod distinct_native;
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/assertions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/assertions.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..e725259dea18dd10f89b2a77ac0c5489390aa485
@@ -19958,6 +20045,275 @@ index 0000000000000000000000000000000000000000..8adf23d4fcc5c533286de578b1fd1c60
 +            .all(|query| !query.contains(" SETTINGS "))
 +    );
 +    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/distinct_native.rs b/crates/rsigma-convert/tests/clickhouse_regressions/distinct_native.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a92fbc57d3796070c93a32215533b437db24086c
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/distinct_native.rs
+@@ -0,0 +1,263 @@
++use super::*;
++use std::collections::BTreeMap;
++
++fn rule(window: &str, fields: &str) -> String {
++    let gap = if window == "session" { ", gap: 3s" } else { "" };
++    format!(
++        "title: source\nname: source\nlogsource: {{category: test}}\ndetection: {{s: {{E: a}}, condition: s}}\n---\ntitle: distinct\ncorrelation: {{type: value_count, rules: [source], group-by: [User], timespan: 10s, window: {window}{gap}, condition: {{field: {fields}, gte: 1}}}}"
++    )
++}
++
++fn query(
++    yaml: &str,
++    ty: Option<&str>,
++    format: &str,
++    options: &[(&str, &str)],
++) -> TestResult<String> {
++    let opts: HashMap<String, String> = [
++        ("table", "events"),
++        ("event_id_field", "id"),
++        ("as_of_unix_micros", "108000000"),
++    ]
++    .into_iter()
++    .chain(options.iter().copied())
++    .map(|(k, v)| (k.into(), v.into()))
++    .collect();
++    let mut backend = ClickHouseBackend::from_options(&opts);
++    let mut schema = BTreeMap::from([
++        ("E".into(), "String".into()),
++        ("User".into(), "String".into()),
++    ]);
++    if let Some(ty) = ty {
++        schema.insert("Value".into(), ty.into());
++    }
++    backend.set_scalar_schema(&schema);
++    let collection = parse_sigma_yaml(yaml)?;
++    assert!(
++        collection.diagnostics.is_empty(),
++        "{:?}",
++        collection.diagnostics
++    );
++    assert_eq!(collection.correlations.len(), 1);
++    let mut result = convert_collection(&backend, &collection, &[], format)?;
++    if let Some((_, error)) = result.errors.pop() {
++        return Err(error.into());
++    }
++    result
++        .queries
++        .iter()
++        .find(|q| q.rule_title == "distinct")
++        .and_then(|q| q.queries.first())
++        .cloned()
++        .ok_or(TestError::Missing("distinct SQL"))
++}
++
++#[test]
++fn observed_integer_distinct_avoids_string_keys() -> TestResult<()> {
++    for ty in [
++        "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Bool",
++    ] {
++        for window in ["sliding", "tumbling"] {
++            let sql = query(&rule(window, "Value"), Some(ty), "default", &[])?;
++            assert!(sql.contains("uniqExact(__rsigma_value_0)"), "{sql}");
++            assert!(
++                !sql.contains("toString(__rsigma_source.`Value`)"),
++                "{ty} {window}: {sql}"
++            );
++            assert!(sql.contains("scalar source schema changed"), "{sql}");
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn distinct_other_domains_and_replay_keep_canonical_keys() -> TestResult<()> {
++    for ty in [
++        "Nullable(Int64)",
++        "Float64",
++        "Dynamic",
++        "Array(Int64)",
++        "LowCardinality(Int64)",
++    ] {
++        let sql = query(&rule("tumbling", "Value"), Some(ty), "default", &[])?;
++        assert!(
++            sql.contains("toString(__rsigma_source.`Value`)") || sql.contains("__rsigma_float"),
++            "{ty}: {sql}"
++        );
++    }
++    for (window, fields, format) in [
++        ("session", "Value", "default"),
++        ("sliding", "Value", "correlation_events"),
++        ("tumbling", "[Value, Other]", "default"),
++    ] {
++        let sql = query(&rule(window, fields), Some("Int64"), format, &[])?;
++        assert!(
++            sql.contains("toString(__rsigma_source.`Value`)"),
++            "{window} {format}: {sql}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_distinct_preserves_endpoints_windows_and_evidence() -> TestResult<()> {
++    for (ty, values, count) in [
++        ("Int8", "'-128','-1','0','127','0'", 4),
++        ("Int16", "'-32768','-1','0','32767','0'", 4),
++        ("Int32", "'-2147483648','-1','0','2147483647','0'", 4),
++        (
++            "Int64",
++            "'-9223372036854775808','-1','0','9007199254740992','9007199254740993','9223372036854775807','0'",
++            6,
++        ),
++        (
++            "UInt64",
++            "'0','9007199254740992','9007199254740993','18446744073709551614','18446744073709551615','0'",
++            5,
++        ),
++        ("Bool", "'0','1','0'", 2),
++    ] {
++        for window in ["sliding", "tumbling"] {
++            let yaml = rule(window, "Value");
++            let sql = query(&yaml, Some(ty), "default", &[])?;
++            let generic = query(&yaml, None, "default", &[])?;
++            let evidence = query(
++                &yaml,
++                Some(ty),
++                "default",
++                &[("correlation_evidence_limit", "32")],
++            )?;
++            let reference = query(
++                &yaml,
++                None,
++                "default",
++                &[("correlation_evidence_limit", "32")],
++            )?;
++            let setup = format!(
++                "CREATE TABLE events(id UInt64,timestamp DateTime64(6,'UTC'),E String,User String,Value {ty}) ENGINE=Memory; INSERT INTO events SELECT number,fromUnixTimestamp64Micro(toInt64(100000000+number*1000000)),'a','Éva',accurateCast([{values}][number+1],'{ty}') FROM numbers(length([{values}]));"
++            );
++            let mut checks = String::new();
++            for compile in [0, 1] {
++                for _ in 0..3 {
++                    checks.push_str(&format!("SELECT User,value_count FROM ({sql}) SETTINGS compile_expressions={compile},min_count_to_compile_expression=0;"));
++                }
++            }
++            checks.push_str(&format!("SELECT User,value_count FROM ({generic});"));
++            assert_eq!(
++                execute(&(setup.clone() + &checks))?,
++                format!("Éva\t{count}\n").repeat(7),
++                "{ty} {window}"
++            );
++            let result = execute(
++                &(setup + &format!("SELECT * FROM ({evidence}); SELECT * FROM ({reference});")),
++            )?;
++            let rows = result.lines().collect::<Vec<_>>();
++            assert_eq!(rows.len(), 2, "{result}");
++            assert_eq!(rows.first(), rows.last(), "{ty} {window}: {result}");
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_distinct_drift_retains_explicit_schema_refusal() -> TestResult<()> {
++    let sql = query(&rule("tumbling", "Value"), Some("Int64"), "default", &[])?;
++    for ty in [
++        "UInt64",
++        "Float64",
++        "String",
++        "Nullable(Int64)",
++        "Array(Int64)",
++        "Tuple(Int64)",
++    ] {
++        match execute(&format!(
++            "SET short_circuit_function_evaluation='disable'; CREATE TABLE events(id UInt64,timestamp DateTime64(6,'UTC'),E String,User String,Value {ty}) ENGINE=Memory; INSERT INTO events(id,timestamp,E,User) VALUES(1,toDateTime64(100,6),'a','g'); {sql};"
++        )) {
++            Err(TestError::Engine { stderr, .. }) => {
++                assert!(is_schema_refusal(&stderr), "{ty}: {stderr}")
++            }
++            Err(error) => return Err(error),
++            Ok(_) => return Err(TestError::Missing("schema drift refusal")),
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_distinct_keeps_union_identity_groups_and_empty_input() -> TestResult<()> {
++    let yaml=rule("tumbling","Value").replace("---\ntitle: distinct", "---\ntitle: other\nname: other\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: distinct").replace("rules: [source]", "rules: [source, other]");
++    let fast = query(
++        &yaml,
++        Some("Int64"),
++        "default",
++        &[("correlation_evidence_limit", "32")],
++    )?;
++    let generic = query(
++        &yaml,
++        None,
++        "default",
++        &[("correlation_evidence_limit", "32")],
++    )?;
++    let setup = "CREATE TABLE events(id UInt64,timestamp DateTime64(6,'UTC'),E String,User String,Value Int64) ENGINE=Memory; INSERT INTO events VALUES (1,toDateTime64(100,6),'a','g',0),(2,toDateTime64(101,6),'a','g',1),(3,toDateTime64(102,6),'a','g',0),(4,toDateTime64(102,6),'a','h',2);";
++    assert_eq!(
++        execute(&format!(
++            "{setup} SELECT User,value_count,length(__rsigma_contributions) FROM ({fast}) ORDER BY User;"
++        ))?,
++        "g\t2\t6\nh\t1\t2\n"
++    );
++    let result = execute(&format!(
++        "{setup} SELECT * FROM ({fast}) ORDER BY User; SELECT * FROM ({generic}) ORDER BY User;"
++    ))?;
++    let rows = result.lines().collect::<Vec<_>>();
++    assert_eq!(rows.len(), 4, "{result}");
++    assert_eq!(rows.get(..2), rows.get(2..), "{result}");
++    for grouped in [true, false] {
++        let yaml = if grouped {
++            rule("sliding", "Value")
++        } else {
++            rule("sliding", "Value").replace("group-by: [User]", "group-by: []")
++        }
++        .replace("gte: 1", "gte: 0");
++        let sql = query(&yaml, Some("Int64"), "default", &[])?;
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE events(id UInt64,timestamp DateTime64(6,'UTC'),E String,User String,Value Int64) ENGINE=Memory; SELECT count() FROM ({sql});"
++            ))?,
++            "0\n"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_distinct_remains_exact_under_approximate_count_setting() -> TestResult<()> {
++    let sql = query(&rule("tumbling", "Value"), Some("Int64"), "default", &[])?;
++    assert_eq!(
++        execute(&format!(
++            "SET count_distinct_implementation='uniqHLL12'; CREATE TABLE events(id UInt64,timestamp DateTime64(6,'UTC'),E String,User String,Value Int64) ENGINE=Memory; INSERT INTO events SELECT number,toDateTime64(100,6),'a','g',toInt64(number) FROM numbers(10000); SELECT value_count FROM ({sql});"
++        ))?,
++        "10000\n"
++    );
++    Ok(())
++}
++
++fn is_schema_refusal(stderr: &str) -> bool {
++    stderr.lines().any(|line| {
++        line.starts_with("Code: 395.")
++            && line.contains("DB::Exception: RSigma: scalar source schema changed")
++            && line.contains("(FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)")
++    })
++}
++
++#[test]
++fn schema_refusal_diagnostic_rejects_query_echo() {
++    let stderr = "Code: 386. DB::Exception: There is no supertype. (NO_COMMON_TYPE)\n(query: SELECT throwIf(0, 'RSigma: scalar source schema changed');)\n";
++    assert!(
++        !is_schema_refusal(stderr),
++        "query echo is not the exception cause"
++    );
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
 new file mode 100644

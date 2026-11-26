@@ -898,6 +898,9 @@ see the [runner](../rsigma-antalya-runner/README.md#scheduled-sessions-and-filte
 
 ## Numeric SQL specialization
 
+The [optimization overview](optimizations.md) connects maintained rewrites to
+their activation conditions, fallbacks and measured results.
+
 Numeric predicates keep integer and floating literal intent through SQL rendering.
 Native scalar comparisons avoid singleton array/lambda bindings. Homogeneous integer
 equality lists use exact Int128 set membership when the physical source is integer;
@@ -922,6 +925,15 @@ Text predicates, correlation keys and the default flat scalar field-reference
 path then omit impossible floating-point formatting. Canonical typed field
 references retain their separate Dynamic normalization. Float, JSON, arrays and explicit field-state profiles
 retain their general normalization.
+
+Direct single-field `value_count` checkpoints with sliding/tumbling windows
+preserve native plain Int/UInt8–64 or Bool keys when scalar qualification proves
+the domain. They use explicit `uniqExact`, independently of the server's
+`count_distinct_implementation` setting, and retain schema-drift refusals and
+contribution evidence. Nullable/LowCardinality wrappers, floats, JSON, arrays,
+optional/state-tagged fields, multi-field keys, sessions, per-trigger outputs and
+chains keep canonical keys. This changes representation, not distinct equality;
+source preflight remains required even for empty inputs.
 
 For qualified String columns, identity casts retain the original column in the
 analyzed expression. Plain `contains` uses escaped `LIKE` on that column (or

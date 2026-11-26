@@ -62,7 +62,8 @@ checkpoint gaps, durable replay and duplicate alert delivery.
   measures qualified scalar/numeric SQL, actual inverted-index use and complete
   correlation buckets up to one million events. Results distinguish indexed
   search from full scans and retain non-equivalent reference routes as exclusions.
-  Physical layouts, shared scans and incremental state remain in the
+  See the [optimization overview](docs/optimizations.md) for activation conditions
+  and semantic boundaries. Physical layouts, shared scans and incremental state remain in the
   [experimental laboratory](experimental/sql-performance/README.md); replay
   double counting blocks promotion of the append-count prototype.
 
