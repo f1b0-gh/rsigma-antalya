@@ -154,3 +154,7 @@ belong to the functional [support matrix](rule-support.md), not these timings.
 These results do not measure Iceberg performance, continuous ingestion, concurrency,
 durable replay scheduling or cold starts, and do not recreate the original large
 event dataset discussed in `tests.txt`. There is no universal pySigma parity claim.
+
+The [experimental SQL laboratory](../experimental/sql-performance/README.md)
+measures isolated alternatives, including physical layouts, actual Iceberg and
+SQL/Rust execution. Its narrower prototypes are separate from the results above.

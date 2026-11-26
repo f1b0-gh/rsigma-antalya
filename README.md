@@ -63,6 +63,7 @@ checkpoint gaps, durable replay and duplicate alert delivery.
   19 synthetic cases up to one million events. Paired numeric execution improves
   **2.5×**; the remaining gap to pySigma is about **3×** with generic SQL and
   **2.1–2.4×** with a validated schema. These are fixture results, not production
-  throughput.
+  throughput. The separate [experimental SQL laboratory](experimental/sql-performance/README.md)
+  measures isolated optimization candidates without changing the backend.
 
 MIT — [LICENSE](LICENSE). Regular code updates; no packaged releases.
