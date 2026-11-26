@@ -22,7 +22,7 @@ from conversion import error_record
 def run(args):
     args.output.mkdir(parents=True,exist_ok=False)
     snapshot(args.output)
-    report={'complete':False,'sessions':[],'scope':'39 immutable process-local compile cache; 42 scalar Int64 residual predicate with complete HTTP transfer and Rust subprocess cost'}
+    report={'complete':False,'sessions':[],'query_storage_profile':'hot_mergetree','deployment':'single local query server plus host Rust subprocess; no Iceberg or swarm','scope':'39 immutable process-local compile cache; 42 scalar Int64 residual predicate with complete HTTP transfer and Rust subprocess cost'}
     save(args.output/'metadata.json',{'converter_sha256':hashlib.sha256(args.rust.read_bytes()).hexdigest(),'hybrid_sha256':hashlib.sha256(args.hybrid.read_bytes()).hexdigest(),'sources':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in Path(__file__).parent.iterdir() if p.suffix in ('.py','.rs')}})
     try:
         for session in range(args.sessions):

@@ -58,12 +58,12 @@ checkpoint gaps, durable replay and duplicate alert delivery.
   correlation output supports suppression/reset, per-group retention, original-event
   display and microsecond clocks. See the
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).
-- A [pinned pySigma/Elasticsearch comparison](docs/performance.md) separates
+- A [pinned hot MergeTree comparison with pySigma/Elasticsearch](docs/performance.md) separates
   conversion from actual query execution, with exact result admission and
-  19 synthetic cases up to one million events. Paired numeric execution improves
-  **2.5×**; the remaining gap to pySigma is about **3×** with generic SQL and
-  **2.1–2.4×** with a validated schema. These are fixture results, not production
-  throughput. The separate [experimental SQL laboratory](experimental/sql-performance/README.md)
+  synthetic cases up to one million events. Qualified numeric execution is
+  **2.2–2.3× faster** than the preceding qualified path and within **2–6%** of
+  pySigma ClickHouse on the numeric predicate; mixed lists and correlations
+  retain gaps. These are fixture results, not production throughput. The separate [experimental SQL laboratory](experimental/sql-performance/README.md)
   measures isolated optimization candidates without changing the backend.
 
 MIT — [LICENSE](LICENSE). Regular code updates; no packaged releases.

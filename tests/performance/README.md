@@ -2,6 +2,12 @@
 
 Compare this project's optimized RSigma converter with pinned pySigma backends,
 then execute their generated queries on real Antalya and Elasticsearch services.
+The execution profile is **hot MergeTree**, using one local Antalya server and
+one local Elasticsearch server. This harness does not read Iceberg or dispatch
+queries through an Antalya swarm. Reports identify the storage and deployment
+profiles explicitly. The [experimental laboratory](../../experimental/sql-performance/README.md)
+keeps cold Iceberg and combined hot/cold measurements separate.
+
 Conversion time includes parsing and backend construction. Query time includes
 HTTP and JSON decoding; process startup and ingestion are outside those intervals.
 
