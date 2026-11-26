@@ -347,10 +347,12 @@ evidence without extending the bounds. Empty epochs have NULL anchors and are
 not published because they have no finite closure. Only closures in the scheduled
 half-open interval are published, after allowed lateness. Identity uses the
 session start and grouping keys; the emission time is closure. Retained source
-manifest versions 5/6 and deployment bundle version 2 bind the history origin.
+manifest versions 5/6 bind the history origin. Exact deployment bundles use
+version 2 for session history (version 3 with per-trigger output); HLL deployments
+use version 4 and retain the same history binding.
 Retained hot-copy plans use version 3 and snapshot-retention plans version 2
-when a session origin is present. Non-session bundles retain their existing format. Restart and explicit backfill
-reuse the same interval/source contract. Late events outside the allowed-lateness
+when a session origin is present; plans without a session origin retain their
+existing format. Restart and explicit backfill reuse the same interval/source contract. Late events outside the allowed-lateness
 policy require host reconciliation; this is not an arrival-order streaming engine.
 
 Validated Sigma Filters are expanded before mapping or deployment preparation.

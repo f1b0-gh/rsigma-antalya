@@ -54,11 +54,12 @@ together into this repository, removing superseded patch files only after
 review. Preserve any unexported work in the old `local/upstream/rsigma` checkout
 before replacing it. A clean, reproducible checkout can be removed; retain only
 useful verification evidence under `local/`. Run `prepare` to reconstruct the
-new canonical checkout. This makes the runner and WASM fixture resolve the
-candidate sources at their normal Cargo paths.
+new canonical checkout. This makes the native runner resolve the candidate
+sources at its normal Cargo paths.
 
 Before publishing the pin, run the root README tests, the runner's unit and
-boundary checks, the WASM build/self-test, and the real Antalya engine checks.
+boundary checks and the real Antalya engine checks. Detection and correlation
+run natively; this integration does not maintain a WASM/WASI qualification target.
 For changes to snapshots, projections, deduplication or transport, also run the
 live runner/Iceberg fixtures. Commit the pin, patches and any adapter changes in
 one reviewed Jujutsu change. No release or tag is needed.

@@ -64,23 +64,12 @@ verified the missing stage under a declared evaluation contract.
 **Component:** the explicit `lo-promise-server` binary exercised by the recovery
 fixture; the executable hash is recorded in each report.
 
-The combined S3 recovery campaign can finish its worker/refusal steps and then
-fail the final server shutdown with exit status 1 and
-`service shutdown exceeded five seconds`. This occurred on two unchanged runs.
-An earlier narrower campaign and a later full campaign passed. A later controlled
-reproduction on the split LO tree identified a storage close dependency: the
-default final memtable flush waits for space in L0 when its eight slots are full.
-The same retained failed store times out when closed directly through the KV
-adapter without a Promise actor. Allowing fifteen seconds of background activity
-before shutdown lets another copy close. This establishes the reproduced mechanism;
-it does not assign a cause to every shutdown timeout.
-
-The correction selects a final WAL flush while retaining the engine's shutdown
-sequence. A targeted regression disables compaction, fills L0, and verifies
-exact values, an updated version and a deletion after close/reopen. The test
-fails under the old policy. The fix belongs to the neutral SlateDB adapter in
-LO's split stack; this repository accepts an explicit server binary and does
-not automatically upgrade it. Qualification must record the tested binary hash.
+The recovery fixture accepts an explicit server binary, so shutdown behavior
+depends on that binary's storage adapter. A final memtable flush can wait for L0
+capacity and exceed the five-second shutdown deadline even after worker effects
+have completed. The corrected LO SlateDB adapter selects a final WAL flush;
+this repository does not upgrade the supplied server binary automatically.
+Record its executable hash and verify shutdown with the full S3 campaign.
 
 Reproduction: run `experimental/promise-recovery/s3_compare.py` with its pinned
 RustFS fixture and explicit server binaries. Retain `report.json`, the Promise

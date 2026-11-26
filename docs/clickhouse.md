@@ -51,7 +51,7 @@ Pass options via `-O key=value`. Unknown keys are ignored.
 | `keyword_field` | unset | Column searched by keyword detections, such as a raw `message` column; see [Keywords](#keywords). |
 | `object_storage_cluster` | unset | Antalya swarm cluster: appends `SETTINGS object_storage_cluster = '<name>'` so scans of Iceberg/Parquet data run on the swarm. |
 | `settings` | unset | Extra query settings as comma-separated `name=value` pairs, for example `settings=use_iceberg_metadata_files_cache=1,max_threads=8`. Numbers and booleans are emitted bare, anything else quoted. Setting names must be identifiers. |
-| `alert_table` | unset | Target table of the [`materialized_view`](#materializedview) format (`TO <table>`). |
+| `alert_table` | unset | Target table of the [`materialized_view`](#materialized_view) format (`TO <table>`). |
 | `correlation_method` | unset | `sliding`, `tumbling`, or `session`, overriding each correlation rule's own `window`. |
 | `gap` | unset | Default session gap (for example `5m`) when a session window is requested and the rule declares none. |
 | `allow_approximate_session` | `false` | Explicitly permit session SQL that drops oversized sessions instead of splitting them. This approximation is unsuitable for publishing qualified alerts. |
@@ -176,23 +176,12 @@ iterator stack proportional to nesting depth; it does not clone the matcher tree
 `all` remains outside this rewrite because its terms may match different array
 elements. Small lists retain their previous SQL shape.
 
-A 133-pattern regression shrank from 315,534 SQL bytes to below 32 KiB. All fifteen
-formerly oversized corpus rules now fit the default 256 KiB limit in native and
-JSON modes; the largest checked query is 236,497 bytes. The pinned differential
-passes for 1,588 selected rules in both modes. A separate release-profile probe
-retaining 64 outputs of a 133-pattern suffix rule measured converter peak RSS at
-25,268-25,392 KiB before sharing and 5,424-5,488 KiB after in native mode;
-JSON mode fell from 43,216-43,252 KiB to 5,696-5,760 KiB. On one million
-String rows, tracked server query memory fell from 160,073,490 to 8,415,333 bytes
-(native) and 265,563,080 to 20,955,303 bytes (JSON). Both large-rule variants used
-identically raised parser/AST ceilings so the old oversized query could execute;
-the default-limit corpus gate remains separate.
-
-The small-rule probe shows no demonstrated RSS or throughput gain. These figures
-measure converter process RSS and server query-tracker memory separately; they do
-not establish server process RSS or transport/Arrow buffering costs. The runner's
-`qualification.md` records inputs, build settings, small-input variation, a
-deliberately interrupted slow baseline repeat and the remaining resource gates.
+The maintained large-list regressions check generated SQL size and execution
+under the pinned engine's resource limits. Converter process RSS and server
+query-tracker memory are different measurements; neither establishes transport
+buffering costs or end-to-end runner throughput. See the
+[optimization measurements](optimizations.md#what-the-measurements-establish) for the measured
+large-list gains and their scope.
 
 ### Scalar arrays and schema profiles
 
@@ -931,7 +920,7 @@ Direct single-field `value_count` checkpoints with sliding/tumbling windows
 preserve native plain Int/UInt8–64 or Bool keys when scalar qualification proves
 the domain. The selected distinct mode uses explicit `uniqCombined64(17)` (default)
 or `uniqExact` (`distinct_mode=exact`), independently of the server's
-`count_distinct_implementation` setting, and retain schema-drift refusals and
+`count_distinct_implementation` setting, and retains schema-drift refusals and
 contribution evidence. Nullable/LowCardinality wrappers, floats, JSON, arrays,
 optional/state-tagged fields, multi-field keys, sessions, per-trigger outputs and
 chains keep canonical keys. Native-key specialization preserves distinct equality; estimation is a separate policy

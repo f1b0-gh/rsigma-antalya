@@ -85,9 +85,12 @@ queries. Improvements from different cohorts must not be added together.
 
 The 133-pattern string probe reduces SQL from 315,534 bytes to below 32 KiB;
 tracked server query memory falls from about 160 MB to 8.4 MB in native mode
-and 266 MB to 21 MB in JSON mode. Converter RSS and SQL-size controls are
-reported separately in the [backend reference](clickhouse.md#modifier-mapping);
-small rules show no demonstrated RSS/throughput gain. A 20,000-needle contains
+and 266 MB to 21 MB in JSON mode. A separate release-build probe retaining
+64 generated outputs measured converter peak RSS at 25,268–25,392 →
+5,424–5,488 KiB for native input and 43,216–43,252 → 5,696–5,760 KiB for JSON.
+The large server queries use identical raised parser/AST ceilings; the default
+query-size gate is separate. Small rules show no demonstrated RSS/throughput
+gain. A 20,000-needle contains
 probe reduces SQL from 381,609 to 207,531 bytes through cross-chunk sharing.
 
 Selective timestamp probes read 8,192 or 16,960 rows instead of one million;
