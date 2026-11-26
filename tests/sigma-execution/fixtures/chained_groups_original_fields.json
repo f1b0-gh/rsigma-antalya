@@ -1,0 +1,57 @@
+{
+  "description": "A parent groups each child occurrence by original contributing Host values: [x] then [x,y] yields x twice and y once",
+  "family": "event_count",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Host": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 101,
+  "select": "Host, event_count AS value",
+  "filter": "1",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Host": "x"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Host": "y"
+    }
+  ],
+  "id": "chained_groups_original_fields",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: child\nname: child\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  timespan: 10s\n  condition: {gte: 1}\n---\ntitle: root\nname: root\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [Host]\n  timespan: 10s\n  condition: {gte: 1}\n",
+  "expected": [
+    {
+      "Host": "x",
+      "value": 2
+    },
+    {
+      "Host": "y",
+      "value": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "Host": "x",
+      "value": 2
+    },
+    {
+      "Host": "y",
+      "value": 1
+    }
+  ]
+}

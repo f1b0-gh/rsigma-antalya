@@ -18,23 +18,43 @@ mod ecspect;
 mod ecspect_arrays;
 #[path = "support/ecspect_arrays.rs"]
 mod ecspect_arrays_fixture;
+#[path = "rule_support_engine/ecspect_cardinality.rs"]
+mod ecspect_cardinality;
 #[path = "rule_support_engine/ecspect_maps.rs"]
 mod ecspect_maps;
 #[path = "support/ecspect_maps.rs"]
 mod ecspect_maps_fixture;
 #[path = "rule_support_engine/ecspect_native.rs"]
 mod ecspect_native;
+#[path = "support/ecspect_native.rs"]
+mod ecspect_native_fixture;
 #[path = "rule_support_engine/ecspect_nested.rs"]
 mod ecspect_nested;
 #[path = "support/ecspect_nested.rs"]
 mod ecspect_nested_fixture;
+#[path = "rule_support_engine/ecspect_numeric.rs"]
+mod ecspect_numeric;
+#[path = "rule_support_engine/ecspect_recursive.rs"]
+mod ecspect_recursive;
+#[path = "rule_support_engine/ecspect_sequences.rs"]
+mod ecspect_sequences;
+#[path = "rule_support_engine/ecspect_trees.rs"]
+mod ecspect_trees;
+#[path = "rule_support_engine/ecspect_tuples.rs"]
+mod ecspect_tuples;
+#[path = "rule_support_engine/ecspect_variants.rs"]
+mod ecspect_variants;
 #[path = "rule_support_engine/mapping.rs"]
 mod mapping;
+#[path = "rule_support_engine/native_recursive.rs"]
+mod native_recursive;
 #[path = "rule_support_engine/tagged.rs"]
 mod tagged;
 
 #[derive(Debug, thiserror::Error)]
 enum TestError {
+    #[error(transparent)]
+    NativeOracle(#[from] ecspect_native_fixture::Error),
     #[error(transparent)]
     Eval(#[from] rsigma_eval::EvalError),
     #[error(transparent)]
@@ -548,9 +568,7 @@ fn native_keyword_literal_columns_survive_frozen_source_projection() -> Result<(
             .err()
             .ok_or(TestError::Missing("frozen source type drift rejection"))?;
         assert!(
-            error
-                .to_string()
-                .contains("native keyword column type mismatch"),
+            error.to_string().contains("qualified column type mismatch"),
             "{error}"
         );
     }
@@ -664,3 +682,6 @@ fn tagged_json_survives_frozen_deduplication_and_refuses_drift() -> Result<(), T
     }
     Ok(())
 }
+
+#[path = "rule_support_engine/ecspect_timestamps.rs"]
+mod ecspect_timestamps;

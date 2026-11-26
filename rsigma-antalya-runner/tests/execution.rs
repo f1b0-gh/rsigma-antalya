@@ -852,6 +852,62 @@ async fn failed_truncated_and_timed_out_runs_never_publish_partial_rows() -> Tes
 }
 
 #[tokio::test]
+async fn later_query_failure_preserves_verified_results_and_per_attempt_accounting() -> TestResult {
+    for (terminal, expected) in [
+        (2, RunState::Failed),
+        (3, RunState::Cancelled),
+        (1, RunState::Unknown),
+    ] {
+        let server = Server::new(0, 200, false, "fixture", Duration::ZERO).await?;
+        let mut runner = Runner::new(server.config()?, RunnerLimits::default())?;
+        let first = runner.admit(approved(&server.endpoint)?)?;
+        let first_receipt = runner.prepare(first).await?;
+        runner.complete(first).await?;
+        let verified = runner.take_verified(first)?;
+        let retained_bytes = verified.charged_bytes();
+        assert!(retained_bytes > 0);
+
+        let second = runner.admit(approved(&server.endpoint)?)?;
+        let second_receipt = runner.prepare(second).await?;
+        assert_ne!(first_receipt.marker(), second_receipt.marker());
+        assert_eq!(server.responses.data_calls.load(Ordering::Acquire), 1);
+        server.responses.terminal.store(terminal, Ordering::Release);
+        assert!(runner.complete(second).await.is_err());
+        assert_eq!(runner.state(second)?, expected);
+        assert!(matches!(
+            runner.take_verified(second),
+            Err(RunError::NotPublishable)
+        ));
+        assert_eq!(runner.buffered_bytes(), retained_bytes);
+        assert_eq!(verified.rows(), 2);
+        assert_eq!(verified.recovery_receipt().marker(), first_receipt.marker());
+        let batch = verified.batches().first().ok_or(TestError::Fixture)?;
+        let values = batch
+            .columns()
+            .first()
+            .ok_or(TestError::Fixture)?
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .ok_or(TestError::Fixture)?;
+        assert_eq!(values.values().as_ref(), &[7, 8]);
+
+        if expected == RunState::Unknown {
+            assert!(matches!(runner.retire(second), Err(RunError::NotStopped)));
+            server.responses.terminal.store(3, Ordering::Release);
+            assert_eq!(runner.cancel(second).await?, RunState::Cancelled);
+        }
+        runner.retire(second)?;
+        assert_eq!(server.responses.data_calls.load(Ordering::Acquire), 2);
+        drop(verified);
+        assert_eq!(runner.buffered_bytes(), 0);
+        assert_eq!(runner.occupied_slots(), 0);
+        runner.shutdown().await?;
+        server.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn principal_mismatch_rejects_before_data_dispatch() -> TestResult {
     let server = Server::new(0, 200, false, "wrong-principal", Duration::ZERO).await?;
     let mut runner = Runner::new(server.config()?, RunnerLimits::default())?;

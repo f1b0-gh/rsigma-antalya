@@ -12,6 +12,13 @@ pub(crate) fn schema(
     use rsigma_convert::backends::clickhouse::{TaggedJsonField, TaggedJsonKind, TaggedJsonSchema};
     fn field(shape: View<'_>) -> TaggedJsonField {
         TaggedJsonField {
+            alternatives: shape.alternatives.iter().map(|s| field(s.into())).collect(),
+            items: shape.items.map(|item| Box::new(field(item.into()))),
+            elements: shape
+                .elements
+                .iter()
+                .map(|item| field(item.into()))
+                .collect(),
             kind: match shape.kind {
                 ScalarType::String => TaggedJsonKind::String,
                 ScalarType::Bool => TaggedJsonKind::Bool,
@@ -20,6 +27,9 @@ pub(crate) fn schema(
                 ScalarType::Float64 => TaggedJsonKind::Float64,
                 ScalarType::Number => TaggedJsonKind::Number,
                 ScalarType::Object => TaggedJsonKind::Object,
+                ScalarType::Array => TaggedJsonKind::Array,
+                ScalarType::Tuple => TaggedJsonKind::Tuple,
+                ScalarType::Union => TaggedJsonKind::Union,
             },
             array: shape.array,
             scalar_or_array: shape.scalar_or_array,
@@ -84,6 +94,9 @@ fn value_node(value: &TypedValue) -> Value {
         TypedValue::Array(values) => json!({"t":7,"a":values.iter().map(|value| {
             value.as_ref().map_or_else(|| json!({"t":1}), value_node)
         }).collect::<Vec<_>>()}),
+        TypedValue::Union { alternative, value } => {
+            json!({"t":9,"i":format!("u:{alternative}"),"v":value_node(value)})
+        }
         TypedValue::Bool(value) => json!({"t":8,"b":value}),
     }
 }

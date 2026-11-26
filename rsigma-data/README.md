@@ -87,8 +87,7 @@ physical schema exactly; this profile does not infer safe ingestion casts.
 `project` validates the rows passed to it. Schema metadata alone cannot establish
 that historical rows obeyed the contract, or repair information already lost.
 The caller must use authoritative metadata, validate ingestion and reject drift.
-This increment does not change the ECSpect storage recipe: its existing scalar
-projection remains available, with its current null/presence limitations.
+ECSpect sources use the [runner’s contract-aware adapters](../rsigma-antalya-runner/README.md#optional-data-contract-gate); support depends on the retained physical descriptor.
 
 ## Version 2 storage profiles
 
@@ -97,7 +96,7 @@ A version 2 contract selects exactly one of these profiles:
 - `json_string_column`: a required physical `String` column holding canonical
   JSON with logical Sigma keys. Root `column` names must equal logical names
   (omitting them uses the logical name); `path` maps raw input. Fields may declare
-  `type: object`, recursive `properties`, and scalar/object arrays. Missing/null/
+  `type: object`, recursive `properties`, and recursive arrays with `items`. Missing/null/
   empty values, nullable members and integer precision survive projection.
   Shapes are limited to depth 10, 1024 nodes and 64 properties per object; arrays
   to 4096 members. The encoded payload is limited to 1 MiB. Scoped and positional
@@ -135,6 +134,49 @@ exclusive with `array: true`. `nullable` still controls the whole field;
 nested properties too. Flat column profiles reject them. Existing contracts
 retain their identities and strict fixed-type/fixed-cardinality behavior.
 
+Use `type: array` with an `items` shape for nested arrays, for example:
+
+```json
+{"type":"array","items":{"type":"array","nullable":true,"items":{"type":"int64","nullable":true}}}
+```
+
+This accepts `[[], null, [1, null]]`. Each `items.nullable` controls that level's
+null elements. Explicit arrays cannot combine `items` with `array`,
+`scalar_or_array` or `element_nullable`; array items cannot be optional.
+The same depth, node, member and payload budgets apply at every level. Sigma 3
+paths accept successive signed indices (`Matrix[0][-1]`) and an indexed prefix
+before a quantifier (`Records[0][any].x`). A quantifier must end its path
+segment: forms such as `Records[any][0]` remain parser errors. SQL ingestion
+projection supports these shapes too. Flat storage rejects recursive arrays.
+The retained `ecspect.parquet.v1` sidecar adapter reconstructs them; native SDK
+fixtures also roundtrip them through opaque JSON and qualify two Iceberg snapshots
+with hot/cold overlap.
+
+Use `type: tuple` with positional `elements` for a fixed-length heterogeneous
+array, for example `{"type":"tuple","elements":[{"type":"string"},{"type":"int64","nullable":true}]}`.
+This accepts `["alpha", null]`; each position is required and has its own type.
+Empty tuples are valid, with at most 64 positions and the same recursive budgets.
+Tuples support signed indices, implicit member paths, quantified scopes and SQL
+ingestion in JSON-text/tagged profiles. They cannot combine `elements` with
+`items`, legacy array flags or optional positions. Flat storage and retained
+sidecar tuple descriptors remain unsupported.
+
+Use `type: union` with 2–16 `alternatives` for declared heterogeneous values:
+
+```json
+{"type":"union","nullable":true,"alternatives":[{"type":"string"},{"type":"object","properties":{"id":{"type":"uint64"}}}]}
+```
+
+The original value must match exactly one alternative, including its nested
+properties and members. No match or several matches returns a typed union error;
+declaration order never resolves ambiguity. For example, positive integers match
+both `int64` and `uint64`, and an empty array matches multiple array alternatives.
+The enclosing union controls absence/null; alternative roots cannot be optional
+or nullable. Nested unions, arrays and tuples share the existing shape limits.
+Each visited alternative node adds 16 bytes to the cumulative projection work
+budget, including unsuccessful probes; only the selected value is projected.
+Flat storage and retained sidecar variant descriptors remain unsupported.
+
 ## Version 3 tagged native JSON
 
 `tagged_json_column` selects a required physical `JSON` or `String` column. The
@@ -150,7 +192,11 @@ cargo run --locked --manifest-path rsigma-data/Cargo.toml -- native-schema \
 
 The envelope encodes field states, scalar types and literal keys. Float64 values
 use unsigned IEEE bit patterns; strings carry a prefix that prevents date
-inference. SQL validates the contract identity and encoded values, then restores
+inference. Union nodes retain the declared alternative as
+`{"t":9,"i":"u:0","v":...}` (zero-based index). SQL validates that selected
+branch; it does not infer the alternative again after projection has discarded
+unknown properties. Logical Sigma values omit the union wrapper.
+SQL validates the contract identity and encoded values, then restores
 the logical event before evaluating predicates and correlations. No Rust fallback
 executes rules. Existing natural JSON requires re-ingestion from original events
 to recover distinctions already lost in storage.
@@ -170,6 +216,18 @@ conversion. Set `tagged_json_storage=text` for a `String` carrier; the default
 metadata. The descriptor is data,
 not a SQL expression; unknown/duplicate fields and invalid shapes are rejected.
 Keep event identity, tenant and timestamps as separate physical scan columns.
+`rsigma.timestamp_field` can select an effective correlation clock from logical
+fields. Qualification maps flat candidates through the contract; absent defaults
+cannot address unrelated physical columns. JSON candidates read canonical logical
+paths. A preconfigured policy conflicting with the collection is refused. Flat
+clock paths support signed indices and escaped brackets while retaining
+exact-key priority through column mappings. If an optional nullable/array literal
+key can mask an indexed path, a state column must distinguish absence from null;
+otherwise qualification reports `timestamp_path_state_lost`. Required literal
+keys do not require their shadowed array roots. Malformed escaped paths retain
+the evaluator's extra root-presence dependency, with the same state requirement.
+Frozen scans extract the clock
+before time filtering and retain the physical columns.
 
 For Iceberg, export the encoded payload as a Parquet UTF8 string with
 `toJSONString(payload) AS payload` and
@@ -217,11 +275,14 @@ included in the report. Existing collections with parser diagnostics are refused
 | `backend_error_title_ambiguous` | A converter failure cannot be attributed uniquely among duplicate titles |
 | `scalar_required` | An object is used in a predicate that requires a scalar |
 | `dependency_unresolved` / `dependency_incompatible` | A referenced rule cannot be used |
-| `timestamp_schema` / `event_identity_schema` | Required physical metadata is absent or incompatible |
+| `timestamp_schema` / `timestamp_fallback_schema` / `event_identity_schema` | Required physical metadata is absent or incompatible |
 | `backend_*_unsupported` / `backend_unsupported` / `backend_approximation` | Conversion refused the rule or requires approximation |
 
-Untagged native JSON, `clickhouse.*`/`rsigma.*` rule behavior overrides and approximate
-sessions are not qualified. Whole-event keywords support JSON-text storage and
+Untagged native JSON, `clickhouse.*` overrides and approximate sessions are not
+qualified. Supported `rsigma.*` attributes are `timestamp_field`,
+`max_group_entries`, `correlation_event_mode` and `max_correlation_events`, plus
+`suppress` and `action` for per-trigger correlation output; other runtime
+overrides are refused. Whole-event keywords support JSON-text storage and
 declared native scalar/array columns, including decoded version 3 events;
 undeclared physical metadata is excluded. Object scopes require version 2
 JSON-text storage or version 3 tagged JSON. Cased scalar field references preserve value types; default
@@ -241,6 +302,14 @@ their detections remain evidence and state-reset triggers; see the
 [session contract](../docs/clickhouse.md#correlations).
 Compatibility is not a guarantee of matches, performance, complete Sigma
 conformance, row quality, source authorization or runner preparation limits.
+
+`qualify_events` checks the per-trigger correlation profile, including supported
+`rsigma.suppress`, `rsigma.action` and `rsigma.max_group_entries` attributes.
+A retained child may also feed a checkpoint root under `qualify`; an active
+retention policy on the root itself requires the event output profile. Unsupported attributes still
+produce an incompatible report. Use the corresponding runner
+`data::prepare_qualified_scan_events` API with a complete retained history origin
+and immutable sources; qualification alone does not establish history completeness.
 
 ## Runner and tests
 

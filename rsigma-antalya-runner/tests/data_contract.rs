@@ -395,3 +395,53 @@ fn tagged_carrier_adaptation_does_not_relax_identity_or_other_columns() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn qualified_display_scan_binds_originals_beside_flat_fields() -> Result<(), TestError> {
+    use rsigma_antalya_runner::{
+        data::prepare_qualified_scan_events_with_originals,
+        source::{ScanWindow, SourceManifest, SourceSpec, SourceVersion},
+    };
+    let contract = Contract::from_json(br#"{"version":1,"dataset":"test","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"physical_e","type":"string"}}}"#)?;
+    let yaml = format!(
+        "{RULE}---\ntitle: count\nid: 22222222-2222-4222-8222-222222222222\nrsigma.correlation_event_mode: full\ncorrelation: {{type: event_count, rules: [11111111-1111-4111-8111-111111111111], timespan: 1s, condition: {{gte: 1}}}}\n"
+    );
+    let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
+    let source = SourceManifest::new(
+        "test".into(),
+        "dmz".into(),
+        "tenant".into(),
+        "id".into(),
+        "timestamp".into(),
+        vec![SourceSpec::new(
+            "fixture".into(),
+            "hot".into(),
+            SourceVersion::SealedHot {
+                table_uuid: uuid::Uuid::from_u128(1),
+            },
+            vec![
+                ("id".into(), "String".into()),
+                ("timestamp".into(), "DateTime64(6,'UTC')".into()),
+                ("tenant".into(), "String".into()),
+                ("physical_e".into(), "String".into()),
+                ("original".into(), "String".into()),
+            ],
+        )?],
+    )?;
+    let window = ScanWindow::with_session_history(0, 1_000_000, 1_000_000, -1_000_000)?;
+    let prepared = prepare_qualified_scan_events_with_originals(
+        &contract, &rules, &source, window, "original",
+    )?;
+    assert!(prepared.report.is_compatible());
+    assert!(
+        prepared
+            .queries
+            .iter()
+            .any(|q| q.sql().contains("correlation_events"))
+    );
+    assert!(
+        prepare_qualified_scan_events_with_originals(&contract, &rules, &source, window, "missing")
+            .is_err()
+    );
+    Ok(())
+}

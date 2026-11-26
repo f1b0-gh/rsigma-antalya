@@ -1,0 +1,28 @@
+{
+  "version": 3,
+  "dataset": "identity.events",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "When": {
+      "path": [
+        "when"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    },
+    "Times": {
+      "path": [
+        "times"
+      ],
+      "type": "string",
+      "array": true,
+      "optional": true,
+      "nullable": true,
+      "element_nullable": true
+    }
+  },
+  "tagged_json_column": "payload"
+}

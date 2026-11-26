@@ -1,0 +1,56 @@
+{
+  "id": "chained_original_nested_session_value_sum",
+  "description": "An intermediate inserts a complete original-contribution batch before testing its threshold; the grandparent observes the completed metric, not a prefix",
+  "family": "value_sum",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 102,
+  "select": "User, value_sum AS value",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 10s, window: session, gap: 3s, condition: {gte: 1}}\n---\ntitle: middle\nname: middle\ncorrelation: {type: value_sum, rules: [child], group-by: [User], timespan: 10s, window: session, gap: 3s, condition: {field: Value, gte: 6}}\n---\ntitle: root\nname: root\ncorrelation: {type: value_sum, rules: [middle], group-by: [User], timespan: 10s, window: session, gap: 3s, condition: {field: sigma_metric, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "match",
+      "User": "alice",
+      "Value": 2
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "match",
+      "User": "alice",
+      "Value": 3
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "match",
+      "User": "alice",
+      "Value": 5
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 24
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 24
+    }
+  ]
+}

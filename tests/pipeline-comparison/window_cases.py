@@ -31,9 +31,9 @@ CASES = {
     },
     'late-outside-window': {
         'offsets': [10, 0, 11, 20], 'evaluation_offsets': [10, 10, 11],
-        'base_shift': 600, 'restart_before': None, 'relation': 'intentional-divergence',
-        'purpose': 'record arrival-order daemon state versus explicit SQL evaluation time',
-        'daemon': [aggregate(['e0', 'e1'])],
+        'base_shift': 600, 'restart_before': None, 'relation': 'agreement', 'delivery_profile': 'exploratory',
+        'purpose': 'exclude expired late input without rewinding the evaluation watermark',
+        'daemon': [aggregate(['e0', 'e2'])],
         'sql': [[], [], [aggregate(['e0', 'e2'])]],
     },
     'historical-restore': {
@@ -47,8 +47,8 @@ CASES = {
 
 TIME_POLICY = {
     'precision': 'whole UTC seconds; SQL transport uses exact integer microseconds',
-    'daemon': 'matching arrival timestamp drives sliding eviction; no global watermark',
-    'daemon_retention': 'evict queue-front timestamps strictly older than incoming timestamp minus 5s',
+    'daemon': 'monotone maximum of timestamped inputs and explicit eviction times',
+    'daemon_retention': 'inclusive [watermark minus 5s, watermark]; expire all positions, retain arrival order',
     'sql': 'inclusive [evaluation time minus 5s, evaluation time]',
     'restore': 'correlation snapshot import does not expire against wall clock',
 }
@@ -78,7 +78,7 @@ def run_window_case(args, endpoint, token, name, definition, report):
     base = int(time.time()) + definition['base_shift']
     rules = directory / 'rules.yml'
     rules.write_text(SCENARIO.rules)
-    profile = 'exploratory' if definition['relation'] == 'intentional-divergence' else 'ordered'
+    profile = definition.get('delivery_profile', 'ordered')
     ledger = DeliveryLedger(profile=profile, kind='correlation')
     audit = CaseAudit(directory, selected_ordinals=[0, 1, 2])
     case = {'name': name, 'status': 'running', 'matched': False, 'all_data_processed': False,
@@ -226,7 +226,7 @@ def main():
         parser.add_argument('--' + flag, type=lambda value: Path(value).resolve(), required=True)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    report = {'schema': 'pipeline-window-boundaries/2', 'cases': [], 'status': 'running'}
+    report = {'schema': 'pipeline-window-boundaries/3', 'cases': [], 'status': 'running'}
     try:
         result = campaign(args, report)
         report['status'] = ('passed' if report['all_data_processed'] else 'qualified_with_coverage_gaps') if result == 0 else 'failed'

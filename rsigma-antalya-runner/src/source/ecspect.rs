@@ -14,6 +14,7 @@ mod binding;
 mod contract;
 mod json;
 pub mod native;
+mod timestamp;
 pub(super) use binding::{ProjectionBinding, compatible_raw_types};
 
 const MAX_DESCRIPTOR: usize = 4 * 1024 * 1024;
@@ -98,8 +99,10 @@ impl Projection {
         let layout = descriptor
             .get("layout")
             .ok_or(ProjectionError::Descriptor)?;
-        if kind(resolve(layout, &["@timestamp"])?)? != "string"
-            || kind(resolve(layout, &["event", "dataset"])?)? != "string"
+        if !matches!(
+            kind(resolve(layout, &["@timestamp"])?)?,
+            "string" | "timestamp_ns"
+        ) || kind(resolve(layout, &["event", "dataset"])?)? != "string"
             || kind(resolve(layout, &["event", "id"])?)? != "string"
         {
             return Err(ProjectionError::Descriptor);
@@ -135,7 +138,10 @@ impl Projection {
             format!(
                 "arrayElement([{identity}], 1 + throwIf({invalid}, 'RSigma: invalid ECSpect publication identity')) AS `event_id`"
             ),
-            timestamp(),
+            format!(
+                "{} AS `ts`",
+                clock_value(layout, "tupleElement(`document`, '@timestamp')")?
+            ),
         ];
         let mut hash = Sha256::new();
         hash.update(b"rsigma.ecspect.scalar-projection.v1\0");
@@ -144,7 +150,7 @@ impl Projection {
         for (name, path) in selected {
             let node = resolve(layout, path)?;
             let scalar = match kind(node)? {
-                "string" => "String",
+                "string" | "timestamp_ns" => "String",
                 "bool" => "Bool",
                 "int64" => "Int64",
                 "uint64" | "uint64_decimal" => "UInt64",
@@ -153,6 +159,16 @@ impl Projection {
             };
             let ty = format!("Nullable({scalar})");
             let expression = expression(path);
+            let expression = if kind(node)? == "timestamp_ns" {
+                timestamp::logical(
+                    &expression,
+                    &format!(
+                        "if(isNull(tupleElement({expression},'instant')) AND isNull(tupleElement({expression},'original')),0,2)"
+                    ),
+                )
+            } else {
+                expression
+            };
             expressions.push(format!(
                 "accurateCast({expression}, {}) AS {}",
                 str_literal(&ty),
@@ -249,11 +265,12 @@ fn expression(path: &[&str]) -> String {
     })
 }
 
-fn timestamp() -> String {
-    format!(
-        "{} AS `ts`",
-        timestamp_value("tupleElement(`document`, '@timestamp')")
-    )
+fn clock_value(layout: &Value, raw: &str) -> Result<String, ProjectionError> {
+    match kind(resolve(layout, &["@timestamp"])?)? {
+        "string" => Ok(timestamp_value(raw)),
+        "timestamp_ns" => Ok(timestamp::clock(raw)),
+        _ => Err(ProjectionError::Descriptor),
+    }
 }
 
 fn timestamp_value(raw: &str) -> String {

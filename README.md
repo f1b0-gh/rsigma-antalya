@@ -49,13 +49,20 @@ checkpoint gaps, durable replay and duplicate alert delivery.
 
 - Detection predicates, nested events, count/numeric/temporal correlations,
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
-- Local validation: **205 chain case/profile executions passed on Antalya** and
-  **2,397 core tests passed**. Runner tests cover HTTP execution, native ECSpect
-  Parquet and Iceberg snapshots with hot/cold overlap.
-- Support is still incomplete: raw flat/native JSON keywords, some modifiers and
-  chain shapes, incremental state and late arrivals retain restrictions. See the
+- Local validation: **2,302 SQL executions and 2 expected refusals** across
+  **1,180 fixtures**, plus targeted recursive-array, clock, source-state and replay regressions.
+  Real HTTP and Iceberg fixtures verify retained sources, alert identities and
+  evidence. The SQL/daemon comparison retains six explicit periodic coverage gaps.
+- Support is still incomplete: raw flat/native JSON keywords, other runtime attributes,
+  incremental state and arbitrary late arrivals retain restrictions. Per-trigger
+  correlation output supports suppression/reset, per-group retention, original-event
+  display and microsecond clocks. See the
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).
-- No production throughput or pySigma/Elasticsearch performance comparison has
-  been established.
+- A [pinned pySigma/Elasticsearch comparison](docs/performance.md) separates
+  conversion from actual query execution, with exact result admission and
+  19 synthetic cases up to one million events. Paired numeric execution improves
+  **2.5×**; the remaining gap to pySigma is about **3×** with generic SQL and
+  **2.1–2.4×** with a validated schema. These are fixture results, not production
+  throughput.
 
 MIT — [LICENSE](LICENSE). Regular code updates; no packaged releases.

@@ -12,13 +12,15 @@ mod sql;
 mod tagged_json;
 mod value;
 pub use contract::{Contract, Field, ScalarType, SourceKind};
-pub use qualification::{Issue, Qualification, Report, RuleReport, qualify};
+pub use qualification::{Issue, Qualification, Report, RuleReport, qualify, qualify_events};
 pub use shape::Shape;
 pub use sql::SqlProjection;
 pub use value::{CanonicalEvent, Cell, TypedValue};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("prebound numeric source schema conflicts with qualification metadata")]
+    NumericSchema(#[source] rsigma_convert::backends::clickhouse::ArrayProfileError),
     #[error("SQL projection compilation failed")]
     Sql(#[from] rsigma_convert::error::ConvertError),
     #[error("Sigma filter expansion failed")]
@@ -29,6 +31,8 @@ pub enum Error {
     Limit,
     #[error("invalid event value for field {field}")]
     Value { field: String },
+    #[error("field {field} matches {matched} union alternatives; exactly one is required")]
+    Union { field: String, matched: usize },
     #[error("input is not an event object")]
     Event,
     #[error("invalid JSON document")]

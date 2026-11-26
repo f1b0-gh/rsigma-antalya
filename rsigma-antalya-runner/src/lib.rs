@@ -21,7 +21,7 @@ pub mod source;
 mod statement;
 
 use antalya_rs::{AuthorizationContext, AuthorizedRequest, Endpoint, Format, Parameter, Query};
-use rsigma_convert::backends::clickhouse::ClickHouseBackend;
+use rsigma_convert::backends::clickhouse::{CORRELATION_PLANNING_DEFAULTS, ClickHouseBackend};
 use rsigma_parser::SigmaCollection;
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -61,6 +61,8 @@ pub enum Error {
     Serialization(#[from] serde_json::Error),
     #[error("invalid preparation limits")]
     InvalidLimits,
+    #[error("invalid query parser byte limit")]
+    QueryParserLimit(#[source] std::num::ParseIntError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -320,11 +322,49 @@ pub fn prepare(
     )
 }
 
+/// Correlation result semantics; both modes execute SQL on the admitted source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrelationOutput {
+    #[default]
+    WindowAggregates,
+    Events,
+}
+impl CorrelationOutput {
+    pub(crate) fn is_default(&self) -> bool {
+        *self == Self::WindowAggregates
+    }
+    fn format(self) -> &'static str {
+        match self {
+            Self::WindowAggregates => "default",
+            Self::Events => "correlation_events",
+        }
+    }
+}
+
 pub fn prepare_with_limits(
+    collection: &SigmaCollection,
+    backend: ClickHouseBackend,
+    host_settings: BTreeMap<String, String>,
+    limits: PreparationLimits,
+) -> Result<Vec<PreparedSelect>, Error> {
+    prepare_with_output(
+        collection,
+        backend,
+        host_settings,
+        limits,
+        CorrelationOutput::WindowAggregates,
+    )
+}
+
+/// Prepare exact per-trigger alerts or checkpoint aggregates under the same
+/// resource/settings/authorization contract. Event replay needs complete history.
+pub fn prepare_with_output(
     collection: &SigmaCollection,
     mut backend: ClickHouseBackend,
     mut host_settings: BTreeMap<String, String>,
     limits: PreparationLimits,
+    output_mode: CorrelationOutput,
 ) -> Result<Vec<PreparedSelect>, Error> {
     if limits.max_query_bytes == 0 || limits.max_query_bytes > 1_048_576 {
         return Err(Error::InvalidLimits);
@@ -362,9 +402,17 @@ pub fn prepare_with_limits(
         Resource::Settings,
     )?;
     check_limit(host_settings.len(), limits.max_settings, Resource::Settings)?;
-    // Bound caller-owned settings before the converter adds its required
-    // numeric setting, then account for the effective settings as well.
-    let backend_settings = backend.take_query_settings()?;
+    // Retain which planning values were explicit: host options may override
+    // implicit defaults, but two disagreeing explicit declarations still fail.
+    let explicit_planning_settings = CORRELATION_PLANNING_DEFAULTS
+        .map(|(name, _)| (name, backend.settings.iter().any(|(key, _)| key == name)));
+    // Bound caller-owned settings before adding semantic/planning defaults,
+    // then account for all effective settings as well.
+    let backend_settings = if collection.correlations.is_empty() {
+        backend.take_query_settings()?
+    } else {
+        backend.take_correlation_query_settings()?
+    };
     check_limit(
         backend_settings.len(),
         limits.max_settings,
@@ -392,11 +440,38 @@ pub fn prepare_with_limits(
                 slot.insert(value);
             }
             Entry::Occupied(slot) if slot.get() != &value => {
-                return Err(Error::SettingConflict);
+                let implicit_planning_default = !collection.correlations.is_empty()
+                    && explicit_planning_settings
+                        .iter()
+                        .any(|(name, explicit)| *name == slot.key().as_str() && !*explicit);
+                if !implicit_planning_default {
+                    return Err(Error::SettingConflict);
+                }
             }
             Entry::Occupied(_) => {}
         }
     }
+    // The HTTP parser reads this setting before SQL, including source prefixes.
+    // Match the already-enforced preparation ceiling and reserve the client's
+    // fixed format suffix; do not rely on the smaller server default.
+    if let Entry::Vacant(slot) = host_settings.entry("max_query_size".into()) {
+        let value = limits
+            .max_query_bytes
+            .checked_add(FORMAT_SUFFIX_BYTES)
+            .ok_or(Error::Limit(Resource::QueryBytes))?
+            .to_string();
+        setting_bytes = setting_bytes
+            .checked_add(slot.key().len())
+            .and_then(|bytes| bytes.checked_add(value.len()))
+            .ok_or(Error::Limit(Resource::SettingBytes))?;
+        check_limit(
+            setting_bytes,
+            limits.max_setting_bytes,
+            Resource::SettingBytes,
+        )?;
+        slot.insert(value);
+    }
+    let query_byte_limit = effective_query_limit(&host_settings, limits.max_query_bytes)?;
     check_limit(host_settings.len(), limits.max_settings, Resource::Settings)?;
     // Delegate reserved-setting checks to the client, before exposing a draft
     // to host authorization. The real SQL is moved into Query only at freeze.
@@ -405,7 +480,8 @@ pub fn prepare_with_limits(
         validator = validator.setting(name, value.clone())?;
     }
     let settings = Arc::new(host_settings);
-    let output = rsigma_convert::convert_collection(&backend, collection, &[], "default")?;
+    let output =
+        rsigma_convert::convert_collection(&backend, collection, &[], output_mode.format())?;
     if let Some((_, source)) = output.errors.into_iter().next() {
         return Err(source.into());
     }
@@ -423,7 +499,7 @@ pub fn prepare_with_limits(
             return Err(Error::QueryCount);
         }
         let sql = result.queries.pop().ok_or(Error::QueryCount)?;
-        check_limit(sql.len(), limits.max_query_bytes, Resource::QueryBytes)?;
+        check_limit(sql.len(), query_byte_limit, Resource::QueryBytes)?;
         total_sql_bytes = total_sql_bytes
             .checked_add(sql.len())
             .ok_or(Error::Limit(Resource::TotalSqlBytes))?;
@@ -447,6 +523,26 @@ pub fn prepare_with_limits(
         });
     }
     Ok(prepared)
+}
+
+// ApprovedSelect fixes ArrowStream; the HTTP client may append this suffix.
+const FORMAT_SUFFIX_BYTES: usize = "\nFORMAT ".len() + Format::ArrowStream.as_str().len();
+
+fn effective_query_limit(
+    settings: &BTreeMap<String, String>,
+    requested: usize,
+) -> Result<usize, Error> {
+    let Some(value) = settings.get("max_query_size") else {
+        return Ok(requested);
+    };
+    let parser = value.parse::<usize>().map_err(Error::QueryParserLimit)?;
+    if parser == 0 {
+        return Err(Error::InvalidLimits);
+    }
+    let sql = parser
+        .checked_sub(FORMAT_SUFFIX_BYTES)
+        .ok_or(Error::Limit(Resource::QueryBytes))?;
+    Ok(requested.min(sql))
 }
 
 fn check_limit(actual: usize, limit: usize, resource: Resource) -> Result<(), Error> {

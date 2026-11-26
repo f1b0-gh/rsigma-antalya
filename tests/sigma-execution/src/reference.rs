@@ -18,7 +18,7 @@ pub fn verify_reference(case: &Case) -> Result<Vec<Value>> {
         None
     };
     let inputs = projected.as_deref().unwrap_or(&case.events);
-    let collection = rsigma_parser::parse_sigma_yaml(&case.rule)?;
+    let mut collection = rsigma_parser::parse_sigma_yaml(&case.rule)?;
     if !collection.diagnostics.is_empty() {
         return Err(Error::Diagnostics {
             case: case.id.clone(),
@@ -40,10 +40,65 @@ pub fn verify_reference(case: &Case) -> Result<Vec<Value>> {
             }
         }
     } else {
-        let mut engine = CorrelationEngine::new(CorrelationConfig::default());
+        // Apply transforms once before changing the oracle clock unit: pipeline
+        // duration attributes use seconds just like attributes in the rule YAML.
         if let Some(p) = &case.pipeline {
-            engine.add_pipeline(parse_pipeline(p)?);
+            let pipelines = [parse_pipeline(p)?];
+            for rule in &mut collection.rules {
+                rsigma_eval::pipeline::apply_pipelines(&pipelines, rule)?;
+            }
+            for rule in &mut collection.correlations {
+                rsigma_eval::pipeline::apply_pipelines_to_correlation(&pipelines, rule)?;
+            }
         }
+        if matches!(case.time_unit, crate::fixture::TimeUnit::Microseconds) {
+            for attributes in collection
+                .rules
+                .iter_mut()
+                .map(|rule| &mut rule.custom_attributes)
+                .chain(
+                    collection
+                        .correlations
+                        .iter_mut()
+                        .map(|rule| &mut rule.custom_attributes),
+                )
+            {
+                if let Some(value) = attributes.get_mut("rsigma.suppress") {
+                    let duration = value.as_str().ok_or(Error::Arguments(
+                        "fixture suppression requires a duration string",
+                    ))?;
+                    let ticks = case
+                        .time_unit
+                        .reference_duration(rsigma_parser::Timespan::parse(duration)?.seconds)?;
+                    *value = serde_json::from_value(json!(format!("{ticks}s")))?;
+                }
+            }
+        }
+        // The evaluator's integer clock is used as a dimensionless tick oracle:
+        // scale durations with the fixture's unit, without rounding event ticks.
+        // This does not claim subsecond support in the production daemon.
+        for rule in &mut collection.correlations {
+            if let Some(mode) = case.options.get("correlation_method") {
+                rule.window = match mode.as_str() {
+                    "sliding" => rsigma_parser::WindowMode::Sliding,
+                    "tumbling" => rsigma_parser::WindowMode::Tumbling,
+                    "session" => rsigma_parser::WindowMode::Session,
+                    _ => return Err(Error::Arguments("invalid fixture window override")),
+                };
+                if rule.window != rsigma_parser::WindowMode::Session {
+                    rule.gap = None;
+                } else if rule.gap.is_none()
+                    && let Some(gap) = case.options.get("session_gap_secs")
+                {
+                    rule.gap = Some(rsigma_parser::Timespan::parse(&format!("{gap}s"))?);
+                }
+            }
+            rule.timespan.seconds = case.time_unit.reference_duration(rule.timespan.seconds)?;
+            if let Some(gap) = &mut rule.gap {
+                gap.seconds = case.time_unit.reference_duration(gap.seconds)?;
+            }
+        }
+        let mut engine = CorrelationEngine::new(CorrelationConfig::default());
         engine.add_collection(&collection)?;
         // Canonical event-time replay is explicit; storage insertion order may differ.
         let mut events = case
@@ -93,6 +148,34 @@ pub fn verify_reference(case: &Case) -> Result<Vec<Value>> {
                     );
                     if case.evaluation == "trace" {
                         row.insert("id".into(), event["id"].clone());
+                    }
+                    if case.display {
+                        row.insert(
+                            "events".into(),
+                            match &c.events {
+                                Some(events) => {
+                                    json!(events.iter().map(Value::to_string).collect::<Vec<_>>())
+                                }
+                                None => Value::Null,
+                            },
+                        );
+                        row.insert(
+                            "refs".into(),
+                            match &c.event_refs {
+                                Some(events) => Value::Array(
+                                    events
+                                        .iter()
+                                        .map(|event| {
+                                            Ok(json!([
+                                                case.time_unit.sql_micros(event.timestamp)?,
+                                                event.id
+                                            ]))
+                                        })
+                                        .collect::<Result<Vec<_>>>()?,
+                                ),
+                                None => Value::Null,
+                            },
+                        );
                     }
                     actual.push(Value::Object(row));
                 }

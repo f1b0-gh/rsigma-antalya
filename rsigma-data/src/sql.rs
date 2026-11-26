@@ -122,6 +122,12 @@ fn scalar(node: &str, kind: ScalarType) -> Result<String> {
         ScalarType::Int64 => format!("JSONExtractInt({node},'i')"),
         ScalarType::UInt64 => format!("JSONExtractUInt({node},'u')"),
         ScalarType::Float64 => format!("reinterpretAsFloat64(JSONExtractUInt({node},'f'))"),
-        ScalarType::Number | ScalarType::Object => return Err(Error::Contract),
+        ScalarType::Number
+        | ScalarType::Object
+        | ScalarType::Array
+        | ScalarType::Tuple
+        | ScalarType::Union => {
+            return Err(Error::Contract);
+        }
     })
 }

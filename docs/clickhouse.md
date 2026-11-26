@@ -37,6 +37,8 @@ Pass options via `-O key=value`. Unknown keys are ignored.
 | `table` | `security_events` | Events table. Quoted as one identifier, so an Iceberg table name such as `security.windows` stays whole. Overridden by pipeline `set_state` (`table`) and the per-rule `clickhouse.table` custom attribute. |
 | `database` | unset | Database qualifying the table (`database.table`), typically a `DataLakeCatalog` database on Antalya. Overridden by pipeline state (`database`, or `schema`) and the `clickhouse.database` custom attribute. |
 | `timestamp_field` | `timestamp` | `DateTime`/`DateTime64` column used by correlation windows. |
+| `timestamp_fallback` | `evaluation` | With `rsigma.timestamp_field`: `skip`, `evaluation`, or `recorded:<physical column>`. |
+| `timestamp_schema` | unset | JSON map of available flat field names to SQL types for logical timestamp extraction. Qualification supplies this metadata. |
 | `as_of_unix_micros` | current query time | Signed 64-bit epoch microseconds fixing correlation evaluation time. Every correlation excludes later events. Required for reproducible scheduled or historical queries. |
 | `event_id_field` | unset | Physical column holding stable logical event identity, including in JSON mode. Required for deterministic per-row counts when timestamps tie. |
 | `correlation_evidence_limit` | unset | Include complete sorted `(detection, event_id, timestamp)` contributions in `__rsigma_contributions`. Requires `event_id_field` and a limit of 1 to 16,384. Missing/empty identities, duplicate detection/event pairs and excess contributions fail the query; they are never truncated. Detection names are limited to 256 bytes and event IDs to 1,024 bytes. Unsupported for per-event `sliding_window` event counts. |
@@ -64,18 +66,26 @@ Every generated query requires `precise_float_parsing = 1` for evaluator-compati
 numeric string parsing, including subnormal values. Supplying a disabling value
 returns `ConfigurationError::ImpreciseFloatParsing`; explicit `1` and `true` are
 normalized to `1`. Settings also remain on materialized-view SELECTs when later
-inserts use a different session setting. Transport integrations can call
-`ClickHouseBackend::take_query_settings` to move settings out of generated SQL;
-they must forward all returned settings on every execution. The [Antalya runner](../rsigma-antalya-runner/README.md)
-does this through `antalya-rs`, accounts for the mandatory setting in its
-limits and rejects conflicting host settings before authorization.
+inserts use a different session setting. Transport integrations use
+`ClickHouseBackend::take_query_settings` for detection-only collections and
+`take_correlation_query_settings` when correlations are present. They must
+forward all returned settings on every execution. The [Antalya runner](../rsigma-antalya-runner/README.md)
+does this through `antalya-rs` and accounts for effective settings in its limits.
+
+Correlations default to `optimize_group_by_function_keys = 0` and
+`optimize_and_compare_chain = 0`. These avoid two costly analyzer rewrites on
+nested expression graphs in the qualified Antalya engine. They do not increase
+time or memory limits. Explicit backend options override these planning defaults;
+the runner also accepts host overrides of implicit defaults. Conflicting explicit
+backend/host settings and overrides of required numeric semantics remain refused
+before authorization. Detection-only query defaults are unchanged.
 
 ## Modifier mapping
 
 In this table, `text_expr(field)` denotes the emitted inline scalar conversion
 expression, not a server function to install. It preserves strings and NULL,
 formats physical Float64 and promoted Float32 values like the evaluator, and
-converts UInt64 values above Int64's maximum through Float64 as the evaluator does.
+preserves the exact decimal text of UInt64 values.
 
 | Sigma modifier | ClickHouse SQL |
 |----------------|----------------|
@@ -84,13 +94,13 @@ converts UInt64 values above Int64's maximum through Float64 as the evaluator do
 | `contains` list | `multiSearchAny(lowerUTF8(text_expr(field)), ['a', 'b', ...])` with Rust-lowercased needles, one call per 255 values. Large lists share text conversion and lowercase across chunks. |
 | `cased` | Plain strings skip lowercase; wildcard patterns skip simple case folding. |
 | wildcards `*`, `?` | `LIKE` after explicit `translateUTF8` simple case folding of values and pattern literals. The mapping comes from the evaluator’s Unicode regex tables and is shared across large lists; anchors follow the substring modifier. |
-| `re` | `match(text_expr(field), translated_pattern)`. A parsed translation resolves Unicode classes, case folding and inline flags into explicit code-point ranges and assertions. Unsupported semantics fail conversion with typed errors. |
+| `re` | `match` for RE2-compatible expressions; a bounded SQL automaton for Unicode, directional and CRLF assertions. Both use the evaluator’s parsed Unicode classes, case folding and inline flags. Syntax and compilation-budget errors remain typed. |
 | `cidr` | `toIPv4OrNull(text_expr(field)) BETWEEN toIPv4('lo') AND toIPv4('hi')` (or `toIPv6OrNull` / `toIPv6`), with the range computed at conversion time. `isIPAddressInRange` is not used because it throws on a value that is not an address, failing the whole query. |
-| number, `lt`, `lte`, `gt`, `gte` | Integer literals use checked Int64 parsing and an integer comparison, falling back to a Float64 comparison for fractional or exponent values. The comparison branches remain separate to preserve all Int64 bits, including near 2^53. String parsing preserves signed underflow/overflow and rejects non-Rust syntax; invalid strings do not match. Physical Float64/Float32 values retain their bits; float rule literals (including parsed NaN/infinities) use `reinterpretAsFloat64(toUInt64(bits))` to avoid SQL decimal-parser rounding; floating-literal equality follows the evaluator's absolute epsilon tolerance. |
+| number, `lt`, `lte`, `gt`, `gte` | Integer literals use checked Int64/UInt64 parsing and an Int128 comparison, falling back to a Float64 comparison for fractional or exponent values. The comparison branches remain separate to preserve all Int64/UInt64 bits, including near 2^53. String parsing preserves signed underflow/overflow and rejects non-Rust syntax; invalid strings do not match. Physical Float64/Float32 values retain their bits; float rule literals (including parsed NaN/infinities) use `reinterpretAsFloat64(toUInt64(bits))` to avoid SQL decimal-parser rounding; floating-literal equality follows the evaluator's absolute epsilon tolerance. |
 | boolean | Case-insensitive `true`/`1`/`yes` and `false`/`0`/`no`, matching the evaluator. |
 | `null` value | `field IS NULL` |
 | `exists` | `field IS NOT NULL` / `field IS NULL` |
-| `fieldref` | Default comparison uses scalar text and `lowerUTF8`; `contains`, `startswith`, `endswith` use `positionUTF8`, `startsWith`, `endsWith`. JSON-text and qualified native profiles preserve presence and compare typed values for cased exact equality (including null/null). Raw native/native-JSON profiles retain their legacy text comparison; `cased` drops `lowerUTF8`. |
+| `fieldref` | Default comparison uses scalar text and `lowerUTF8`; `contains`, `startswith`, `endswith` use `positionUTF8`, `startsWith`, `endsWith`. JSON-text and qualified native profiles preserve presence and compare typed values for cased exact equality (including null/null). Native JSON scalar references also retain their types; arrays and objects require the JSON-text or qualified native profiles. Raw flat columns retain their legacy text comparison; `cased` drops `lowerUTF8`. |
 | `neq`, `not` | `NOT ifNull(expr, false)` |
 | keywords | see [Keywords](#keywords) |
 
@@ -116,6 +126,14 @@ instead of reparsing its printed value. Native/JSON scalar and array regressions
 cover large integer boundaries, subnormal values, Nullable and LowCardinality
 wrappers, and explicit JSON path types. Separate Float64/Float32 bit-pattern
 field-reference checks exercise the text conversion against Rust's formatting.
+
+Native Int8–Int64, UInt8–UInt64 and Float32/Float64 predicates select a direct
+typed path using the physical column type, including Nullable and LowCardinality
+wrappers. The query analyzer discards text parsers and Dynamic boxing from this
+path. Integers widen to Int128 without rounding; float comparisons keep their
+original bits and literal-specific semantics. Strings, Dynamic/JSON values and
+other physical types retain the general coercion path. See the
+[measured comparison](performance.md).
 
 Numeric strings use the evaluator's integer-first parsing. Decimal underflow is
 signed zero and overflow is signed infinity; NaN satisfies no numeric comparison.
@@ -233,16 +251,37 @@ Unicode classes (`\w`, `\d`, `\s`, properties and class set operations) and
 case folding become explicit ranges, avoiding RE2's different class definitions.
 Dot/newline and multiline behavior are resolved before SQL rendering.
 
-Unicode word boundaries, CRLF-specific assertions, look-around and backreferences
-are rejected. An explicit ASCII boundary such as `(?-u:\b)` is supported when
-ASCII semantics are intended. Counted repetitions, including nested products,
-are limited to 1000. Input and translated patterns each have a 128 KiB size limit;
-translation may enlarge Unicode-heavy patterns. A pretranslation budget of 64
-Unicode/Perl class atoms prevents large class-table allocations, including classes
-inside brackets. These are expression limits, not a total process-memory claim.
-The repetition checks follow
-[RE2's syntax restrictions](https://github.com/google/re2/wiki/Syntax) and its
-[nested repetition validation](https://github.com/google/re2/blob/main/re2/parse.cc).
+Unicode word boundaries (`\b`, `\B`), directional and half-word boundaries,
+and CRLF-specific line assertions execute through a bounded SQL character
+automaton. Its Unicode word table comes from the same pinned Rust parser; it does
+not substitute ASCII or consume neighboring characters. Captures, alternatives,
+nullable loops and repeated assertions retain Boolean match semantics. Compatible
+expressions, including ordinary ASCII boundaries, keep the native RE2 path.
+Look-around and backreferences remain rejected by the shared Rust syntax parser,
+including during evaluator compilation. They are outside the metacharacters
+defined by the [Sigma regex modifier specification](https://sigmahq.io/sigma-specification/specification/sigma-appendix-modifiers.html);
+this is not a claim of arbitrary PCRE compatibility.
+
+The assertion program permits at most 4096 states, 16384 graph edges and guarded
+routes, and 65536 epsilon-closure processing/traversal steps during compilation.
+Its generated expression shares the 128 KiB translation budget. Execution requires
+valid UTF-8 and at most 1 MiB per evaluated value. The number of character positions
+(including EOF) times `(guarded routes + character classes + 1)` must not exceed
+8,388,608. These checks feed the character allocator directly, including when the
+server disables conditional short-circuit evaluation. Excess input or work fails
+the query; matching is never truncated. This path can cost more than native RE2;
+host memory/time/query-size budgets still apply. The limits bound work and retained
+state, not production throughput.
+
+On the native RE2 path, counted repetitions above 1000, including nested products,
+are decomposed into equivalent RE2-compatible pieces. Exact counts, bounded ranges and unbounded tails
+retain Boolean match semantics, including alternatives and nullable operands.
+Each emitted quantifier and nested product stays within RE2's limit of 1000.
+Input and translated patterns each retain a 128 KiB size limit; large counts or
+Unicode-heavy patterns can exceed that budget and return a typed `PatternSize`
+error. A pretranslation budget of 64 Unicode/Perl class atoms prevents large
+class-table allocations, including classes inside brackets. These expression
+budgets do not replace the engine's memory and execution-time limits.
 
 ### NULL and absent fields
 
@@ -353,11 +392,15 @@ that read the payload. A keyword-only rule using a physical `keyword_field`
 does not inspect the payload.
 Hosts must validate ingestion and enforce query-wide time, memory and row budgets;
 these checks do not establish a global ingestion quarantine. Null and missing
-remain distinct. Integer tokens must fit Int64 or UInt64: the pinned engine
-rejects a document containing a larger integer token, even in an unrelated
-field. The integer spelling `-0` is also refused because the engine loses its
-sign; use the floating-point spelling `-0.0`. Floating-point values use Float64; arbitrary-precision numbers are not
-provided.
+remain distinct. Integer tokens outside Int64/UInt64 are admitted through the
+same finite Float64 conversion as the RSigma JSON reader. The integer spelling
+`-0` retains its floating-point negative-zero identity. Documents requiring
+these conversions use a normalized internal representation for predicates;
+correlations share that validation across the fields read from each source.
+Physical-only predicates and counts do not read an unused payload. Full
+correlation display retains the original source bytes. Invalid JSON and
+nonfinite numeric overflow are still refused. Floating-point values use
+Float64; arbitrary-precision numbers are not provided.
 
 The profile requires `short_circuit_function_evaluation = 'disable'` so a
 successful predicate cannot hide a later path guard. Generated queries include
@@ -461,6 +504,44 @@ publication, not already deduplicated public alerts.
 `event_count` correlations as per-row window functions (see below); other rules render as in `default`.
 
 ## Correlations
+
+Rules may declare `rsigma.timestamp_field` to use the evaluator's logical event
+clock. String declarations are processed in collection order (detections, then
+correlations); each new name is prepended to the default priority list
+`@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`. Repeated names
+keep their existing position. Unreferenced declarations also participate.
+Non-string declarations have no effect, as in the evaluator.
+
+The first parseable value wins. Integers/floats are seconds, or milliseconds when
+the absolute value exceeds 10^12; fractional seconds round down, including before
+1970. Strings use the pinned evaluator's RFC3339/naive UTC date syntax, calendar
+range and leap-second handling. Numeric strings are not epochs. Missing, null,
+boolean and container values fall through to the next candidate. Timestamp
+strings are limited to 1 MiB. Priorities have at most 64 unique names of 256 bytes.
+Flat profiles require complete `timestamp_schema` metadata. An exact literal key
+wins, including explicit null; only its absence enables signed array-index
+navigation. Nested array indices and escaped brackets are supported, with at most
+31 indices after the root and 4096 members per traversed array. Dotted flat keys
+do not act as nested object prefixes. Optional nullable/array literal keys need
+state metadata when their absence enables navigation; erased missing/null states
+cannot be recovered. Qualified mappings retain logical paths separately from
+physical column names. Malformed escaped paths also retain the evaluator's
+root-presence prerequisite; explicit null counts as present. Native DateTime
+values, including array leaves, accept
+precision through microseconds and reject physical type drift.
+Raw `json_field` logical clocks are refused: native JSON inference can erase the
+original date text and field-path distinctions. Use retained `json_string_field`
+or a tagged JSON data contract for faithful extraction, including indexed paths.
+
+`timestamp_fallback=skip` excludes an event from correlation updates when all
+candidates fail. `evaluation` uses the captured `as_of_unix_micros`, rounded down
+to seconds (query-stable time for standalone SQL without `as_of`). This is not a
+reconstruction of the daemon's per-arrival wall clock. Use `recorded:<column>` to
+replay retained processing times from a non-null DateTime/DateTime64 column.
+A selected fallback outside the evaluator's calendar fails explicitly. Logical clocks
+use whole seconds; profiles without timestamp metadata keep their existing
+physical microsecond clock. Original event fields and displayed bodies are
+preserved.
 
 Correlation timestamps must use non-null `DateTime` or `DateTime64` with precision at most six. The host validates authorized source metadata with `validate_correlation_timestamp`; the generated SQL also rejects incompatible types to detect schema drift. Accepted timestamps are normalized to `DateTime64(6, 'UTC')`. Sliding row windows order by signed epoch microseconds, including dates before 1970, and durations are scaled with checked arithmetic. Nanosecond inputs are rejected instead of silently truncated.
 
@@ -597,12 +678,13 @@ one recorded hit into hits under both aliases.
 
 The collection converter replays intermediate event counts, temporal/ordered-temporal
 conditions, distinct counts and numeric aggregates (sum, average, median and
-percentile), then feeds their
-occurrences into a final `event_count`, `temporal` or `temporal_ordered` rule.
-Intermediate event counts and temporal rules may combine detections and child
-correlations from different propagation depths. Numeric/distinct intermediates require detection inputs:
-the upstream evaluator does not forward numeric aggregate payloads into parents.
-A final rule may combine several children and detections.
+percentile), then feeds their occurrences into any of the eight correlation
+kinds. Intermediate and final rules may combine detections and child correlations
+from different propagation depths. Child occurrences expose their logical group
+fields, typed numeric metric and retained original-event fields. The default
+metric names are the child's correlation type and `sigma_metric`; field-mapping
+pipelines retain their explicit aliases. A group field takes precedence when
+its name collides with a metric name.
 For example, a failed-login count can precede a successful-login detection in an
 ordered temporal rule. Declare every dependency in the converted collection;
 dependencies are resolved independently of document order. Within one event,
@@ -613,8 +695,13 @@ Intermediate rules are evaluated after each input hit in timestamp and textual
 event-ID order. Each satisfied condition emits one occurrence at the triggering
 hit's timestamp, carrying that hit's ID. Multiple matched detections contribute
 separately to the intermediate aggregate; each fired child is propagated at most
-once per emitted group, physical event and propagation wave. The parent counts these occurrences,
-not the child's original events or final aggregate. Sliding, tumbling and exact
+once per emitted group, physical event and propagation wave. Event-count and
+temporal parents consume one occurrence per projected parent group. Numeric and
+distinct parents read the selected child metric, group value or original field.
+When original fields are needed, fields in one composite input come from the
+same original event; different events never supply separate tuple components.
+Missing or container values retain the ordinary scalar exclusion semantics.
+Sliding, tumbling and exact
 session windows are supported at each level. As with ordinary SQL correlations,
 the final query returns window aggregates; it does not return every transient
 root alert from streaming replay. Root tumbling/session results may include
@@ -624,22 +711,35 @@ This bounded profile requires:
 
 - A fixed `as_of_unix_micros` and `event_id_field`, with complete preceding input
   history. Detection queries discard future rows before replay validation.
-- Each parent group field must be available in the child's emitted logical group
-  after resolving aliases. Fields may be reordered, renamed or omitted; separate
-  child groups that merge into one parent still contribute separately. Missing
-  group values exclude that child occurrence. Detection field mappings remain supported.
+- Parent group fields resolve through child groups, metric aliases and original
+  event fields. Fields may be reordered or renamed; separate child groups that
+  merge into one parent still contribute separately. Missing group values exclude
+  that projection. Detection field mappings remain supported.
 - Unique detection/event pairs, nonempty event IDs of at most 1024 bytes, and
-  nonnegative whole-second event times. One event ID must have one timestamp
-  within a group. Duplicate copies and subsecond times fail execution.
+  signed event times at microsecond precision. Pre-epoch tumbling windows align
+  downward to epoch multiples, including across zero. One event ID must have one
+  timestamp within a group. Duplicate copies fail execution. The production Rust
+  daemon still uses whole seconds; subsecond SQL qualification uses an explicitly
+  scaled integer-tick oracle and independent expected boundary results.
 - At most 4096 hits per intermediate input group or directly referenced root
   detection group, ten correlation levels including the root, and 64 intermediate
   nodes per root. Overflow raises an error instead of truncating data. Host query
   time and memory budgets still govern the number of groups and total query work.
 
-Cycles, ambiguous identities, numeric parents of correlations, custom `rsigma.*`/`clickhouse.*`
-behavior anywhere in the collection (including unreferenced rules), approximate
-sessions, correlation-window overrides, contribution evidence and per-event output
-formats are rejected. References resolve against declared IDs or names, never
+With `correlation_evidence_limit`, roots return canonical original detection
+contributions, including through nested numeric/distinct and temporal children.
+Repeated paths through a shared child do not duplicate one original contribution.
+Within each replay group, conflicting event clocks, identities or projected payloads fail the scan, as does
+an exceeded evidence limit. Computational contributions are independent of
+the daemon's displayed-event mode and display cap. Preserving original fields
+and bodies has a memory cost; these correctness checks establish no capacity
+or throughput guarantee.
+
+Cycles, ambiguous identities, unknown runtime attributes, `clickhouse.*` overrides
+inside replay collections and approximate sessions are rejected. The
+`correlation_method` override applies to every correlation node. Supported
+`rsigma.suppress` and `rsigma.action` controls require `correlation_events` for
+roots; default/view output remains a checkpoint aggregate. References resolve against declared IDs or names, never
 titles; distinct declarations remain distinct even when they share an unused ID.
 Child IDs and names resolve to the same identity. Repeating either spelling
 contributes one occurrence per emitted group, event and wave. Temporal identifiers
@@ -647,10 +747,104 @@ and selectors use this same identity; selector patterns match declared reference
 before counting distinct resolved rules. Conflicting field aliases for the same
 child are rejected. When a temporal condition is omitted, its default requires all
 resolved child identities; an explicit numeric threshold keeps its stated value.
-Use `default` or `view`.
+Use `default`, `view` or `correlation_events`.
 A single-rule conversion call has no dependency context; use collection conversion
 or qualified runner preparation. `rsigma-data` propagates incompatible child
 contracts to their parents.
+
+Complex JSON-text chains can exceed the server's default parser limits before
+execution. The functional matrix uses a 2 MiB SQL input limit and a 250,000-node
+parser AST limit, with 700 MB query memory and a 45-second process deadline.
+These are explicit test-host budgets; the runner independently admits at most
+1 MiB per prepared query. Execution hosts must configure parser admission before
+submitting SQL. Increasing a parser ceiling does not establish throughput or
+remove runtime resource limits.
+
+### Per-trigger correlation output
+
+Use collection conversion with `-f correlation_events` to emit every satisfied
+root evaluation, for ordinary correlations and chains. All eight correlation
+kinds and sliding/tumbling/session windows use the same bounded replay.
+The format requires a fixed `as_of_unix_micros`, an `event_id_field` and complete
+preceding source history. Rows after the fixed clock are excluded before replay.
+Detection queries retain their ordinary SELECT output.
+
+Rows contain the declared groups, `correlation_timestamp`, `correlation_event_id`,
+`correlation_value`, `correlation_wave`, `correlation_order` and
+`correlation_dispatch`. Dispatch is a deterministic textual encoding of the wave
+and routing order. Include it with the rule revision, group, event ID and clock
+in alert identity: one physical event can trigger several distinct root alerts.
+Intermediate propagation still deduplicates each child group/event/wave.
+With `correlation_evidence_limit`, `__rsigma_contributions` carries the complete
+original detection evidence for that particular alert.
+
+`rsigma.suppress: 3s` suppresses another alert in the same group for three seconds;
+state continues to accumulate. `rsigma.action: reset` clears that group's state
+only after an emitted alert. Suppressed or unsatisfied evaluations do not reset
+state. The collection's declaration-order defaults and explicit per-correlation
+overrides follow the evaluator. Unreferenced declarations can set these defaults.
+Malformed values and unsupported attributes are refused. Suppression and reset
+need complete replay history; restarting a scan at an arbitrary recent cutoff
+cannot reproduce their retained state.
+
+`rsigma.max_group_entries: '128'` limits the computational state of that
+correlation group. Sliding and tumbling windows keep the newest entries. Session
+windows keep the first entry as their span anchor and the newest remaining
+entries; a cap of one keeps only the anchor. Temporal correlations apply the cap
+to each referenced rule separately. Zero is clamped to one, matching the Rust
+evaluator. The value must be an unsigned integer string; malformed values are
+typed conversion errors. This per-rule attribute does not set a collection default.
+
+Truncation changes the aggregate and its computational contributions together.
+It is distinct from a displayed-evidence limit: retained evidence is never
+silently shortened to fit an output budget. A non-published child can use this
+policy beneath a `default`/`view` parent. A capped root requires
+`correlation_events`; checkpoint output refuses the policy explicitly.
+The independent 4096-input replay ceiling still applies, including inputs later
+evicted by the policy; increasing the policy cap does not raise that admission
+budget. Unknown runtime attributes remain refused.
+
+`rsigma.correlation_event_mode` selects `none` (default; aliases `off`/`false`),
+`full` (`true`) or `refs` (`references`), case-insensitively.
+`rsigma.max_correlation_events: '10'` sets its independent last-N display cap
+(default 10, zero becomes one). Both settings belong to the individual rule.
+Active root display requires `correlation_events`. Discarded child display never
+changes parent computation or requires original bodies for an otherwise disabled root.
+Direct display retains matching dispatches, including duplicate dispatches and
+inputs excluded from numeric computation. Chained display uses deduplicated
+computational originals in canonical replay order. Window resets and emitted
+reset actions clear direct display; suppression continues accumulating it.
+
+Full output adds `correlation_events` as JSON-text bodies; refs adds
+`correlation_event_refs` as `(timestamp Int64, id Nullable(String))` tuples, with
+microsecond timestamps. References use the first present top-level field among
+`id`, `_id`, `event_id`, `EventRecordID`, `event.id`; null/container/boolean values
+produce no ID and stop fallback. Empty strings remain valid logical IDs.
+Standalone callers must supply globally unique physical event IDs: replay checks
+are bounded per group and do not detect conflicting bodies in disjoint groups.
+Frozen runner scans additionally validate identities across their entire source.
+Active display reserves both display output names against root grouping aliases.
+
+Both modes require authoritative original JSON text: a non-tagged
+`json_string_field`, or `correlation_event_field` naming a declared exact `String`
+column alongside physical/native JSON fields. Originals are bounded to 1 MiB
+per event. Lossy projections cannot reconstruct missing original bodies.
+
+The runner's `Deployment::prepare_with_originals(source, interval, column)` binds
+that column through source metadata and the query fingerprint. `OccurrenceDraft::display()`
+and the optional match-envelope `display` field expose original objects or
+references separately from complete contribution evidence. Decoding checks the
+selected mode, Arrow schema, object JSON and local cap, with a 64 MiB display
+budget and a one-million-entry ceiling; oversized results fail explicitly.
+Full JSON bodies borrow verified result storage without reserializing their numbers.
+Qualified scans use `prepare_qualified_scan_events_with_originals` for a separate
+original column. A tagged carrier cannot also be selected as its original body.
+
+SQL replay orders inputs by exact event time, textual event ID, propagation wave
+and dispatch path. It does not claim parity with an arbitrary arrival order.
+The production daemon's public clock remains whole-second; SQL retains up to six
+fractional digits. Default/view root aggregates and existing `sliding_window`
+output keep their previous contracts.
 
 ## Testing against ClickHouse
 
@@ -683,3 +877,23 @@ The runner can set `session_history_start` when retaining a fixed scan origin.
 Exact sessions then require an observed quiet gap after that boundary before
 accepting session anchors. Scheduled queries publish only completed sessions;
 see the [runner](../rsigma-antalya-runner/README.md#scheduled-sessions-and-filters).
+
+
+## Numeric SQL specialization
+
+Numeric predicates keep integer and floating literal intent through SQL rendering.
+Native scalar comparisons avoid singleton array/lambda bindings. Homogeneous integer
+equality lists use exact Int128 set membership when the physical source is integer;
+floating tolerance and array `all`/`any` scopes remain unchanged. String, Dynamic and
+JSON values retain the general coercion path.
+
+Library callers can supply observed physical metadata through
+`ClickHouseBackend::set_numeric_schema`. Source qualification in `rsigma-data` does
+this for effective contract columns, rejecting conflicting prebound numeric
+metadata with a typed error that retains its schema cause. Supported scalar
+numeric fields then omit the general parser from SQL entirely. `validate_schema` rejects missing or changed
+columns, and the generated predicate also throws on physical type drift when evaluated.
+Preflight schema validation remains required, including for empty tables. Nullable
+and LowCardinality wrappers remain part of that exact type check. Unsupported types
+and arrays retain automatic dispatch; fields are never typed from their Sigma
+literal alone. CLI/MCP conversion without source metadata keeps generic behavior.

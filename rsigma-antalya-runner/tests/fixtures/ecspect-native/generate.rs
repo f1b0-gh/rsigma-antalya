@@ -64,9 +64,9 @@ fn main() -> Result<(), Error> {
     )?;
     let documents: [&[u8]; 4] = [
         br#"{"@timestamp":"1970-01-01T00:00:01Z","event":{"id":"0","action":"a","dataset":"test.raw"},"process":{"pid":1}}"#,
-        br#"{"@timestamp":"1970-01-01T00:00:02Z","event":{"id":"1","action":"a","dataset":"test.raw"},"process":{"pid":9223372036854775807,"name":"alice"},"dns":{"answers":[{"name":"one","data":"same"},{"name":"two","data":"same"}]},"container":{"labels":{"literal.key":"v","x/y~z":""}},"entity":{"raw":{"evidence":{"n":-0.0,"empty":[],"null":null}}}}"#,
-        br#"{"@timestamp":"1970-01-01T00:00:03Z","event":{"id":"2","action":"b","dataset":"test.raw"},"process":{"pid":9.007199254740993e15,"name":["same","same"]},"dns":{"answers":[]},"container":{"labels":{}}}"#,
-        br#"{"@timestamp":"1970-01-01T00:00:04Z","event":{"id":"3","action":"b","dataset":"test.raw"},"process":{"pid":1e0,"name":[]},"dns":{"answers":[{}, {"name":"alice"}]},"container":{"labels":{"a.b/~":"alice"}},"entity":{"raw":{"evidence":{"nested":[null,{"bits":-0.0,"unsigned":18446744073709551615}]}}}}"#,
+        br#"{"@timestamp":"1970-01-01T00:00:02Z","event":{"id":"1","action":"a","dataset":"test.raw"},"process":{"pid":9223372036854775807,"name":"alice"},"dns":{"answers":[{"name":"one","data":"same"},{"name":"two","data":"same"}]},"container":{"labels":{"literal.key":"v","x/y~z":""}},"entity":{"raw":{"evidence":{"n":-0.0,"empty":[],"null":null,"matrix":[[7,null,9],[],null],"records":[[{"x":7,"name":null}],[null,{"x":9}]]}}}}"#,
+        br#"{"@timestamp":"1970-01-01T00:00:03Z","event":{"id":"2","action":"b","dataset":"test.raw"},"process":{"pid":9.007199254740993e15,"name":["same","same"]},"dns":{"answers":[]},"container":{"labels":{}},"entity":{"raw":{"evidence":{"matrix":null,"records":[]}}}}"#,
+        br#"{"@timestamp":"1970-01-01T00:00:04Z","event":{"id":"3","action":"b","dataset":"test.raw"},"process":{"pid":1e0,"name":[]},"dns":{"answers":[{}, {"name":"alice"}]},"container":{"labels":{"a.b/~":"alice"}},"entity":{"raw":{"evidence":{"nested":[null,{"bits":-0.0,"unsigned":18446744073709551615}],"matrix":[],"records":[]}}}}"#,
     ];
     let plan = fixture::compiled(&fixture)?;
     let codec = ParquetDataset::compile(&plan)?;
@@ -82,7 +82,7 @@ fn main() -> Result<(), Error> {
         return Err(Error::Mismatch);
     }
     fs::write(output.join("events.jsonl"), expected.join("\n") + "\n")?;
-    let appended: &[u8] = br#"{"@timestamp":"1970-01-01T00:00:05Z","container":{"labels":{"literal.key":"v","x/y~z":""}},"dns":{"answers":[{"data":"same","name":"one"},{"data":"same","name":"two"}]},"entity":{"raw":{"evidence":{"empty":[],"n":-0.0,"null":null}}},"event":{"action":"a","dataset":"test.raw","id":"4"},"process":{"name":"alice","pid":9223372036854775807}}"#;
+    let appended: &[u8] = br#"{"@timestamp":"1970-01-01T00:00:05Z","container":{"labels":{"literal.key":"v","x/y~z":""}},"dns":{"answers":[{"data":"same","name":"one"},{"data":"same","name":"two"}]},"entity":{"raw":{"evidence":{"empty":[],"n":-0.0,"null":null,"matrix":[[7,null,11],[],null],"records":[[{"x":7,"name":null}],[null,{"x":9}]]}}},"event":{"action":"a","dataset":"test.raw","id":"4"},"process":{"name":"alice","pid":9223372036854775807}}"#;
     codec.write(&output.join("append.parquet"), &registry, "raw", &[appended])?;
     let appended_expected=RawDocument::parse(appended)?.write_compact()?;
     if codec.read(&output.join("append.parquet"), &registry)? != vec![appended_expected.clone()] {

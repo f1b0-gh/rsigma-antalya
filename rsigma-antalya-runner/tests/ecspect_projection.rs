@@ -415,10 +415,7 @@ fn descriptor_identity_storage_recipe_and_time_layout_cannot_drift() -> Result<(
         ("/storage/minimum_tree_locations", json!(3)),
         ("/finding", json!(true)),
         ("/mapping_version", json!("ecspect.vortex.v1")),
-        (
-            "/layout/properties/@timestamp",
-            json!({"type":"timestamp_ns"}),
-        ),
+        ("/layout/properties/@timestamp", json!({"type":"float64"})),
     ] {
         let mut value = descriptor();
         *value.pointer_mut(pointer).ok_or(Error::Fixture)? = replacement;

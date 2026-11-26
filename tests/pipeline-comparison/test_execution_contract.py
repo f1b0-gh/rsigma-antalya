@@ -68,10 +68,10 @@ class ExecutionContractTests(unittest.TestCase):
 
     def test_contract_exposes_distinct_acknowledgements_and_window_clocks(self):
         value = execution_contract('a'*64)
-        self.assertEqual(value['schema'], 'rsigma-comparison/1')
+        self.assertEqual(value['schema'], 'rsigma-comparison/2')
         self.assertEqual(value['rules_sha256'], 'a'*64)
         self.assertEqual(value['window']['sql']['bounds'], 'closed_closed')
-        self.assertEqual(value['window']['daemon']['clock'], 'incoming_matching_event_timestamp')
+        self.assertEqual(value['window']['daemon']['clock'], 'monotone_input_watermark')
         self.assertFalse(value['acknowledgements']['http_accepted']['detector_state_durable'])
         self.assertFalse(value['acknowledgements']['event_processed']['effect_published'])
         with self.assertRaises(ContractError):

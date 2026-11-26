@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from contract import CONTRACT_VERSION
 from completeness import (CompletenessCode, CompletenessError, ExpectedOccurrence,
                           Outcome, SourceRef, StageReceipt, reconcile)
 from failures import (FailureContext, Operation, PipelineFailure, SchemaFailure,
@@ -13,7 +14,7 @@ REQUIRED_STAGES = ('normalization', 'daemon_evaluation', 'sql_ingestion', 'sql_e
 
 
 class CaseAudit:
-    def __init__(self, directory, contractversion='rsigma-comparison/1', expected_count=4,
+    def __init__(self, directory, contractversion=CONTRACT_VERSION, expected_count=4,
                  selected_ordinals=None):
         self.directory = Path(directory).resolve()
         self.contract_version = contractversion

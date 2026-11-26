@@ -1,0 +1,66 @@
+{
+  "version": 3,
+  "dataset": "identity.events",
+  "tagged_json_column": "payload",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "Value": {
+      "path": [
+        "payload"
+      ],
+      "type": "union",
+      "optional": true,
+      "nullable": true,
+      "alternatives": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "union",
+            "alternatives": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              }
+            ]
+          }
+        },
+        {
+          "type": "object",
+          "properties": {
+            "a/b~c": {
+              "type": "array",
+              "optional": true,
+              "items": {
+                "type": "union",
+                "nullable": true,
+                "alternatives": [
+                  {
+                    "type": "bool"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

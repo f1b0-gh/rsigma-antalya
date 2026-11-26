@@ -11,10 +11,7 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
     options.insert("event_id_field".into(), "id".into());
     options.insert(
         "as_of_unix_micros".into(),
-        case.as_of
-            .checked_mul(1_000_000)
-            .ok_or(Error::TimeOverflow)?
-            .to_string(),
+        case.time_unit.sql_micros(case.as_of)?.to_string(),
     );
     if profile == "json" {
         options.insert("json_field".into(), "data".into());
@@ -53,6 +50,7 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
             physical_schema.insert(column.into(), "String".into());
         }
     }
+    let original_field = backend.correlation_event_field.clone();
     let (collection, mut backend) = if let Some(contract) = &contract {
         if !pipelines.is_empty() {
             return Err(Error::ContractPipeline);
@@ -60,6 +58,9 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         let mut metadata = physical_schema.clone();
         metadata.insert("timestamp".into(), "DateTime64(6, 'UTC')".into());
         metadata.insert("id".into(), "UInt32".into());
+        if let Some(field) = &original_field {
+            metadata.insert(field.clone(), "String".into());
+        }
         let qualified = rsigma_data::qualify(contract, &collection, &metadata, backend)?;
         qualified
             .into_executable()
@@ -69,7 +70,11 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
     };
     // The harness adds a projection around each query. Required engine settings
     // must apply to that outer statement, as they do in runner transport.
-    let query_settings = backend.take_query_settings()?;
+    let query_settings = if collection.correlations.is_empty() {
+        backend.take_query_settings()?
+    } else {
+        backend.take_correlation_query_settings()?
+    };
     let result =
         rsigma_convert::convert_collection(&backend, &collection, &pipelines, &case.format)?;
     if let Some(reason) = &case.rejection {
@@ -112,6 +117,11 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
             .collect::<Result<Vec<_>>>()?
             .join(", ")
     };
+    let defs = if let Some(field) = &original_field {
+        format!("{defs}, {} String", quote_ident(field)?)
+    } else {
+        defs
+    };
     let storage = if tagged {
         "MergeTree ORDER BY id"
     } else {
@@ -121,9 +131,9 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
         "CREATE TABLE events (timestamp DateTime64(6,'UTC'), id UInt32, {defs}) ENGINE={storage};\n"
     ));
     for event in &case.events {
-        let ts = crate::fixture::timestamp(case, event)?
-            .checked_mul(1_000_000)
-            .ok_or(Error::TimeOverflow)?;
+        let ts = case
+            .time_unit
+            .sql_micros(crate::fixture::timestamp(case, event)?)?;
         let projected;
         let physical = if let Some(contract) = &contract {
             projected = contract.native_row(&contract.project(event)?)?;
@@ -167,6 +177,11 @@ pub fn convert(case: &Case, profile: &str) -> Result<Option<String>> {
                 .map(|k| literal(physical.get(k).unwrap_or(&Value::Null)))
                 .collect::<Vec<_>>()
                 .join(", ")
+        };
+        let values = if original_field.is_some() {
+            format!("{values},{}", str_literal(&event.to_string()))
+        } else {
+            values
         };
         setup.push_str(&format!(
             "INSERT INTO events VALUES (fromUnixTimestamp64Micro({ts}), {}, {values});\n",

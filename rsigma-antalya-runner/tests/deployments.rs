@@ -274,3 +274,119 @@ fn session_history_is_part_of_retained_revision_and_manifest_version() -> Result
     ));
     Ok(())
 }
+
+#[test]
+fn event_output_is_retained_and_changes_the_deployment_revision() -> Result<(), DeploymentError> {
+    use rsigma_antalya_runner::CorrelationOutput;
+    let ordinary = Deployment::compile(config(), RULE)?;
+    let event = Deployment::compile_with_output(config(), RULE, CorrelationOutput::Events)?;
+    assert_ne!(ordinary.revision(), event.revision());
+    let bytes = event.encode()?;
+    let restored = Deployment::restore(&bytes, event.revision(), [7; 32])?;
+    assert_eq!(restored.correlation_output(), CorrelationOutput::Events);
+    assert_eq!(bytes, restored.encode()?);
+    let mut saved: serde_json::Value = serde_json::from_slice(&bytes)?;
+    saved["output"] = serde_json::json!("window_aggregates");
+    assert!(Deployment::restore(&serde_json::to_vec(&saved)?, event.revision(), [7; 32]).is_err());
+    Ok(())
+}
+
+#[test]
+fn event_deployments_require_history_and_can_split_tumbling_buckets() -> Result<(), DeploymentError>
+{
+    use rsigma_antalya_runner::CorrelationOutput;
+    let yaml = format!(
+        "{RULE}\n---\ntitle: root\nid: 20000002-2222-4222-8222-222222222222\ncorrelation: {{type: event_count, rules: [49f487da-7466-4025-9ee0-55ac847e418c], window: tumbling, timespan: 10s, condition: {{gte: 1}}}}\n"
+    );
+    let mut config = config();
+    config.rule_id = "20000002-2222-4222-8222-222222222222".into();
+    config.cadence = 1_000_000;
+    config.allowed_lateness = 0;
+    assert!(matches!(
+        Deployment::compile_with_output(config.clone(), &yaml, CorrelationOutput::Events),
+        Err(DeploymentError::Source(
+            rsigma_antalya_runner::source::SourceError::InsufficientHistory
+        ))
+    ));
+    config.session_history = Some(-10_000_000);
+    assert!(matches!(
+        Deployment::compile(config.clone(), &yaml),
+        Err(DeploymentError::Schedule(
+            rsigma_antalya_runner::scheduler::ScheduleError::PartialBucket
+        ))
+    ));
+    let event = Deployment::compile_with_output(config, &yaml, CorrelationOutput::Events)?;
+    let interval = event
+        .schedule()
+        .due(0, 1_000_000)?
+        .next()
+        .ok_or(DeploymentError::Mismatch)??;
+    assert_eq!(interval.window().scan_from_micros(), -10_000_000);
+    assert_eq!(interval.window().as_of_micros(), 999_999);
+    Ok(())
+}
+
+#[test]
+fn display_deployment_binds_exact_original_column() -> Result<(), DeploymentError> {
+    use rsigma_antalya_runner::CorrelationOutput;
+    let yaml = format!(
+        "{RULE}\n---\ntitle: root\nid: 20000002-2222-4222-8222-222222222222\nrsigma.correlation_event_mode: full\ncorrelation: {{type: event_count, rules: [49f487da-7466-4025-9ee0-55ac847e418c], timespan: 10s, condition: {{gte: 1}}}}\n"
+    );
+    let mut cfg = config();
+    cfg.rule_id = "20000002-2222-4222-8222-222222222222".into();
+    cfg.cadence = 1_000_000;
+    cfg.allowed_lateness = 0;
+    cfg.session_history = Some(-10_000_000);
+    let deployment = Deployment::compile_with_output(cfg, &yaml, CorrelationOutput::Events)?;
+    let source = |ty: &str| -> Result<SourceManifest, DeploymentError> {
+        Ok(SourceManifest::new(
+            "events".into(),
+            "dmz".into(),
+            "host_group".into(),
+            "event_id".into(),
+            "ts".into(),
+            vec![SourceSpec::new(
+                "fixture".into(),
+                "hot".into(),
+                SourceVersion::SealedHot {
+                    table_uuid: uuid::Uuid::from_u128(1),
+                },
+                vec![
+                    ("event_id".into(), "String".into()),
+                    ("host_group".into(), "String".into()),
+                    ("ts".into(), "DateTime64(6,'UTC')".into()),
+                    ("E".into(), "String".into()),
+                    ("original".into(), ty.into()),
+                    ("other_original".into(), "String".into()),
+                ],
+            )?],
+        )?)
+    };
+    let interval = || -> Result<_, DeploymentError> {
+        Ok(deployment
+            .schedule()
+            .due(0, 1_000_000)?
+            .next()
+            .ok_or(DeploymentError::Mismatch)??)
+    };
+    assert!(deployment.prepare(&source("String")?, interval()?).is_err());
+    let first = deployment.prepare_with_originals(&source("String")?, interval()?, "original")?;
+    let second =
+        deployment.prepare_with_originals(&source("String")?, interval()?, "other_original")?;
+    assert_ne!(first.sql(), second.sql());
+    for name in ["missing", "E; DROP TABLE t"] {
+        assert!(
+            deployment
+                .prepare_with_originals(&source("String")?, interval()?, name)
+                .is_err()
+        );
+    }
+    for ty in ["Nullable(String)", "UUID", "JSON"] {
+        assert!(
+            deployment
+                .prepare_with_originals(&source(ty)?, interval()?, "original")
+                .is_err()
+        );
+    }
+    Ok(())
+}

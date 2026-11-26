@@ -459,3 +459,397 @@ fn chained_groups_use_emitted_fields_without_requiring_physical_columns() -> Tes
     );
     Ok(())
 }
+
+#[test]
+fn child_metrics_qualify_without_physical_metric_columns() -> TestResult {
+    for metric in ["event_count", "sigma_metric"] {
+        let source = format!(
+            "{RULE}---\ntitle: child\nname: child\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n---\ntitle: parent\ncorrelation: {{type: value_sum, rules: [child], group-by: [User], timespan: 10s, condition: {{field: {metric}, gte: 1}}}}\n"
+        );
+        let qualified = qualify(
+            &contract(false)?,
+            &rsigma_parser::parse_sigma_yaml(&source)?,
+            &schema(),
+            backend(),
+        )?;
+        assert!(
+            qualified.report().is_compatible(),
+            "{metric}: {:?}",
+            qualified.report()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn original_child_group_fields_require_physical_qualification() -> TestResult {
+    let source = format!(
+        "{RULE}---\ntitle: child\nname: child\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n---\ntitle: parent\ncorrelation: {{type: event_count, rules: [child], group-by: [Host], timespan: 10s, condition: {{gte: 1}}}}\n"
+    );
+    let qualified = qualify(
+        &contract(false)?,
+        &rsigma_parser::parse_sigma_yaml(&source)?,
+        &schema(),
+        backend(),
+    )?;
+    assert!(
+        !qualified.report().is_compatible(),
+        "an original Host read cannot bypass source qualification"
+    );
+    assert!(serde_json::to_string(qualified.report())?.contains("field_unmapped"));
+    Ok(())
+}
+
+#[test]
+fn mapping_a_physical_metric_name_preserves_child_summary_semantics() -> TestResult {
+    let contract = Contract::from_json(&serde_json::to_vec(&json!({
+        "version":1,"dataset":"test","logsource":{"category":"test"},
+        "fields":{
+            "E":{"path":["e"],"column":"physical_e","type":"string"},
+            "User":{"path":["user"],"column":"user","type":"string"},
+            "event_count":{"path":["count"],"column":"stored_count","type":"string"}
+        }
+    }))?)?;
+    let columns = BTreeMap::from([
+        ("physical_e".into(), "String".into()),
+        ("user".into(), "String".into()),
+        ("stored_count".into(), "String".into()),
+        ("timestamp".into(), "DateTime64(6,'UTC')".into()),
+        ("id".into(), "String".into()),
+    ]);
+    for (groups, expected) in [("User", 3.0), ("User,event_count", 200.0)] {
+        let source = format!(
+            "{RULE}---\ntitle: child\nname: child\ncorrelation: {{type: event_count, rules: [a], group-by: [{groups}], timespan: 10s, condition: {{gte: 1}}}}\n---\ntitle: parent\ncorrelation: {{type: value_sum, rules: [child], group-by: [User], timespan: 10s, condition: {{field: event_count, gte: 1}}}}\n"
+        );
+        let qualified = qualify(
+            &contract,
+            &rsigma_parser::parse_sigma_yaml(&source)?,
+            &columns,
+            backend(),
+        )?;
+        let (mapped, _) = qualified
+            .into_executable()
+            .map_err(|report| TestError::Qualification(Box::new(report)))?;
+        let mut engine =
+            rsigma_eval::CorrelationEngine::new(rsigma_eval::CorrelationConfig::default());
+        engine.add_collection(&mapped)?;
+        let event = rsigma_eval::JsonEvent::owned(
+            json!({"physical_e":"attack","user":"alice","stored_count":"100"}),
+        );
+        engine.process_event_at(&event, 100);
+        let values = engine
+            .process_event_at(&event, 101)
+            .iter()
+            .filter(|hit| hit.header.rule_title == "parent")
+            .filter_map(|hit| hit.as_correlation().map(|body| body.aggregated_value))
+            .collect::<Vec<_>>();
+        assert_eq!(values, [expected], "child groups {groups}");
+    }
+    Ok(())
+}
+
+#[test]
+fn event_profile_qualifies_runtime_controls_and_rejects_unknown_behavior() -> TestResult {
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "{RULE}---\ntitle: corr\nrsigma.suppress: 2s\nrsigma.action: reset\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {{gte: 2}}}}\n"
+    ))?;
+    let qualified = rsigma_data::qualify_events(&contract(true)?, &rules, &schema(), backend())?;
+    assert!(
+        qualified.report().is_compatible(),
+        "{:?}",
+        qualified.report()
+    );
+    assert!(
+        !qualify(&contract(true)?, &rules, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    let mut invalid = rules;
+    invalid.correlations[0]
+        .custom_attributes
+        .insert("rsigma.unknown".into(), serde_json::from_str("\"x\"")?);
+    assert!(
+        !rsigma_data::qualify_events(&contract(true)?, &invalid, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    Ok(())
+}
+
+#[test]
+fn retention_qualification_distinguishes_child_input_from_root_output() -> TestResult {
+    let child = "---\ntitle: child\nname: child\nrsigma.max_group_entries: '2'\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {gte: 1}}\n";
+    let root = "---\ntitle: corr\ncorrelation: {type: event_count, rules: [child], group-by: [User], timespan: 10s, condition: {gte: 1}}\n";
+    let rules = rsigma_parser::parse_sigma_yaml(&format!("{RULE}{child}{root}"))?;
+    assert!(
+        qualify(&contract(true)?, &rules, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    let capped = root.replace("title: corr", "title: corr\nrsigma.max_group_entries: '1'");
+    let rules = rsigma_parser::parse_sigma_yaml(&format!("{RULE}{child}{capped}"))?;
+    assert!(
+        !qualify(&contract(true)?, &rules, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    assert!(
+        rsigma_data::qualify_events(&contract(true)?, &rules, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    let invalid = capped.replace("'1'", "'bad'");
+    let rules = rsigma_parser::parse_sigma_yaml(&format!("{RULE}{child}{invalid}"))?;
+    assert!(
+        !rsigma_data::qualify_events(&contract(true)?, &rules, &schema(), backend())?
+            .report()
+            .is_compatible()
+    );
+    Ok(())
+}
+
+#[test]
+fn display_qualification_requires_bound_original_text_and_event_output() -> TestResult {
+    let raw = format!(
+        "{RULE}---\ntitle: root\nrsigma.correlation_event_mode: full\nrsigma.max_correlation_events: '2'\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}\n"
+    );
+    let rules = rsigma_parser::parse_sigma_yaml(&raw)?;
+    let mut columns = schema();
+    columns.insert("original".into(), "String".into());
+    let mut b = backend();
+    b.correlation_event_field = Some("original".into());
+    let qualified = rsigma_data::qualify_events(&contract(false)?, &rules, &columns, b.clone())?;
+    assert!(
+        qualified.report().is_compatible(),
+        "{:?}",
+        qualified.report()
+    );
+    assert!(
+        !qualify(&contract(false)?, &rules, &columns, b.clone())?
+            .report()
+            .is_compatible()
+    );
+    for bad in [None, Some("JSON"), Some("Nullable(String)")] {
+        let mut columns = columns.clone();
+        if let Some(ty) = bad {
+            columns.insert("original".into(), ty.into());
+        } else {
+            columns.remove("original");
+        }
+        assert!(
+            !rsigma_data::qualify_events(&contract(false)?, &rules, &columns, b.clone())?
+                .report()
+                .is_compatible()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn timestamp_qualification_refuses_preconfigured_policy_drift() -> TestResult {
+    use rsigma_convert::backends::clickhouse::{CorrelationClock, TimestampFallback};
+    let rules = rsigma_parser::parse_sigma_yaml(&format!("rsigma.timestamp_field: E\n{RULE}"))?;
+    let altered =
+        rsigma_parser::parse_sigma_yaml(&format!("rsigma.timestamp_field: User\n{RULE}"))?;
+    let mut b = backend();
+    b.timestamp_clock = CorrelationClock::from_collection(&altered, TimestampFallback::Evaluation)?;
+    assert!(qualify(&contract(true)?, &rules, &schema(), b).is_err());
+    Ok(())
+}
+
+#[test]
+fn timestamp_qualification_checks_clock_only_columns_and_recorded_fallback() -> TestResult {
+    use rsigma_convert::backends::clickhouse::TimestampFallback;
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: User\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    let mut accepted = Vec::new();
+    for case in ["missing", "drift", "recorded_missing", "recorded_type"] {
+        let mut columns = schema();
+        let mut b = backend();
+        match case {
+            "missing" => {
+                columns.remove("user");
+            }
+            "drift" => {
+                columns.insert("user".into(), "Int64".into());
+            }
+            "recorded_missing" => {
+                b.timestamp_fallback = TimestampFallback::Recorded("absent".into());
+            }
+            _ => {
+                b.timestamp_fallback = TimestampFallback::Recorded("physical_e".into());
+            }
+        }
+        let q = qualify(&contract(false)?, &rules, &columns, b)?;
+        if q.report().is_compatible() || q.into_executable().is_ok() {
+            accepted.push(case);
+        }
+    }
+    assert!(accepted.is_empty(), "accepted {accepted:?}");
+    Ok(())
+}
+
+#[test]
+fn timestamp_qualification_maps_flat_indexed_paths() -> TestResult {
+    let contract=Contract::from_json(br#"{"version":1,"dataset":"clocks","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"physical_e","type":"string","nullable":true},"User":{"path":["User"],"column":"user","type":"string","array":true}}}"#)?;
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: User[0]\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    let mut columns = schema();
+    columns.insert("user".into(), "Array(String)".into());
+    let q = qualify(&contract, &rules, &columns, backend())?;
+    assert!(
+        q.report().is_compatible(),
+        "indexed clock must be qualified: {:?}",
+        q.report()
+    );
+    Ok(())
+}
+#[test]
+fn timestamp_qualification_can_skip_unparseable_array_without_presence_bits() -> TestResult {
+    let contract=Contract::from_json(br#"{"version":1,"dataset":"clocks","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"physical_e","type":"string","nullable":true},"User":{"path":["User"],"column":"user","type":"string","array":true,"optional":true,"nullable":true}}}"#)?;
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: User\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    let mut columns = schema();
+    columns.insert("user".into(), "Array(String)".into());
+    let q = qualify(&contract, &rules, &columns, backend())?;
+    assert!(q.report().is_compatible(), "{:?}", q.report());
+    Ok(())
+}
+
+#[test]
+fn timestamp_indexed_literal_fallback_requires_only_missing_null_information() -> TestResult {
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: User[0]\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    for (nullable, state, accepted) in [
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let mut definition = json!({"version":1,"dataset":"clock_paths","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"physical_e","type":"string","nullable":true},"User":{"path":["User"],"column":"user","type":"string","array":true},"User[0]":{"path":["literal"],"column":"user_lit","type":"string","optional":true,"nullable":nullable}}});
+        if state {
+            definition["version"] = 2.into();
+            definition["fields"]["User[0]"]["state_column"] = "user_state".into();
+        }
+        let contract = Contract::from_json(&serde_json::to_vec(&definition)?)?;
+        let mut columns = schema();
+        columns.insert("user".into(), "Array(String)".into());
+        columns.insert("user_lit".into(), "Nullable(String)".into());
+        if state {
+            columns.insert("user_state".into(), "UInt8".into());
+        }
+        let q = qualify(&contract, &rules, &columns, backend())?;
+        assert_eq!(
+            q.report().is_compatible(),
+            accepted,
+            "{nullable}/{state}: {:?}",
+            q.report()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn timestamp_qualification_required_literal_does_not_require_shadowed_root() -> TestResult {
+    let contract = Contract::from_json(br#"{"version":1,"dataset":"clock_paths","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"physical_e","type":"string","nullable":true},"User":{"path":["User"],"column":"unused","type":"string","array":true},"User[0]":{"path":["literal"],"column":"user_lit","type":"int64"}}}"#)?;
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: User[0]\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    let mut columns = schema();
+    columns.insert("user_lit".into(), "Int64".into());
+    let q = qualify(&contract, &rules, &columns, backend())?;
+    assert!(q.report().is_compatible(), "{:?}", q.report());
+    Ok(())
+}
+
+#[test]
+fn timestamp_qualification_checks_malformed_path_presence_dependency() -> TestResult {
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "rsigma.timestamp_field: 'T[bad]\\[0\\]'\n{RULE}---\ntitle: count\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}"
+    ))?;
+    for (optional, state, root_column, accepted) in [
+        (false, false, false, false),
+        (true, false, true, false),
+        (true, true, true, true),
+    ] {
+        let mut definition = json!({"version":1,"dataset":"clock_guard","logsource":{"category":"test"},"fields":{"E":{"path":["E"],"column":"physical_e","type":"string","nullable":true},"T[bad][0]":{"path":["literal"],"column":"clockvalue","type":"int64"},"T":{"path":["T"],"column":"parent","type":"int64","nullable":true,"optional":optional}}});
+        if state {
+            definition["version"] = 2.into();
+            definition["fields"]["T"]["state_column"] = "parent_state".into();
+        }
+        let contract = Contract::from_json(&serde_json::to_vec(&definition)?)?;
+        let mut columns = schema();
+        columns.insert("clockvalue".into(), "Int64".into());
+        if root_column {
+            columns.insert("parent".into(), "Nullable(Int64)".into());
+        }
+        if state {
+            columns.insert("parent_state".into(), "UInt8".into());
+        }
+        let q = qualify(&contract, &rules, &columns, backend())?;
+        assert_eq!(
+            q.report().is_compatible(),
+            accepted,
+            "{optional}/{state}/{root_column}: {:?}",
+            q.report()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn checked_numeric_mapping_emits_guarded_specialized_sql() -> TestResult {
+    let contract = Contract::from_json(&serde_json::to_vec(
+        &json!({"version":1,"dataset":"test","logsource":{"category":"test"},"fields":{"Value":{"path":["value"],"column":"a.b","type":"int64","nullable":true}}}),
+    )?)?;
+    let rules = rsigma_parser::parse_sigma_yaml(
+        "title: numeric\nlogsource: {category: test}\ndetection:\n  s: {Value|gte: 4}\n  condition: s\n",
+    )?;
+    let columns = BTreeMap::from([("a.b".into(), "Nullable(Int64)".into())]);
+    let (mapped, backend) = qualify(&contract, &rules, &columns, ClickHouseBackend::new())?
+        .into_executable()
+        .map_err(|r| TestError::Qualification(Box::new(r)))?;
+    let output = rsigma_convert::convert_collection(&backend, &mapped, &[], "default")?;
+    let sql = output
+        .queries
+        .first()
+        .and_then(|q| q.queries.first())
+        .ok_or(TestError::Missing("numeric query"))?;
+    assert!(
+        !sql.contains("__rsigma_parse_"),
+        "qualified mapping retains generic parsing: {sql}"
+    );
+    assert!(sql.contains("numeric source schema changed") && sql.contains("`a.b`"));
+    let wrong = BTreeMap::from([("a.b".into(), "Float64".into())]);
+    assert!(
+        qualify(&contract, &rules, &wrong, ClickHouseBackend::new())?
+            .into_executable()
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn conflicting_prebound_numeric_schema_is_rejected() -> TestResult {
+    let contract = Contract::from_json(&serde_json::to_vec(
+        &json!({"version":1,"dataset":"test","logsource":{"category":"test"},"fields":{"Value":{"path":["value"],"column":"Value","type":"int64"}}}),
+    )?)?;
+    let rules = rsigma_parser::parse_sigma_yaml(
+        "title: numeric\nlogsource: {category: test}\ndetection:\n  s: {Value|gte: 4}\n  condition: s\n",
+    )?;
+    let mut backend = ClickHouseBackend::new();
+    backend.set_numeric_schema(&BTreeMap::from([("Value".into(), "Float64".into())]));
+    assert!(
+        qualify(
+            &contract,
+            &rules,
+            &BTreeMap::from([("Value".into(), "Int64".into())]),
+            backend
+        )
+        .is_err()
+    );
+    Ok(())
+}

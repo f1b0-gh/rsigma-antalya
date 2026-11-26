@@ -17,9 +17,28 @@ pub enum Error {
     #[error("invalid native SDK oracle fixture")]
     Fixture,
 }
+pub const RECURSIVE_CONTRACT: &[u8] =
+    include_bytes!("../fixtures/ecspect-native/recursive-contract.json");
+pub const VARIANT_CONTRACT: &[u8] =
+    include_bytes!("../fixtures/ecspect-native/variant-contract.json");
+pub const RECURSIVE_RULES: &str = include_str!("../fixtures/ecspect-native/recursive-rules.yml");
+
 pub fn expected(appended: bool) -> Result<BTreeMap<String, Vec<String>>, Error> {
-    let c = rsigma_data::Contract::from_json(CONTRACT)?;
-    let rules = rsigma_parser::parse_sigma_yaml(RULES)?;
+    expected_for(CONTRACT, RULES, appended)
+}
+pub fn recursive_expected(appended: bool) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    expected_for(RECURSIVE_CONTRACT, RECURSIVE_RULES, appended)
+}
+pub fn variant_expected(appended: bool) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    expected_for(VARIANT_CONTRACT, RECURSIVE_RULES, appended)
+}
+fn expected_for(
+    contract: &[u8],
+    yaml: &str,
+    appended: bool,
+) -> Result<BTreeMap<String, Vec<String>>, Error> {
+    let c = rsigma_data::Contract::from_json(contract)?;
+    let rules = rsigma_parser::parse_sigma_yaml(yaml)?;
     if !rules.diagnostics.is_empty() {
         return Err(Error::Fixture);
     }
@@ -91,6 +110,40 @@ fn native_oracle_keeps_second_spaced_events_in_the_same_ten_second_window() -> R
             actual.get("10000008-2222-4222-8222-222222222222"),
             Some(&vec!["1".to_owned()])
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn native_recursive_oracle_has_independent_expected_ids_and_counts() -> Result<(), Error> {
+    for (appended, count, ids) in [
+        (false, "1", vec!["70:31"]),
+        (true, "2", vec!["70:31", "70:34"]),
+    ] {
+        let actual = recursive_expected(appended)?;
+        let ids: Vec<String> = ids.into_iter().map(str::to_owned).collect();
+        for rule in ["40000001", "40000002"] {
+            assert_eq!(
+                actual.get(&format!("{rule}-2222-4222-8222-222222222222")),
+                Some(&ids)
+            );
+        }
+        assert_eq!(
+            actual.get("40000003-2222-4222-8222-222222222222"),
+            Some(&vec!["70:30".to_owned()])
+        );
+        assert_eq!(
+            actual.get("40000004-2222-4222-8222-222222222222"),
+            Some(&vec![count.to_owned()])
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn native_variants_preserve_independent_recursive_expectations() -> Result<(), Error> {
+    for appended in [false, true] {
+        assert_eq!(variant_expected(appended)?, recursive_expected(appended)?);
     }
     Ok(())
 }

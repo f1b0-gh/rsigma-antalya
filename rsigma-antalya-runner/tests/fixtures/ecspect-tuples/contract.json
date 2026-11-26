@@ -1,0 +1,84 @@
+{
+  "version": 3,
+  "dataset": "identity.events",
+  "tagged_json_column": "payload",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "Tuple": {
+      "path": [
+        "optional"
+      ],
+      "type": "tuple",
+      "optional": true,
+      "nullable": true,
+      "elements": [
+        {
+          "type": "string",
+          "nullable": true
+        },
+        {
+          "type": "int64",
+          "nullable": true
+        },
+        {
+          "type": "array",
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "nullable": true
+          }
+        },
+        {
+          "type": "bool",
+          "nullable": true
+        },
+        {
+          "type": "bool",
+          "nullable": true
+        }
+      ]
+    },
+    "Short": {
+      "path": [
+        "short"
+      ],
+      "type": "tuple",
+      "elements": [
+        {
+          "type": "int64"
+        }
+      ]
+    },
+    "Empty": {
+      "path": [
+        "empty"
+      ],
+      "type": "tuple",
+      "elements": []
+    },
+    "Nested": {
+      "path": [
+        "nested"
+      ],
+      "type": "array",
+      "items": {
+        "type": "tuple",
+        "nullable": true,
+        "elements": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "array",
+            "items": {
+              "type": "int64",
+              "nullable": true
+            }
+          }
+        ]
+      }
+    }
+  }
+}

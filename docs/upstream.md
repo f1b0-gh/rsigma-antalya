@@ -67,8 +67,8 @@ one reviewed Jujutsu change. No release or tag is needed.
 
 The maintained patch currently contains the ClickHouse backend and tests,
 correlation conversion hooks, CLI/MCP registration, CLI feature-gating fixes,
-the converter dependency lock change, strict Sigma Filter target/logsource parsing,
-temporal selector evaluation, evaluator correctness fixes, precise JSON numeric
+the converter dependency lock change, strict Sigma Filter target/logsource parsing, chained positional paths with
+exact literal spelling, temporal selector evaluation, evaluator correctness fixes, precise JSON numeric
 parsing, and the Rust toolchain adjustment. Unchanged parser/evaluator source and
 upstream documentation stay upstream.
 
@@ -91,12 +91,30 @@ before publishing, and keep local backups of work in progress.
 
 ## Evaluator state compatibility
 
-The patched evaluator exports correlation snapshot schema version 3. Child IDs
-and names resolve to one identity, and independent child groups propagate
-separately. Earlier snapshots may contain missing or duplicated child occurrences
-and noncanonical temporal keys. Versions 1, 2 and unversioned snapshots are
-rejected on import. Rebuild evaluator state by replaying retained events; do not
-relabel an old snapshot. Multi-field `value_count` keys retain UTF-8 byte-length
-prefixes, so embedded separators cannot merge distinct tuples.
-Single-field scalar rendering is unchanged, including null/string-null equivalence.
-This evaluator snapshot version is separate from runner source-plan versions.
+The patched evaluator exports correlation snapshot schema version 8. It retains
+the monotone evaluation clock, computational contributions and original event
+evidence. Source, input-decoder, effective rule, routing and field-access semantics
+are bound to the state. Strict import validates the complete snapshot before
+mutation; duplicate wire keys and conflicting identities are refused.
+
+Event and evaluation clocks preserve signed Unix seconds, including dates before
+1970. Evaluator inputs are clamped symmetrically to half the Int64 range; window
+arithmetic uses wider integers. Numeric and ISO timestamp fields retain pre-epoch
+dates; numeric magnitudes above 10^12 are interpreted as milliseconds, and
+fractional times floor to the earlier integer second. The snapshot binds this
+clock behavior. Schema 8 also preserves unsigned
+64-bit original fields and exact numeric matcher bindings. Older snapshots may
+have lost original clocks or rounded unsigned values; that state cannot recover
+the original input. The HIR cache uses schema 5 and rejects older cached rules
+whose unsigned constants may already have been rounded.
+
+Older or unversioned snapshots are rejected. Rebuild state by replaying retained
+events; do not relabel an old snapshot. Compatible live reload can retain
+independent unchanged state and reports affected resets with typed causes. It
+does not make incompatible persisted snapshots interchangeable.
+
+Child IDs and names resolve to one identity, and independent child groups
+propagate separately. Multi-field `value_count` keys retain UTF-8 byte-length
+prefixes, so embedded separators cannot merge distinct tuples. Single-field
+scalar rendering is unchanged, including null/string-null equivalence.
+Evaluator snapshot versions are separate from runner source-plan versions.

@@ -22,16 +22,30 @@ use uuid::Uuid;
 mod contributions;
 #[path = "projected_iceberg/ecspect_arrays.rs"]
 mod ecspect_arrays;
+#[path = "projected_iceberg/ecspect_cardinality.rs"]
+mod ecspect_cardinality;
 #[path = "projected_iceberg/ecspect_maps.rs"]
 mod ecspect_maps;
 #[path = "projected_iceberg/ecspect_native.rs"]
 mod ecspect_native;
 #[path = "projected_iceberg/ecspect_nested.rs"]
 mod ecspect_nested;
+#[path = "projected_iceberg/ecspect_numeric.rs"]
+mod ecspect_numeric;
+#[path = "projected_iceberg/ecspect_sequences.rs"]
+mod ecspect_sequences;
 #[path = "projected_iceberg/ecspect_states.rs"]
 mod ecspect_states;
+#[path = "projected_iceberg/ecspect_trees.rs"]
+mod ecspect_trees;
+#[path = "projected_iceberg/ecspect_tuples.rs"]
+mod ecspect_tuples;
+#[path = "projected_iceberg/ecspect_variants.rs"]
+mod ecspect_variants;
 #[path = "projected_iceberg/native_json.rs"]
 mod native_json;
+#[path = "projected_iceberg/scheduled.rs"]
+mod scheduled;
 
 #[path = "support/ecspect_arrays.rs"]
 mod ecspect_arrays_fixture;
@@ -42,8 +56,15 @@ mod ecspect_native_fixture;
 #[path = "support/ecspect_nested.rs"]
 mod ecspect_nested_fixture;
 
+#[path = "support/ecspect_tuples.rs"]
+mod ecspect_tuples_fixture;
+
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[error(transparent)]
+    TupleOracle(#[from] ecspect_tuples_fixture::Error),
+    #[error(transparent)]
+    Journal(#[from] scheduled::JournalError),
     #[error(transparent)]
     NativeOracle(#[from] ecspect_native_fixture::Error),
     #[error(transparent)]

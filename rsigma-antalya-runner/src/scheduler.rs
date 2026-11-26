@@ -71,6 +71,7 @@ impl Schedule {
             page_limit,
             collection,
             None,
+            crate::CorrelationOutput::WindowAggregates,
         )
     }
     /// Retain a fixed scan origin. Execution must establish an observed quiet
@@ -90,6 +91,27 @@ impl Schedule {
             page_limit,
             collection,
             Some(history_origin),
+            crate::CorrelationOutput::WindowAggregates,
+        )
+    }
+    /// Event replay emits individual dispatches, so intervals may split a
+    /// tumbling bucket. All scans retain the same complete history origin.
+    pub fn with_event_history(
+        origin: i64,
+        cadence: i64,
+        allowed_lateness: i64,
+        page_limit: u16,
+        collection: &SigmaCollection,
+        history_origin: i64,
+    ) -> Result<Self, ScheduleError> {
+        Self::build(
+            origin,
+            cadence,
+            allowed_lateness,
+            page_limit,
+            collection,
+            Some(history_origin),
+            crate::CorrelationOutput::Events,
         )
     }
     fn build(
@@ -99,6 +121,7 @@ impl Schedule {
         page_limit: u16,
         collection: &SigmaCollection,
         session_history: Option<i64>,
+        output: crate::CorrelationOutput,
     ) -> Result<Self, ScheduleError> {
         if session_history.is_some_and(|h| h > origin) {
             return Err(ScheduleError::InvalidPolicy);
@@ -130,7 +153,9 @@ impl Schedule {
                     return Err(ScheduleError::Session);
                 }
                 WindowMode::Tumbling
-                    if origin.rem_euclid(duration) != 0 || cadence.rem_euclid(duration) != 0 =>
+                    if output == crate::CorrelationOutput::WindowAggregates
+                        && (origin.rem_euclid(duration) != 0
+                            || cadence.rem_euclid(duration) != 0) =>
                 {
                     return Err(ScheduleError::PartialBucket);
                 }

@@ -1,0 +1,64 @@
+{
+  "id": "chained_payload_merged_tumbling_value_avg",
+  "description": "Independent child groups with different metrics remain separate occurrences when their parent groups merge; the last physical event emits two streaming parent alerts but SQL returns the final window aggregate",
+  "family": "value_avg",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "SourceBudget": "String",
+    "TargetBudget": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 102,
+  "select": "User, value_avg AS value",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: [a,both]}, condition: s}\n---\ntitle: target\nname: target\nlogsource: {category: test}\ndetection: {s: {E: [b,both]}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [source,target], group-by: [User,Budget], aliases: {Budget: {source: SourceBudget, target: TargetBudget}}, timespan: 10s, window: tumbling, condition: {gte: 1}}\n---\ntitle: root\nname: root\ncorrelation: {type: value_avg, rules: [child], group-by: [User], timespan: 10s, window: tumbling, condition: {field: event_count, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "both",
+      "User": "alice",
+      "SourceBudget": "7",
+      "TargetBudget": "11"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "SourceBudget": "7",
+      "TargetBudget": "11"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "both",
+      "User": "alice",
+      "SourceBudget": "7",
+      "TargetBudget": "11"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 1.8
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 1.75
+    },
+    {
+      "User": "alice",
+      "value": 1.8
+    }
+  ]
+}

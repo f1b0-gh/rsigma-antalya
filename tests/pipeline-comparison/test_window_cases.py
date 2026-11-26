@@ -75,13 +75,14 @@ class WindowBoundaryTests(unittest.TestCase):
                                            [[], [], [hit('e1', 'e2')]])
         self.assertFalse(result['matched'])
 
-    def test_late_event_requires_documented_divergence(self):
+    def test_late_event_requires_corrected_pair_and_retains_exploratory_profile(self):
         result = window_cases.compare_case('late-outside-window', [hit('e0', 'e1')],
                                            [[], [], [hit('e0', 'e2')]])
-        self.assertTrue(result['matched'])
+        self.assertFalse(result['matched'])
         parity = window_cases.compare_case('late-outside-window', [hit('e0', 'e2')],
                                            [[], [], [hit('e0', 'e2')]])
-        self.assertFalse(parity['matched'])
+        self.assertTrue(parity['matched'])
+        self.assertEqual(window_cases.CASES['late-outside-window']['delivery_profile'],'exploratory')
 
     def test_duplicate_alert_cannot_be_hidden(self):
         result = window_cases.compare_case('late-outside-window',

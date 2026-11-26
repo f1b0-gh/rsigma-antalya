@@ -1,0 +1,89 @@
+{
+  "id": "chained_qualified_original_original_sliding_value_count_text",
+  "description": "Qualified original-contribution projection: Original contribution fields remain paired within each event and independent from child summary fields",
+  "family": "value_count",
+  "schema": {
+    "payload": "String"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 102,
+  "select": "User, value_count AS value",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 10s, window: sliding, condition: {gte: 1}}\n---\ntitle: root\nname: root\ncorrelation: {type: value_count, rules: [child], group-by: [User], timespan: 10s, window: sliding, condition: {field: [A,B], gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "match",
+      "User": "alice",
+      "A": "a",
+      "B": "x"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "match",
+      "User": "alice",
+      "A": "b",
+      "B": "y"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "match",
+      "User": "alice",
+      "A": "a",
+      "B": "y"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "test",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "E"
+        ],
+        "type": "string"
+      },
+      "User": {
+        "path": [
+          "User"
+        ],
+        "type": "string"
+      },
+      "A": {
+        "path": [
+          "A"
+        ],
+        "type": "string"
+      },
+      "B": {
+        "path": [
+          "B"
+        ],
+        "type": "string"
+      }
+    },
+    "json_string_column": "payload"
+  }
+}

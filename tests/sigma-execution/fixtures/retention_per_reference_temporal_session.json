@@ -1,0 +1,100 @@
+{
+  "id": "retention_per_reference_temporal_session",
+  "description": "retention per reference temporal session",
+  "family": "temporal",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\nrsigma.max_group_entries: '1'\ncorrelation: {type: temporal, rules: [a,b], group-by: [User], timespan: 10s, window: session, gap: 10s, condition: {gte: 2}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": "1"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "b",
+      "User": "alice",
+      "Value": "1"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "alice",
+      "Value": "1"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "b",
+      "User": "alice",
+      "Value": "1"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 103,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value, arrayMap(e -> e.2, __rsigma_contributions) AS evidence_ids",
+  "expected": [
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 2,
+      "evidence_ids": [
+        "0",
+        "1"
+      ]
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 2,
+      "evidence_ids": [
+        "0",
+        "1"
+      ]
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 2,
+      "evidence_ids": [
+        "0",
+        "1"
+      ]
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "options": {
+    "correlation_evidence_limit": "16"
+  }
+}

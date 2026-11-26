@@ -231,6 +231,86 @@ INSERT INTO rsigma_ice_fixture.cold_input VALUES
             query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/ecspect-nested-append.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT * REPLACE('new-producer' AS producer) FROM rsigma_ice_fixture.ecspect_nested_raw AS raw WHERE raw.occurrence_id='5' LIMIT 1")
             ice('s3://warehouse/staging/ecspect-nested-append.parquet', table='logs.ecspect_nested')
             ecspect_nested = {'initial': states_initial, 'current': observe('namespaces/logs/tables/ecspect_nested'), 'hot_uuid': hot_uuid}
+        ecspect_tuples = None
+        if os.environ.get('RSIGMA_ICEBERG_ECSPECT_TUPLES') == '1':
+            parquet = Path(__file__).resolve().parent.parent / 'tests/fixtures/ecspect-tuples/native.parquet'
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect-tuples.parquet'])
+            ice('s3://warehouse/staging/ecspect-tuples.parquet', create=True, table='logs.ecspect_tuples')
+            states_initial = observe('namespaces/logs/tables/ecspect_tuples')
+            raw = "s3('http://rustfs:9000/warehouse/staging/ecspect-tuples.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet')"
+            query(f"CREATE TABLE rsigma_ice_fixture.ecspect_tuples_raw ENGINE=MergeTree ORDER BY tuple() AS SELECT * FROM {raw}")
+            hot_uuid = query("SELECT toString(uuid) FROM system.tables WHERE database='rsigma_ice_fixture' AND name='ecspect_tuples_raw' FORMAT TSVRaw").strip()
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet.with_name('append.parquet')),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect-tuples-append.parquet'])
+            ice('s3://warehouse/staging/ecspect-tuples-append.parquet', table='logs.ecspect_tuples')
+            ecspect_tuples = {'initial': states_initial, 'current': observe('namespaces/logs/tables/ecspect_tuples'), 'hot_uuid': hot_uuid}
+        ecspect_sequences = None
+        if os.environ.get('RSIGMA_ICEBERG_ECSPECT_SEQUENCES') == '1':
+            parquet = Path(__file__).resolve().parent.parent / 'tests/fixtures/ecspect-sequences/native.parquet'
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect-sequences.parquet'])
+            ice('s3://warehouse/staging/ecspect-sequences.parquet', create=True, table='logs.ecspect_sequences')
+            states_initial = observe('namespaces/logs/tables/ecspect_sequences')
+            raw = "s3('http://rustfs:9000/warehouse/staging/ecspect-sequences.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet')"
+            query(f"CREATE TABLE rsigma_ice_fixture.ecspect_sequences_raw ENGINE=MergeTree ORDER BY tuple() AS SELECT * FROM {raw}")
+            hot_uuid = query("SELECT toString(uuid) FROM system.tables WHERE database='rsigma_ice_fixture' AND name='ecspect_sequences_raw' FORMAT TSVRaw").strip()
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet.with_name('append.parquet')),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect-sequences-append.parquet'])
+            ice('s3://warehouse/staging/ecspect-sequences-append.parquet', table='logs.ecspect_sequences')
+            ecspect_sequences = {'initial': states_initial, 'current': observe('namespaces/logs/tables/ecspect_sequences'), 'hot_uuid': hot_uuid}
+        ecspect_cardinality = None
+        if os.environ.get('RSIGMA_ICEBERG_ECSPECT_CARDINALITY') == '1':
+            parquet = Path(__file__).resolve().parent.parent / 'tests/fixtures/ecspect-cardinality/native.parquet'
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect-cardinality.parquet'])
+            ice('s3://warehouse/staging/ecspect-cardinality.parquet', create=True, table='logs.ecspect_cardinality')
+            states_initial = observe('namespaces/logs/tables/ecspect_cardinality')
+            raw = "s3('http://rustfs:9000/warehouse/staging/ecspect-cardinality.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet')"
+            query(f"CREATE TABLE rsigma_ice_fixture.ecspect_cardinality_raw ENGINE=MergeTree ORDER BY tuple() AS SELECT * FROM {raw}")
+            hot_uuid = query("SELECT toString(uuid) FROM system.tables WHERE database='rsigma_ice_fixture' AND name='ecspect_cardinality_raw' FORMAT TSVRaw").strip()
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet.with_name('append.parquet')),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect-cardinality-append.parquet'])
+            ice('s3://warehouse/staging/ecspect-cardinality-append.parquet', table='logs.ecspect_cardinality')
+            ecspect_cardinality = {'initial': states_initial, 'current': observe('namespaces/logs/tables/ecspect_cardinality'), 'hot_uuid': hot_uuid}
+        ecspect_variants = None
+        if os.environ.get('RSIGMA_ICEBERG_ECSPECT_VARIANTS') == '1':
+            parquet = Path(__file__).resolve().parent.parent / 'tests/fixtures/ecspect-variants/native.parquet'
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect-variants.parquet'])
+            ice('s3://warehouse/staging/ecspect-variants.parquet', create=True, table='logs.ecspect_variants')
+            states_initial = observe('namespaces/logs/tables/ecspect_variants')
+            raw = "s3('http://rustfs:9000/warehouse/staging/ecspect-variants.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet')"
+            query(f"CREATE TABLE rsigma_ice_fixture.ecspect_variants_raw ENGINE=MergeTree ORDER BY tuple() AS SELECT * FROM {raw}")
+            hot_uuid = query("SELECT toString(uuid) FROM system.tables WHERE database='rsigma_ice_fixture' AND name='ecspect_variants_raw' FORMAT TSVRaw").strip()
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet.with_name('append.parquet')),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect-variants-append.parquet'])
+            ice('s3://warehouse/staging/ecspect-variants-append.parquet', table='logs.ecspect_variants')
+            ecspect_variants = {'initial': states_initial, 'current': observe('namespaces/logs/tables/ecspect_variants'), 'hot_uuid': hot_uuid}
+        ecspect_trees = None
+        if os.environ.get('RSIGMA_ICEBERG_ECSPECT_TREES') == '1':
+            parquet = Path(__file__).resolve().parent.parent / 'tests/fixtures/ecspect-trees/pooled/native.parquet'
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect-trees.parquet'])
+            ice('s3://warehouse/staging/ecspect-trees.parquet', create=True, table='logs.ecspect_trees')
+            states_initial = observe('namespaces/logs/tables/ecspect_trees')
+            raw = "s3('http://rustfs:9000/warehouse/staging/ecspect-trees.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet')"
+            query(f"CREATE TABLE rsigma_ice_fixture.ecspect_trees_raw ENGINE=MergeTree ORDER BY tuple() AS SELECT * FROM {raw}")
+            hot_uuid = query("SELECT toString(uuid) FROM system.tables WHERE database='rsigma_ice_fixture' AND name='ecspect_trees_raw' FORMAT TSVRaw").strip()
+            command(['curl', '-fsS', '--max-time', '30', '--noproxy', '*', '--aws-sigv4', 'aws:amz:us-east-1:s3',
+                     '--user', 'rsigmaprobe:rsigmaprobe-secret', '--upload-file', str(parquet.with_name('append.parquet')),
+                     f'http://{address(s3)}:9000/warehouse/staging/ecspect-trees-append.parquet'])
+            ice('s3://warehouse/staging/ecspect-trees-append.parquet', table='logs.ecspect_trees')
+            ecspect_trees = {'initial': states_initial, 'current': observe('namespaces/logs/tables/ecspect_trees'), 'hot_uuid': hot_uuid}
         ecspect_maps = None
         if os.environ.get('RSIGMA_ICEBERG_ECSPECT_MAPS') == '1':
             parquet = Path(__file__).resolve().parent.parent / 'tests/fixtures/ecspect-maps/native.parquet'
@@ -277,7 +357,7 @@ GRANT SELECT ON system.tables TO team_dmz;
 GRANT SELECT ON system.query_log TO team_dmz;
 GRANT KILL QUERY,SYSTEM FLUSH LOGS ON *.* TO team_dmz;""")
         metadata = work / 'snapshots.json'
-        metadata.write_text(json.dumps({'initial': initial, 'current': current, 'ecspect': ecspect, 'native': native, 'ecspect_states': ecspect_states, 'ecspect_arrays': ecspect_arrays, 'ecspect_nested': ecspect_nested, 'ecspect_maps': ecspect_maps, 'ecspect_native': ecspect_native}))
+        metadata.write_text(json.dumps({'initial': initial, 'current': current, 'ecspect': ecspect, 'native': native, 'ecspect_states': ecspect_states, 'ecspect_arrays': ecspect_arrays, 'ecspect_nested': ecspect_nested, 'ecspect_tuples': ecspect_tuples, 'ecspect_sequences': ecspect_sequences, 'ecspect_cardinality': ecspect_cardinality, 'ecspect_variants': ecspect_variants, 'ecspect_trees': ecspect_trees, 'ecspect_maps': ecspect_maps, 'ecspect_native': ecspect_native}))
         (work / 'native-metadata.tsv').write_text(query("DESCRIBE TABLE rsigma_ice.`logs.events_cold`; SELECT count() FROM rsigma_ice.`logs.events_cold`; SELECT database,name,toString(uuid),engine FROM system.tables WHERE database='rsigma_ice'; SELECT name,type FROM system.columns WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_history; SELECT * FROM system.iceberg_history WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_files;"))
         print(f'Iceberg append fixture ready; artifacts: {work}', flush=True)
         return subprocess.run(sys.argv[1:], env=dict(os.environ, RSIGMA_ICEBERG_METADATA=str(metadata),

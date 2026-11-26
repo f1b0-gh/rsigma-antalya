@@ -1,0 +1,83 @@
+{
+  "id": "regex_assertion_unicode_word",
+  "description": "Exact Rust Unicode/CRLF zero-width assertion semantics",
+  "family": "detection",
+  "rule": "title: assertions\nlogsource: {category: test}\ndetection:\n  sel: {E|re: '\\bfoo\\b'}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "E": "foo"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "E": " foo!"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "E": "\u00e9foo\u00e9"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "E": "\u0301foo"
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "E": "foo\u200d"
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "E": "foo\u203f"
+    },
+    {
+      "id": 6,
+      "t": 6,
+      "E": "foo-"
+    },
+    {
+      "id": 7,
+      "t": 7,
+      "E": null
+    },
+    {
+      "id": 8,
+      "t": 8,
+      "E": ""
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 6
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 6
+    }
+  ]
+}

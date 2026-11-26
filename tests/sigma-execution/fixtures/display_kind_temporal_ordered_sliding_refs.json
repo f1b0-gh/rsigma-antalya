@@ -1,0 +1,174 @@
+{
+  "id": "display_kind_temporal_ordered_sliding_refs",
+  "description": "All correlation kinds retain an independent direct display buffer",
+  "family": "temporal_ordered",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\nname: corr\nrsigma.correlation_event_mode: refs\nrsigma.max_correlation_events: '2'\nrsigma.max_group_entries: '2'\ncorrelation: {type: temporal_ordered, rules: [a], group-by: [User], timespan: 10s, window: sliding, condition: {gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": "1"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Value": "2"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "alice",
+      "Value": "8"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "a",
+      "User": "alice",
+      "Value": "4"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 103,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value, NULL AS events, arrayMap(r -> tuple(r.timestamp,r.id),correlation_event_refs) AS refs",
+  "expected": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          100000000,
+          "0"
+        ]
+      ]
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          100000000,
+          "0"
+        ],
+        [
+          101000000,
+          "1"
+        ]
+      ]
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          101000000,
+          "1"
+        ],
+        [
+          102000000,
+          "2"
+        ]
+      ]
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          102000000,
+          "2"
+        ],
+        [
+          103000000,
+          "3"
+        ]
+      ]
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          100000000,
+          "0"
+        ]
+      ]
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          100000000,
+          "0"
+        ],
+        [
+          101000000,
+          "1"
+        ]
+      ]
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          101000000,
+          "1"
+        ],
+        [
+          102000000,
+          "2"
+        ]
+      ]
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 1,
+      "events": null,
+      "refs": [
+        [
+          102000000,
+          "2"
+        ],
+        [
+          103000000,
+          "3"
+        ]
+      ]
+    }
+  ],
+  "display": true
+}

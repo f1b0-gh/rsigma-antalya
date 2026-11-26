@@ -1,0 +1,97 @@
+{
+  "version": 3,
+  "dataset": "identity.events",
+  "tagged_json_column": "payload",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "Name": {
+      "path": [
+        "name"
+      ],
+      "type": "string",
+      "scalar_or_array": true,
+      "optional": true,
+      "nullable": true,
+      "element_nullable": true
+    },
+    "Metric": {
+      "path": [
+        "metric"
+      ],
+      "type": "number",
+      "scalar_or_array": true,
+      "optional": true,
+      "nullable": true,
+      "element_nullable": true
+    },
+    "Floating": {
+      "path": [
+        "floating"
+      ],
+      "type": "number",
+      "scalar_or_array": true,
+      "optional": true,
+      "nullable": true,
+      "element_nullable": true
+    },
+    "Object": {
+      "path": [
+        "object"
+      ],
+      "type": "object",
+      "scalar_or_array": true,
+      "optional": true,
+      "nullable": true,
+      "element_nullable": true,
+      "properties": {
+        "name": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        },
+        "tags": {
+          "type": "string",
+          "scalar_or_array": true,
+          "optional": true,
+          "nullable": true,
+          "element_nullable": true
+        }
+      }
+    },
+    "Many": {
+      "path": [
+        "many"
+      ],
+      "type": "array",
+      "items": {
+        "type": "string",
+        "scalar_or_array": true,
+        "nullable": true,
+        "element_nullable": true
+      }
+    },
+    "Plain": {
+      "path": [
+        "plain"
+      ],
+      "type": "string",
+      "scalar_or_array": true
+    },
+    "ListOnly": {
+      "path": [
+        "listonly"
+      ],
+      "type": "bool",
+      "scalar_or_array": true
+    },
+    "TupleOnly": {
+      "path": [
+        "tupleonly"
+      ],
+      "type": "string",
+      "scalar_or_array": true
+    }
+  }
+}

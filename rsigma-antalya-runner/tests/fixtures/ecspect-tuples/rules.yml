@@ -1,0 +1,16 @@
+title: tuple
+name: tuple
+id: 60000001-3333-4333-8333-333333333333
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {'Tuple[0]': alice, 'Tuple[2][any]': a}, condition: s}
+---
+title: nested
+id: 60000002-3333-4333-8333-333333333333
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {'Nested[1][0]': inner}, condition: s}
+---
+title: count
+id: 60000003-3333-4333-8333-333333333333
+correlation: {type: event_count, rules: [tuple], timespan: 10s, window: tumbling, condition: {gte: 1}}

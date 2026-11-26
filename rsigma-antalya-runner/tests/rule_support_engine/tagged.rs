@@ -166,3 +166,71 @@ fn mixed_carriers(mapped: bool) -> Result<(), TestError> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn timestamp_clock_decodes_tagged_carriers_before_time_filter() -> Result<(), TestError> {
+    let contract = rsigma_data::Contract::from_json(include_bytes!(
+        "../../../rsigma-data/examples/native-contract.json"
+    ))?;
+    let rules = rsigma_parser::parse_sigma_yaml(
+        "title: hit\nname: hit\nid: 11111111-1111-4111-8111-111111111111\nrsigma.timestamp_field: S\nlogsource: {category: test}\ndetection: {s: {I: 1}, condition: s}\n---\ntitle: clock\nid: 22222222-2222-4222-8222-222222222222\ncorrelation: {type: event_count, rules: [hit], timespan: 10s, condition: {gte: 1}}",
+    )?;
+    let event = contract.project_json(br#"{"s":"1970-01-01T00:00:01.5Z","f":0.0,"i":1,"u":2}"#)?;
+    let row = contract.native_row(&event)?;
+    let payload = serde_json::to_string(&row["payload"])?;
+    let window = ScanWindow::with_session_history(0, 10_000_000, 10_000_000, -10_000_000)?;
+    for ty in ["JSON", "String"] {
+        let source = SourceManifest::new(
+            "native".into(),
+            "a".into(),
+            "tenant".into(),
+            "id".into(),
+            "ts".into(),
+            vec![SourceSpec::new(
+                "fixture".into(),
+                "events".into(),
+                SourceVersion::SealedHot {
+                    table_uuid: uuid::Uuid::from_u128(1),
+                },
+                vec![
+                    ("tenant".into(), "String".into()),
+                    ("id".into(), "String".into()),
+                    ("ts".into(), "DateTime64(6,'UTC')".into()),
+                    ("payload".into(), ty.into()),
+                ],
+            )?],
+        )?;
+        let prepared = rsigma_antalya_runner::data::prepare_qualified_scan_events(
+            &contract, &rules, &source, window,
+        )?;
+        let draft = prepared
+            .queries
+            .iter()
+            .find(|q| q.rule_id() == "22222222-2222-4222-8222-222222222222")
+            .ok_or(TestError::Missing("tagged clock"))?;
+        let sql = format!(
+            "CREATE DATABASE fixture; CREATE TABLE fixture.events(tenant String,id String,ts DateTime64(6,'UTC'),payload {ty}) ENGINE=Memory; INSERT INTO fixture.events VALUES ('a','one',fromUnixTimestamp64Micro(100000000),{}); {} SELECT correlation_event_id,toUnixTimestamp64Micro(correlation_timestamp) FROM ({});",
+            rsigma_convert::backends::clickhouse::str_literal(&payload),
+            settings(draft)?,
+            bound(draft, window)
+        );
+        assert_eq!(execute(&sql)?, "one\t1000000\n");
+        let (restored, w) = SourceManifest::restore(
+            draft
+                .source_manifest()
+                .ok_or(TestError::Missing("tagged clock manifest"))?,
+        )?;
+        let replay = rsigma_antalya_runner::data::prepare_qualified_scan_events(
+            &contract, &rules, &restored, w,
+        )?;
+        let replay = replay
+            .queries
+            .iter()
+            .find(|q| q.rule_id() == draft.rule_id())
+            .ok_or(TestError::Missing("tagged replay"))?;
+        assert_eq!(replay.sql(), draft.sql());
+        assert_eq!(replay.source_id(), draft.source_id());
+    }
+    Ok(())
+}

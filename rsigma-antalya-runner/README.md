@@ -9,6 +9,8 @@ Detect is not a dependency; any future Detect binding remains separate and
 experimental. Callers own publication, retention, receiver policy and result
 acceptance. The adapter has no private durable scheduler, journal or PostgreSQL
 backend. Its LO/GNAP bindings preserve task and authorization ownership.
+See the [consumer contract](../docs/runner-consumer.md) for prepared recovery
+receipts, complete decoding, zero-match completion and partial job failures.
 
 ## Setup
 
@@ -60,14 +62,22 @@ directory:
 ```sh
 python3 ../../antalya-rs/scripts/fixture.py \
   cargo test --locked --test live_antalya -- --ignored --test-threads=1
-RSIGMA_ICEBERG_ECSPECT=1 RSIGMA_ICEBERG_NATIVE=1 RSIGMA_ICEBERG_MAPPING=1 \
+RSIGMA_ICEBERG_ECSPECT=1 RSIGMA_ICEBERG_ECSPECT_NATIVE=1 \
+RSIGMA_ICEBERG_NATIVE=1 RSIGMA_ICEBERG_MAPPING=1 \
 RSIGMA_ICEBERG_ECSPECT_STATES=1 RSIGMA_ICEBERG_ECSPECT_ARRAYS=1 \
 RSIGMA_ICEBERG_ECSPECT_NESTED=1 RSIGMA_ICEBERG_ECSPECT_MAPS=1 \
 python3 ../../antalya-rs/scripts/fixture.py \
   python3 scripts/iceberg_fixture.py \
-  cargo test --locked --test hot_copy --test snapshot_plan \
-    --test projected_iceberg -- --ignored --test-threads=1
+  cargo test --locked --test projected_iceberg ecspect_maps:: \
+    -- --ignored --test-threads=1 --nocapture
 ```
+
+Run each `projected_iceberg` test separately using its name as the filter (list
+names with `cargo test --test projected_iceberg -- --list`). Run `hot_copy` and
+`snapshot_plan` as separate fixture invocations with the same environment flags.
+The bearer fixture has a 20-minute child deadline and retains normal query-log
+flush timing; combining every live suite can exceed that deadline. `--nocapture`
+retains diagnostics if the fixture terminates a test.
 
 The default test profile uses Linux x86_64, default TLS and Cargo dev/test builds.
 These functional checks do not establish production capacity, distributed owner
@@ -79,6 +89,72 @@ Nonfinite Float64 values use the strings `"Infinity"`, `"-Infinity"` and `"NaN"`
 they are never silently converted to JSON null. Consumers of aggregate `value`
 must accept this explicit number-or-special-string representation. SQL session
 thresholds suppress NaN results, while infinite results can satisfy a threshold.
+
+## Scheduled replay qualification
+
+This finite test combines scheduled event replay, verified frozen inventories,
+source/deployment restoration and an on-disk fixture controller. It checks
+late-snapshot corrections, retries and cross-interval evidence for sliding,
+tumbling and session windows. It requires the disposable Antalya fixture; no
+Iceberg service is needed for this filter. Choose a new evidence directory:
+
+```sh
+mkdir -p local/scheduled-replay
+RSIGMA_SCHEDULE_EVIDENCE="$PWD/local/scheduled-replay/run-001" \
+  python3 ../antalya-rs/scripts/fixture.py \
+  cargo test --manifest-path rsigma-antalya-runner/Cargo.toml --locked \
+    --test projected_iceberg scheduled_event_replay_ -- --ignored --nocapture
+```
+
+Create the evidence directory's parent first. The test records physical
+inventories, query completion proofs, original contributions and journal
+transitions. It does not provide a production journal or ingestion buffer.
+See the [event-time replay contract](../docs/execution-contract.md#scheduled-event-time-replay).
+
+## Per-trigger correlation alerts
+
+Use `source::prepare_scan_events` or `data::prepare_qualified_scan_events` to
+replay every root alert, including transient matches between scheduled checkpoints.
+The latter retains the data qualification report. Both require a frozen source
+and `ScanWindow::with_session_history`, with an origin covering the complete
+replay history. Only alerts in the requested emit interval are returned.
+
+The output includes the event timestamp/ID, aggregate `correlation_value`, and
+`correlation_dispatch`. Dispatch distinguishes multiple root alerts triggered by
+one event. The prepared hit profile retains it in event-anchor identity; consumers
+must not deduplicate on event ID alone. Suppression and reset apply during replay,
+before filtering to the emit interval. See the [backend contract](../docs/clickhouse.md#per-trigger-correlation-output).
+
+Per-rule `rsigma.max_group_entries` is applied before thresholds and runtime
+controls. Frozen event scans replay the retained history before filtering output,
+so adjacent publication intervals preserve session anchors and exact contributions
+after truncation. The policy is retained in the deployment's original rule bundle.
+
+For structured publication, use `Deployment::compile_with_output` with
+`CorrelationOutput::Events`. The mode is part of the deployment revision and is
+retained in bundle version 3; existing aggregate bundles keep versions 1/2.
+`Deployment::prepare` and `MatchRun` then retain dispatch identity, decode
+`correlation_value`, and expose the complete contribution manifest. Event values
+use Float64, including counts, as in the bounded replay evaluator. Temporal
+outputs retain their kind but do not invent checkpoint `first_seen`/`last_seen`
+bounds. Event schedules may split tumbling buckets and retain one history origin.
+
+When rules declare `rsigma.timestamp_field`, source preparation extracts the
+logical clock before applying correlation time bounds. Physical timestamps and
+original bodies remain available; simple detections retain their physical scan
+window. `SourceManifest::with_timestamp_fallback` selects `Skip`, `Evaluation`
+(default: captured scan time) or `Recorded(column)` for missing dates. Recorded
+clocks must be non-null DateTime/DateTime64 with precision at most six in every
+source. Tagged JSON is decoded before clock extraction. Flat logical names follow
+the data-contract mapping, including indexed array roots, without reading
+undeclared host columns as defaults. Exact literal keys keep priority over
+navigation; their retained state distinguishes absence from explicit null.
+
+Source manifest version 8 binds the resolved priority and fallback policy.
+Restoration verifies the same policy before generating SQL, including the recorded
+column and any logical-to-physical path mapping. Profiles without logical clock
+extraction retain their previous manifest
+versions. See [timestamp semantics](../docs/clickhouse.md) for parsing and limits.
 
 ## Optional data contract gate
 
@@ -96,7 +172,13 @@ payloads may use `JSON` in hot storage and `String` in Iceberg. Each source is
 validated and decoded to the same logical event before deduplication; conflicting
 values under one event ID fail execution. Selected columns must still have compatible output types;
 original physical schemas remain bound and checked. Required backend settings
-are kept in `PreparedSelect::settings` and forwarded by the runner.
+and correlation planning defaults are kept in `PreparedSelect::settings` and
+forwarded by the runner. Explicit host options can override implicit planning
+defaults; conflicting explicit backend/host options remain errors.
+Preparation also forwards its SQL byte ceiling to the HTTP parser, reserving the
+client's fixed format suffix. The local SQL ceiling remains at most 1 MiB;
+a smaller explicit parser limit is enforced before authorization, including
+source prefixes. Invalid parser limits retain typed errors.
 
 The native Iceberg fixture exercises detection and count correlation on an original
 snapshot and an appended snapshot, both alone and with an overlapping hot source.
@@ -175,12 +257,58 @@ objects, including field paths through dynamic keys. Missing keys remain
 distinct from null entries. Duplicate/invalid keys, declared/extras collisions
 and contradictory presence markers are rejected.
 
-The selected descriptor subtree may use objects, dictionaries, mixed objects,
-homogeneous lists and scalar nodes. Variants, positional tuples, shared tree fragments and logical
-scalar/list unions remain unsupported. Complete validation of unrelated paths
-still belongs to the host SDK publication gate.
+For version 3 tagged projections, the selected subtree may use objects, dictionaries, mixed objects,
+homogeneous lists, positional tuples and scalar nodes. Tuple descriptors retain
+fixed slots and an optional homogeneous tail. A canonical tuple selects an
+exact logical length; a compatible homogeneous array accepts variable lengths.
+Physical lists can supply canonical tuples with exact length checks.
+Unused slots must remain empty, and missing/null positions
+are checked against the sidecars. SDK-generated tuple Parquet files qualify
+payloads, positional detection rules, counts and source restoration. The same
+fixture passes two Iceberg snapshots with hot/cold overlap: an appended occurrence
+from a new producer increments the count once. Run the Iceberg fixture with
+`RSIGMA_ICEBERG_ECSPECT_TUPLES=1` and test filter `qualified_tuples_survive_`.
+For conversions between lists and tuples, use
+`RSIGMA_ICEBERG_ECSPECT_SEQUENCES=1` and `qualified_sequences_survive_`.
+The `ecspect_tuples` test target includes a wide-descriptor budget regression.
+After building it with `cargo test --test ecspect_tuples --no-run`, Linux hosts
+can run `python3 scripts/check_projection_budget.py --test-binary /path/to/test-binary`
+to verify its typed refusal under a child-only 256 MiB address-space limit.
+Version 3 `scalar_or_array` fields preserve the cardinality of retained
+`scalar_or_list` wrappers, including nested objects and lists. Scalar values
+use their original sidecar pointer; list elements use indexed pointers.
+Scalar-only and array-only contracts reject the other cardinality, including
+singleton lists. Compatible physical scalars, lists and tuples also work with
+`scalar_or_array`. Use `RSIGMA_ICEBERG_ECSPECT_CARDINALITY=1` with
+`qualified_cardinality_survive_` for the corresponding snapshot fixture.
+Numeric fields support `number` and checked Int64/UInt64 mappings.
+Number normalizes unsigned values in signed range to Int64, preserves larger
+UInt64 values, and retains Float64 bits. Range violations and float/string
+coercions are refused. Integer rule constants remain exact through UInt64 maximum.
+Compact scalar variants and tagged structural variants reconstruct original
+values before canonical union selection. Arm hashes, inactive payloads and
+presence markers are checked; ambiguous unions are refused even when the SDK
+selected one physical arm. This path also handles dictionaries, mixed objects,
+scalar/list wrappers and positional tuples. It reconstructs the whole retained
+document, so every layout in that document must be supported. Typed trees can
+be stored directly or in pools shared by unsigned policy. Reconstruction validates
+physical types, node ownership, contiguous array positions, unused payloads and
+exact fragment occurrence pointers. Sparse and reordered node IDs are supported.
+Every pooled fragment must be used exactly once. Retained `timestamp_ns`
+companions are validated with exact integer arithmetic; rules receive the
+original string, including its offset and nanoseconds. Wrapper event clocks
+must divide exactly into signed microseconds. Scalar/list, variant and
+scalar/list-wrapper fields preserve their original cardinality and null states.
+The retained SDK refuses native Iceberg export of nanosecond wrappers; use the
+String timestamp layout for that path. Whole-document canonical validation is limited to depth 32, even
+when the SDK admits a deeper tree; those values are refused explicitly.
+Use `RSIGMA_ICEBERG_ECSPECT_VARIANTS=1` and `qualified_variants_survive_` for the
+variant snapshot fixture. `RSIGMA_ICEBERG_ECSPECT_TREES=1` with
+`qualified_trees_survive_` selects the shared tree snapshot fixture.
+Original SDK publication admission remains required.
 The existing limits of 16 path components, 64 columns and 128 KiB of projection
-SQL still apply. Source preflight ignores formatting whitespace between type
+SQL still apply. Large presence sidecars can reach engine memory limits before
+the canonical row limits. Source preflight ignores formatting whitespace between type
 tokens, while preserving quoted names, type parameters and column ordering
 inside nested types.
 

@@ -1,0 +1,41 @@
+tenant: string not null
+producer: string not null
+occurrence_id: string not null
+finding_ref: string
+document: struct<@timestamp: string, ecs: struct<version: string>, ecspect: struct<activity: string, class: st (... 347 chars omitted) not null
+  child 0, @timestamp: string
+  child 1, ecs: struct<version: string>
+      child 0, version: string
+  child 2, ecspect: struct<activity: string, class: string>
+      child 0, activity: string
+      child 1, class: string
+  child 3, event: struct<dataset: string, id: string, kind: string>
+      child 0, dataset: string
+      child 1, id: string
+      child 2, kind: string
+  child 4, payload: list<element: struct<id: int64 not null, parent: int64, key: string, index: int64, kind: string not  (... 116 chars omitted)
+      child 0, element: struct<id: int64 not null, parent: int64, key: string, index: int64, kind: string not null, string_v (... 101 chars omitted)
+          child 0, id: int64 not null
+          child 1, parent: int64
+          child 2, key: string
+          child 3, index: int64
+          child 4, kind: string not null
+          child 5, string_value: string
+          child 6, bool_value: bool
+          child 7, int_value: int64
+          child 8, uint_value: decimal128(20, 0)
+          child 9, float_value: double
+  child 5, user: struct<domain: string, id: string, name: string>
+      child 0, domain: string
+      child 1, id: string
+      child 2, name: string
+null_paths: list<element: string not null> not null
+  child 0, element: string not null
+scalar_paths: list<element: string not null> not null
+  child 0, element: string not null
+absent_paths: list<element: string not null> not null
+  child 0, element: string not null
+-- schema metadata --
+ecspect.selection: '{"dataset":"identity.events","finding":false,"layout"' + 7878
+ecspect.schema_id: 'b18190d0f83e57230f9ec5a1d293eb1e79086590b0ceb4030d90c' + 11
+ecspect.writer: 'ecspect-sdk/0.1.0;pyarrow/26.0.1'

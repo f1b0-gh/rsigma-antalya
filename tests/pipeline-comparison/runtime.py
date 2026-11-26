@@ -1,5 +1,6 @@
 """Bounded fixture I/O with typed failures and explicit side-effect uncertainty."""
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -60,8 +61,23 @@ def http(url, data=None, token=None, *, context=None):
 
 
 def json_response(body, context):
+    def object_pairs(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError("duplicate JSON object key")
+            value[key] = item
+        return value
+    def nonfinite(value):
+        raise ValueError("nonfinite JSON number")
+    def finite_float(text):
+        value = float(text)
+        if not math.isfinite(value):
+            raise ValueError("JSON number exceeds finite float range")
+        return value
     try:
-        return json.loads(body)
+        return json.loads(body, object_pairs_hook=object_pairs, parse_constant=nonfinite,
+                          parse_float=finite_float)
     except (ValueError, TypeError, UnicodeError) as error:
         raise ProtocolFailure(context, cause=error) from error
 
@@ -97,6 +113,9 @@ class Daemon:
                     '--timestamp-field', 'timestamp', '--correlation-event-mode', 'refs',
                     '--max-correlation-events', '64', '--state-db', self.directory / 'state.sqlite',
                     '--state-save-interval', '1', '--batch-size', '1',
+                    '--state-source-namespace', 'pipeline-comparison',
+                    '--state-source-stream', str(self.directory.resolve()),
+                    '--state-source-generation', '1',
                     '--sink-batch-max', '1', '--sink-batch-flush-ms', '1']
             environment = {k: v for k, v in os.environ.items() if not k.startswith('RSIGMA')}
             self.process = subprocess.Popen([str(a) for a in args], stdout=log, stderr=log, env=environment)

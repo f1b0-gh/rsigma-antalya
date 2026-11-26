@@ -1,0 +1,52 @@
+{
+  "id": "regex_assertion_repeated",
+  "description": "Exact Rust Unicode/CRLF zero-width assertion semantics",
+  "family": "detection",
+  "rule": "title: assertions\nlogsource: {category: test}\ndetection:\n  sel: {E|re: '\\b\\bfoo\\b\\b'}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "E": "foo"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "E": " foo "
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "E": "\u00e9foo\u00e9"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "E": "foo\u0301"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ]
+}

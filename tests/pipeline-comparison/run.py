@@ -87,7 +87,7 @@ def _canonical_daemon(alerts, scenario, rows):
             value = alert['aggregated_value']
             if type(value) not in (int, float) or not math.isfinite(value) or value != int(value):
                 raise ProtocolFailure('daemon aggregate must be a finite integral number', context=context)
-            result.append({'group': dict(alert['group_key'])['host'],
+            result.append({'group': dict(alert['group_key'])['host.name'],
                            'value': int(value),
                            'events': sorted(labels[ref['id']] for ref in references)})
     return result
@@ -120,7 +120,7 @@ def _canonical_sql(response, scenario, rows):
             value_keys = [key for key in ('event_count', 'distinct_rules') if key in row]
             if len(value_keys) != 1:
                 raise ProtocolFailure('unknown SQL aggregate output', context=context)
-            result.append({'group': row['host'], 'value': row[value_keys[0]],
+            result.append({'group': row['host.name'], 'value': row[value_keys[0]],
                            'events': sorted(labels[ref['event_id']] for ref in refs)})
     return result
 
@@ -325,7 +325,7 @@ def main():
         parser.add_argument('--'+flag, type=lambda value: Path(value).resolve(), required=True)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    report = {'schema': 'pipeline-comparison/3', 'cases': [], 'status': 'running'}
+    report = {'schema': 'pipeline-comparison/4', 'cases': [], 'status': 'running'}
     try:
         result = campaign(args, report)
         report['status'] = ('passed' if report['all_data_processed'] else 'qualified_with_coverage_gaps') if result == 0 else 'failed'

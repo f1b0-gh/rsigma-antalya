@@ -1,0 +1,73 @@
+{
+  "description": "Microsecond replay: Signed pre-epoch replay: Complete original-event evidence through a temporal_ordered intermediate with tumbling windows; repeated child occurrences do not duplicate source identities",
+  "family": "event_count",
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": -497999999,
+  "select": "User, event_count AS value, arrayMap(e -> [e.detection,e.event_id,toString(e.timestamp)], __rsigma_contributions) AS evidence",
+  "filter": "1",
+  "id": "micro_clock_evidence_temporal_intermediate_temporal_ordered_tumbling",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: b}, condition: s}\n---\ntitle: middle\nname: middle\ncorrelation: {type: temporal_ordered, window: tumbling, rules: [a, b], group-by: [User], timespan: 10s, condition: 'a and b'}\n---\ntitle: root\nname: root\nid: 33333333-3333-4333-8333-333333333333\ncorrelation: {type: event_count, rules: [middle], group-by: [User], timespan: 10s, condition: {gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": -499999999,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 1,
+      "t": -498999999,
+      "E": "b",
+      "User": "alice"
+    },
+    {
+      "id": 2,
+      "t": -497999999,
+      "E": "a",
+      "User": "alice"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2,
+      "evidence": [
+        [
+          "a",
+          "0",
+          "-499999999"
+        ],
+        [
+          "a",
+          "2",
+          "-497999999"
+        ],
+        [
+          "b",
+          "1",
+          "-498999999"
+        ]
+      ]
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "options": {
+    "correlation_evidence_limit": "3"
+  },
+  "time_unit": "microseconds"
+}

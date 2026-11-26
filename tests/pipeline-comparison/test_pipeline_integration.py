@@ -151,13 +151,8 @@ class NormalizationBoundaryTests(unittest.TestCase):
     def test_rejected_input_requests_correction_and_unsupported_requests_upgrade(self):
         with tempfile.TemporaryDirectory(prefix='pipeline-receipt-kind-') as temporary:
             root = Path(temporary)
-            source, output = root / 'source', root / 'output'
-            source.write_bytes(b'source')
-            output.write_bytes(b'output')
-            receipt = {'contract': 'normalizr.event/2', 'mapping': 'windows-zeek/2',
-                       'input_sha256': normalization.digest(source),
-                       'output_sha256': normalization.digest(output),
-                       'records': 4, 'accepted': 3, 'rejected': 1, 'unsupported': 0}
+            from test_normalization_v3 import artifacts
+            source, output, receipt, _ = artifacts(root, ('accepted','accepted','accepted','rejected'))
             with self.assertRaises(SchemaFailure) as rejected:
                 normalization.verify_receipt(receipt, source, output)
             self.assertEqual(rejected.exception.to_record().recovery_action,

@@ -1,0 +1,80 @@
+{
+  "id": "chained_evidence_nested_session_value_count",
+  "description": "An intermediate inserts a complete original-contribution batch before testing its threshold; the grandparent observes the completed metric, not a prefix",
+  "family": "value_sum",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "A": "String",
+    "B": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 102,
+  "select": "User, value_sum AS value, arrayMap(e -> [e.detection,e.event_id,toString(e.timestamp)], __rsigma_contributions) AS evidence",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 10s, window: session, gap: 3s, condition: {gte: 1}}\n---\ntitle: middle\nname: middle\ncorrelation: {type: value_count, rules: [child], group-by: [User], timespan: 10s, window: session, gap: 3s, condition: {field: [A,B], gte: 2}}\n---\ntitle: root\nname: root\ncorrelation: {type: value_sum, rules: [middle], group-by: [User], timespan: 10s, window: session, gap: 3s, condition: {field: sigma_metric, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "match",
+      "User": "alice",
+      "A": "a",
+      "B": "x"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "match",
+      "User": "alice",
+      "A": "b",
+      "B": "y"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "match",
+      "User": "alice",
+      "A": "a",
+      "B": "y"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 5,
+      "evidence": [
+        [
+          "source",
+          "0",
+          "100000000"
+        ],
+        [
+          "source",
+          "1",
+          "101000000"
+        ],
+        [
+          "source",
+          "2",
+          "102000000"
+        ]
+      ]
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 5
+    }
+  ],
+  "options": {
+    "correlation_evidence_limit": "3"
+  }
+}

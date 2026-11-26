@@ -1,5 +1,5 @@
 //! Contract values and presence decoded from the retained ECSpect storage recipe.
-use super::{MAX_SQL, Projection, ProjectionError, kind, resolve, timestamp_value};
+use super::{MAX_SQL, Projection, ProjectionError, clock_value, kind, resolve, timestamp};
 use rsigma_convert::backends::clickhouse::{quote_ident, str_literal};
 use rsigma_data::{Contract, ScalarType};
 use serde_json::Value;
@@ -72,7 +72,7 @@ impl Projection {
         let mut values = vec![
             format!("accurateCast({tenant}, 'String')"),
             format!("concat(hex({tenant}), ':', hex({producer}), ':', hex({occurrence}))"),
-            timestamp_value(&timestamp),
+            clock_value(layout, &timestamp)?,
         ];
         let mut invalid = Vec::new();
         for name in ["tenant", "producer", "occurrence_id"] {
@@ -91,7 +91,7 @@ impl Projection {
         let absents = raw("absent_paths");
         let scalars = raw("scalar_paths");
         for side in [&nulls, &absents, &scalars] {
-            invalid.push(format!("toTypeName({side}) != 'Array(String)' OR length(arrayDistinct({side})) != length({side}) OR has({side},'')"));
+            invalid.push(format!("toTypeName({side}) != 'Array(String)' OR length(arrayDistinct({side})) != length({side}) OR arrayExists(__rsigma_marker -> NOT startsWith(__rsigma_marker,'/'),{side})"));
         }
         invalid.push(format!("hasAny({nulls},{absents})"));
         // Identity and clock paths are always selected by the adapter, even
@@ -133,7 +133,7 @@ impl Projection {
                     kind(node)?
                 };
                 let sql_type = match (physical, field.kind) {
-                    ("string", ScalarType::String) => "String",
+                    ("string" | "timestamp_ns", ScalarType::String) => "String",
                     ("bool", ScalarType::Bool) => "Bool",
                     ("int64", ScalarType::Int64) => "Int64",
                     ("uint64", ScalarType::UInt64) => "UInt64",
@@ -154,6 +154,27 @@ impl Projection {
                 let state = format!(
                     "toUInt8(multiIf({ancestor_absent} OR has({absents},{leaf_sql}),0,has({nulls},{leaf_sql}),1,2))"
                 );
+                let value = if physical == "timestamp_ns" {
+                    let item = if field.array {
+                        format!("arrayElement({value},1)")
+                    } else {
+                        value.clone()
+                    };
+                    invalid.push(timestamp::type_invalid(&item));
+                    if field.array {
+                        let item_state = format!(
+                            "if(has({nulls},concat({leaf_sql},'/',toString(__rs_ts_index-1))),1,2)"
+                        );
+                        format!(
+                            "arrayMap((__rs_ts_item,__rs_ts_index) -> {},{value},arrayEnumerate({value}))",
+                            timestamp::logical("__rs_ts_item", &item_state)
+                        )
+                    } else {
+                        timestamp::logical(&value, &state)
+                    }
+                } else {
+                    value
+                };
                 if field.array {
                     // Like Contract::native_row, a flat array without a state
                     // column cannot represent absent/null as []. Required,

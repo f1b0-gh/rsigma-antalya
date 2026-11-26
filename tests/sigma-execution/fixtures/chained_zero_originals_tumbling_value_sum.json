@@ -1,0 +1,53 @@
+{
+  "id": "chained_zero_originals_tumbling_value_sum",
+  "description": "Zero-aggregate child occurrences count as parent inputs with empty original contribution evidence",
+  "family": "event_count",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 101,
+  "select": "User, event_count AS value, arrayMap(e -> [e.detection,e.event_id,toString(e.timestamp)], __rsigma_contributions) AS evidence",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: value_sum, rules: [source], group-by: [User], timespan: 10s, window: tumbling, condition: {field: Value, eq: 0}}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [child], group-by: [User], timespan: 10s, window: tumbling, condition: {eq: 2}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "match",
+      "User": "alice",
+      "Value": "invalid"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "match",
+      "User": "alice",
+      "Value": "invalid"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2,
+      "evidence": []
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "options": {
+    "correlation_evidence_limit": "2"
+  }
+}

@@ -11,18 +11,21 @@ class ProjectionTests(unittest.TestCase):
             "occurrence": "source:0", "ordinal": 0, "status": "accepted",
             "profile": "sysmon/10", "issues": [],
             "fields": {"@timestamp": "2026-11-25T10:00:00.000000000Z",
-                       "event.code": "10", "host.name": "ws",
-                       "process.executable": "C:/Windows/tool.exe",
-                       "target.process.executable": "C:/Windows/lsass.exe"},
+                       "event": {"code": "10"}, "host": {"name": "ws"},
+                       "process": {"executable": "C:/Windows/tool.exe"},
+                       "ecspect": {"target": {"sysmon_process_access": {"target_executable": "C:/Windows/lsass.exe"}}}},
             "raw": {"TargetImage": r"C:\Windows\lsass.exe", "private_label": "not-input"},
         }
 
-    def test_projects_only_declared_fields_and_preserves_source_identity(self):
+    def test_preserves_nested_payload_and_identity_without_raw_or_flat_aliases(self):
         events, counts = project([self.event])
-        self.assertEqual(events, [{"event_id": "source:0", "timestamp": 1795600800,
-                                  "code": "10", "host": "ws",
-                                  "image": "C:/Windows/tool.exe",
-                                  "target": "C:/Windows/lsass.exe"}])
+        expected=copy.deepcopy(self.event["fields"])
+        expected.update(event_id="source:0",timestamp=1795600800)
+        self.assertEqual(events, [expected])
+        self.assertNotIn("raw",events[0])
+        self.assertNotIn("code",events[0])
+        events[0]["host"]["name"]="mutated"
+        self.assertEqual(self.event["fields"]["host"]["name"],"ws")
         self.assertEqual(counts, {"accepted": 1, "rejected": 0, "unsupported": 0})
         self.assertEqual(self.event["raw"]["TargetImage"], r"C:\Windows\lsass.exe")
 
@@ -43,7 +46,7 @@ class ProjectionTests(unittest.TestCase):
             project([self.event])
 
     def test_missing_or_malformed_fields_fail_instead_of_empty_success(self):
-        for key in ("@timestamp", "event.code", "host.name"):
+        for key in ("@timestamp", "event", "host"):
             event = copy.deepcopy(self.event)
             del event["fields"][key]
             with self.subTest(key=key), self.assertRaises(ContractError):
@@ -52,6 +55,19 @@ class ProjectionTests(unittest.TestCase):
             with self.subTest(status=status), self.assertRaises(ContractError):
                 project([dict(self.event, status=status)])
 
+
+    def test_flat_aliases_nulls_and_transport_collisions_are_refused(self):
+        for key,value in [("event.code","10"),("event_id","shadow"),("timestamp",10),("host",None), ("process",{})]:
+            event=copy.deepcopy(self.event)
+            event["fields"][key]=value
+            with self.subTest(key=key), self.assertRaises(ContractError):
+                project([event])
+        event=copy.deepcopy(self.event)
+        event["fields"]["event"]["code"]=10
+        with self.assertRaises(ContractError): project([event])
+        event=copy.deepcopy(self.event)
+        event["fields"]["process"]["extra.path"]="ambiguous"
+        with self.assertRaises(ContractError): project([event])
 
 class ComparisonTests(unittest.TestCase):
     def test_order_is_irrelevant_but_duplicate_multiplicity_is_retained(self):

@@ -54,6 +54,62 @@ pub fn prepare_qualified_scan(
     source: &crate::source::SourceManifest,
     window: crate::source::ScanWindow,
 ) -> Result<QualifiedPreparation, QualifiedError> {
+    prepare_qualified_scan_with_output(
+        contract,
+        collection,
+        source,
+        window,
+        crate::CorrelationOutput::WindowAggregates,
+        None,
+    )
+}
+
+/// Qualified event replay retains the same source/contract evidence and requires
+/// an explicit history origin, including for sliding and tumbling roots.
+pub fn prepare_qualified_scan_events(
+    contract: &Contract,
+    collection: &SigmaCollection,
+    source: &crate::source::SourceManifest,
+    window: crate::source::ScanWindow,
+) -> Result<QualifiedPreparation, QualifiedError> {
+    prepare_qualified_scan_with_output(
+        contract,
+        collection,
+        source,
+        window,
+        crate::CorrelationOutput::Events,
+        None,
+    )
+}
+
+/// Qualify event replay with a separately retained original JSON-text column.
+/// The declared physical field must be exact String in every source; lossy
+/// tagged carriers cannot stand in for original bytes.
+pub fn prepare_qualified_scan_events_with_originals(
+    contract: &Contract,
+    collection: &SigmaCollection,
+    source: &crate::source::SourceManifest,
+    window: crate::source::ScanWindow,
+    original_event_column: &str,
+) -> Result<QualifiedPreparation, QualifiedError> {
+    prepare_qualified_scan_with_output(
+        contract,
+        collection,
+        source,
+        window,
+        crate::CorrelationOutput::Events,
+        Some(original_event_column),
+    )
+}
+
+fn prepare_qualified_scan_with_output(
+    contract: &Contract,
+    collection: &SigmaCollection,
+    source: &crate::source::SourceManifest,
+    window: crate::source::ScanWindow,
+    output: crate::CorrelationOutput,
+    original_event_column: Option<&str>,
+) -> Result<QualifiedPreparation, QualifiedError> {
     if source.dataset() != contract.dataset() {
         return Err(crate::source::SourceError::Schema.into());
     }
@@ -65,13 +121,26 @@ pub fn prepare_qualified_scan(
                 .tagged_json_column()
                 .map(crate::source::ContractPayload::Tagged)
         });
-    let (mut backend, columns) = source.contract_backend(payload, Some(contract))?;
+    let (mut backend, mut columns) = source.contract_backend(payload, Some(contract))?;
+    if let Some(column) = original_event_column {
+        source.validate_original_column(column)?;
+        columns.insert(column.into(), "String".into());
+    }
+    backend.correlation_event_field = original_event_column.map(str::to_owned);
     backend.as_of_unix_micros = Some(window.as_of_micros());
-    let qualified = rsigma_data::qualify(contract, collection, &columns, backend)?;
+    let qualified = match output {
+        crate::CorrelationOutput::WindowAggregates => {
+            rsigma_data::qualify(contract, collection, &columns, backend)?
+        }
+        crate::CorrelationOutput::Events => {
+            rsigma_data::qualify_events(contract, collection, &columns, backend)?
+        }
+    };
     let report = qualified.report().clone();
     let (mapped, backend) = qualified
         .into_executable()
         .map_err(|report| QualifiedError::Incompatible(Box::new(report)))?;
-    let queries = crate::source::prepare_scan_backend(&mapped, source, window, backend)?;
+    let queries =
+        crate::source::prepare_scan_backend_with_output(&mapped, source, window, backend, output)?;
     Ok(QualifiedPreparation { report, queries })
 }

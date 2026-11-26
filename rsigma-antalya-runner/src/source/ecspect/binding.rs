@@ -169,11 +169,11 @@ pub(in crate::source) fn validate_raw_columns<'a>(
     Ok(())
 }
 
-// Parquet and Iceberg can disagree on String nullability (notably map keys).
-// Widening String to Nullable(String) preserves every value and presence bit.
+// Parquet and Iceberg can disagree on String and Int64 nullability.
+// Widening these exact types preserves every value and presence bit.
 // Other type changes must keep independent projections. Quoted field names
 // are preserved literally, so a name resembling a type is never normalized.
-fn text_nullability_key(mut input: &str) -> String {
+fn source_nullability_key(mut input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut quote = None;
     let mut escaped = false;
@@ -181,9 +181,16 @@ fn text_nullability_key(mut input: &str) -> String {
     while let Some(ch) = input.chars().next() {
         if quote.is_none()
             && !in_identifier
-            && let Some(rest) = input.strip_prefix("Nullable(String)")
+            && let Some((rest, scalar)) = input
+                .strip_prefix("Nullable(String)")
+                .map(|rest| (rest, "String"))
+                .or_else(|| {
+                    input
+                        .strip_prefix("Nullable(Int64)")
+                        .map(|rest| (rest, "Int64"))
+                })
         {
-            output.push_str("String");
+            output.push_str(scalar);
             input = rest;
             in_identifier = false;
             continue;
@@ -213,19 +220,19 @@ pub(in crate::source) fn compatible_raw_types(
     left.len() == right.len()
         && left.iter().all(|(name, ty)| {
             right.get(name).is_some_and(|other| {
-                ty == other || text_nullability_key(ty) == text_nullability_key(other)
+                ty == other || source_nullability_key(ty) == source_nullability_key(other)
             })
         })
 }
 
 #[cfg(test)]
 mod type_tests {
-    use super::text_nullability_key;
+    use super::source_nullability_key;
     #[test]
-    fn string_widening_preserves_names_and_numeric_type_distinctions() {
+    fn scalar_widening_preserves_names_and_numeric_type_distinctions() {
         assert_eq!(
-            text_nullability_key("Array(Tuple(key Nullable(String), value Nullable(Int64)))"),
-            "Array(Tuple(key String, value Nullable(Int64)))"
+            source_nullability_key("Array(Tuple(key Nullable(String), value Nullable(Int64)))"),
+            "Array(Tuple(key String, value Int64))"
         );
         for quoted in [
             "`Nullable(String)`",
@@ -233,16 +240,27 @@ mod type_tests {
             "\"Nullable(String)\"",
             "`a\\`Nullable(String)`",
             "NotNullable(String)",
+            "`Nullable(Int64)`",
+            "'Nullable(Int64)'",
+            "NotNullable(Int64)",
         ] {
-            assert_eq!(text_nullability_key(quoted), quoted);
+            assert_eq!(source_nullability_key(quoted), quoted);
         }
-        assert_ne!(
-            text_nullability_key("Tuple(n Int64)"),
-            text_nullability_key("Tuple(n Float64)")
+        assert_eq!(
+            source_nullability_key("Array(Tuple(id Nullable(Int64),kind Nullable(String)))"),
+            source_nullability_key("Array(Tuple(id Int64,kind String))")
         );
         assert_ne!(
-            text_nullability_key("Tuple(`Nullable(String)` String)"),
-            text_nullability_key("Tuple(`String` String)")
+            source_nullability_key("Tuple(n UInt64)"),
+            source_nullability_key("Tuple(n Int64)")
+        );
+        assert_ne!(
+            source_nullability_key("Tuple(n Int64)"),
+            source_nullability_key("Tuple(n Float64)")
+        );
+        assert_ne!(
+            source_nullability_key("Tuple(`Nullable(String)` String)"),
+            source_nullability_key("Tuple(`String` String)")
         );
     }
 }

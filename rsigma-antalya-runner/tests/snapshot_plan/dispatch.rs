@@ -26,7 +26,7 @@ use tokio::{
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
-    Fixture(#[from] Error),
+    Fixture(#[from] Box<Error>),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -59,6 +59,11 @@ enum TestError {
     Source(#[from] rsigma_antalya_runner::source::SourceError),
     #[error("fixture contract failed")]
     Contract,
+}
+impl From<Error> for TestError {
+    fn from(error: Error) -> Self {
+        Self::Fixture(Box::new(error))
+    }
 }
 struct Gate;
 impl Authority for Gate {

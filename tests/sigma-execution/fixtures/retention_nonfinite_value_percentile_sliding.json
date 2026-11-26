@@ -1,0 +1,85 @@
+{
+  "id": "retention_nonfinite_value_percentile_sliding",
+  "description": "A retained nonfinite numeric input consumes capacity; invalid strings do not",
+  "family": "value_percentile",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\nname: corr\nrsigma.max_group_entries: '1'\ncorrelation: {type: value_percentile, rules: [a], group-by: [User], timespan: 10s, window: sliding, condition: {field: Value, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": "1"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Value": "bad"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "alice",
+      "Value": "NaN"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "a",
+      "User": "alice",
+      "Value": "3"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 103,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value",
+  "expected": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 3
+    }
+  ]
+}

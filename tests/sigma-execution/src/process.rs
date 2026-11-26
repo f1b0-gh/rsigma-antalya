@@ -9,6 +9,8 @@ use std::{
 };
 pub const IMAGE: &str = "altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf";
 
+const MAX_SQL_BYTES: usize = 2 * 1024 * 1024;
+
 pub fn execute(sql: &str, dir: &Path, sequence: usize) -> Result<Vec<Value>> {
     let name = format!("rsigma-matrix-{}-{sequence}", std::process::id());
     let custom = std::env::var("RSIGMA_MATRIX_ENGINE_JSON").ok();
@@ -30,6 +32,8 @@ pub fn execute(sql: &str, dir: &Path, sequence: usize) -> Result<Vec<Value>> {
             IMAGE.into(),
             "local".into(),
             "--max_threads=1".into(),
+            format!("--max_query_size={MAX_SQL_BYTES}"),
+            "--max_ast_elements=250000".into(),
             "--max_memory_usage=700000000".into(),
         ]
     };
@@ -49,7 +53,7 @@ fn execute_command(
     container: Option<&str>,
     timeout: Duration,
 ) -> Result<Vec<Value>> {
-    if sql.len() > 2 * 1024 * 1024 {
+    if sql.len() > MAX_SQL_BYTES {
         return Err(Error::SqlLimit);
     }
     std::fs::create_dir_all(dir)?;

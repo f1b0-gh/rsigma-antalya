@@ -6,14 +6,14 @@ checks succeed. Unsupported or ambiguous cases are refused rather than approxima
 
 | Area | Supported behavior | Conditions and limits |
 | --- | --- | --- |
-| Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier/regex subset; field references support nullable scalars and declared native scalar arrays when presence is preserved |
+| Detection | Boolean conditions, selection counts, scalar predicates, lists, scalar arrays, numeric comparisons, wildcards, regex and CIDR | Backend modifier and regex resource bounds; field references support nullable scalars and declared native scalar arrays when presence is preserved |
 | Nested events | Typed objects and scalar/object arrays; same-member scopes, nested conditions, positive/negative positions | Version 2 canonical JSON String or version 3 tagged JSON contract; Sigma 3 for `[any]`, `[all]`, `[all_or_empty]`, `[none]`; root-referenced scalar/structured `fieldref` inside scopes; implicit key traversal through arrays |
 | Whole-event keywords | Recursive string/numeric leaves, independent values, Unicode casing, wildcard search, lists and negation | JSON-text, tagged JSON or declared native scalar/array columns; qualified search excludes undeclared fields and physical metadata; raw flat/native JSON semantics remain restricted |
 | Displayed fields | Literal mapped columns or canonical paths | Names resembling SQL expressions, aliases or `*` are treated literally; each displayed field must be declared |
 | Presence | Missing, explicit null, empty string and empty array remain distinguishable | JSON-text/tagged payload or explicit UInt8 state column; legacy SQL NULL cannot recover a lost distinction |
 | Ordinary correlations | Event count, value count, sum, average, median, percentile, temporal and ordered temporal | Declared detection dependencies, scalar keys with explicit container exclusion, thresholds, boolean expressions and any/all/N selectors over declared references; undeclared references remain errors |
 | Windows | Sliding, tumbling and exact gap/span sessions | Explicit clocks for deterministic replay; no approximate sessions in qualification; numeric/session row validity and bounded state are checked during execution |
-| Chains | Mixed-depth inputs, per-node groups and aliases, count/temporal intermediates and roots; distinct/numeric intermediates | Numeric/distinct intermediates require detection inputs; aggregate payloads and contribution evidence are not propagated |
+| Chains | Mixed-depth inputs, per-node groups and aliases, all eight correlation kinds as intermediates and roots; child metrics and original-event fields; contribution evidence | Fixed event-time replay, complete source history and bounded graph/state; original tuples stay within one event; arbitrary late-arrival parity remains unqualified |
 | Scheduled sessions | Complete sessions published in exactly their closure interval; restart/backfill preserves source/window identity | Fixed retained history origin, initial observed quiet gap, allowed-lateness policy and frozen source; hot-copy and Iceberg plans retain the same history |
 | Filters | Validated upstream Sigma Filters before mapping, qualification and deployment | Stable ID/name targets, compatible logsource/version/taxonomy, bounded expansion; invalid targets/conditions, namespace collisions and runtime overrides are rejected |
 
@@ -32,7 +32,8 @@ The Rust SDK's `ecspect-native-typed-v1` layout uses
 `Projection::compile_native_contract`: Parquet detection/count execution and
 manifest restoration are tested for tagged, JSON-text and flat outputs. Native
 hot-copy preserves canonical rows through receipt recovery. Native Iceberg
-tests cover eight detection/count rules on two snapshots with hot/cold overlap.
+tests cover eight detection/count rules, original-field chains and per-trigger
+traces on two snapshots with hot/cold overlap.
 Both layouts require original SDK admission and retained provenance; SQL cannot restore list validity erased by
 the analytical reader. The following sidecar restrictions concern the retained
 `ecspect.parquet.v1` layout.
@@ -42,8 +43,42 @@ indexed null markers for array elements. Version 3 tagged projections also
 reconstruct declared objects and lists of objects, keeping typed numbers and
 nested presence through source overlap and restoration. Dictionary and mixed-object
 keys can be selected by the contract, including paths through dynamic keys;
-missing keys and null entries remain distinct. Variants, positional tuples,
-shared tree fragments and broader typed normalization remain separate restrictions.
+missing keys and null entries remain distinct. Positional tuple descriptors
+support fixed slots, short values and homogeneous tails under a fixed-length
+canonical tuple contract or a compatible homogeneous array contract. Physical
+lists can also supply canonical tuples when their length matches exactly.
+Conversions preserve nested lists and null positions, reject hidden payload in
+unused slots, and enforce physical types even when values are absent.
+Retained scalar/list wrappers preserve per-event cardinality under
+`scalar_or_array` contracts, including nested objects and lists. Scalar-only
+and array-only contracts refuse values with the other cardinality; singleton
+lists are not collapsed. Physical scalars, lists and tuples can also supply a
+compatible `scalar_or_array` field. Original scalar pointers and indexed list
+pointers remain distinct; contradictory markers and invalid wrapper lengths
+are rejected.
+The retained SDK fixtures cover Parquet payload equality, rules, counts, source
+restoration, corrupt input and budget/type guards, plus Iceberg snapshots
+with hot/cold overlap and independent appended occurrences. Retained numeric
+fields support `number` and checked signed/unsigned integer contracts.
+Unsigned values within Int64 range use the canonical signed Number tag; larger
+values retain UInt64. Float64 retains its bits, including negative zero.
+Out-of-range integer mappings and implicit string/float coercions are refused.
+Compact and tagged variants reconstruct original values before union probing.
+Arm hashes, inactive payloads and sidecars are validated. An ambiguous original
+value is refused even if the SDK chose one physical arm. This reconstruction
+also supports dictionaries and mixed objects; it requires supported layouts
+throughout the retained document. Typed trees support direct storage and shared
+fragment pools, with exact scalar types, reordered/sparse node IDs, validated
+ownership and contiguous array positions. Each pooled fragment must be referenced
+once at its original occurrence pointer; unused fragments and hidden payloads
+are refused. Canonical validation of the reconstructed whole document has a
+depth-32 limit, independently of the SDK's depth-64 tree admission.
+Retained `timestamp_ns` wrappers validate the exact signed nanosecond instant
+against the original RFC3339 string. Rules see the unchanged string, including
+its offset and fractional spelling. Scalar/list fields, variants and scalar/list
+wrappers are supported. An event clock must be exactly representable in signed
+microseconds; sub-microsecond clocks are refused. The retained SDK refuses native
+Iceberg export of these wrappers; String timestamp layouts remain portable.
 
 Version 2 JSON text requires a physical nonnullable `String` payload. Recursive
 contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,
@@ -51,7 +86,31 @@ contracts are bounded to depth 10, 1024 shape nodes, 64 properties per object,
 structural/output budget, including declared-but-absent nested cells. Oversized
 integer tokens, duplicate JSON keys and implicit scalar coercions are rejected.
 JSON profiles also accept `type: number` and `scalar_or_array: true`, preserving
-numeric categories and per-event cardinality. Flat storage remains fixed-typed.
+numeric categories and per-event cardinality. Explicit `type: array` / `items`
+shapes preserve nested arrays and their null states. `type: tuple` / `elements`
+declares fixed-length heterogeneous arrays (up to 64 required positions, each
+with its own type and nullability). JSON-text/tagged SQL ingestion and decoding
+preserve their positions; these contracts also support implicit member paths
+and quantified scopes. General `type: union` / `alternatives` shapes accept
+2–16 declared alternatives, requiring exactly one match on the original value.
+Nested variants preserve their selected type through tagged storage; no-match
+and ambiguous inputs fail explicitly. Probing charges every visited alternative
+node against the shared projection budget. Sigma 3 supports chained
+signed indices and indexed prefixes before a quantified scope. Flat storage
+remains fixed-typed. The retained `ecspect.parquet.v1` sidecar adapter also
+accepts recursive array contracts: controlled physical-row tests cover payloads,
+detections, correlations, restoration, nested markers, physical types and
+per-array/cumulative projection budgets. This projection budget covers selected
+canonical values; original SDK admission remains required for the whole document.
+Native SDK fixtures admit and roundtrip recursive arrays through a declared opaque
+JSON field. Separate contracts interpret the same matrices as recursive arrays
+or declared unions of positional tuples, including absent, null and empty values.
+JSON-text and tagged projection tests compare payloads and rule results with the
+original events after restoration. Tagged projections of the same immutable
+Parquet files are qualified on two Iceberg snapshots, with restored bindings and
+hot/cold overlap. This qualifies
+the native opaque-JSON representation; it does not introduce a separate SDK
+physical encoding for typed lists of lists.
 Implicit paths preserve encounter order, duplicates and terminal array nesting:
 zero hits mean missing, one hit retains its value, several hits form an array.
 Within a member scope, lookup returns the first hit, matching the evaluator.
@@ -74,12 +133,15 @@ encoded payload as UTF8 Parquet text for Iceberg. Natural JSON that has already
 lost null/missing distinctions or numeric precision requires re-ingestion from
 original events. See [tagged storage](../rsigma-data/README.md#version-3-tagged-native-json).
 
-Numeric detection predicates preserve integer-first parsing and exact Int64
+Numeric detection predicates preserve integer-first parsing and exact Int64/UInt64
 comparisons, including against typed floating values. Decimal strings preserve
 signed underflow and overflow; invalid strings do not match, and NaN satisfies
 no comparison. Floating rule literals use the evaluator's epsilon equality and
 are rendered by their bits, including parsed infinities/NaN. Numeric lists keep
 integer and float literals separate; `all` may match distinct array members.
+Unsigned rule constants and event values through UInt64::MAX remain exact,
+including mixed signed/unsigned lists, distinct keys and retained original fields.
+Numeric aggregates still use the evaluator's floating-point arithmetic.
 JSON-text and declared-native whole-event keywords separately preserve serde JSON
 numeric spelling; raw flat-column and native-JSON keyword parity remains unqualified.
 
@@ -115,9 +177,9 @@ text with lowercasing; `cased` compares values without coercing types.
 Explicit null equals explicit null, but missing never equals null or missing.
 For native fields that can be both missing and null, state metadata is required.
 Comparisons follow the evaluator's value model: UInt64 values through Int64::MAX
-are integers; larger UInt64 values are promoted to Float64 for field references.
-That promotion can merge distinct large unsigned values even when storage retains
-their original bits. JSON-text exact references also compare arrays and objects:
+are signed integers; larger UInt64 values retain their unsigned type and exact
+bits. Cased equality distinguishes those values from floating-point numbers.
+JSON-text exact references also compare arrays and objects:
 array order and length matter, object key order does not, and nested values retain
 their types and case even without `cased`. A container never equals a scalar.
 The comparison reads original JSON tokens so `1` and `1.0` remain distinct inside
@@ -149,7 +211,7 @@ describes the standard correlation model.
 ## Correlation boundaries
 
 Chained replay requires fixed `as_of_unix_micros`, stable event IDs (1–1024 bytes),
-nonnegative whole-second timestamps, at most 4096 occurrences per intermediate
+signed microsecond timestamps (including dates before 1970), at most 4096 occurrences per intermediate
 group, ten correlation levels including the root and 64 intermediate nodes.
 Two detections may match one event, but their observations of its time and value
 must agree. Child emissions are deduplicated per emitted group, physical event and propagation
@@ -160,11 +222,31 @@ calculations use only finite inputs. Infinite results retain their comparison
 meaning; NaN results satisfy no threshold. Empty median/percentile state has no
 aggregate and emits nothing.
 
-Chains do not support contribution evidence, per-event output formats, numeric
-parents of correlations, custom runtime attributes or window overrides. Therefore the
-ordinary prepared-query API can run supported chains, while the frozen scan API
-that requires complete contribution evidence still refuses them. Final chain SQL
-returns checkpoint/window aggregates, not every transient streaming root alert.
+Chains support numeric and distinct parents of correlation children, including
+child metrics and original-event fields. With `correlation_evidence_limit`, they
+retain complete canonical original contributions through nested children and
+shared branches. Qualified frozen scans can execute these chains over retained
+hot sources and Iceberg snapshots under the same history and resource bounds.
+
+`correlation_events` emits every transient root alert, with distinct dispatch
+identities and optional original evidence. It supports independent full/reference
+display, suppression/reset, per-rule computational retention and
+consistent window overrides across nodes. Retention preserves session anchors,
+applies separately to each temporal reference, and keeps matching original
+contributions. It does not increase the independent replay admission budget. Default/view SQL returns checkpoint
+aggregates. `rsigma.timestamp_field` also applies across the collection, including
+chains and qualified frozen scans: extraction precedes correlation time filtering,
+with explicit skip, captured evaluation time or recorded processing time fallback.
+A separate [scheduled replay profile](execution-contract.md#scheduled-event-time-replay)
+qualifies count/ordered rules over frozen out-of-order inventories for sliding,
+tumbling and session windows, with restored retries and explicit late-snapshot
+corrections. This does not imply arrival-order daemon parity.
+Logical clocks use evaluator-compatible whole seconds; physical clocks retain
+microseconds. `rsigma.include_event` is accepted as evaluator detection-result
+metadata: it does not change SQL row projection (`fields`) or enable correlation
+evidence. Use `rsigma.correlation_event_mode` and an original-event carrier for
+that output. Unknown runtime attributes remain rejected during replay. See the [backend chain contract](clickhouse.md)
+for identity, source-history and evidence requirements.
 
 Exact ordinary sessions allow at most 4096 distinct timestamps per group and
 16384 original hits per numeric session, including excluded inputs. Only retained
@@ -197,12 +279,18 @@ time. A large valid rule can exceed those operational limits. See the detailed
 
 ## Evidence and performance
 
+The [supplied SQL corpus](../scripts/clickhouse-corpus/README.md) is already a
+checked-in fixture derived from `sql_and_sql_mv`. Its 300 predicates and regression
+cases are the existing baseline; remaining functional limitations concern rule
+execution and data semantics, not obtaining a replacement dataset.
+
 The executable matrix compares independent expected results with the pinned Rust
 evaluator and actual Antalya SQL. Engine guard tests check explicit refusals;
 runner fixtures separately test transport, authorization and retained sources.
 Passing these tests does not establish production throughput or arbitrary
-late-arrival semantics. Performance comparison with pySigma/Elasticsearch is a
-separate benchmark; no relative performance claim is made here.
+late-arrival semantics. The [pinned pySigma/Elasticsearch comparison](performance.md)
+measures conversion separately from actual query execution on admitted synthetic
+workloads; unsupported and mismatching routes are excluded from timing comparisons.
 
 ## What SQL cannot recover
 
