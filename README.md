@@ -49,7 +49,7 @@ checkpoint gaps, durable replay and duplicate alert delivery.
 
 - Detection predicates, nested events, count/numeric/temporal correlations,
   sliding/tumbling/session windows and supported correlation chains execute in SQL.
-- Local validation: **2,302 SQL executions and 2 expected refusals** across
+- Correctness matrix: **2,302 executable SQL profiles and 2 expected refusals** across
   **1,180 fixtures**, plus targeted recursive-array, clock, source-state and replay regressions.
   Real HTTP and Iceberg fixtures verify retained sources, alert identities and
   evidence. The SQL/daemon comparison retains six explicit periodic coverage gaps.
@@ -58,12 +58,12 @@ checkpoint gaps, durable replay and duplicate alert delivery.
   correlation output supports suppression/reset, per-group retention, original-event
   display and microsecond clocks. See the
   [support matrix](docs/rule-support.md) and [backend reference](docs/clickhouse.md).
-- A [pinned hot MergeTree comparison with pySigma/Elasticsearch](docs/performance.md) separates
-  conversion from actual query execution, with exact result admission and
-  synthetic cases up to one million events. Qualified numeric execution is
-  **2.2–2.3× faster** than the preceding qualified path and within **2–6%** of
-  pySigma ClickHouse on the numeric predicate; mixed lists and correlations
-  retain gaps. These are fixture results, not production throughput. The separate [experimental SQL laboratory](experimental/sql-performance/README.md)
-  measures isolated optimization candidates without changing the backend.
+- The [hot MergeTree comparison with pySigma/Elasticsearch](docs/performance.md)
+  measures qualified scalar/numeric SQL, actual inverted-index use and complete
+  correlation buckets up to one million events. Results distinguish indexed
+  search from full scans and retain non-equivalent reference routes as exclusions.
+  Physical layouts, shared scans and incremental state remain in the
+  [experimental laboratory](experimental/sql-performance/README.md); replay
+  double counting blocks promotion of the append-count prototype.
 
 MIT — [LICENSE](LICENSE). Regular code updates; no packaged releases.

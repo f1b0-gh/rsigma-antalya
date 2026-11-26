@@ -338,3 +338,10 @@ adjacent integers above 2^53. Broader rule cases remain in the execution matrix.
 Count chains are qualified when every dependency is compatible and the backend
 accepts their shape. Their replay identity, time and capacity checks remain runtime
 requirements; see [chained correlations](../docs/clickhouse.md#chained-correlations).
+
+Qualification binds observed numeric and non-floating scalar metadata into the
+backend. This shortens SQL for typed predicates and correlation keys and preserves
+index-visible String expressions. Prebound metadata must match the observed
+schema exactly; typed errors retain the schema mismatch cause. Missing or changed
+columns require requalification. JSON, arrays and explicit field-state profiles
+keep their respective conversion paths. See the [backend reference](../docs/clickhouse.md).

@@ -90,7 +90,7 @@ preserves the exact decimal text of UInt64 values.
 | Sigma modifier | ClickHouse SQL |
 |----------------|----------------|
 | equality | Unicode-lowercased scalar text compared with the lowercased literal; case-free exact values can skip folding. Leading zeroes in a string rule value remain significant on typed columns. |
-| `contains`, `startswith`, `endswith` | `position`, `startsWith` and `endsWith` over Unicode-lowercased text and literal needles. `%`, `_` and backslashes in a plain value stay literal. |
+| `contains`, `startswith`, `endswith` | `position`, `startsWith` and `endsWith` over Unicode-lowercased text and literal needles. Qualified flat String `contains` uses escaped `LIKE` so the text index can recognize the predicate. `%`, `_` and backslashes in a plain value stay literal. |
 | `contains` list | `multiSearchAny(lowerUTF8(text_expr(field)), ['a', 'b', ...])` with Rust-lowercased needles, one call per 255 values. Large lists share text conversion and lowercase across chunks. |
 | `cased` | Plain strings skip lowercase; wildcard patterns skip simple case folding. |
 | wildcards `*`, `?` | `LIKE` after explicit `translateUTF8` simple case folding of values and pattern literals. The mapping comes from the evaluator’s Unicode regex tables and is shared across large lists; anchors follow the substring modifier. |
@@ -898,9 +898,30 @@ and LowCardinality wrappers remain part of that exact type check. Unsupported ty
 and arrays retain automatic dispatch; fields are never typed from their Sigma
 literal alone. CLI/MCP conversion without source metadata keeps generic behavior.
 
+`set_scalar_schema` similarly binds observed String, Bool and Int/UInt8–64
+columns, including Nullable/LowCardinality wrappers. Qualification binds both
+schemas and rejects conflicting prebound scalar metadata with a typed cause.
+Text predicates, correlation keys and the default flat scalar field-reference
+path then omit impossible floating-point formatting. Canonical typed field
+references retain their separate Dynamic normalization. Float, JSON, arrays and explicit field-state profiles
+retain their general normalization.
+
+For qualified String columns, identity casts retain the original column in the
+analyzed expression. Plain `contains` uses escaped `LIKE` on that column (or
+`lowerUTF8(column)`), preserving substring semantics while allowing a compatible
+text index to participate. This is not a token-search substitution: a word or
+n-gram match alone does not establish an exact substring. An index on
+`lowerUTF8(column)` must match that expression. Actual selection depends on the
+engine, tokenizer and query; inspect `EXPLAIN indexes=1,actions=1` and read counters.
+The converter does not create indexes or assume that one exists. Contains lists
+and field-reference substrings retain their existing SQL paths.
+
 Validated flat scalar integers also use bounded interval algebra: redundant bounds,
 duplicate literals, impossible conjunctions and overlapping alternatives are
-simplified before SQL rendering. NULL remains a non-match. Identity casts preserve
+simplified before SQL rendering. Equality with a finite integral floating literal
+whose absolute value is at most 2^52 also joins these sets: within that bound,
+integer-to-Float64 conversion has a unique matching integer. Fractional, larger
+and nonfinite literals retain the original floating path and tolerance. NULL remains a non-match. Identity casts preserve
 the native column width and primary-key pruning; the schema guard's successful
 branch folds during analysis. Small qualified numeric groups (up to eight distinct
 literals) use direct comparisons while preserving floating equality tolerance.
@@ -916,8 +937,8 @@ correlation state. See the [measured comparison](performance.md).
 
 The converter owns faithful predicates and correlation semantics; the source owner
 owns table layout and ingestion. A qualified source supplies observed types before
-conversion. Numeric qualification currently specializes scalar numeric predicates;
-it does not yet remove all generic string or correlation normalization. The
+conversion. Numeric and scalar qualification specialize supported predicates and
+correlation keys; unsupported types retain their general normalization. The
 benchmark's `ORDER BY id` table is a comparison fixture, not a recommended hot schema.
 
 | Concern | Integration contract | Evidence required |
@@ -926,7 +947,7 @@ benchmark's `ORDER BY id` table is a comparison fixture, not a recommended hot s
 | Ordering | Choose leading keys from common selective source/tenant filters and event-time ranges; retain occurrence identity separately | `EXPLAIN indexes=1`, selected marks and read rows on representative distributions |
 | Time filtering | Read the complete dependency history required by each correlation; the publication window alone is insufficient for chained or session rules | Boundary, late-event and retained-history fixtures |
 | Early filtering | Keep key predicates visible to the optimizer; verify automatic PREWHERE before forcing it | Read bytes and plans; filtering must preserve deduplication semantics |
-| Alternative access | Add projections or skipping indexes only for demonstrated query patterns | Actual index selection, ingestion/storage overhead and query gain |
+| Alternative access | Add projections, skipping indexes or inverted text indexes for demonstrated query patterns | Actual index selection, ingestion/storage overhead and query gain |
 | Ingestion | Batch inserts and monitor active parts and merges | Insert latency, part counts and query latency with concurrent ingestion |
 | Correlation state | Preserve exact windows, event identity, replay and expiry semantics | Full alert equivalence; aggregate-only witnesses are insufficient |
 

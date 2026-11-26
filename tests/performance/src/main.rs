@@ -30,6 +30,8 @@ struct Request {
     rules: String,
     #[serde(default)]
     numeric_schema: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    scalar_schema: Option<BTreeMap<String, String>>,
     options: HashMap<String, String>,
     format: String,
     warmups: u32,
@@ -56,6 +58,9 @@ fn convert(input: &Request) -> Result<(ConversionOutput, Vec<(String, String)>),
     let mut backend = ClickHouseBackend::from_options(&input.options);
     if let Some(schema) = &input.numeric_schema {
         backend.set_numeric_schema(schema);
+    }
+    if let Some(schema) = &input.scalar_schema {
+        backend.set_scalar_schema(schema);
     }
     let settings = if rules.correlations.is_empty() {
         backend.take_query_settings()?

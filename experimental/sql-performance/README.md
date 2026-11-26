@@ -73,18 +73,14 @@ these profiles without measurement.
 
 ## Results
 
-On the controlled Int64 fixture at one million events, the native predicate
-prototype is **3.0–3.3× faster** than generic RSigma SQL across two paired sessions,
-and within 3% of pySigma ClickHouse. Shared-expression aliases and the two tested
-optimizer settings show no repeatable gain. These are query timings on validated
-immutable synthetic sources. They measure standalone probes; maintained backend
-results are reported separately in the [performance comparison](../../docs/performance.md).
+The [current performance comparison](../../docs/performance.md) reports the
+maintained converter and staged hot profiles, including inverted text indexes.
+Per-opportunity records retain exact qualification, raw samples, plans and costs
+under ignored `local/`. Failed or non-equivalent routes never receive a speed ratio.
 
-Live integer/NULL/list qualification passes **428 cases**, with **20 expected
-parser refusals** for literals outside Sigma's integer domain. Fresh Elastic
-admission retains 16/19 ES|QL and 15/19 Lucene cases; refused or non-equivalent
-cases are excluded. Detailed per-opportunity results and costs remain under
-ignored `local/`.
+The laboratory also retains integer/NULL/list qualification, Elastic admission,
+Iceberg and combined-source probes. These have distinct source and output contracts;
+their timings are not interchangeable with the hot comparison.
 
 ## Coverage
 
@@ -118,6 +114,50 @@ python experimental/sql-performance/summarize.py --logical local/sql-logical \
 
 Detailed hypotheses, per-probe outcomes and execution evidence belong in ignored
 `local/sql-experiments/`; they are not production support promises. Running the laboratory never changes backend behavior. The maintained backend
-integrates qualified numeric simplification separately, with schema guards and
-regression tests; see its [current limits and measurements](../../docs/performance.md).
+integrates qualified numeric/scalar simplification and index-visible substring
+predicates separately, with schema guards and regression tests; see its [current limits and measurements](../../docs/performance.md).
 Storage layout and persistent-state prototypes remain experimental.
+
+## Staged hot promotion checks
+
+`run_promotion.py` compares a baseline emitter with the current emitter and pinned
+pySigma/Elasticsearch routes. It checks eight-event identities before timing;
+unsupported conversions, incompatible outputs and unavailable engine routes stay
+in the report and do not enter speed comparisons. Every recorded sample checks
+its scaled oracle. Correlation controls retain complete bucket/group/count output.
+
+```sh
+local/performance-venv/bin/python experimental/sql-performance/run_promotion.py \
+  --baseline /path/to/baseline-rsigma-performance \
+  --rust /path/to/current-rsigma-performance \
+  --sizes 0,10000,100000,1000000 --sessions 2 \
+  --output local/hot-promotion
+```
+
+An optional `--scalar` emitter isolates normalization from subsequent predicate
+changes. Reports retain emitter hashes, exact SQL/settings, Python sources,
+service versions, rotating samples, query counters, part/merge topology and host load. Run without
+concurrent builds. Timings include HTTP and decoding; preparation and index build
+costs are separate.
+
+The physical profiles compare occurrence ordering, source/time ordering,
+projections and PREWHERE with original IDs/payloads. Text-index profiles compare
+index off/on, native/generated predicates and Elasticsearch on identical rare
+and common search data, with repeated and unique text values at the same selectivity. Their timing metric is count latency, with complete
+ClickHouse identity admission outside timing. Shared scans instead return every
+(rule, occurrence, original text, original payload) tuple, including overlaps.
+These controlled schemas do not choose a production sort key or modify a host's
+tables.
+
+Preaggregation and append-once materialized views check complete counts and charge
+preparation/insertion costs. Replay is tested against a source contract with
+unique occurrence identities: a raw append-count view double-counts retries.
+Separate late-insert and expiry controls check live updates and explicit read
+windows. Previously published alerts still need an update policy, and retained
+state needs a retention policy. These prototypes remain experimental; their
+latency alone does not qualify generalized incremental Sigma correlation.
+
+The staged harness's fixed 1,536 MiB service envelope activates automatic immediate
+allocator purging on the pinned Antalya image. Treat its output as a constrained
+memory profile, not a general engine ranking. The [performance comparison](../../docs/performance.md)
+separates this profile from the 4 GiB follow-up and records the allocator diagnostic.

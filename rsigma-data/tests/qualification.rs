@@ -853,3 +853,25 @@ fn conflicting_prebound_numeric_schema_is_rejected() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn conflicting_prebound_scalar_schema_is_rejected() -> TestResult {
+    let contract = Contract::from_json(&serde_json::to_vec(
+        &json!({"version":1,"dataset":"test","logsource":{"category":"test"},"fields":{"Value":{"path":["value"],"column":"Value","type":"string"}}}),
+    )?)?;
+    let rules = rsigma_parser::parse_sigma_yaml(
+        "title: scalar\nlogsource: {category: test}\ndetection:\n  s: {Value: test}\n  condition: s\n",
+    )?;
+    let mut backend = ClickHouseBackend::new();
+    backend.set_scalar_schema(&BTreeMap::from([("Value".into(), "Int64".into())]));
+    assert!(matches!(
+        qualify(
+            &contract,
+            &rules,
+            &BTreeMap::from([("Value".into(), "String".into())]),
+            backend
+        ),
+        Err(rsigma_data::Error::ScalarSchema(_))
+    ));
+    Ok(())
+}

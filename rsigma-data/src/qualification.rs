@@ -309,7 +309,14 @@ fn qualify_output(
                 .map(|(name, ty)| (name.as_str(), ty.as_str())),
         )
         .map_err(Error::NumericSchema)?;
-    backend.set_numeric_schema(&if json_text {
+    backend
+        .validate_scalar_schema(
+            columns
+                .iter()
+                .map(|(name, ty)| (name.as_str(), ty.as_str())),
+        )
+        .map_err(Error::ScalarSchema)?;
+    let scalar_columns = if json_text {
         BTreeMap::new()
     } else {
         contract
@@ -321,7 +328,9 @@ fn qualify_output(
                     .map(|ty| (field.column.clone(), ty.clone()))
             })
             .collect()
-    });
+    };
+    backend.set_numeric_schema(&scalar_columns);
+    backend.set_scalar_schema(&scalar_columns);
     backend.canonical_field_refs = true;
     backend.literal_select_fields = true;
     backend.required_fields = contract

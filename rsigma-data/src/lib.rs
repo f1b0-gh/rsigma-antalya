@@ -19,6 +19,8 @@ pub use value::{CanonicalEvent, Cell, TypedValue};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("prebound scalar source schema conflicts with qualification metadata")]
+    ScalarSchema(#[source] rsigma_convert::backends::clickhouse::ArrayProfileError),
     #[error("prebound numeric source schema conflicts with qualification metadata")]
     NumericSchema(#[source] rsigma_convert::backends::clickhouse::ArrayProfileError),
     #[error("SQL projection compilation failed")]
