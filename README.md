@@ -36,29 +36,21 @@ Coverage remains incomplete, particularly for some runtime attributes, increment
 state and arbitrary late arrivals. See the [rule support matrix](docs/rule-support.md),
 [execution contract](docs/execution-contract.md) and [qualification limits](docs/known-issues.md).
 
-## Performance summary
+## Performance comparison
 
-**1 million events on every route; 4 GiB and 2 CPUs per query engine.** Client median
-milliseconds in two fresh sessions A / B, including HTTP and JSON decoding.
-Iceberg uses an explicit metadata binding on local S3: 16 Parquet files, full-span
-scans. Detection returns counts; correlations return complete bucket/group/count
-results. Hot MergeTree has no text index.
+Same **1 million events**, **4 GiB / 2 CPUs per query engine**. Query medians in
+**milliseconds, sessions A / B**, including HTTP/JSON. Iceberg scans all 16 files
+on local S3.
 
-| Workload | RSigma hot | RSigma Iceberg | pySigma → ES\|QL | pySigma → Lucene |
+| Route | Substring detection | Event count | Distinct, exact | Distinct, approximate |
 |---|---:|---:|---:|---:|
-| Substring detection | 42.05 / 33.12 | 133.94 / 141.14 | 52.87 / 44.00 | 18.26 / 15.95 |
-| Event count | 111.43 / 137.47 | 192.28 / 225.56 | 138.72 / 176.70 | — |
-| Distinct, exact | 103.62 / 101.21 | 216.07 / 188.11 | — | — |
-| Distinct, approximate | 120.18 / 92.41 | 251.36 / 193.98 | 171.46 / 154.57 | — |
+| RSigma → hot Antalya | 42.05 / 33.12 | 111.43 / 137.47 | 103.62 / 101.21 | 120.18 / 92.41 |
+| RSigma → Iceberg, metadata pin | 133.94 / 141.14 | 192.28 / 225.56 | 216.07 / 188.11 | 251.36 / 193.98 |
+| RSigma → Iceberg, REST catalogue | 181.24 / 176.25 | 245.92 / 275.54 | 230.67 / 197.08 | 294.83 / 178.29 |
+| pySigma → hot Antalya | 70.19 / 63.41 | — | — | — |
+| pySigma → Elasticsearch ES\|QL | 52.87 / 44.00 | 138.72 / 176.70 | — | 171.46 / 154.57 |
+| pySigma → Elasticsearch Lucene | 18.26 / 15.95 | — | — | — |
 
-All outputs match the fixture oracle. Approximate distinct compares hybrid HLL
-with ES|QL HLL++; this small-cardinality fixture does not qualify estimation error.
-“—” means the pySigma route does not provide the required output contract.
-Iceberg is slower on these broad scans; shared-host timings do not establish a
-universal ranking or end-to-end runner throughput.
-
-See [methodology, resource budgets and exclusions](docs/performance.md#matched-hot-iceberg-and-elasticsearch),
-[maintained optimizations](docs/optimizations.md) and the separate
-[Iceberg shared-scan benchmark](iceberg-optim.md#combined-million-event-catalog).
+“—” means an unsupported output contract. See [methodology and limits](docs/performance.md).
 
 MIT — [LICENSE](LICENSE). Regular code updates; no packaged releases.

@@ -8,15 +8,9 @@ backend **1.1.1**, Elasticsearch backend **2.1.1**, and PyArrow **20.0.0**.
 The [reproduction procedure](../experimental/sql-performance/README.md#matched-hot-iceberg-and-elasticsearch-comparison)
 uses a current release build of the converter and pinned service images.
 
-Client wall medians in **milliseconds, fresh session A / B**, including query
-HTTP and JSON decoding:
-
-| Workload | RSigma hot | Iceberg pin | Iceberg catalogue | pySigma CH hot | pySigma ES\|QL | pySigma Lucene |
-|---|---:|---:|---:|---:|---:|---:|
-| Substring detection | 42.05 / 33.12 | 133.94 / 141.14 | 181.24 / 176.25 | 70.19 / 63.41 | 52.87 / 44.00 | 18.26 / 15.95 |
-| Event count | 111.43 / 137.47 | 192.28 / 225.56 | 245.92 / 275.54 | — | 138.72 / 176.70 | — |
-| Distinct, exact | 103.62 / 101.21 | 216.07 / 188.11 | 230.67 / 197.08 | — | — | — |
-| Distinct, approximate | 120.18 / 92.41 | 251.36 / 193.98 | 294.83 / 178.29 | — | 171.46 / 154.57 | — |
+The [README comparison table](../README.md#performance-comparison) is the single
+reference for query timings across all six routes. This page documents the
+measurement contract and separate optimization diagnostics.
 
 All **238 measured executions and 68 warmups** match the independent oracle.
 Eight-event controls first verify complete source rows, detection identities and
@@ -102,7 +96,7 @@ successful owned-service cleanup receipts remain in ignored local evidence.
 The [standard harness](../tests/performance/README.md) separately measures
 conversion and a broader modifier matrix. The diagnostics below qualify specific
 optimizations on their stated fixtures; their clocks and workloads must not be
-mixed with this table.
+mixed with the README comparison table.
 
 ## Native exact distinct
 
@@ -382,7 +376,7 @@ all mixed benchmark matches occur in the hot overlap. Cold-only queries are
 measured separately.
 
 This is a separate Iceberg before/after comparison, not a new Elasticsearch
-ranking: the matched storage comparison above has a different output contract.
+ranking: the README comparison has a different output contract.
 
 ## Combined Iceberg catalog and concurrency
 
@@ -402,4 +396,4 @@ This is an experimental SQL HTTP/JSON workload on local S3, not a production
 throughput or tail-latency qualification. It excludes Rust Arrow admission and
 completion, correlations, triage, alert-envelope serialization and SIEM delivery.
 The producer is flat PyArrow 20; the nested Rust producer remains separately
-qualified. Its timings cannot replace the matched storage comparison above.
+qualified. Its timings cannot replace the README comparison.
