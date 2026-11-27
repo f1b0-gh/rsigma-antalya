@@ -23,6 +23,51 @@ def digest(path):
     return hasher.hexdigest()
 
 
+def compact_evidence(receipt, context):
+    if 'evidence' not in receipt:
+        return None  # Expanded historical v3 artifacts need their matching verifier.
+    evidence = receipt['evidence']
+    if (not isinstance(evidence, dict) or set(evidence) != {'format', 'raw_receipt_id'}
+            or evidence.get('format') != 'normalizr.evidence/1'):
+        raise UnsupportedFailure('unsupported normalization evidence format', context=context)
+    identity = evidence['raw_receipt_id']
+    if (not isinstance(identity, str) or len(identity) != 64
+            or any(char not in '0123456789abcdef' for char in identity)):
+        raise IdentityFailure('invalid raw receipt identity', context=context)
+    return evidence
+
+
+def verify_raw_evidence(receipt, output, evidence, context):
+    root = Path(output).parent.parent
+    raw_directory = root / '.raw' / evidence['raw_receipt_id']
+    raw_path = raw_directory / 'receipt.json'
+    blob = root / '.sources' / receipt['input_sha256']
+    for path in (root / '.raw', raw_directory, raw_path, root / '.sources', blob):
+        if path.is_symlink():
+            raise IdentityFailure('raw evidence must not use symbolic links', context=context)
+    try:
+        raw = json_response(bounded_bytes(raw_path), context)
+        expected_keys = {'version', 'id', 'source', 'input_sha256', 'input_bytes', 'format'}
+        if (not isinstance(raw, dict) or set(raw) != expected_keys
+                or raw.get('version') != 'normalizr.raw/1'
+                or raw.get('id') != evidence['raw_receipt_id']
+                or type(raw.get('input_bytes')) is not int
+                or any(raw.get(key) != receipt[key]
+                       for key in ('source', 'input_sha256', 'input_bytes', 'format'))):
+            raise IdentityFailure('raw receipt disagrees with normalized source', context=context)
+        identity = hashlib.sha256(canonical_json([
+            raw[key] for key in ('version', 'source', 'input_sha256', 'input_bytes', 'format')
+        ]).encode()).hexdigest()
+        if identity != raw['id']:
+            raise IdentityFailure('raw receipt identity digest mismatch', context=context)
+        retained = bounded_bytes(blob)
+        if (len(retained) != raw['input_bytes']
+                or hashlib.sha256(retained).hexdigest() != raw['input_sha256']):
+            raise CorruptionFailure('raw source bytes disagree with receipt', context=context)
+    except OSError as error:
+        raise from_exception(error, context) from error
+
+
 def verify_receipt(receipt, source, output, require_all_accepted=True):
     context = FailureContext('normalization_receipt', object_ref=str(source))
     if not isinstance(receipt, dict):
@@ -58,6 +103,9 @@ def verify_receipt(receipt, source, output, require_all_accepted=True):
         if counts[2]:
             raise SchemaFailure('selected observations include rejected input', context=context)
         raise UnsupportedFailure('the four selected observations must all be accepted', context=context)
+    evidence = compact_evidence(receipt, context)
+    if evidence is not None:
+        verify_raw_evidence(receipt, output, evidence, context)
 
 
 def bounded_bytes(path):
@@ -68,6 +116,44 @@ def bounded_bytes(path):
     return data
 
 
+def expand_compact_outcomes(records, payloads, identity, context):
+    expanded = []
+    accepted = 0
+    common = {'ordinal', 'status', 'profile', 'issues'}
+    for ordinal, record in enumerate(records):
+        if not isinstance(record, dict) or record.get('status') not in ('accepted', 'rejected', 'unsupported'):
+            raise ProtocolFailure('invalid compact normalization outcome', context=context)
+        is_accepted = record['status'] == 'accepted'
+        required = common | ({'payload_row', 'payload_sha256'} if is_accepted else {'fields'})
+        if (not required <= set(record) <= required | {'schema_diagnostics'}
+                or not isinstance(record['profile'], str) or not record['profile']
+                or not isinstance(record['issues'], list)
+                or any(not isinstance(issue, str) for issue in record['issues'])
+                or not isinstance(record.get('schema_diagnostics', []), list)):
+            raise ProtocolFailure('compact outcome fields do not match its status', context=context)
+        if type(record['ordinal']) is not int or record['ordinal'] != ordinal:
+            raise IdentityFailure('compact outcome ordinal mismatch', context=context)
+        if is_accepted:
+            if (type(record['payload_row']) is not int or record['payload_row'] != accepted
+                    or accepted >= len(payloads)):
+                raise IdentityFailure('compact payload reference is missing or out of order', context=context)
+            fields = payloads[accepted]
+            fingerprint = hashlib.sha256(canonical_json(fields).encode()).hexdigest()
+            if record['payload_sha256'] != fingerprint:
+                raise CorruptionFailure('compact payload fingerprint mismatch', context=context)
+            accepted += 1
+        else:
+            fields = record['fields']
+        if not isinstance(fields, dict):
+            raise ProtocolFailure('normalization payload must be an object', context=context)
+        expanded.append({key: value for key, value in record.items()
+                         if key not in ('payload_row', 'payload_sha256')}
+                        | {'occurrence': f'{identity}:{ordinal}', 'fields': fields})
+    if accepted != len(payloads):
+        raise CorruptionFailure('compact inventory leaves payload rows unreferenced', context=context)
+    return expanded
+
+
 def read_artifacts(directory, receipt):
     context = FailureContext('normalization_artifact', object_ref=str(directory))
     directory = Path(directory)
@@ -75,6 +161,9 @@ def read_artifacts(directory, receipt):
     payloads = [json_response(line, context) for line in bounded_bytes(directory / 'events.ndjson').splitlines()]
     if len(records) != receipt['records']:
         raise CorruptionFailure('outcome count disagrees with receipt', context=context)
+    evidence = compact_evidence(receipt, context)
+    if evidence is not None:
+        records = expand_compact_outcomes(records, payloads, receipt['id'], context)
     accepted = []
     for ordinal, record in enumerate(records):
         if (not isinstance(record, dict) or type(record.get('ordinal')) is not int
@@ -82,7 +171,10 @@ def read_artifacts(directory, receipt):
             raise IdentityFailure('normalization occurrence order mismatch', context=context)
         if record.get('status') == 'accepted':
             accepted.append(record.get('fields'))
-    if canonical_json(payloads) != canonical_json(accepted):
+    # Compact expansion binds every accepted fields object directly to its
+    # sequential, hash-verified payload. Expanded journals decode two independent
+    # representations and still require this equality check.
+    if evidence is None and canonical_json(payloads) != canonical_json(accepted):
         raise CorruptionFailure('accepted payloads disagree with ordered outcomes', context=context)
     rows, counts = project(records)
     if counts != {key: receipt[key] for key in ('accepted', 'rejected', 'unsupported')}:

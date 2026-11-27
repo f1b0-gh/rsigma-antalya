@@ -56,6 +56,8 @@ mod tagged;
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
+    Batch(#[from] rsigma_antalya_runner::batch::BatchError),
+    #[error(transparent)]
     NativeOracle(#[from] ecspect_native_fixture::Error),
     #[error(transparent)]
     Eval(#[from] rsigma_eval::EvalError),
@@ -687,3 +689,6 @@ fn tagged_json_survives_frozen_deduplication_and_refuses_drift() -> Result<(), T
 
 #[path = "rule_support_engine/ecspect_timestamps.rs"]
 mod ecspect_timestamps;
+
+#[path = "rule_support_engine/tagged_batch.rs"]
+mod tagged_batch;

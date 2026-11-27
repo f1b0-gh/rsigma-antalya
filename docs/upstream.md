@@ -73,7 +73,8 @@ The maintained patch currently contains the ClickHouse backend and tests,
 correlation conversion hooks, CLI/MCP registration, CLI feature-gating fixes,
 the converter dependency lock change, strict Sigma Filter target/logsource parsing, chained positional paths with
 exact literal spelling, temporal selector evaluation, evaluator correctness fixes, precise JSON numeric
-parsing, bounded configurable daemon HTTP admission, and the Rust toolchain
+parsing, bounded configurable daemon HTTP admission, exact ATT&CK external-reference
+matching before STIX result pagination, and the Rust toolchain
 adjustment. Unchanged parser/evaluator source and upstream documentation stay
 upstream.
 
