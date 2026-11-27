@@ -1049,10 +1049,10 @@ index bdb4d403bd7199a43f351deaec3202b5a5618b7c..51716977769ba1b854203884a34c8191
              "--api-addr",
 diff --git a/crates/rsigma-cli/tests/cli_daemon_attack_enrichment.rs b/crates/rsigma-cli/tests/cli_daemon_attack_enrichment.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..59dd0d55ce27cac2bf4114b2a61282e70f07998b
+index 0000000000000000000000000000000000000000..06d69cb59b245761344d457cb722f53c50143109
 --- /dev/null
 +++ b/crates/rsigma-cli/tests/cli_daemon_attack_enrichment.rs
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,210 @@
 +//! ATT&CK technique enrichment through a persisted synthetic STIX reference.
 +#![cfg(all(feature = "daemon", feature = "stix-enrich"))]
 +
@@ -1096,26 +1096,35 @@ index 0000000000000000000000000000000000000000..59dd0d55ce27cac2bf4114b2a61282e7
 +}
 +
 +fn enrich(tags: &str) -> Result<serde_json::Value, TestError> {
++    enrich_bundle(
++        tags,
++        include_str!("../../rstix/tests/fixtures/store/attack-pattern-powershell-t1059.json"),
++        1,
++    )
++}
++
++fn enrich_bundle(
++    tags: &str,
++    reference: &str,
++    object_count: usize,
++) -> Result<serde_json::Value, TestError> {
 +    let root = tempfile::tempdir().map_err(TestError::Io)?;
 +    let store_path = root.path().join("store");
-+    let bundle = rstix::parse_bundle(include_str!(
-+        "../../rstix/tests/fixtures/store/attack-pattern-powershell-t1059.json"
-+    ))
-+    .map_err(TestError::Parse)?;
++    let bundle = rstix::parse_bundle(reference).map_err(TestError::Parse)?;
 +    let store = FsStore::open(&store_path).map_err(TestError::Store)?;
 +    assert_eq!(
 +        store
 +            .import_bundle(&bundle)
 +            .map_err(TestError::Store)?
 +            .objects_added,
-+        1
++        object_count
 +    );
 +    assert_eq!(
 +        store
 +            .import_bundle(&bundle)
 +            .map_err(TestError::Store)?
 +            .objects_deduplicated,
-+        1
++        object_count
 +    );
 +    // The daemon must reopen the persisted store in its own process.
 +    drop(store);
@@ -1123,7 +1132,7 @@ index 0000000000000000000000000000000000000000..59dd0d55ce27cac2bf4114b2a61282e7
 +    let rule = temp_file(".yml", &format!("{SIMPLE_RULE}\ntags:\n{tags}\n"));
 +    let enrichers = temp_file(
 +        ".yml",
-+        "enrichers:\n  - id: attack\n    kind: detection\n    type: stix\n    inject_field: attack\n    attack_technique: true\n    type_filter: [attack-pattern]\n    max_results: 2\n",
++        "enrichers:\n  - id: attack\n    kind: detection\n    type: stix\n    inject_field: attack\n    attack_technique: true\n    type_filter: [attack-pattern]\n    max_results: 1\n",
 +    );
 +    let output_path = root.path().join("detections.ndjson");
 +    let daemon = DaemonProcess::spawn_http_with_args(
@@ -1179,6 +1188,77 @@ index 0000000000000000000000000000000000000000..59dd0d55ce27cac2bf4114b2a61282e7
 +#[test]
 +fn missing_first_technique_does_not_enrich_from_later_tag() -> Result<(), TestError> {
 +    let detection = enrich("  - attack.t1003\n  - attack.t1059.001")?;
++    assert_eq!(detection["rule_title"], "Test Rule");
++    assert!(detection.pointer("/enrichments/attack").is_none());
++    Ok(())
++}
++
++fn confounded_reference(include_parent: bool) -> Result<String, TestError> {
++    let mut bundle: serde_json::Value = serde_json::from_str(include_str!(
++        "../../rstix/tests/fixtures/store/attack-pattern-powershell-t1059.json"
++    ))
++    .map_err(TestError::Json)?;
++    let template = bundle["objects"][0].clone();
++    let mut objects = Vec::new();
++    // All confounders sort before the exact parent, so max_results=1 must
++    // be applied after matching the complete reference, not before it.
++    for (uuid, source, external_id, url) in [
++        (
++            "11111111",
++            "other-producer",
++            "T1059",
++            "https://example.test/T1059",
++        ),
++        (
++            "22222222",
++            "mitre-attack",
++            "T1059.001",
++            "https://attack.mitre.org/techniques/T1059/001/",
++        ),
++        (
++            "33333333",
++            "mitre-attack",
++            "T1999",
++            "https://example.test/mentions-T1059",
++        ),
++    ] {
++        let mut object = template.clone();
++        object["id"] = serde_json::json!(format!(
++            "attack-pattern--{uuid}-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
++        ));
++        object["external_references"] = serde_json::json!([{
++            "source_name": source, "external_id": external_id, "url": url
++        }]);
++        objects.push(object);
++    }
++    if include_parent {
++        let mut object = template;
++        object["id"] = serde_json::json!("attack-pattern--ffffffff-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
++        object["name"] = serde_json::json!("Command and Scripting Interpreter");
++        object["external_references"] = serde_json::json!([{
++            "source_name": "mitre-attack", "external_id": "T1059",
++            "url": "https://attack.mitre.org/techniques/T1059/"
++        }]);
++        objects.push(object);
++    }
++    bundle["objects"] = serde_json::Value::Array(objects);
++    serde_json::to_string(&bundle).map_err(TestError::Json)
++}
++
++#[test]
++fn parent_technique_matches_exact_reference_before_result_limit() -> Result<(), TestError> {
++    let detection = enrich_bundle("  - attack.t1059", &confounded_reference(true)?, 4)?;
++    assert_eq!(
++        detection["enrichments"]["attack"][0]["id"],
++        "attack-pattern--ffffffff-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
++    );
++    Ok(())
++}
++
++#[test]
++fn technique_substrings_and_other_producers_do_not_supply_missing_parent() -> Result<(), TestError>
++{
++    let detection = enrich_bundle("  - attack.t1059", &confounded_reference(false)?, 3)?;
 +    assert_eq!(detection["rule_title"], "Test Rule");
 +    assert!(detection.pointer("/enrichments/attack").is_none());
 +    Ok(())
@@ -43329,6 +43409,67 @@ index af46d3dc875a4da49801ae63424a3923e36c6ca9..a40da54acdde911a7e2aa4a006a0b6b3
  }
  
  fn load_collection(path: &Path) -> Result<SigmaCollection, String> {
+diff --git a/crates/rsigma-runtime/src/enrichment/stix.rs b/crates/rsigma-runtime/src/enrichment/stix.rs
+index 2f2d47becd0186e3bd3268ccbcd186de0014f95d..09c04c8087a27441892c007733aaf690c11a5b89 100644
+--- a/crates/rsigma-runtime/src/enrichment/stix.rs
++++ b/crates/rsigma-runtime/src/enrichment/stix.rs
+@@ -27,8 +27,8 @@ pub struct StixEnricherQuery {
+     pub stix_id: Option<String>,
+     /// Template-expanded substring passed to [`StixQuery::text_search`].
+     pub text_search: Option<String>,
+-    /// When true, derive `text_search` from the first `attack.t*` technique tag
+-    /// on the firing rule (`attack.t1059.001` → `1059.001`).
++    /// When true, match the exact `mitre-attack` external reference from the first
++    /// `attack.t*` technique tag (`attack.t1059.001` → `T1059.001`).
+     pub attack_technique: bool,
+     /// Optional STIX type filter (for example `indicator`, `attack-pattern`).
+     pub type_filter: Vec<StixObjectKind>,
+@@ -122,13 +122,22 @@ impl StixEnricher {
+                 .max_results(self.query.max_results));
+         }
+ 
+-        let text_search = if self.query.attack_technique {
+-            Self::attack_technique_search_term(&result.header.tags).ok_or_else(|| EnrichError {
+-                enricher_id: self.id.clone(),
+-                kind: EnrichErrorKind::Fetch(
+-                    "attack_technique: no attack.t* technique tag on rule".into(),
+-                ),
+-            })?
++        let mut query = if self.query.attack_technique {
++            let term =
++                Self::attack_technique_search_term(&result.header.tags).ok_or_else(|| {
++                    EnrichError {
++                        enricher_id: self.id.clone(),
++                        kind: EnrichErrorKind::Fetch(
++                            "attack_technique: no attack.t* technique tag on rule".into(),
++                        ),
++                    }
++                })?;
++            let external_id = format!("T{term}");
++            // Keep the existing text index as a candidate prefilter; the exact
++            // reference predicate below determines identity before pagination.
++            StixQuery::new()
++                .text_search(&external_id)
++                .external_reference("mitre-attack", external_id)
+         } else {
+             let template = self.query.text_search.as_ref().ok_or_else(|| EnrichError {
+                 enricher_id: self.id.clone(),
+@@ -143,12 +152,9 @@ impl StixEnricher {
+                     kind: EnrichErrorKind::Fetch("text_search template rendered empty".into()),
+                 });
+             }
+-            rendered
+-        };
+-
+-        let mut query = StixQuery::new()
+-            .text_search(text_search)
+-            .max_results(self.query.max_results);
++            StixQuery::new().text_search(rendered)
++        }
++        .max_results(self.query.max_results);
+         if !self.query.type_filter.is_empty() {
+             query = query.type_filter(self.query.type_filter.clone());
+         }
 diff --git a/crates/rsigma-runtime/src/input/mod.rs b/crates/rsigma-runtime/src/input/mod.rs
 index fada3a4784e07ea40dda5a441ec58036c2ed480e..1e538733fe21c8afc6b70a69460b4b6cd4007da9 100644
 --- a/crates/rsigma-runtime/src/input/mod.rs
@@ -45096,6 +45237,259 @@ index 0000000000000000000000000000000000000000..40aba7004512e1856f44e59c487fd302
 +    }
 +    Ok(())
 +}
+diff --git a/crates/rstix/src/store/mod.rs b/crates/rstix/src/store/mod.rs
+index 0da6c821ca0dde3a056a3c7d957cd28e4025008a..3bf4ad472d604e05b3c8f1053aceebabd9eeccd6 100644
+--- a/crates/rstix/src/store/mod.rs
++++ b/crates/rstix/src/store/mod.rs
+@@ -58,6 +58,15 @@ pub struct QueryResult {
+     pub next_cursor: Option<QueryCursor>,
+ }
+ 
++/// Exact producer-scoped external-reference identity.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ExternalReferenceFilter {
++    /// Exact external-reference producer name.
++    pub source_name: String,
++    /// Exact external identifier belonging to that producer.
++    pub external_id: String,
++}
++
+ /// Typed store query parameters.
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct StixQuery {
+@@ -71,6 +80,8 @@ pub struct StixQuery {
+     pub labels_include: Option<Vec<String>>,
+     /// Case-insensitive substring match against indexed searchable text.
+     pub text_search: Option<String>,
++    /// Match a complete external reference before sorting and pagination.
++    pub external_reference: Option<ExternalReferenceFilter>,
+     /// Maximum number of results.
+     pub max_results: Option<usize>,
+     /// Pagination cursor.
+@@ -113,6 +124,19 @@ impl StixQuery {
+         self
+     }
+ 
++    /// Match source name and external ID on the same reference, case-sensitively.
++    pub fn external_reference(
++        mut self,
++        source_name: impl Into<String>,
++        external_id: impl Into<String>,
++    ) -> Self {
++        self.external_reference = Some(ExternalReferenceFilter {
++            source_name: source_name.into(),
++            external_id: external_id.into(),
++        });
++        self
++    }
++
+     /// Limit the number of returned objects.
+     pub fn max_results(mut self, max: usize) -> Self {
+         self.max_results = Some(max);
+diff --git a/crates/rstix/src/store/search.rs b/crates/rstix/src/store/search.rs
+index a887b666601a73f849a9a249cb511c6cae57c760..c0edfeb3719de3be29974f4bba520dcb918f3003 100644
+--- a/crates/rstix/src/store/search.rs
++++ b/crates/rstix/src/store/search.rs
+@@ -6,7 +6,7 @@ use crate::model::meta::MetaObject;
+ use crate::model::sdo::SdoObject;
+ use crate::model::stix_object::StixObject;
+ 
+-use super::StixQuery;
++use super::{ExternalReferenceFilter, StixQuery};
+ 
+ /// Build a lowercase searchable blob for `obj`.
+ pub(crate) fn object_search_text(obj: &StixObject) -> String {
+@@ -131,6 +131,11 @@ fn push_json_strings(value: &serde_json::Value, parts: &mut Vec<String>) {
+ }
+ 
+ pub(crate) fn query_matches(q: &StixQuery, obj: &StixObject, search_text: &str) -> bool {
++    if let Some(reference) = &q.external_reference
++        && !external_reference_matches(obj, reference)
++    {
++        return false;
++    }
+     if let Some(types) = &q.type_filter {
+         let kind = crate::core::StixObjectKind::from_type_str(obj.type_name());
+         if !kind.is_some_and(|k| types.contains(&k)) {
+@@ -158,6 +163,43 @@ pub(crate) fn query_matches(q: &StixQuery, obj: &StixObject, search_text: &str)
+     true
+ }
+ 
++fn external_reference_matches(obj: &StixObject, filter: &ExternalReferenceFilter) -> bool {
++    let references = match obj {
++        StixObject::Sdo(sdo) => &sdo.common_props().external_references,
++        StixObject::Sro(sro) => &sro.common_props().external_references,
++        StixObject::Meta(MetaObject::MarkingDefinition(marking)) => &marking.external_references,
++        StixObject::Meta(MetaObject::LanguageContent(content)) => {
++            &content.common.external_references
++        }
++        StixObject::Meta(MetaObject::ExtensionDefinition(extension)) => {
++            &extension.common.external_references
++        }
++        StixObject::Custom(custom) => {
++            return custom
++                .raw
++                .get("external_references")
++                .and_then(serde_json::Value::as_array)
++                .is_some_and(|references| {
++                    references.iter().any(|reference| {
++                        reference
++                            .get("source_name")
++                            .and_then(serde_json::Value::as_str)
++                            == Some(filter.source_name.as_str())
++                            && reference
++                                .get("external_id")
++                                .and_then(serde_json::Value::as_str)
++                                == Some(filter.external_id.as_str())
++                    })
++                });
++        }
++        _ => return false,
++    };
++    references.iter().any(|reference| {
++        reference.source_name == filter.source_name
++            && reference.external_id.as_deref() == Some(filter.external_id.as_str())
++    })
++}
++
+ fn object_labels(obj: &StixObject) -> Vec<String> {
+     match obj {
+         StixObject::Sdo(sdo) => sdo.common_props().labels.clone(),
+diff --git a/crates/rstix/tests/store_external_reference.rs b/crates/rstix/tests/store_external_reference.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2169a0a0cd358150ed162452c5395d52d9cf30a8
+--- /dev/null
++++ b/crates/rstix/tests/store_external_reference.rs
+@@ -0,0 +1,129 @@
++#![cfg(feature = "store")]
++
++use rstix::model::{Bundle, ParseOptions};
++use rstix::store::{MemoryStore, StixQuery, StixStore};
++
++#[derive(Debug, thiserror::Error)]
++enum TestError {
++    #[error("fixture JSON")]
++    Json(#[from] serde_json::Error),
++    #[error("fixture STIX")]
++    Parse(#[from] rstix::ParseError),
++    #[error("store operation")]
++    Store(#[from] rstix::store::StoreError),
++    #[error("expected another result page")]
++    MissingCursor,
++}
++
++fn store() -> Result<MemoryStore, TestError> {
++    let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
++        "fixtures/store/attack-pattern-powershell-t1059.json"
++    ))?;
++    let template = fixture["objects"][0].clone();
++    let mut objects = Vec::new();
++    for (index, references) in [
++        serde_json::json!([{"source_name": "mitre-attack", "external_id": "T1059.001"}]),
++        // The right source and ID on separate references must not match.
++        serde_json::json!([
++            {"source_name": "mitre-attack", "external_id": "T1999"},
++            {"source_name": "other", "external_id": "T1059"}
++        ]),
++        serde_json::json!([{"source_name": "mitre-attack", "external_id": "T1059"}]),
++        serde_json::json!([{"source_name": "mitre-attack", "external_id": "T1059"}]),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let mut object = template.clone();
++        object["id"] = serde_json::json!(format!(
++            "attack-pattern--{:08}-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
++            index + 1
++        ));
++        object["external_references"] = references;
++        objects.push(object);
++    }
++    objects.push(serde_json::json!({
++        "type": "x-reference", "id": "x-reference--00000005-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
++        "spec_version": "2.1", "created": "2020-01-01T00:00:00.000Z",
++        "modified": "2020-01-01T00:00:00.000Z", "name": "custom reference",
++        "external_references": [{"source_name": "custom-producer", "external_id": "example"}]
++    }));
++    fixture["objects"] = serde_json::Value::Array(objects);
++    let bundle = Bundle::parse_with_options(
++        &serde_json::to_string(&fixture)?,
++        &ParseOptions::default().allow_custom(true),
++    )?;
++    let store = MemoryStore::new();
++    store.import_bundle(&bundle)?;
++    Ok(store)
++}
++
++#[test]
++fn complete_reference_is_matched_before_pagination() -> Result<(), TestError> {
++    let store = store()?;
++    let query = StixQuery::new()
++        .external_reference("mitre-attack", "T1059")
++        .max_results(1);
++    let first = store.query(&query)?;
++    assert_eq!(first.objects.len(), 1);
++    assert_eq!(
++        first.objects[0].id().as_str(),
++        "attack-pattern--00000003-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
++    );
++    let second = store.query(&query.cursor(first.next_cursor.ok_or(TestError::MissingCursor)?))?;
++    assert_eq!(second.objects.len(), 1);
++    assert_eq!(
++        second.objects[0].id().as_str(),
++        "attack-pattern--00000004-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
++    );
++    assert!(second.next_cursor.is_none());
++    Ok(())
++}
++
++#[test]
++fn external_identity_is_exact_and_combines_with_text_search() -> Result<(), TestError> {
++    let store = store()?;
++    for (source, id) in [
++        ("MITRE-ATTACK", "T1059"),
++        ("mitre-attack", "t1059"),
++        ("mitre", "T1059"),
++    ] {
++        assert!(
++            store
++                .query(&StixQuery::new().external_reference(source, id))?
++                .objects
++                .is_empty()
++        );
++    }
++    assert!(
++        store
++            .query(
++                &StixQuery::new()
++                    .external_reference("mitre-attack", "T1059")
++                    .text_search("not present")
++            )?
++            .objects
++            .is_empty()
++    );
++    // Generic substring search remains available and includes the confounders.
++    assert_eq!(
++        store
++            .query(&StixQuery::new().text_search("1059"))?
++            .objects
++            .len(),
++        4
++    );
++    Ok(())
++}
++
++#[test]
++fn custom_objects_can_match_their_external_reference() -> Result<(), TestError> {
++    let result =
++        store()?.query(&StixQuery::new().external_reference("custom-producer", "example"))?;
++    assert_eq!(result.objects.len(), 1);
++    assert_eq!(
++        result.objects[0].id().as_str(),
++        "x-reference--00000005-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
++    );
++    Ok(())
++}
 diff --git a/docs/content/cli/engine/daemon.md b/docs/content/cli/engine/daemon.md
 index e4d9f546041fe0ac7693127901cb3a4722b7bd72..89f93287a155d2c7fd57f43d0905aaea986dc7ed 100644
 --- a/docs/content/cli/engine/daemon.md
@@ -45205,6 +45599,19 @@ index 35ee9e86b6c7680e6eb72b7f26c96075b079d238..39d56b71fa9598ca60ed962157674255
  | `--max-state-entries <N>` | `100000` | Hard cap on correlation state entries across all correlations and group keys. When reached, the stalest entries are evicted to 90% capacity and a warning is logged. |
  | `--max-group-entries <N>` | unset | Cap on retained entries within a single correlation group's window state. Bounds within-window growth of chatty groups; oldest entries are dropped (session windows keep their span anchor). Unset = unbounded. Equivalent to the `rsigma.max_group_entries` custom attribute. |
  | `--timestamp-field <FIELD>` | unset | Field name to prepend to the timestamp extraction priority list. Default list: `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`. Repeatable. |
+diff --git a/docs/content/guide/enrichers.md b/docs/content/guide/enrichers.md
+index 24d2a3631d91ca02dd4ae0dc65b1fc7495e875a4..d7bac2fa62a15a6479d72861dd2517e6f8fe203a 100644
+--- a/docs/content/guide/enrichers.md
++++ b/docs/content/guide/enrichers.md
+@@ -185,7 +185,7 @@ Query modes (at least one required):
+ |-------|----------|
+ | `stix_id` | Template-expanded STIX id → direct store `get`. |
+ | `text_search` | Template-expanded substring → [`StixQuery::text_search`](../library/rstix.md#rstix-graph-marking-store). |
+-| `attack_technique: true` | Uses the first `attack.t*` technique tag on the firing rule (for example `attack.t1059.001` → search `1059.001`). |
++| `attack_technique: true` | Matches the first `attack.t*` technique tag against the exact `mitre-attack` external reference (for example `attack.t1059.001` → `T1059.001`), before applying `max_results`. Parent techniques do not match their sub-techniques. |
+ 
+ Optional `type_filter` restricts to known STIX 2.1 type names (`indicator`, `attack-pattern`, …). Custom `x_*` MITRE types are matched via `text_search` without a filter. `max_results` defaults to `1`. On miss, `default` overrides `on_error` (same contract as `lookup`).
+ 
 diff --git a/docs/content/guide/evaluating-rules.md b/docs/content/guide/evaluating-rules.md
 index d4067a8f9f3df4146f96188d12def5258d622f18..f70d80a521d0045d9b05cf6e4aa8bb003a1a873d 100644
 --- a/docs/content/guide/evaluating-rules.md
