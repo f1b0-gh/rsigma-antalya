@@ -10,7 +10,12 @@ This is an inventory of current capabilities and candidates, not a statement tha
 every listed optimization is implemented or supported by the pinned engine.
 Execution plans, raw SQL, samples and run history remain in ignored `local/`.
 
-## Current baseline
+The [README table](README.md#performance-comparison) is the matched storage
+comparison. The [broad-scan layout qualification](#qualified-broad-scan-layout)
+below measures its physical optimization; runner and full-output probes have
+different contracts and clocks.
+
+## Runner scan qualification
 
 The measured engine is **Antalya 26.6.8.20004**. Newer upstream documentation can
 describe capabilities absent from this build or different in the Antalya fork.
@@ -526,7 +531,7 @@ to reintroduce those changes as new gains. See [current optimizations](docs/opti
 |---|---|---|---|
 | Q01 | P0 | Remove expressions hiding physical columns | Extend qualified native predicates and removable identity casts. Confirm folding and pruning in the executed plan; shorter SQL alone is insufficient. |
 | Q02 | P0 | Reduce columns actually read | Separate filter, identity, duplicate-validation and evidence requirements. Dropping fields from the exact canonical duplicate comparison changes the contract. |
-| Q03 | P1 | Share scans across rules | Maintained explicit flat-detection batching supports 16 members by default and up to 64; the sizing section qualifies a fixed 64-rule catalog in two sessions. Concurrent scheduling and large-output Arrow throughput remain unqualified. Batch compatible rules by source, snapshot, tenant, window and data contract. Measure complete batch throughput as well as individual latency. |
+| Q03 | P1 | Share scans across rules | Maintained explicit flat-detection batching supports 16 members by default and up to 64. The combined million-event catalog below qualifies concurrent HTTP execution at 1/2/4 requests with complete original payloads; large-output Rust Arrow throughput remains unqualified. Batch only compatible source, snapshot, tenant, window and data contracts. |
 | Q04 | P1 | Share extraction and normalization | Decode common fields once when the executed plan really reuses the result. A CTE does not itself prove materialization or reuse. |
 | Q05 | P1 | Common candidate prefilter | Reject events that cannot satisfy any participating rule. Preserve conservative coverage and required identity refusals. |
 | Q06 | P1 | Two-stage execution | Select candidates, then retrieve full payloads and proofs. Include both stages, snapshot binding and transfer costs in the clock. |
@@ -534,7 +539,7 @@ to reintroduce those changes as new gains. See [current optimizations](docs/opti
 | Q08 | P1 | More specialized windows and joins | Extend fast paths only where boundaries, tied timestamps, ordering and occurrence multiplicity remain correct. Existing direct sliding-count gains exclude evidence and do not automatically apply to publishable runner correlations. |
 | Q09 | P2 | Persistent preaggregations | Reuse compatible buckets with explicit late-arrival, correction, replay and retention semantics. Count insertion and maintenance costs. |
 | Q10 | P2 | Incremental correlation state | Avoid rescanning complete lookbacks while providing expiration, restart, idempotency and source-revision handling. |
-| Q11 | P2 | Reusable distinct state | Hybrid HLL is already the default; exact mode remains available. Explore merging compatible sketches or exact states. Do not sum distinct counts across buckets or assume HLL supports subtraction for sliding expiration. |
+| Q11 | P2 | Reusable distinct state | Approx distinct is already the default; exact mode remains available. Explore merging compatible sketches or exact states. Do not sum distinct counts across buckets or assume HyperLogLog supports subtraction for sliding expiration. |
 | Q12 | P1 | Reduce generated predicate syntax | The literal batch grows from about 38 KB at 16 rules to 147 KB at 64. Generic canonical float-text fallback syntax is repeated even for bound String fields, where the engine can fold it. Evaluate schema-qualified rendering or shared expressions with type-drift refusals; measure planning and execution separately before attributing a gain. |
 
 Exact confirmation of approximate distinct results must replay the complete
@@ -578,16 +583,47 @@ and the [measured allocator diagnostic](docs/performance.md#memory-policy-diagno
 
 ## Investigation order
 
-1. Explain the four surviving file candidates: inspect actual file metrics,
-   partition specs, manifest summaries, predicates and reader behavior.
-2. Isolate the missing condition: writer metrics, data overlap, expression shape
-   or engine capability. Do not infer a cause from the candidate count alone.
-3. Test sorting and partitioning, then page/Bloom/dictionary pruning where useful.
-4. Account for the remaining approximately 4.2 MB and object requests in the
-   selective fixture; test footer/range-read overhead and deferred payload access.
-5. Share compatible scans and decoding across rules before multiplying workers.
-6. Qualify persistent state, external indexes and swarm separately when their
-   added complexity has a measured justification.
+1. Preserve the qualified scalar statistics and native timestamp predicates;
+   apply bounded clustering and compaction only against the deployment's actual
+   narrow/broad windows, payload sizes and write budget.
+2. Inspect file/group/page candidates and object requests on the resulting
+   layout. Cached metadata does not remove per-file HEAD work, and a Bloom/page
+   setting does not establish that an index was emitted or used.
+3. Keep compatible rule batching and explicit metadata bindings available, with
+   fresh host authority/schema checks. Qualify their combined cost with real
+   output volumes; the simple count comparison excludes that host work.
+4. Resolve manifest-summary and reader-capability questions with Antalya before
+   maintaining an engine fork. See [the concrete questions](antalya-question.md).
+5. Treat persistent state, external indexes, deletes, cross-window reuse and
+   swarm as separate source/lifecycle contracts. They need implementation and
+   correctness qualification, not a benchmark setting change.
+
+### Disposition of the remaining inventory
+
+The inventory is not a list of settings that can all be enabled safely. Its
+remaining work falls into the following concrete scopes; results for the bounded
+layout/reader experiments are reported separately below.
+
+| Priorities | Current disposition and next qualification boundary |
+|---|---|
+| I01–I02 | Corrected scalar producer statistics and import preservation are qualified. Deploy the scoped ECSpect correction and qualify additional physical types before expanding its contract. |
+| I03–I04, L06 | Partition rewrites do not isolate a transform gain; manifest-summary exclusions are still a standalone diagnostic. Engine integration/support remains a question for Antalya. |
+| I05–I08 | Native bounds are maintained. The laboratory records page-index presence and tests page/offset controls, Bloom presence/absence controls, and dictionary/codec variants. Feature flags alone are insufficient evidence of pruning. |
+| I09, Q02, Q06 | Full canonical duplicate validation is mandatory without a stronger source-integrity contract. The qualified two-stage path was slower; silently dropping validation columns is not an optimization. |
+| I10, Q08 | Dynamic join filters and new temporal specializations need per-rule proofs for boundaries, ties, multiplicity and evidence. Broad fixed-bucket timings do not qualify those paths. |
+| L01–L05 | Explicit physical profiles cover ordering, file count, group/page sizes and compaction tradeoffs. Apply measured profiles to this fixture; production adoption still needs realistic payloads, arrival disorder, ingestion and compaction costs. |
+| L07, X03 | The matched fixture already uses native typed columns and explicit normalization contracts. It does not measure a remaining JSON-extraction cost. Broader mappings must preserve missing/null/empty and Sigma string semantics. |
+| L08 | Compression and dictionary choices are measured alongside the layout. Retain a codec/encoding change only when its latency, CPU and storage tradeoff wins on the target distribution. |
+| L09, E11 | Delete maintenance and cross-window reuse require snapshot retention, corrections and invalidation qualification. The append-only old/new/old control is insufficient for these lifecycle changes. |
+| X01–X02 | Qualified hot text-index paths remain available. They are not Iceberg indexes and their timings do not transfer to the lake comparison. |
+| X04–X05 | External fragment/Puffin indexes and conservative wildcard candidates need complete snapshot-bound coverage, an actual reader integration and an exact recheck. No automatic lake access path is implemented. |
+| Q01, Q04–Q05, Q07, Q12 | Native predicates and existing SQL specializations remain maintained. Inspect executed plans before removing expressions or evidence; the matched queries are small, while repeated syntax in large rule batches is a separate planning-cost candidate. |
+| Q03, E05 | Batching and bounded concurrent HTTP execution are qualified in the separate full-output catalog benchmark. File/decode/block controls are tested here; neither result sets a global concurrency default or qualifies Rust Arrow throughput. |
+| Q09–Q11 | Approx and exact distinct execution are maintained. Persistent aggregates/sketches and incremental state still need late-arrival, replay, expiration and correction contracts; distinct states cannot simply be subtracted across windows. |
+| E01–E02 | Direct metadata bindings remove engine REST resolution; ordinary catalog access and fresh host checks remain. Existing metadata caches already help. Do not attribute overlapping IO/CPU timers to independent wall-time stages. |
+| E03–E04 | Local byte-cache and range/prefetch controls have separate cold/warm/off evidence. Object-version validation, capacity, remote latency and retention remain deployment qualifications; caching does not eliminate all HEAD work. |
+| E06–E08 | Async transport, compilation-cache diagnostics and the allocator investigation already exist. Current clocks exclude compilation and full Arrow/triage/delivery; their remaining throughput and memory qualifications need those actual boundaries. |
+| E09–E10 | Hot/lake routing and swarm need coverage proofs, locality, coordination and complete evidence aggregation. A local single-engine storage comparison cannot promote either architecture. |
 
 ## Promotion and comparison protocol
 
@@ -641,13 +677,89 @@ preparation/storage costs.
 - The main fixture is unpartitioned. A finite day-partition probe does not qualify
   arbitrary transforms, partition evolution, deletes, external writers or swarm.
 - Local object storage and warmups do not reproduce remote-S3 or cold-cache costs.
-- The current engine boundary inventory uses integral-second row values with
-  fractional bounds; actual fractional stored-value controls remain to be added.
+- The small boundary inventory uses integral-second stored values. The combined
+  catalog below adds fractional stored timestamps and boundaries; it does not
+  qualify every clock representation or cast.
 - All matching events in the mixed performance fixture also occur in the hot
   overlap. A cold-only matching event in that mixed control remains to be added;
   cold-only queries are measured separately.
 - General persistent incremental state, external lake indexes and automatic
   production layout installation are not established capabilities of this change.
+
+## Qualified broad-scan layout
+
+The matched fixture has an explicit `time256k` profile: **four files ordered by
+timestamp then ID**, ZSTD and dictionary encoding, with a 262,144-row group
+target. Its one million events occupy four actual 250,000-row groups. The
+baseline remains available as sixteen ID-ordered files with 8,192-row groups.
+The generator preserves every logical field, including timestamps and nulls;
+each snapshot is checked before fresh converter SQL is compiled for its binding.
+
+Two fresh sessions compare the fixed baseline, two clustered group sizes and a
+single-file clustered control. Each workload has two warmups and seven rotating
+samples. Every detection count and complete correlation tuple passes its oracle;
+full detection IDs and native timestamp controls are checked separately. These
+are query HTTP/JSON medians on local S3 with the same 4 GiB/two-CPU engine,
+two-thread/1 GiB query cap and disabled filesystem cache as the matched comparison.
+
+| Workload | Baseline, ms A / B | `time256k`, ms A / B |
+|---|---:|---:|
+| Substring count | 110.00 / 92.33 | 60.64 / 49.76 |
+| Event count | 158.71 / 158.51 | 90.99 / 98.55 |
+| Distinct, exact | 211.94 / 189.26 | 112.30 / 105.41 |
+| Distinct, approx | 211.34 / 208.44 | 101.75 / 127.40 |
+
+The reductions are **38–52%** across these paired measurements. All files are
+still read for broad scans: this gain is not time pruning. Files fall from
+16 to 4, row groups from 128 to 4, and stored Parquet data from **2.96 to 1.86 MB**.
+The four-file access path uses four GETs and four HEADs instead of sixteen of
+each. Fewer groups, compact encoding and fewer object requests reduce actual
+work; overlapping timers do not provide an additive decomposition of the gain.
+Median per-query peak memory rises from approximately **9–11 MB to 18–25 MB**;
+the query cap remains 1 GiB. Preparation and storage costs are retained separately
+from query timing.
+
+The laboratory also covers one/4/16/64-file layouts, larger groups, small pages,
+Snappy, dictionary-off encoding and reader settings. A single large file does
+not consistently beat four clustered files. Codec/dictionary changes, PREWHERE
+disabling, block sizing, range/prefetch options and fixed footer reads do not
+establish a general replacement for reader defaults. The 64 KiB footer candidate
+is compared directly with the original baseline and the same clustered layout
+without that setting; its detection gain does not repeat in both sessions.
+Keep defaults in the matched comparison.
+
+This is a **scoped physical profile**, not a new RSigma SQL algorithm or a
+universal production file size. The repeated fixture is unusually compressible;
+point-ID access, wide payloads, disordered arrivals, selective windows and
+compaction/write costs can favor different layouts. The native ECSpect clustering
+API is qualified separately and is not silently reconfigured by this harness.
+The default laboratory profile remains `baseline`; reproduce the selected
+comparison explicitly with `--layout time256k`.
+
+### Byte cache and reader-index boundaries
+
+A separate paired control on the four-file clustered layout with a **65,536-row
+group target** uses a bounded 256 MiB filesystem cache. Warm-cache median gains range from
+**4% to 27%** across workloads/sessions. Verified warm reads have cached bytes,
+zero source bytes and zero GETs, but still four HEADs. Cold reads must fill from
+source; cache-off samples must bypass cache buffers. Full matching IDs and the
+append-only old/new/old snapshot check also pass. These gains are not combined
+with the larger-group profile or inserted into the README comparison.
+
+Metadata and OS caches may remain warm in the cold byte-cache control. This
+does not qualify remote-S3 latency, arbitrary cache capacity, mutable objects,
+retention, deletes or authorization changes. The remaining HEAD and index-reader
+questions are recorded in [antalya-question.md](antalya-question.md).
+
+The 16 KiB-page profile has verified column and offset indexes, but the selective
+ID control shows no independent reduction in groups, decoding tasks or S3 bytes
+when toggling their reader settings. Native-written Bloom presence/absence is
+also verified from footers. Numeric, typed numeric and string equality controls
+read the same fifteen groups through Iceberg and direct Parquet with Bloom
+pruning on and off; one group is excluded by ordinary bounds. The absent key
+does not obtain further exclusions. The extended Bloom file costs **16.27 MB
+versus 10.27 MB** without filters. No Bloom or page-index speedup is promoted from
+these controls; the concrete compatibility questions remain with Antalya.
 
 ## Combined million-event catalog
 

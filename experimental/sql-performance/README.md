@@ -1,13 +1,14 @@
 # Experimental SQL performance probes
 
-This laboratory tests 42 performance opportunities without changing the production
+This laboratory tests performance opportunities without changing the production
 RSigma converter. It separates predicate simplification, physical data design,
 correlation reuse, execution settings, Iceberg reads and SQL/Rust execution.
 The [production benchmark](../../tests/performance/README.md) remains the source
 for general RSigma/pySigma comparison and backend admission rules. The maintained
-converter probe selects `distinct_mode=exact` for oracle comparisons. HLL has a
-[separate cardinality measurement](../../docs/optimizations.md#distinct-cardinality-policy);
-these exact benchmarks do not measure the default HLL policy.
+converter probe selects `distinct_mode=exact` for exact oracle comparisons.
+The matched storage comparison also reports **approx** separately; its small
+cardinality fixture does not replace the
+[estimator qualification](../../docs/optimizations.md#distinct-cardinality-policy).
 
 ## Run
 
@@ -367,7 +368,7 @@ removing engine catalogue lookups is not permission to cache authority.
 `run_storage_comparison.py` uses the standard eight-pattern fixture on all three
 storage paths. It checks complete eight-event rows and detection identities, then
 times detection counts and complete bucket/group/count correlations on one million
-events. Exact distinct and hybrid HLL have separate admission contracts; pySigma
+events. Exact and approx distinct have separate admission contracts; pySigma
 ES|QL is admitted only to the approximate distinct comparison. Its small per-group
 cardinality does not qualify estimator error bounds.
 
@@ -379,14 +380,17 @@ CARGO_TARGET_DIR="$PWD/local/comparison-target" \
   cargo build --release --locked --manifest-path tests/performance/Cargo.toml
 python experimental/sql-performance/run_storage_comparison.py \
   --binary "$PWD/local/comparison-target/release/rsigma-performance" \
+  --layout time256k \
   --output "$PWD/local/storage-comparison"
 ```
 
 Two fresh sequential sessions give Antalya and Elasticsearch 4 GiB and two CPUs
 each. Elasticsearch uses a 2 GiB heap; Antalya uses two query threads and a 1 GiB
 query limit. Local S3 (512 MiB) and the REST catalogue (384 MiB) are additional
-Iceberg resources. Sixteen flat Parquet files span the same eight timestamps;
-every query covers the full dataset. The hot table is copied from Iceberg with
+Iceberg resources. The selected `time256k` profile uses four timestamp/ID-ordered
+flat Parquet files and four row groups; every query covers the full dataset.
+The original sixteen-file, 128-group profile remains the `baseline` default when
+`--layout` is omitted. The hot table is copied from Iceberg with
 identical column types, ordered by ID and consolidated into one part. Elasticsearch
 uses the standard keyword/caseless mapping, one shard and one merged segment.
 Ingestion, consolidation, source checks and conversion are outside query clocks.
@@ -406,6 +410,56 @@ are allowed. Unsupported output contracts remain explicit refusals. Use
 `--rows 8192 --sessions 1 --warmups 1 --samples 1` for live smoke qualification.
 The fixture deletes local Parquet after upload and removes its owned services and
 object-store volumes on exit. Remove the owned build target after qualification.
+
+### Iceberg layout, reader and cache qualification
+
+`run_iceberg_tuning.py` screens bounded file counts, row-group/page sizes,
+compression, dictionary encoding and timestamp ordering against the same logical
+million-event fixture. It then tests supported reader settings and an optional
+256 MiB filesystem cache. Existing metadata caches stay enabled. Obsolete,
+missing and already-default settings are recorded separately from candidates.
+
+```sh
+python experimental/sql-performance/run_iceberg_tuning.py \
+  --binary "$RSIGMA_PROBE" --output "$PWD/local/iceberg-screen" --readers --cache
+```
+
+Screening uses two warmups and three rotating measured samples. Its adaptive
+winner is only a candidate. Freeze a layout and any reader options before a
+fresh two-session comparison against `baseline`, using `--layouts baseline NAME
+--finalist NAME --reader-setting NAME=VALUE --sessions 2 --samples 7`. Omit the
+reader option when defaults win. `--rows 8192 --samples 1 --warmups 1` is a
+functional smoke check, not performance evidence.
+
+Full detection IDs qualify every reader/cache condition outside timing;
+every warmup and sample checks detection counts or complete correlation tuples.
+Reports retain the exact executed wrapper and its plans, query IDs, source
+hashes/metrics, effective settings, preparation costs and physical counters.
+Native timestamp controls check all matching IDs and an empty window. Cache
+reports require source fills on cold reads, cache hits on warm reads, and no
+cache-buffer activity with caching off. Cold samples reset the filesystem cache;
+they do not flush the OS or metadata caches. Old/new/old snapshot controls check
+an append while retaining the original metadata binding. This does not qualify
+deletion, schema evolution or authorization/retention changes.
+
+Add `--selective` for an ID-equality page/offset-index diagnostic on each layout.
+Files record actual column/offset-index presence. Add `--bloom` for a separate
+Antalya-written fixture: an invertible permutation spreads even keys across
+groups, with one present key and one absent odd key inside the bounds. Compare
+files written without Bloom filters, filters written with reader pruning off,
+and filters written with pruning on. Footers verify actual Bloom bytes. Numeric,
+explicitly typed numeric and fixed-width string keys also compare Iceberg with
+direct Parquet reads; page filtering is disabled throughout. Present/absent
+cases check exact identities. This reader diagnostic has different data
+and handwritten SQL, so its timings do not enter the Sigma/Elasticsearch table.
+
+The final matched storage comparator accepts the same `--layout NAME` and
+repeatable `--reader-setting NAME=VALUE`. Reader options apply only to Iceberg;
+Elasticsearch always ingests canonical ID order in fixed 2,000-event batches.
+Filesystem caching remains disabled in the headline comparison. Rebuild all
+storage paths in fresh sessions before updating its single README table.
+Changing this flat PyArrow fixture does not change the deployed ECSpect writer
+or justify a universal file-size/default-reader recommendation.
 
 ### Combined optimizations and concurrent rule execution
 
