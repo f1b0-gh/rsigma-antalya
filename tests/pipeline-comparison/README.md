@@ -13,7 +13,8 @@ Use Python 3.10+, Docker, the pinned upstream checkout and the runner dependenci
 from the [runner guide](../../rsigma-antalya-runner/README.md). Supply an explicit
 Normalizr binary implementing `normalizr.event/3`, `windows-zeek/3` and
 `normalizr.windows-zeek/3`, with JSONL output. Older flat-output contracts are
-refused. Build both local drivers:
+refused. Current `normalizr.evidence/1` compact journals and historical expanded
+v3 outcomes are supported with their matching producer verifier. Build both local drivers:
 
 ```sh
 cargo build --locked --manifest-path local/upstream/rsigma/Cargo.toml \
@@ -68,6 +69,16 @@ fixture's EventRecordID and SystemTime; this does not qualify a binary EVTX deco
 Normalizr receives JSON only. Its real verifier checks the committed artifacts;
 the controller independently binds source, accepted payloads, all outcomes and
 layout to their receipt and checks ordered payload/outcome agreement.
+For compact evidence, accepted outcomes reference sequential `payload_row`
+positions and canonical payload SHA-256 values. The controller verifies these
+bindings and reconstructs `object_id:ordinal` identities without changing the
+payload. Rejected and unsupported outcomes keep their original positions.
+The `.raw` receipt and `.sources` blob are required shared dependencies: retain
+them alongside the normalized object directories. Their source identity, size
+and content digest must agree with the normalized receipt. Unknown evidence
+versions, mixed representations and reused or unreferenced payload rows fail
+qualification. Raw decoding and schema validation still run in the real
+Normalizer verifier; this reader does not implement normalization.
 
 Both engines receive the complete accepted nested payload, with reserved
 `event_id` and `timestamp` transport fields added explicitly. Collisions are refused.
@@ -122,7 +133,7 @@ objects after qualification.
 
 ## Explicit execution profile and window boundaries
 
-Each case in report version `pipeline-comparison/4` includes the rule hash and
+Each case in report version `pipeline-comparison/5` includes the rule hash and
 versioned `rsigma-comparison/2` contract. A delivery ledger rejects conflicting
 payloads for one occurrence ID before either path and records exact retries,
 lateness and eligibility for ordered-window comparison. See the
@@ -135,8 +146,16 @@ output directory. These cover the exact cutoff, late input outside the window,
 and historical snapshot restore. For arrivals `10,0,11`, the monotone daemon
 watermark and independent SQL checkpoints both select `10,11`. The late-input
 case remains an exploratory delivery profile even when these outputs agree:
-the expired occurrence still lacks SQL evaluation coverage. Agreement does not
-establish general late replay, scheduling completeness or arbitrary rule parity.
+the original snapshots leave the expired occurrence without SQL evaluation.
+The controller preserves that gap, then evaluates the three delivered observations
+at their original event times (`0,10,11`) against the retained inventory. The fourth
+normalized observation remains explicitly excluded. Recovery requires no match
+at `0` or `10` and exactly contributions `e0,e2` at `11`; it adds three queries and
+two inventory reads. Report version `pipeline-window-boundaries/4` records this
+recovery separately from the original daemon/snapshot comparisons.
+Use `--literal-windows` to retain the original gap without recovery. Agreement
+does not establish general late replay, scheduling completeness or arbitrary rule
+parity.
 
 ## Processing completeness and retained errors
 
@@ -148,8 +167,23 @@ attempt and recovery action. Unknown failures stop qualification; missing
 acknowledgements require effect verification before redelivery.
 
 Semantic expectations can pass while scheduled periodic correlation windows
-leave an input unevaluated. The campaign checks those gaps explicitly and reports
-`qualified_with_coverage_gaps`, with `all_data_processed=false`; it does not call
-the chain complete. See [completeness and verified replay selection](../../docs/completeness.md)
-and the [open issues](../../docs/known-issues.md). These local audit files qualify
-the finite fixture; production durable receipts remain a separate integration.
+leave an input unevaluated. By default, the controller preserves each of the six
+expected gaps in `initial-coverage.json` and `initial-replay.json`, then performs
+read-only recovery on the complete retained inventory. It verifies the raw source
+hash first, then checks every physical delivery, including exact retransmissions,
+before and after querying all four original event-time checkpoints. Independent expected
+results and successful query completion are required before recording recovery
+receipts. `recovery.json` retains the comparisons; the final `coverage.json` and
+campaign `all_data_processed` describe the reconciled result.
+
+Recovery adds four queries and two physical-inventory reads per affected case.
+It neither redelivers inputs nor publishes alerts. It qualifies this finite,
+isolated inventory; it is not a continuous scheduler or a throughput optimization.
+Changed source bytes, missing or extra physical rows, uncertain ingestion,
+incomplete queries and unexpected results fail the campaign.
+
+Use `--literal-periodic` to reproduce the original six gaps without recovery.
+That mode reports `qualified_with_coverage_gaps` and `all_data_processed=false`.
+See [completeness and verified replay selection](../../docs/completeness.md)
+and the [open issues](../../docs/known-issues.md). Production durable receipts
+remain a separate integration.

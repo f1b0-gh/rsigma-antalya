@@ -16,7 +16,8 @@ import boto3
 import botocore
 from botocore.exceptions import ClientError, ConnectionClosedError, EndpointConnectionError
 
-from compare import ExperimentError, Promise, ResponseDecodeError, Rsigma, identity, require, wait_for
+from compare import (ExperimentError, Promise, ResponseDecodeError, Rsigma,
+                     SHUTDOWN_TIMEOUT_SECONDS, identity, require, wait_for)
 from contracts import canonical, effect_id, effect_key, make_binding, make_work, metadata, sha256, work_id
 from failure_support import Operation, annotate, fail_report, set_context
 from s3_boundary import (classify_effects, client, private_file, promise, read_object,
@@ -448,6 +449,7 @@ def main():
     root.mkdir(parents=True, exist_ok=False)
     root.chmod(0o700)
     report = {"rustfs_image": IMAGE, "boto3": boto3.__version__, "botocore": botocore.__version__,
+              "shutdown_timeout_seconds": SHUTDOWN_TIMEOUT_SECONDS,
               "scope": "fixture workers; actual S3/Promise commits and rsigma evaluation", "observations": {}}
     try:
         report["binaries"] = {"rsigma": identity(args.rsigma_bin.resolve()),

@@ -53,6 +53,9 @@ seconds (`--state-save-interval`); successful enqueueing is not a checkpoint.
 Abrupt termination can lose post-checkpoint evaluation state. Replay and output
 acknowledgement remain separate requirements; see the
 [execution contract](execution-contract.md).
+The [SQLite crash profile](../experimental/promise-recovery/README.md#run)
+executes real process kills before and after checkpointing, graceful restart,
+duplicate input and a changed-source refusal with retained evidence.
 
 ## Optional transports and enrichment
 
@@ -74,15 +77,28 @@ variables. Source configuration declares refresh and error policy; a cached-valu
 fallback is distinct from accepting a new source revision. Analyst dispositions
 and capture are opt-in; capture spools provide replayable true/false-positive
 examples for `rule tune --from-dispositions`.
+Use the [rule quality gates](rule-quality.md) to check rule changes and their
+embedded examples locally or from GitLab.
 
 MITRE/STIX enrichment uses a locally imported store, `--stix-store`, and a
-`type: stix` enricher. `attack_technique: true` searches using the first technique
-tag on the firing rule; it is not exhaustive enrichment of every tag. A store
+`type: stix` enricher. `attack_technique: true` matches the first technique tag
+against an exact `mitre-attack` external reference before limiting results. For
+example, `attack.t1059` matches `T1059`, not a sub-technique such as `T1059.001`
+or the same identifier from another producer. It is not exhaustive enrichment
+of every tag. Generic `text_search` remains a substring search. A store
 with custom MITRE objects requires `--stix-store-allow-custom`. Reference updates
 and alert delivery need their own retained provenance.
-The ATT&CK fixture checks an imported, persisted synthetic `attack-pattern`,
-idempotent import and its external reference in the alert. It does not qualify a
-live MITRE feed or TAXII synchronization.
+The ATT&CK fixture checks persisted reference import, idempotent reimport,
+exact technique selection before pagination and refusal of misleading matches.
+For a downloaded reference, retain its original bundle and provenance and import
+it with `rsigma taxii store --bundle FILE --store DIR --allow-custom
+--output-format json`. Check the exit status and the import/validation report;
+allowing custom object types does not disable validation. Select
+`type_filter: [attack-pattern]` in the enricher. A local bundle import does not
+establish continuous reference refresh or remote TAXII synchronization.
+The daemon loads the store at startup. `max_results` limits returned objects,
+not store loading or index traversal; size startup and query budgets for the
+reference being used.
 
 ## Reproduce the operational checks
 
