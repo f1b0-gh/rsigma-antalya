@@ -53,6 +53,9 @@ seconds (`--state-save-interval`); successful enqueueing is not a checkpoint.
 Abrupt termination can lose post-checkpoint evaluation state. Replay and output
 acknowledgement remain separate requirements; see the
 [execution contract](execution-contract.md).
+The [SQLite crash profile](../experimental/promise-recovery/README.md#run)
+executes real process kills before and after checkpointing, graceful restart,
+duplicate input and a changed-source refusal with retained evidence.
 
 ## Optional transports and enrichment
 
