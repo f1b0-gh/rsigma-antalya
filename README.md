@@ -37,6 +37,8 @@ state and arbitrary late arrivals. See the [rule support matrix](docs/rule-suppo
 [execution contract](docs/execution-contract.md) and [qualification limits](docs/known-issues.md).
 For event-evaluation deployments, see [daemon operations](docs/daemon-operations.md)
 for HTTP admission, supervision, checkpointing and optional transport checks.
+The optional [ATT&CK context enricher](docs/attack-detection-strategies.md) attaches
+prepared Detection Strategy and Analytic references with separately retained details.
 The [Sigma registry proposal](sigma-registry.md) describes Git-managed rule
 packages, ATT&CK Detection Strategies and pipeline-specific exceptions.
 

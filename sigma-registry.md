@@ -18,9 +18,11 @@ technique tags against a target list. It does not establish implementation of an
 ATT&CK Analytic or detection of every behavior described by a technique.
 
 The optional daemon STIX enricher resolves an exact technique reference from the
-first technique tag. Structured Detection Strategy/Analytic resolution, a shared
-registry package, Git provenance in alert envelopes and pipeline exception
-lifecycle management remain proposed work.
+first technique tag. The separate [prepared ATT&CK enricher](docs/attack-detection-strategies.md)
+resolves Detection Strategy/Analytic context across valid technique tags, with
+compact alert references and a separately exportable catalogue. A shared registry
+package, author-declared Analytic mappings, Git provenance in alert envelopes and
+pipeline exception lifecycle management remain proposed work.
 
 ## Architecture
 
@@ -222,7 +224,8 @@ temporary allocation.
 Measure disabled behavior, preparation/startup cost, enabled lookup cost, output
 bytes, CPU, memory and throughput through completed output. Verify complete
 results on every measured route. Performance acceptance of the current fixes
-does not qualify the proposed registry or future Detection Strategy support.
+does not qualify the proposed registry. The prepared ATT&CK enricher has its own
+startup, cached-resolution and output-size qualification boundary.
 
 Acceptance must include pipeline isolation, positive and negative exception
 examples, dependent correlations, declared/reference-only coverage distinctions,
