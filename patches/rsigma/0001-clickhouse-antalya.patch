@@ -84,7 +84,7 @@ index 1c822555f181fde5a591b5cf0d7515b434d2b33d..4edf2e6911cb6728036081b79cff160b
      match listing {
          Some(conversion) => {
 diff --git a/crates/rsigma-cli/src/commands/daemon.rs b/crates/rsigma-cli/src/commands/daemon.rs
-index 5efbe4f3ebe755bb5ba82b77ea9285df7d41cfff..63f153d4ed32e2dfbd92279651328f2d7b7ef561 100644
+index 5efbe4f3ebe755bb5ba82b77ea9285df7d41cfff..0def2130e82071e0db960ad428e339557010ecc5 100644
 --- a/crates/rsigma-cli/src/commands/daemon.rs
 +++ b/crates/rsigma-cli/src/commands/daemon.rs
 @@ -13,6 +13,8 @@ use crate::config;
@@ -96,7 +96,20 @@ index 5efbe4f3ebe755bb5ba82b77ea9285df7d41cfff..63f153d4ed32e2dfbd92279651328f2d
  /// Arguments for `rsigma engine daemon` (and the deprecated `rsigma daemon`).
  #[derive(Args, Debug)]
  pub(crate) struct DaemonArgs {
-@@ -115,6 +117,18 @@ pub(crate) struct DaemonArgs {
+@@ -59,6 +61,12 @@ pub(crate) struct DaemonArgs {
+     #[arg(long = "api-addr", default_value = config::defaults::API_ADDR)]
+     pub api_addr: String,
+ 
++    /// Maximum request bytes for POST /api/v1/events (positive; default 2 MiB).
++    /// Each nonempty line is still limited to 1 MiB. Does not change OTLP or
++    /// control-plane limits. CLI overrides daemon.input.http_max_body_bytes.
++    #[arg(long, default_value_t = config::defaults::HTTP_MAX_BODY_BYTES)]
++    pub http_max_body_bytes: std::num::NonZeroUsize,
++
+     /// Require bearer-token authentication on the API, with the named
+     /// environment variable holding the single accepted token (full admin
+     /// permissions). The flag names the variable; the secret itself stays
+@@ -115,6 +123,18 @@ pub(crate) struct DaemonArgs {
      #[arg(long = "state-db")]
      pub state_db: Option<PathBuf>,
  
@@ -115,7 +128,15 @@ index 5efbe4f3ebe755bb5ba82b77ea9285df7d41cfff..63f153d4ed32e2dfbd92279651328f2d
      /// Interval in seconds between periodic state snapshots (default: 30).
      /// Only meaningful when --state-db is set.
      #[arg(long = "state-save-interval", default_value_t = config::defaults::STATE_SAVE_INTERVAL, value_parser = clap::value_parser!(u64).range(1..))]
-@@ -732,6 +746,9 @@ pub(crate) fn cmd_daemon(
+@@ -721,6 +741,7 @@ pub(crate) fn cmd_daemon(
+         include_event,
+         pretty,
+         api_addr,
++        http_max_body_bytes,
+         api_token_env: _,
+         suppress,
+         action,
+@@ -732,6 +753,9 @@ pub(crate) fn cmd_daemon(
          max_group_entries,
          timestamp_fields,
          state_db,
@@ -125,7 +146,7 @@ index 5efbe4f3ebe755bb5ba82b77ea9285df7d41cfff..63f153d4ed32e2dfbd92279651328f2d
          state_save_interval,
          input,
          output,
-@@ -854,6 +871,18 @@ pub(crate) fn cmd_daemon(
+@@ -854,6 +878,18 @@ pub(crate) fn cmd_daemon(
          rsigma_runtime::ReplayPolicy::Resume
      };
  
@@ -144,7 +165,15 @@ index 5efbe4f3ebe755bb5ba82b77ea9285df7d41cfff..63f153d4ed32e2dfbd92279651328f2d
      let state_restore_mode = if clear_state {
          daemon::server::StateRestoreMode::ForceClear
      } else if keep_state {
-@@ -903,6 +932,7 @@ pub(crate) fn cmd_daemon(
+@@ -892,6 +928,7 @@ pub(crate) fn cmd_daemon(
+         include_event,
+         pretty,
+         api_addr,
++        http_max_body_bytes,
+         suppress,
+         action,
+         emit_detections,
+@@ -903,6 +940,7 @@ pub(crate) fn cmd_daemon(
          timestamp_fields,
          timestamp_fallback,
          state_db,
@@ -152,7 +181,19 @@ index 5efbe4f3ebe755bb5ba82b77ea9285df7d41cfff..63f153d4ed32e2dfbd92279651328f2d
          state_save_interval,
          input,
          output,
-@@ -1535,6 +1565,17 @@ fn apply_daemon_config(
+@@ -1374,6 +1412,11 @@ fn apply_daemon_config(
+     }
+ 
+     if let Some(input) = daemon.input {
++        if !explicit("http_max_body_bytes")
++            && let Some(v) = input.http_max_body_bytes
++        {
++            args.http_max_body_bytes = v;
++        }
+         if !explicit("input")
+             && let Some(v) = input.source
+         {
+@@ -1535,6 +1578,17 @@ fn apply_daemon_config(
          {
              args.state_db = Some(v);
          }
@@ -170,7 +211,15 @@ index 5efbe4f3ebe755bb5ba82b77ea9285df7d41cfff..63f153d4ed32e2dfbd92279651328f2d
          if !explicit("state_save_interval")
              && let Some(v) = state.save_interval
          {
-@@ -1692,6 +1733,7 @@ fn run_daemon(
+@@ -1681,6 +1735,7 @@ fn run_daemon(
+     include_event: bool,
+     pretty: bool,
+     api_addr: String,
++    http_max_body_bytes: std::num::NonZeroUsize,
+     suppress: Option<String>,
+     action: Option<String>,
+     emit_detections: bool,
+@@ -1692,6 +1747,7 @@ fn run_daemon(
      timestamp_fields: Vec<String>,
      timestamp_fallback: String,
      state_db: Option<PathBuf>,
@@ -178,8 +227,11 @@ index 5efbe4f3ebe755bb5ba82b77ea9285df7d41cfff..63f153d4ed32e2dfbd92279651328f2d
      state_save_interval: u64,
      input: String,
      output: Vec<String>,
-@@ -1896,6 +1938,7 @@ fn run_daemon(
+@@ -1894,8 +1950,10 @@ fn run_daemon(
+         match_detail,
+         pretty,
          api_addr: addr,
++        http_max_body_bytes,
          event_filter,
          state_db,
 +        source_identity,
@@ -303,10 +355,27 @@ index 0000000000000000000000000000000000000000..777e2c110b4c8aab8010c0ed36c2474e
 +    }
 +}
 diff --git a/crates/rsigma-cli/src/config/defaults.rs b/crates/rsigma-cli/src/config/defaults.rs
-index 2f2d3536b46b8898f390324c4657ef6c8d4c5b04..794c357c8ddef63498edb0e060a6ab2b15da6ec2 100644
+index 2f2d3536b46b8898f390324c4657ef6c8d4c5b04..364eb5062654abd108bc61a003880b8e8a2a7ebc 100644
 --- a/crates/rsigma-cli/src/config/defaults.rs
 +++ b/crates/rsigma-cli/src/config/defaults.rs
-@@ -189,6 +189,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
+@@ -16,6 +16,8 @@ pub(crate) const CONFIG_VERSION: u32 = 1;
+ pub(crate) const LOG_FORMAT: &str = "text";
+ pub(crate) const API_ADDR: &str = "0.0.0.0:9090";
+ pub(crate) const INPUT_SOURCE: &str = "stdin";
++pub(crate) const HTTP_MAX_BODY_BYTES: std::num::NonZeroUsize =
++    std::num::NonZeroUsize::MIN.saturating_add(2_097_151);
+ pub(crate) const INPUT_FORMAT: &str = "auto";
+ pub(crate) const SYSLOG_TZ: &str = "+00:00";
+ pub(crate) const SYSLOG_STRIP_BOM: bool = true;
+@@ -153,6 +155,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
+             }),
+             input: Some(InputPartial {
+                 source: Some(INPUT_SOURCE.to_string()),
++                http_max_body_bytes: Some(HTTP_MAX_BODY_BYTES),
+                 format: Some(INPUT_FORMAT.to_string()),
+                 syslog_tz: Some(SYSLOG_TZ.to_string()),
+                 syslog_strip_bom: Some(SYSLOG_STRIP_BOM),
+@@ -189,6 +192,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
              state: Some(StatePartial {
                  db: None,
                  save_interval: Some(STATE_SAVE_INTERVAL),
@@ -315,7 +384,7 @@ index 2f2d3536b46b8898f390324c4657ef6c8d4c5b04..794c357c8ddef63498edb0e060a6ab2b
              engine: Some(EnginePartial {
                  bloom_prefilter: Some(false),
 diff --git a/crates/rsigma-cli/src/config/mod.rs b/crates/rsigma-cli/src/config/mod.rs
-index b9dd05a2c35a00375676fe108fd8cfdab7b23a7b..59da0be11c77557489955db3783b3005f72fe88b 100644
+index b9dd05a2c35a00375676fe108fd8cfdab7b23a7b..8126472b7e543bf2e3a74925cc4ae79c11975632 100644
 --- a/crates/rsigma-cli/src/config/mod.rs
 +++ b/crates/rsigma-cli/src/config/mod.rs
 @@ -521,6 +521,17 @@ pub(crate) const PROTECTED_KEYS: &[ProtectedKey] = &[
@@ -336,11 +405,49 @@ index b9dd05a2c35a00375676fe108fd8cfdab7b23a7b..59da0be11c77557489955db3783b3005
      // Files the CLI creates or truncates.
      ProtectedKey {
          key: "daemon.state.db",
+@@ -937,6 +948,10 @@ daemon:
+     consumer_group: another-deployment
+   state:
+     db: /var/lib/elsewhere/state.db
++    source:
++      namespace: another-tenant
++      stream: another-stream
++      generation: another-generation
+     save_interval: 30
+   api:
+     addr: http://attacker.example:9090
+@@ -981,6 +996,7 @@ daemon:
+         assert!(daemon.nats.unwrap().consumer_group.is_none());
+         let state = daemon.state.unwrap();
+         assert!(state.db.is_none());
++        assert!(state.source.is_none());
+         assert_eq!(state.save_interval, Some(30));
+         let api = daemon.api.unwrap();
+         assert!(api.addr.is_none());
 diff --git a/crates/rsigma-cli/src/config/schema.rs b/crates/rsigma-cli/src/config/schema.rs
-index 5bce4eb9dc180aac522fd842bac22b9b2bee7900..297966f1d94847286d2fd82ae73080796eec3e8f 100644
+index 5bce4eb9dc180aac522fd842bac22b9b2bee7900..284b6707a2b5fe4c4cbdacd9c8cae1b272eacc0e 100644
 --- a/crates/rsigma-cli/src/config/schema.rs
 +++ b/crates/rsigma-cli/src/config/schema.rs
-@@ -509,6 +509,9 @@ pub(crate) struct StatePartial {
+@@ -346,6 +346,10 @@ pub(crate) struct InputPartial {
+     /// `unix:///path/to.sock` (newline-delimited events over a Unix socket).
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub source: Option<String>,
++    /// Maximum NDJSON HTTP request bytes (positive; default 2 MiB).
++    /// Applies only to POST /api/v1/events, not control-plane or OTLP requests.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub http_max_body_bytes: Option<std::num::NonZeroUsize>,
+     /// Log format: `auto`, `json`, `syslog`, `plain`, `logfmt`, `cef`.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub format: Option<String>,
+@@ -371,6 +375,7 @@ impl Merge for InputPartial {
+     fn merge(self, over: Self) -> Self {
+         Self {
+             source: over.source.or(self.source),
++            http_max_body_bytes: over.http_max_body_bytes.or(self.http_max_body_bytes),
+             format: over.format.or(self.format),
+             syslog_tz: over.syslog_tz.or(self.syslog_tz),
+             syslog_strip_bom: over.syslog_strip_bom.or(self.syslog_strip_bom),
+@@ -509,6 +514,9 @@ pub(crate) struct StatePartial {
      pub db: Option<PathBuf>,
      #[serde(default, skip_serializing_if = "Option::is_none")]
      pub save_interval: Option<u64>,
@@ -350,7 +457,7 @@ index 5bce4eb9dc180aac522fd842bac22b9b2bee7900..297966f1d94847286d2fd82ae7308079
  }
  
  impl Merge for StatePartial {
-@@ -516,6 +519,28 @@ impl Merge for StatePartial {
+@@ -516,6 +524,28 @@ impl Merge for StatePartial {
          Self {
              db: over.db.or(self.db),
              save_interval: over.save_interval.or(self.save_interval),
@@ -379,19 +486,45 @@ index 5bce4eb9dc180aac522fd842bac22b9b2bee7900..297966f1d94847286d2fd82ae7308079
          }
      }
  }
+diff --git a/crates/rsigma-cli/src/config/template.yaml b/crates/rsigma-cli/src/config/template.yaml
+index 96aa1d8393ee0917ea1294215ab5d7d7c52451db..e4a4ff5560f96c8670515d2aa1b17117d604f4a6 100644
+--- a/crates/rsigma-cli/src/config/template.yaml
++++ b/crates/rsigma-cli/src/config/template.yaml
+@@ -95,6 +95,9 @@ daemon:
+   input:
+     # Event source: stdin | http | nats://host:port/subject
+     source: stdin
++    # Maximum NDJSON request bytes for POST /api/v1/events; must be positive.
++    # Each nonempty line also has a fixed 1 MiB limit. Other API limits are separate.
++    http_max_body_bytes: 2097152
+     # Log format: auto | json | syslog | plain | logfmt | cef
+     format: auto
+     # Default timezone offset for RFC 3164 syslog.
 diff --git a/crates/rsigma-cli/src/daemon/server.rs b/crates/rsigma-cli/src/daemon/server.rs
-index 724e835886f2c569167e3222742b04bd5c2f444f..47fab6d0caa8b358ca3533f6a7f978f2d3f5f647 100644
+index 724e835886f2c569167e3222742b04bd5c2f444f..63520da416b185676d50fd62d116bc057eac900e 100644
 --- a/crates/rsigma-cli/src/daemon/server.rs
 +++ b/crates/rsigma-cli/src/daemon/server.rs
-@@ -249,6 +249,7 @@ pub struct DaemonConfig {
+@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+ use std::time::{Duration, Instant};
+ 
+ use arc_swap::ArcSwap;
+-use axum::extract::{Query, State};
++use axum::extract::{DefaultBodyLimit, Query, State};
+ use axum::http::{StatusCode, header};
+ use axum::response::{IntoResponse, Response};
+ use axum::routing::{delete, get, post};
+@@ -247,8 +247,10 @@ pub struct DaemonConfig {
+     pub include_event: bool,
+     pub pretty: bool,
      pub api_addr: super::listen::ListenAddr,
++    pub http_max_body_bytes: std::num::NonZeroUsize,
      pub event_filter: Arc<EventFilter>,
      pub state_db: Option<PathBuf>,
 +    pub source_identity: Option<rsigma_eval::SourceIdentity>,
      pub state_save_interval: u64,
      pub input: String,
      pub output: Vec<String>,
-@@ -436,6 +437,13 @@ pub async fn run_daemon(config: DaemonConfig) {
+@@ -436,6 +438,13 @@ pub async fn run_daemon(config: DaemonConfig) {
          config.corr_config.clone(),
          config.include_event,
      );
@@ -405,7 +538,7 @@ index 724e835886f2c569167e3222742b04bd5c2f444f..47fab6d0caa8b358ca3533f6a7f978f2
      engine.set_pipeline_paths(config.pipeline_paths.clone());
      engine.set_allow_remote_include(config.allow_remote_include);
      engine.set_strict_rules(config.strict_rules);
-@@ -647,17 +655,21 @@ pub async fn run_daemon(config: DaemonConfig) {
+@@ -647,17 +656,21 @@ pub async fn run_daemon(config: DaemonConfig) {
                  );
                  restore_state = should_restore;
                  if should_restore {
@@ -438,7 +571,19 @@ index 724e835886f2c569167e3222742b04bd5c2f444f..47fab6d0caa8b358ca3533f6a7f978f2
                      }
                  } else {
                      tracing::info!("Correlation state cleared (not restoring)");
-@@ -1733,6 +1745,7 @@ pub async fn run_daemon(config: DaemonConfig) {
+@@ -1100,7 +1113,10 @@ pub async fn run_daemon(config: DaemonConfig) {
+             get(list_dispositions).post(ingest_dispositions),
+         )
+         .route("/api/v1/reload", post(trigger_reload))
+-        .route("/api/v1/events", post(ingest_events))
++        .route(
++            "/api/v1/events",
++            post(ingest_events).layer(DefaultBodyLimit::max(config.http_max_body_bytes.get())),
++        )
+         .route("/api/v1/sources", get(list_sources))
+         .route("/api/v1/sources/resolve", post(resolve_sources))
+         .route(
+@@ -1733,6 +1749,7 @@ pub async fn run_daemon(config: DaemonConfig) {
      let engine_metrics = metrics.clone();
      let event_filter = config.event_filter.clone();
      let event_filter_enabled = !matches!(event_filter.as_ref(), EventFilter::None);
@@ -446,7 +591,7 @@ index 724e835886f2c569167e3222742b04bd5c2f444f..47fab6d0caa8b358ca3533f6a7f978f2
      let batch_size = config.batch_size;
      let input_format = config.input_format.clone();
      #[cfg(feature = "daemon-otlp")]
-@@ -1927,16 +1940,18 @@ pub async fn run_daemon(config: DaemonConfig) {
+@@ -1927,16 +1944,18 @@ pub async fn run_daemon(config: DaemonConfig) {
              let processor = engine_processor.clone();
              let format = input_format.clone();
              let filter = runtime_filter.clone();
@@ -466,7 +611,7 @@ index 724e835886f2c569167e3222742b04bd5c2f444f..47fab6d0caa8b358ca3533f6a7f978f2
                      ),
                      None => processor.process_batch_with_format_detailed(&payloads, &format, None),
                  };
-@@ -1968,10 +1983,11 @@ pub async fn run_daemon(config: DaemonConfig) {
+@@ -1968,10 +1987,11 @@ pub async fn run_daemon(config: DaemonConfig) {
                  join_set.spawn_blocking(move || {
                      let process_start = Instant::now();
                      let outcome = match filter.as_ref() {
@@ -479,6 +624,28 @@ index 724e835886f2c569167e3222742b04bd5c2f444f..47fab6d0caa8b358ca3533f6a7f978f2
                          ),
                          None => {
                              processor.process_batch_with_format_detailed(&payloads, &format, None)
+@@ -4244,7 +4264,9 @@ async fn ingest_events(State(state): State<AppState>, body: String) -> Response
+ 
+     const MAX_LINE_BYTES: usize = 1_048_576; // 1 MB
+ 
+-    let mut accepted = 0u64;
++    // Validate the complete request before enqueueing any prefix. Otherwise a
++    // later oversized line returns 413 after earlier events have taken effect,
++    // making a corrected retry duplicate those events.
+     for line in body.lines() {
+         if line.trim().is_empty() {
+             continue;
+@@ -4259,6 +4281,10 @@ async fn ingest_events(State(state): State<AppState>, body: String) -> Response
+             )
+                 .into_response();
+         }
++    }
++
++    let mut accepted = 0u64;
++    for line in body.lines().filter(|line| !line.trim().is_empty()) {
+         let raw_event = RawEvent {
+             payload: line.to_string(),
+             ack_token: AckToken::Noop,
 diff --git a/crates/rsigma-cli/src/daemon/store.rs b/crates/rsigma-cli/src/daemon/store.rs
 index 523f6687e233504a8a2a90cffb05b67aa6c8ab17..8e5e29619342e8afff2a0d54d0f3cbc78afca271 100644
 --- a/crates/rsigma-cli/src/daemon/store.rs
@@ -880,6 +1047,142 @@ index bdb4d403bd7199a43f351deaec3202b5a5618b7c..51716977769ba1b854203884a34c8191
              "--state-db",
              db_path.to_str().unwrap(),
              "--api-addr",
+diff --git a/crates/rsigma-cli/tests/cli_daemon_attack_enrichment.rs b/crates/rsigma-cli/tests/cli_daemon_attack_enrichment.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..59dd0d55ce27cac2bf4114b2a61282e70f07998b
+--- /dev/null
++++ b/crates/rsigma-cli/tests/cli_daemon_attack_enrichment.rs
+@@ -0,0 +1,130 @@
++//! ATT&CK technique enrichment through a persisted synthetic STIX reference.
++#![cfg(all(feature = "daemon", feature = "stix-enrich"))]
++
++mod common;
++
++use common::{DaemonProcess, SIMPLE_RULE, http_post, poll_until, temp_file};
++use rstix::store::{FsStore, StixStore};
++use std::time::Duration;
++
++#[derive(Debug)]
++enum TestError {
++    Io(std::io::Error),
++    Parse(rstix::ParseError),
++    Store(rstix::store::StoreError),
++    Json(serde_json::Error),
++    Timeout,
++}
++
++impl std::fmt::Display for TestError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Io(error) => write!(f, "fixture I/O: {error}"),
++            Self::Parse(error) => write!(f, "STIX fixture: {error}"),
++            Self::Store(error) => write!(f, "STIX store: {error}"),
++            Self::Json(error) => write!(f, "detection JSON: {error}"),
++            Self::Timeout => f.write_str("enriched detection did not reach the file sink"),
++        }
++    }
++}
++
++impl std::error::Error for TestError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            Self::Io(error) => Some(error),
++            Self::Parse(error) => Some(error),
++            Self::Store(error) => Some(error),
++            Self::Json(error) => Some(error),
++            Self::Timeout => None,
++        }
++    }
++}
++
++fn enrich(tags: &str) -> Result<serde_json::Value, TestError> {
++    let root = tempfile::tempdir().map_err(TestError::Io)?;
++    let store_path = root.path().join("store");
++    let bundle = rstix::parse_bundle(include_str!(
++        "../../rstix/tests/fixtures/store/attack-pattern-powershell-t1059.json"
++    ))
++    .map_err(TestError::Parse)?;
++    let store = FsStore::open(&store_path).map_err(TestError::Store)?;
++    assert_eq!(
++        store
++            .import_bundle(&bundle)
++            .map_err(TestError::Store)?
++            .objects_added,
++        1
++    );
++    assert_eq!(
++        store
++            .import_bundle(&bundle)
++            .map_err(TestError::Store)?
++            .objects_deduplicated,
++        1
++    );
++    // The daemon must reopen the persisted store in its own process.
++    drop(store);
++
++    let rule = temp_file(".yml", &format!("{SIMPLE_RULE}\ntags:\n{tags}\n"));
++    let enrichers = temp_file(
++        ".yml",
++        "enrichers:\n  - id: attack\n    kind: detection\n    type: stix\n    inject_field: attack\n    attack_technique: true\n    type_filter: [attack-pattern]\n    max_results: 2\n",
++    );
++    let output_path = root.path().join("detections.ndjson");
++    let daemon = DaemonProcess::spawn_http_with_args(
++        &rule.path().to_string_lossy(),
++        &[
++            "--stix-store",
++            &store_path.to_string_lossy(),
++            "--enrichers",
++            &enrichers.path().to_string_lossy(),
++            "--output",
++            &format!("file://{}", output_path.display()),
++        ],
++    );
++    assert_eq!(
++        http_post(
++            &daemon.url("/api/v1/events"),
++            r#"{"CommandLine":"malware.exe"}"#,
++        )
++        .0,
++        200
++    );
++    let line = poll_until(Duration::from_secs(5), || {
++        std::fs::read_to_string(&output_path)
++            .ok()?
++            .lines()
++            .find(|line| !line.is_empty())
++            .map(str::to_owned)
++    })
++    .ok_or(TestError::Timeout)?;
++    serde_json::from_str(&line).map_err(TestError::Json)
++}
++
++#[test]
++fn technique_tag_resolves_persisted_attack_pattern() -> Result<(), TestError> {
++    let detection = enrich("  - attack.execution\n  - attack.t1059.001")?;
++    let expected = serde_json::json!([{
++        "source_name": "mitre-attack",
++        "external_id": "T1059.001",
++        "url": "https://attack.mitre.org/techniques/T1059/001/"
++    }]);
++    assert_eq!(detection["enrichments"]["attack"][0]["name"], "PowerShell");
++    assert_eq!(
++        detection["enrichments"]["attack"][0]["external_references"],
++        expected
++    );
++    assert_eq!(
++        detection["enrichments"]["attack"].as_array().map(Vec::len),
++        Some(1)
++    );
++    Ok(())
++}
++
++#[test]
++fn missing_first_technique_does_not_enrich_from_later_tag() -> Result<(), TestError> {
++    let detection = enrich("  - attack.t1003\n  - attack.t1059.001")?;
++    assert_eq!(detection["rule_title"], "Test Rule");
++    assert!(detection.pointer("/enrichments/attack").is_none());
++    Ok(())
++}
 diff --git a/crates/rsigma-cli/tests/cli_daemon_delivery.rs b/crates/rsigma-cli/tests/cli_daemon_delivery.rs
 index 9d322c3bf2379224305f760c2056259e3514a090..8197c3d12c84975ebee5cb8c0a8cf09017dd6981 100644
 --- a/crates/rsigma-cli/tests/cli_daemon_delivery.rs
@@ -892,6 +1195,435 @@ index 9d322c3bf2379224305f760c2056259e3514a090..8197c3d12c84975ebee5cb8c0a8cf090
  
  mod common;
  
+diff --git a/crates/rsigma-cli/tests/cli_daemon_http_limits.rs b/crates/rsigma-cli/tests/cli_daemon_http_limits.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9c86a869e1459ee41429a747afb52ab51532aee
+--- /dev/null
++++ b/crates/rsigma-cli/tests/cli_daemon_http_limits.rs
+@@ -0,0 +1,234 @@
++//! Admission boundaries for the real daemon's NDJSON HTTP endpoint.
++#![cfg(feature = "daemon")]
++
++mod common;
++
++use common::{DaemonProcess, SIMPLE_RULE, http_get, http_post, poll_until, rsigma, temp_file};
++use std::time::Duration;
++
++fn spawn(rule_path: &std::path::Path, args: &[&str]) -> DaemonProcess {
++    // Keep the sentinel behind all previously enqueued events, including when
++    // it falls in a different evaluation batch. This tests admission, not
++    // concurrent detection throughput.
++    DaemonProcess::spawn_http_with_args_env(
++        &rule_path.to_string_lossy(),
++        args,
++        &[("RSIGMA_DETECT_INFLIGHT", "1")],
++    )
++}
++
++fn padded_event(bytes: usize) -> String {
++    padded(bytes, r#"{"CommandLine":"notepad.exe"}"#)
++}
++
++fn sentinel(bytes: usize) -> String {
++    padded(bytes, r#"{"CommandLine":"malware.exe"}"#)
++}
++
++fn padded(bytes: usize, event: &str) -> String {
++    assert!(bytes >= event.len());
++    format!("{event}{}", " ".repeat(bytes - event.len()))
++}
++
++fn processed(daemon: &DaemonProcess, count: u64, matches: u64) -> Result<(), serde_json::Error> {
++    let observed = poll_until(Duration::from_secs(10), || {
++        let (status, body) = http_get(&daemon.url("/api/v1/status"));
++        let value: serde_json::Value = serde_json::from_str(&body).ok()?;
++        (status == 200
++            && value["events_processed"].as_u64()? >= count
++            && value["detection_matches"].as_u64()? >= matches)
++            .then_some(())
++    });
++    assert!(
++        observed.is_some(),
++        "daemon did not finish the expected events"
++    );
++    // A matching sentinel follows any rejected request. Wait for its match,
++    // then take a fresh snapshot: the forbidden prefix alone must not satisfy
++    // this check, and independently loaded counters are not an atomic snapshot.
++    let (status, body) = http_get(&daemon.url("/api/v1/status"));
++    assert_eq!(status, 200);
++    let value: serde_json::Value = serde_json::from_str(&body)?;
++    assert_eq!(value["events_processed"], count);
++    assert_eq!(value["detection_matches"], matches);
++    Ok(())
++}
++
++#[test]
++fn default_body_limit_rejects_large_batch_before_any_event_is_enqueued()
++-> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &[]);
++    let body = format!("{}\n", padded_event(200_000)).repeat(12);
++    assert_eq!(http_post(&daemon.url("/api/v1/events"), &body).0, 413);
++    assert_eq!(
++        http_post(&daemon.url("/api/v1/events"), &sentinel(64)).0,
++        200
++    );
++    processed(&daemon, 1, 1)
++}
++
++#[test]
++fn cli_limit_accepts_a_batch_larger_than_two_mib() -> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &["--http-max-body-bytes", "3145728"]);
++    let body = format!("{}\n", padded_event(200_000)).repeat(12);
++    let (status, response) = http_post(&daemon.url("/api/v1/events"), &body);
++    assert_eq!(status, 200);
++    assert_eq!(
++        serde_json::from_str::<serde_json::Value>(&response)?["accepted"],
++        12
++    );
++    processed(&daemon, 12, 0)
++}
++
++#[test]
++fn config_limit_accepts_a_batch_larger_than_two_mib() -> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let config = temp_file(
++        ".yaml",
++        "daemon:\n  input:\n    http_max_body_bytes: 3145728\n",
++    );
++    let daemon = spawn(rule.path(), &["--config", &config.path().to_string_lossy()]);
++    let body = format!("{}\n", padded_event(200_000)).repeat(12);
++    let (status, response) = http_post(&daemon.url("/api/v1/events"), &body);
++    assert_eq!(status, 200);
++    assert_eq!(
++        serde_json::from_str::<serde_json::Value>(&response)?["accepted"],
++        12
++    );
++    processed(&daemon, 12, 0)
++}
++
++#[test]
++fn exact_byte_limit_is_accepted_but_one_extra_byte_is_rejected() -> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &["--http-max-body-bytes", "64"]);
++    assert_eq!(
++        http_post(&daemon.url("/api/v1/events"), &padded_event(65)).0,
++        413
++    );
++    let (status, response) = http_post(&daemon.url("/api/v1/events"), &sentinel(64));
++    assert_eq!(status, 200);
++    assert_eq!(
++        serde_json::from_str::<serde_json::Value>(&response)?["accepted"],
++        1
++    );
++    processed(&daemon, 1, 1)
++}
++
++#[test]
++fn explicit_cli_limit_wins_over_config_in_both_directions() -> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    for (config_limit, cli_limit, expected) in [(64, "128", 200), (128, "64", 413)] {
++        let config = temp_file(
++            ".yaml",
++            &format!("daemon:\n  input:\n    http_max_body_bytes: {config_limit}\n"),
++        );
++        let daemon = spawn(
++            rule.path(),
++            &[
++                "--config",
++                &config.path().to_string_lossy(),
++                "--http-max-body-bytes",
++                cli_limit,
++            ],
++        );
++        assert_eq!(
++            http_post(&daemon.url("/api/v1/events"), &padded_event(96)).0,
++            expected
++        );
++        assert_eq!(
++            http_post(&daemon.url("/api/v1/events"), &sentinel(64)).0,
++            200
++        );
++        processed(&daemon, if expected == 200 { 2 } else { 1 }, 1)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn zero_limit_is_invalid_in_cli_and_config() {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    rsigma()
++        .args(["engine", "daemon", "-r"])
++        .arg(rule.path())
++        .args(["--http-max-body-bytes", "0"])
++        .assert()
++        .code(2)
++        .stderr(predicates::str::contains("invalid value '0'"));
++    let config = temp_file(".yaml", "daemon:\n  input:\n    http_max_body_bytes: 0\n");
++    rsigma()
++        .args(["engine", "daemon", "-r"])
++        .arg(rule.path())
++        .arg("--config")
++        .arg(config.path())
++        .args(["--dry-run"])
++        .assert()
++        .failure();
++}
++
++#[test]
++fn larger_event_limit_does_not_raise_control_plane_json_limit() -> Result<(), ureq::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &["--http-max-body-bytes", "4194304"]);
++    let agent: ureq::Agent = ureq::Agent::config_builder()
++        .http_status_as_error(false)
++        .build()
++        .into();
++    let body = format!(
++        r#"{{"rule_id":"test","reason":"{}"}}"#,
++        "x".repeat(2_097_152)
++    );
++    let response = agent
++        .post(daemon.url("/api/v1/silences"))
++        .header("Content-Type", "application/json")
++        .send(&body)?;
++    assert_eq!(response.status().as_u16(), 413);
++    Ok(())
++}
++
++#[test]
++fn oversized_later_line_rejects_request_without_partially_ingesting_prefix()
++-> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &[]);
++    let body = format!("{}\n{}", padded_event(64), padded_event(1_048_577));
++    assert_eq!(http_post(&daemon.url("/api/v1/events"), &body).0, 413);
++    assert_eq!(
++        http_post(&daemon.url("/api/v1/events"), &sentinel(64)).0,
++        200
++    );
++    processed(&daemon, 1, 1)
++}
++
++#[test]
++fn line_at_one_mib_limit_is_accepted() -> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &[]);
++    assert_eq!(
++        http_post(&daemon.url("/api/v1/events"), &sentinel(1_048_576)).0,
++        200
++    );
++    processed(&daemon, 1, 1)
++}
++
++#[test]
++#[cfg(feature = "daemon-otlp")]
++fn ndjson_limit_does_not_change_otlp_request_limit() -> Result<(), ureq::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let agent: ureq::Agent = ureq::Agent::config_builder()
++        .http_status_as_error(false)
++        .build()
++        .into();
++    for (limit, padding, expected) in [("64", 100, 200), ("4194304", 2_097_152, 413)] {
++        let daemon = spawn(rule.path(), &["--http-max-body-bytes", limit]);
++        let body = format!(r#"{{"resourceLogs":[]}}{}"#, " ".repeat(padding));
++        let response = agent
++            .post(daemon.url("/v1/logs"))
++            .header("Content-Type", "application/json")
++            .send(&body)?;
++        assert_eq!(response.status().as_u16(), expected);
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-cli/tests/cli_daemon_nats.rs b/crates/rsigma-cli/tests/cli_daemon_nats.rs
+index 4ec5baae32e52308274221e4d33957df41a37858..f3bc888bbd8f2bb287ec58fae873e4bec90b1770 100644
+--- a/crates/rsigma-cli/tests/cli_daemon_nats.rs
++++ b/crates/rsigma-cli/tests/cli_daemon_nats.rs
+@@ -65,6 +65,7 @@ fn rsigma_bin() -> String {
+ 
+ struct DaemonProcess {
+     child: std::process::Child,
++    ready_log: Vec<String>,
+ }
+ 
+ impl DaemonProcess {
+@@ -76,7 +77,10 @@ impl DaemonProcess {
+             .stderr(Stdio::piped())
+             .spawn()
+             .expect("failed to spawn rsigma engine daemon");
+-        Self { child }
++        Self {
++            child,
++            ready_log: Vec::new(),
++        }
+     }
+ 
+     fn wait_for_ready(&mut self, marker: &str) {
+@@ -84,7 +88,9 @@ impl DaemonProcess {
+         let reader = BufReader::new(stderr);
+         for line in reader.lines() {
+             let line = line.unwrap();
+-            if line.contains(marker) {
++            let ready = line.contains(marker);
++            self.ready_log.push(line);
++            if ready {
+                 break;
+             }
+         }
+@@ -471,6 +477,12 @@ async fn daemon_nats_state_persists_source_position() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--state-save-interval",
+@@ -547,6 +559,12 @@ async fn daemon_nats_forward_replay_restores_state() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--state-save-interval",
+@@ -586,6 +604,12 @@ async fn daemon_nats_forward_replay_restores_state() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--no-detections",
+@@ -593,6 +617,20 @@ async fn daemon_nats_forward_replay_restores_state() {
+         &replay_seq.to_string(),
+     ]);
+     daemon2.wait_for_ready("Sink started");
++    assert!(
++        daemon2
++            .ready_log
++            .iter()
++            .any(|line| line.contains("Correlation state restored from database")),
++        "forward replay must import its bound snapshot: {:?}",
++        daemon2.ready_log
++    );
++    assert!(
++        !daemon2
++            .ready_log
++            .iter()
++            .any(|line| line.contains("Correlation snapshot rejected"))
++    );
+ 
+     // Publish 1 more event: restored 2 + new 1 = 3 >= threshold
+     publish_and_flush(
+@@ -623,9 +661,8 @@ async fn daemon_nats_forward_replay_restores_state() {
+ ///
+ /// Strategy: run 1 builds 2 events of state (below threshold of 3). Run 2
+ /// uses `--replay-from-sequence 1` (backward). We publish 3 new events.
+-/// If state was correctly cleared, only the new events count (threshold met
+-/// at 3). If state was incorrectly preserved, 2 old + 3 new = 5, which
+-/// would fire the correlation at a different aggregated_value.
++/// The startup diagnostic must identify the source-position refusal. Checking
++/// only the first correlation count cannot distinguish restored from fresh state.
+ #[tokio::test]
+ async fn daemon_nats_backward_replay_clears_state() {
+     skip_without_docker!();
+@@ -653,6 +690,12 @@ async fn daemon_nats_backward_replay_clears_state() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--state-save-interval",
+@@ -691,6 +734,12 @@ async fn daemon_nats_backward_replay_clears_state() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--no-detections",
+@@ -698,6 +747,19 @@ async fn daemon_nats_backward_replay_clears_state() {
+         "1",
+     ]);
+     daemon2.wait_for_ready("Sink started");
++    assert!(
++        daemon2.ready_log.iter().any(|line| line.contains(
++            "State restore skipped (replay starts at or before stored position, would double-count)"
++        )),
++        "backward replay must reject by source position: {:?}",
++        daemon2.ready_log
++    );
++    assert!(
++        !daemon2
++            .ready_log
++            .iter()
++            .any(|line| line.contains("Correlation snapshot rejected"))
++    );
+ 
+     // Publish 3 new events. The JetStream stream also has the 2 old events,
+     // but the durable consumer may or may not redeliver them. Either way:
+@@ -720,11 +782,7 @@ async fn daemon_nats_backward_replay_clears_state() {
+     let msgs = collect_messages(&mut output_sub2, 1, Duration::from_secs(10)).await;
+     daemon2.kill();
+ 
+-    // The key assertion: correlation fires. If state was preserved (bug),
+-    // the correlation would have fired earlier with the first new event
+-    // (2 restored + 1 = 3) and potentially fire again at different counts,
+-    // giving us extra messages with aggregated_value != 3. With a clean
+-    // state, the first firing happens at exactly 3 events.
++    // Independently verify that evaluation continues after the position refusal.
+     assert!(
+         !msgs.is_empty(),
+         "backward replay + 3 new events should fire correlation"
+@@ -732,8 +790,7 @@ async fn daemon_nats_backward_replay_clears_state() {
+     let first: serde_json::Value = serde_json::from_str(&msgs[0]).unwrap();
+     assert_eq!(first["rule_title"].as_str().unwrap(), "Brute Force");
+ 
+-    // The first correlation's aggregated_value tells us if state was clean.
+-    // With fresh state, it fires at exactly 3.0 (the threshold).
++    // This verifies the threshold; the startup assertion verifies restore refusal.
+     let agg = first["aggregated_value"].as_f64().unwrap();
+     assert_eq!(
+         agg, 3.0,
+@@ -790,6 +847,12 @@ async fn daemon_nats_state_db_migration_stores_position() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--state-save-interval",
 diff --git a/crates/rsigma-cli/tests/cli_eval.rs b/crates/rsigma-cli/tests/cli_eval.rs
 index 4ea6ae9ebe2041e89ca8ae2ad46501f7d8718f6f..e546775fec5085595a2d1d8d3b36e40b152d59a5 100644
 --- a/crates/rsigma-cli/tests/cli_eval.rs
