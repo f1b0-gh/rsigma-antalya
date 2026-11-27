@@ -29,7 +29,7 @@ the correctness matrix locally.
 
 Detection rules and supported count, numeric and temporal correlations execute in
 SQL. The exact-mode correctness matrix covers **1,180 fixtures**, with **2,302
-executable profiles and 2 expected refusals**. Distinct counts use hybrid HyperLogLog
+executable profiles and 2 expected refusals**. Distinct counts use **approx**
 by default; select `distinct_mode=exact` for exact cardinality.
 
 Coverage remains incomplete, particularly for some runtime attributes, incremental
@@ -47,7 +47,7 @@ on local S3.
 | Substring detection | 42.05 / 33.12 | 133.94 / 141.14 | 181.24 / 176.25 | 70.19 / 63.41 | 52.87 / 44.00 | 18.26 / 15.95 |
 | Event count | 111.43 / 137.47 | 192.28 / 225.56 | 245.92 / 275.54 | — | 138.72 / 176.70 | — |
 | Distinct, exact | 103.62 / 101.21 | 216.07 / 188.11 | 230.67 / 197.08 | — | — | — |
-| Distinct, approximate | 120.18 / 92.41 | 251.36 / 193.98 | 294.83 / 178.29 | — | 171.46 / 154.57 | — |
+| Distinct, approx | 120.18 / 92.41 | 251.36 / 193.98 | 294.83 / 178.29 | — | 171.46 / 154.57 | — |
 
 “—” means an unsupported output contract. See [methodology and limits](docs/performance.md).
 

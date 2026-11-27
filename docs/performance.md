@@ -16,9 +16,10 @@ All **238 measured executions and 68 warmups** match the independent oracle.
 Eight-event controls first verify complete source rows, detection identities and
 correlation tuples. The million-event detection returns 500,000 matches; each
 correlation returns 978 complete bucket/group/count tuples. Exact distinct uses
-`distinct_mode=exact`; the approximate row uses RSigma hybrid HLL and pySigma
-ES|QL HLL++. At most two distinct selected values per group make this a small-set
-correctness check, not an estimator accuracy qualification. HLL has no consistent
+`distinct_mode=exact`; the **approx** row includes RSigma on hot and Iceberg
+sources, and pySigma ES|QL. RSigma currently uses hybrid HyperLogLog and ES|QL
+uses HyperLogLog++. At most two distinct selected values per group make this a small-set
+correctness check, not an estimator accuracy qualification. Approx has no consistent
 speed advantage over exact on this fixture; see the separate
 [high-cardinality diagnostic](optimizations.md#distinct-cardinality-policy).
 
@@ -299,8 +300,9 @@ mechanisms requires preserving RSigma's exact predicates and occurrence contract
 
 ## Cardinality modes
 
-The matched storage comparison separates explicit `distinct_mode=exact` and
-`distinct_mode=hll` rows. Production conversion defaults to hybrid HyperLogLog for `value_count`.
+The matched storage comparison separates **exact** and **approx** distinct rows.
+Approx is the default for `value_count`; its current configuration token is
+`distinct_mode=hll`. Use `distinct_mode=exact` for exact cardinality.
 The [separate cardinality probe](optimizations.md#distinct-cardinality-policy)
 reports estimate error and memory as well as latency; its results must not be
 substituted into the exact comparison or interpreted as Iceberg performance.

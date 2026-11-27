@@ -148,7 +148,7 @@ controls. Frozen event scans replay the retained history before filtering output
 so adjacent publication intervals preserve session anchors and exact contributions
 after truncation. The policy is retained in the deployment's original rule bundle.
 
-`value_count` defaults to hybrid HyperLogLog (`DistinctMode::Hll`,
+`value_count` defaults to **approx** (`DistinctMode::Hll`,
 `uniqCombined64(17)`). Use `Deployment::compile_with_distinct_mode` to select
 `DistinctMode::Exact`; ordinary counts remain exact. Prepared/approved requests
 expose their actual mode, including estimated dependencies. Run descriptors use
