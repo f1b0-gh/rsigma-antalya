@@ -116,6 +116,12 @@ not automatic converter optimizations. General incremental state still needs
 replay, expiration and late-event semantics; the append-count prototype double
 counts replayed occurrences. The converter does not install layouts or indexes.
 
+An explicit [shared fixed-window planner](../experimental/sql-performance/README.md#shared-fixed-window-correlation-scans)
+can combine compatible aggregate-only count/exact-distinct/approximate-distinct
+correlations into one scan. It preserves per-member thresholds and identities;
+evidence, replay and automatic runner batching remain outside its experimental
+profile. Default individual correlation queries are unchanged.
+
 The measured low-memory allocator policy is also a deployment diagnostic, not an
 allocator override shipped by this project. Increasing the service envelope
 changes the memory tradeoff and requires independent capacity qualification.

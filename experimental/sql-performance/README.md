@@ -516,3 +516,47 @@ ranking. A 16,384-row mode is available for live functional qualification.
 Local Parquet files are deleted after upload; owned services and object-store
 volumes are removed by the fixture contexts. Keep compact reports and remove the
 owned build target after qualification.
+
+## Shared fixed-window correlation scans
+
+`ClickHouseBackend::compile_shared_tumbling` is an explicit experimental planner
+for 2–16 aggregate-only correlations over one detection. Members share a source,
+fixed evaluation cutoff, tumbling window and native String grouping fields.
+Supported metrics are event counts and distinct counts over the same qualified,
+non-null integer/Bool column, with an exact or approximate policy per member.
+The SQL reads the detection once and emits each member's key, bucket, groups and
+metric after applying its own threshold. Buckets with no matching events produce
+no output.
+
+The caller must qualify schema, source authority and snapshot, forward every
+returned setting, and retain the member mapping and estimation warnings. A query
+failure invalidates the whole batch. The planner accepts already transformed
+rules and a fresh backend; the JSON bridge refuses unapplied Sigma filter
+documents. It does not apply pipelines or combine existing SQL
+strings. It refuses runtime/custom attributes, aliases, JSON-backed data,
+sliding/session windows, chains and contribution/evidence outputs. Collection
+conversion and the runner do not select this path automatically.
+
+The bridge uses correlation titles as unique member keys and accepts `exact` or
+`approx` for each mode. The low-level upstream cardinality enum retains its
+legacy `Hll`/`hll` spelling; this means the approximate policy.
+
+```sh
+cargo build --locked --manifest-path tests/performance/Cargo.toml --bins --examples
+local/performance-venv/bin/python experimental/sql-performance/run_shared_correlations.py \
+  --binary tests/performance/target/debug/rsigma-performance \
+  --shared-binary tests/performance/target/debug/examples/shared_correlations \
+  --output local/shared-correlations-a
+```
+
+Use the pinned performance Python environment plus PyArrow 20.0.0. Adjust binary
+paths when using `CARGO_TARGET_DIR`. Compilation is outside the measured interval,
+so Rust build optimization does not affect these SQL execution measurements.
+Run a second fresh output directory to confirm a result. The harness uses the
+million-event `time256k` fixture on pinned Antalya, compares three queries executed serially
+with the shared query on Iceberg and hot MergeTree, and checks every complete
+per-member aggregate tuple. Two warmups and seven alternating samples include
+HTTP, decoding and member dispatch. Reports retain plans, query counters, snapshot
+controls, binary/source hashes and host pressure; owned services are cleaned.
+These results do not measure finding payloads, triage or delivery, and establish
+no new Elasticsearch comparison.
