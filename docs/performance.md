@@ -1,61 +1,104 @@
 # Performance comparison
 
-The Elasticsearch comparisons use **hot MergeTree**, Antalya **26.6.8.20004**,
-Elasticsearch **9.5.6**, pySigma **1.5.1**, ClickHouse backend **1.1.1** and
-Elasticsearch backend **2.1.1**. A separate [Iceberg source-window comparison](#iceberg-source-window-pruning)
-measures the runner-generated SQL on pinned snapshots. Neither profile measures
-Antalya swarm or end-to-end runner throughput.
+## Matched hot, Iceberg and Elasticsearch
 
-The query comparison checks required outputs against fixture oracles before
-admitting a route to timing. Each Elasticsearch comparison series has two
-warmups and seven rotating samples. SQL/settings, source and
-binary hashes, plans, read counters, raw samples, preparation/storage costs and
-service cleanup receipts stay in ignored local evidence. Conversion is outside
-query clocks; the [standard harness](../tests/performance/README.md) measures it
-separately. The [experimental laboratory](../experimental/sql-performance/README.md)
-contains the isolated layout, indexing and shared-scan profiles.
+The current README comparison was rerun across all storage paths on 2026-11-27:
+Antalya **26.6.8.20004**, Elasticsearch **9.5.6**, pySigma **1.5.1**, ClickHouse
+backend **1.1.1**, Elasticsearch backend **2.1.1**, and PyArrow **20.0.0**.
+The [reproduction procedure](../experimental/sql-performance/README.md#matched-hot-iceberg-and-elasticsearch-comparison)
+uses a current release build of the converter and pinned service images.
 
-## Matched detection and event-count comparison at 4 GiB
+The [README comparison table](../README.md#performance-comparison) is the single
+reference for query timings across all six routes. This page documents the
+measurement contract and separate optimization diagnostics.
 
-Two fresh service sessions give **each engine 4 GiB and two CPUs**;
-Elasticsearch uses a 2 GiB heap. Antalya retains two query threads and the 1 GiB
-query cap. Both sessions confirm actual allocator decay of 5,000 ms. Detection
-SQL/settings/warnings are unchanged from the scalar-qualified baseline.
-The event-count query is unchanged by the native distinct specialization.
-The distinct comparison uses the separate fresh cohort below.
-Admitted pySigma query text is freshly reconverted and verified unchanged.
-Eight-event identity controls precede the one-million-event measurements.
-Every displayed route passes exact output admission, with two warmups
-and seven rotating samples per series. SQL, settings and warnings for these six
-RSigma cases remain byte-identical after the native distinct change.
+All **238 measured executions and 68 warmups** match the independent oracle.
+Eight-event controls first verify complete source rows, detection identities and
+correlation tuples. The million-event detection returns 500,000 matches; each
+correlation returns 978 complete bucket/group/count tuples. Exact distinct uses
+`distinct_mode=exact`; the **approx** row includes RSigma on hot and Iceberg
+sources, and pySigma ES|QL. RSigma currently uses hybrid HyperLogLog and ES|QL
+uses HyperLogLog++. At most two distinct selected values per group make this a small-set
+correctness check, not an estimator accuracy qualification. Approx has no consistent
+speed advantage over exact on this fixture; see the separate
+[high-cardinality diagnostic](optimizations.md#distinct-cardinality-policy).
 
-Reference MergeTree ordered by occurrence ID, no text index; client wall median
-milliseconds, session A / B, including HTTP and decoding:
+The absent exact ES|QL result is intentional: pySigma emits approximate
+`COUNT_DISTINCT`. Lucene does not supply the required complete correlation output.
+pySigma CH admits substring detection but its correlation SQL omits
+`correlation_bucket` and is refused by Antalya (`UNKNOWN_IDENTIFIER`). These
+refusals are retained separately from successful timings; no failed route receives
+a speed estimate. No handwritten query replaces a generated reference query.
 
-| Case | RSigma | Native witness | pySigma CH | ES\|QL | Lucene |
-|---|---:|---:|---:|---:|---:|
-| contains | 45.83 / 50.61 | — | 80.09 / 84.32 | 70.82 / 62.62 | 29.97 / 25.99 |
-| cased | 30.84 / 119.21 | — | — | — | — |
-| regex | 41.54 / 267.55 | — | 40.39 / 230.56 | — | — |
-| empty_string | 35.27 / 160.57 | — | 34.43 / 175.50 | 55.74 / 289.24 | 11.31 / 62.90 |
-| numeric_mixed_list | 31.16 / 174.97 | — | 27.10 / 155.21 | 50.31 / 184.02 | 22.92 / 89.74 |
-| count | 121.21 / 384.23 | 89.54 / 254.53 | — | 134.94 / 333.05 | — |
+### Dataset, physical access and timing contract
 
-Detection queries return counts; correlations return complete bucket/group/count
-triples. Native witnesses are valid for this fixture's unique events and complete
-buckets; they are not general correlation rewrites. The comparisons use a shared,
-unpinned host and post-ingestion warmups, not a dedicated throughput environment.
-Session B has substantial timing variation across both engines; a contemporaneous
-host sample records CPU PSI `avg10=44.97%`. This is an observation of contention,
-not an attribution of every difference. Count changes ranking against ES|QL
-between sessions. Lucene remains faster on several admitted detection counts. These results do not establish a universal
-engine ranking or qualify Iceberg.
+Every route uses the same one-million-event, eight-pattern fixture. Per-file
+logical hashes check Elasticsearch input against Parquet input. Sixteen flat,
+non-partitioned Parquet files contain all eight timestamps, with verified file
+inventory, timestamp bounds and zero timestamp nulls. Hot MergeTree is copied
+from this Iceberg snapshot with identical column types, ordered by ID, without a
+text index, and consolidated into one part. Elasticsearch uses indexed keyword
+fields, a lowercase keyword multifield for caseless matching, one shard, no
+replicas and one merged segment. These are different physical access paths.
 
-The paired pre-fix count medians are **122.68 / 369.88 ms**, versus
-**121.21 / 384.23 ms** currently.
-The clock/count corrections show no consistent speedup for that broad
-fixed-bucket count. Their gains concern selective timestamp access and direct
-per-trigger sliding counts.
+Each query engine receives **4 GiB and two CPUs**. Elasticsearch uses a **2 GiB
+heap**; Antalya queries use **two threads, a 1 GiB memory cap and a 60 s timeout**.
+Iceberg also uses local S3 (**512 MiB/one CPU**) and a REST catalogue
+(**384 MiB/one CPU**); those resources are additional to Antalya's budget.
+Two fresh sessions run sequentially on the same shared, unpinned host. Each
+workload has two warmups and seven rotating samples per admitted route.
+Query/request/condition and filesystem caches are disabled; warm metadata and OS
+caches are allowed. This is not a cold-cache or remote-cloud benchmark.
+
+Both Iceberg routes specify the same snapshot. **Iceberg** binds its metadata
+JSON explicitly; **Iceberg catalog** resolves it through the REST catalogue
+using DataLakeCatalog. Every timed Iceberg query reads **16 files and 128 Parquet
+row groups**. The Iceberg route has **32 S3 read requests and no engine REST
+table-metadata lookup**; Iceberg catalog has
+**34 S3 read requests and one lookup**. These are per-query counts verified in
+both sessions. All files and row groups are read: this fixture does not measure
+selective time pruning. Iceberg's reported `read_rows` is 500,000 after filtering,
+while hot reports 1,000,000; that counter difference does not establish file or
+row-group pruning.
+
+The query clock includes engine metadata work and HTTP/JSON decoding. It excludes
+conversion, ingestion, consolidation, host source/schema checks, the runner's
+read-pin authority protocol, Arrow admission/completion, triage and SIEM delivery.
+It measures detection counts and fixed-bucket correlations, not full detection
+payloads, correlation evidence, per-trigger/session/chained rules or an Antalya
+swarm. Source checks and explicit binding are performed during preparation; the
+separate [read-pin contract](iceberg-read-pin.md) remains required for execution
+through the runner.
+
+### Preparation, storage and interpretation
+
+Complete million-event fixture preparation takes **164.2 / 158.5 s**, including data
+generation, upload, Elasticsearch bulk indexing, Iceberg import, hot materialization
+and both consolidations. This is a combined preparation cost, not an ingestion
+throughput comparison between engines. Recorded storage counters, decimal MB:
+
+| Stored representation | Session A / B, MB |
+|---|---:|
+| Parquet data files, excluding Iceberg metadata | 2.96 / 2.96 |
+| MergeTree compressed data, excluding other server storage | 10.99 / 10.99 |
+| Elasticsearch primary index store | 35.46 / 35.33 |
+
+Repeated patterns compress especially well; these counters describe different
+representations, not total deployment footprints. Iceberg is slower than hot and
+the admitted Elasticsearch references for these broad scans. Explicit metadata
+binding removes the per-query engine catalogue lookup, but does not remove S3
+and Parquet work or improve every measured latency: approximate distinct in
+session B is slightly slower through the direct Iceberg route. Host CPU pressure
+and raw samples are retained; two sessions do not establish a universal engine
+ranking or production tail latency.
+
+SQL/settings, fixture and dependency hashes, converter build provenance,
+manifest metrics, physical counters, raw samples, storage/preparation costs and
+successful owned-service cleanup receipts remain in ignored local evidence.
+The [standard harness](../tests/performance/README.md) separately measures
+conversion and a broader modifier matrix. The diagnostics below qualify specific
+optimizations on their stated fixtures; their clocks and workloads must not be
+mixed with the README comparison table.
 
 ## Native exact distinct
 
@@ -83,37 +126,6 @@ this removes representation/hash cost, rather than adding pruning. The guarded
 SQL is not shorter; the physical aggregate key is cheaper. These synthetic
 cardinality profiles do not establish end-to-end runner throughput or Iceberg
 performance.
-
-### Fresh Elasticsearch comparison for distinct
-
-Two fresh sessions give each engine 4 GiB and two CPUs; Elasticsearch has a
-2 GiB heap and Antalya retains two query threads and a 1 GiB query cap.
-Eight-event controls precede the million-event fixture. All ten series / 70
-measured samples, plus their two warmups, match complete bucket/group/count
-oracles. The pySigma query is freshly reconverted and unchanged. Client wall
-medians include HTTP and decoding; session A / B, milliseconds:
-
-| Route | Client median ms, A / B |
-|---|---:|
-| Canonical exact keys (paired control) | 233.04 / 157.83 |
-| RSigma native exact keys | 198.66 / 137.13 |
-| Native ClickHouse witness | 131.82 / 105.86 |
-| pySigma ES\|QL `COUNT_DISTINCT` | 215.44 / 129.24 |
-| Handwritten exact ES\|QL witness | 229.11 / 224.97 |
-
-Native keys reduce client latency by 13–15% against the paired canonical-key
-control. RSigma is 8% below pySigma ES|QL in session A and 6% above it in B;
-the ranking reverses on the shared host. Latency is 13–39% below the handwritten
-exact ES|QL witness in these two sessions.
-
-The exact ES|QL witness groups by bucket, user and value, then counts those
-unique groups; it is a handwritten diagnostic, not pySigma output. The unchanged
-pySigma [`COUNT_DISTINCT`](https://www.elastic.co/docs/reference/query-languages/esql/functions-operators/aggregation-functions/count_distinct)
-uses HyperLogLog++. It matches the oracle for this fixture's small per-group
-cardinality. This fixture does not qualify approximation error bounds at larger
-cardinalities. The shared unpinned host and the fixture scope prevent a universal
-engine ranking. Neither these bucket queries nor the native witness
-qualify per-trigger, chained, session, Iceberg or end-to-end runner performance.
 
 ## Timestamp pruning and direct sliding counts
 
@@ -251,13 +263,13 @@ expired buckets; physical state still needs a retention policy.
 
 ## Admission and limits
 
-Non-equivalent reference routes never enter timing tables. In this cohort,
+Non-equivalent reference routes never enter timing tables. In the broader modifier matrix,
 pySigma CH admits an extra case-sensitive value and lacks the correlation bucket;
 Elasticsearch routes refuse `cased` and fail the regex oracle; Lucene cannot emit
 these bucketed correlations. ES\|QL passes the complete fixed buckets here, which
 does not establish arbitrary sliding-window equivalence. The broader standard
 fixture documents 63/76 admitted route/case combinations;
-this comparison reruns the routes shown in its table. See the
+the matched storage comparison reruns the routes shown in its table. See the
 [functional support matrix](rule-support.md).
 
 The historical staged profiles explicitly labelled **1.5 GiB** give each service
@@ -274,10 +286,11 @@ The main fixture repeats eight base patterns inside one complete bucket; group
 suffixes bound each group's occurrence count. The isolated
 index profile includes both repeated and unique text, but still is synthetic.
 These results establish no universal engine ranking, production ingestion rate,
-concurrency limit, late-event behavior or Iceberg latency. They do not recreate
-the original large event dataset discussed in `tests.txt`. The Iceberg comparison
-below qualifies native source-window bounds on the actual runner-generated SQL
-for its separate unpartitioned fixture.
+concurrency limit or late-event behavior. Only the explicitly labelled Iceberg
+profiles qualify Iceberg latency. They do not recreate the original large event
+dataset discussed in `tests.txt`. The Iceberg comparison below qualifies native
+source-window bounds on the actual runner-generated SQL for its separate
+unpartitioned fixture.
 
 The separate [libwildcard implementation](https://github.com/f1b0-gh/pg_wildcard/tree/main/libwildcard)
 provides bounded fragment filters, indexed rule dispatch, selective staging and
@@ -288,8 +301,9 @@ mechanisms requires preserving RSigma's exact predicates and occurrence contract
 
 ## Cardinality modes
 
-The maintained pySigma comparison explicitly uses `distinct_mode=exact` for
-RSigma. Production conversion defaults to hybrid HyperLogLog for `value_count`.
+The matched storage comparison separates **exact** and **approx** distinct rows.
+Approx is the default for `value_count`; its current configuration token is
+`distinct_mode=hll`. Use `distinct_mode=exact` for exact cardinality.
 The [separate cardinality probe](optimizations.md#distinct-cardinality-policy)
 reports estimate error and memory as well as latency; its results must not be
 substituted into the exact comparison or interpreted as Iceberg performance.
@@ -365,7 +379,7 @@ all mixed benchmark matches occur in the hot overlap. Cold-only queries are
 measured separately.
 
 This is a separate Iceberg before/after comparison, not a new Elasticsearch
-ranking: the hot comparison above has different output and storage contracts.
+ranking: the README comparison has a different output contract.
 
 ## Combined Iceberg catalog and concurrency
 
@@ -385,4 +399,4 @@ This is an experimental SQL HTTP/JSON workload on local S3, not a production
 throughput or tail-latency qualification. It excludes Rust Arrow admission and
 completion, correlations, triage, alert-envelope serialization and SIEM delivery.
 The producer is flat PyArrow 20; the nested Rust producer remains separately
-qualified. The existing hot Elasticsearch comparison is unchanged.
+qualified. Its timings cannot replace the README comparison.

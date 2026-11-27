@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.99.1"
 repository = "https://github.com/f1b0-gh/rsigma-antalya"
 description = "Typed event contracts and Sigma rule qualification"
-license = "MIT"
+license = "Apache-2.0"
 publish = false
 [workspace]
 [dependencies]

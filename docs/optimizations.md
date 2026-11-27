@@ -32,7 +32,7 @@ metadata-dependent specialization.
 
 ## Distinct cardinality policy
 
-`distinct_mode=hll` is the default for `value_count`: ClickHouse
+**Approx** (`distinct_mode=hll`) is the default for `value_count`: ClickHouse
 [`uniqCombined64(17)`](https://clickhouse.com/docs/reference/functions/aggregate-functions/uniqCombined64)
 combines a small array, a hash table and HyperLogLog with 64-bit hashes. It uses
 bounded sketch storage at high cardinality. `distinct_mode=exact` selects

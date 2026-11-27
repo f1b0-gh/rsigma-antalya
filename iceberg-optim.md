@@ -619,18 +619,20 @@ publishing, merging, changing production layouts or creating a release.
 
 ### Elasticsearch comparison
 
-The current Iceberg improvement is against previous runner SQL, **not against
-Elasticsearch**. The existing hot detection comparison returns counts, whereas
-the Iceberg detection comparison returns original rows; correlation evidence also
-differs. Those timings are not interchangeable.
+The [matched hot/Iceberg/Elasticsearch comparison](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
+uses the same million-event fixture and output contracts on all routes. It reports
+hot MergeTree, explicit Iceberg metadata binding, REST-catalogue Iceberg, and
+admitted pySigma Elasticsearch queries, with separate exact and approximate
+distinct rows. This is a full-span query-latency comparison on local S3, including
+HTTP/JSON decoding and engine metadata work. It excludes host source checks and
+the full runner/triage/delivery pipeline.
 
-A new comparison must align the event dataset, tenant/time window, matching
-semantics, resource envelope, cache conditions and output requirements. Compare
-pySigma-generated routes where supported and label handwritten witnesses
-separately. Identify exact versus approximate distinct behavior. Match indexing
-and mapping assumptions explicitly, including keyword, wildcard or analyzed text
-choices, and charge preparation/storage costs. Separate hot, Iceberg and mixed
-profiles. See [the maintained comparison](docs/performance.md).
+The selective Iceberg and combined rule-catalogue benchmarks elsewhere in this
+file return full original rows and use different datasets and timing contracts.
+Their results cannot be substituted into that table. Future comparisons must
+continue to align dataset, time window, matching semantics, resource envelope,
+cache conditions and outputs, while recording indexing/mapping assumptions and
+preparation/storage costs.
 
 ## Remaining qualification limits
 
