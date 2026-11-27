@@ -1,5 +1,6 @@
 """Independent v3 artifact/adapter boundaries; live campaigns run the real binary."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -30,6 +31,110 @@ def artifacts(root, statuses=('accepted',)*4):
         'outcomes_sha256':normalization.digest(outcomes),'layout_sha256':normalization.digest(layout),
         'records':len(statuses),**{s:statuses.count(s) for s in ['accepted','rejected','unsupported']}}
     return source,output,receipt,records
+
+
+def compact_artifacts(root, statuses=('accepted', 'rejected', 'unsupported', 'accepted')):
+    directory = root / 'object'
+    directory.mkdir(exist_ok=True)
+    source, output, receipt, expanded = artifacts(directory, statuses)
+    raw = {'version': 'normalizr.raw/1', 'source': receipt['source'],
+           'input_sha256': receipt['input_sha256'], 'input_bytes': receipt['input_bytes'],
+           'format': receipt['format']}
+    raw['id'] = hashlib.sha256(normalization.canonical_json([
+        raw[key] for key in ('version', 'source', 'input_sha256', 'input_bytes', 'format')
+    ]).encode()).hexdigest()
+    receipt['evidence'] = {'format': 'normalizr.evidence/1', 'raw_receipt_id': raw['id']}
+    raw_dir = root / '.raw' / raw['id']; raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / 'receipt.json').write_text(json.dumps(raw))
+    (root / '.sources').mkdir(exist_ok=True)
+    (root / '.sources' / raw['input_sha256']).write_bytes(source.read_bytes())
+    compact = []
+    payload_row = 0
+    for record in expanded:
+        entry = {key: value for key, value in record.items() if key not in ('occurrence', 'raw')}
+        if entry['status'] == 'accepted':
+            payload = entry.pop('fields')
+            entry.update(payload_row=payload_row,
+                         payload_sha256=hashlib.sha256(normalization.canonical_json(payload).encode()).hexdigest())
+            payload_row += 1
+        compact.append(entry)
+    write_outcomes(directory, receipt, compact)
+    return source, output, receipt, compact
+
+
+def write_outcomes(directory, receipt, records):
+    path = directory / 'outcomes.ndjson'
+    path.write_text(''.join(json.dumps(record) + '\n' for record in records))
+    receipt['outcomes_sha256'] = normalization.digest(path)
+
+
+class CompactArtifactTests(unittest.TestCase):
+    def test_compact_references_preserve_duplicates_and_original_ordinals(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, output, receipt, _ = compact_artifacts(Path(temporary))
+            normalization.verify_receipt(receipt, source, output, require_all_accepted=False)
+            rows, outcomes, counts = normalization.read_artifacts(output.parent, receipt)
+            self.assertEqual([row['event_id'] for row in rows], [f'{receipt["id"]}:0', f'{receipt["id"]}:3'])
+            self.assertEqual(outcomes[0]['fields'], outcomes[3]['fields'])
+            self.assertEqual(counts, {'accepted': 2, 'rejected': 1, 'unsupported': 1})
+
+    def test_compact_unsupported_inventory_has_no_payload_rows(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, output, receipt, _ = compact_artifacts(Path(temporary), ('unsupported',) * 4)
+            normalization.verify_receipt(receipt, source, output, require_all_accepted=False)
+            rows, outcomes, counts = normalization.read_artifacts(output.parent, receipt)
+            self.assertEqual(rows, [])
+            self.assertEqual(len(outcomes), 4)
+            self.assertEqual(counts['unsupported'], 4)
+
+    def test_unknown_evidence_or_missing_raw_dependencies_are_refused(self):
+        for mutation in ('version', 'null', 'raw_id', 'raw_missing', 'raw_locator', 'raw_identity', 'blob', 'raw_symlink'):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                source, output, receipt, _ = compact_artifacts(root)
+                raw = root / '.raw' / receipt['evidence']['raw_receipt_id'] / 'receipt.json'
+                if mutation == 'version': receipt['evidence']['format'] = 'normalizr.evidence/99'
+                elif mutation == 'null': receipt['evidence'] = None
+                elif mutation == 'raw_id': receipt['evidence']['raw_receipt_id'] = '../escape'
+                elif mutation == 'raw_missing': raw.unlink()
+                elif mutation == 'raw_locator':
+                    data = json.loads(raw.read_text()); data['source'] += '-changed'; raw.write_text(json.dumps(data))
+                elif mutation == 'raw_identity':
+                    data = json.loads(raw.read_text()); data['id'] = '0' * 64
+                    raw.parent.rename(raw.parent.with_name(data['id']))
+                    raw = raw.parent.with_name(data['id']) / 'receipt.json'
+                    raw.write_text(json.dumps(data)); receipt['evidence']['raw_receipt_id'] = data['id']
+                elif mutation == 'blob': (root / '.sources' / receipt['input_sha256']).write_bytes(b'changed')
+                elif mutation == 'raw_symlink':
+                    target = root / 'other.json'; target.write_bytes(raw.read_bytes()); raw.unlink(); raw.symlink_to(target)
+                with self.assertRaises(normalization.PipelineFailure):
+                    normalization.verify_receipt(receipt, source, output, require_all_accepted=False)
+
+    def test_bad_references_are_refused_even_after_artifact_hashes_are_updated(self):
+        for mutation in ('reused', 'bool', 'missing', 'hash', 'ordinal', 'mixed', 'unknown',
+                         'diagnostics', 'extra_payload', 'payload', 'missing_payload', 'missing_declaration'):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                source, output, receipt, records = compact_artifacts(Path(temporary))
+                if mutation == 'reused': records[3]['payload_row'] = 0
+                elif mutation == 'bool': records[0]['payload_row'] = False
+                elif mutation == 'missing': del records[0]['payload_sha256']
+                elif mutation == 'hash': records[0]['payload_sha256'] = '0' * 64
+                elif mutation == 'ordinal': records[3]['ordinal'] = 2
+                elif mutation == 'mixed': records[0]['fields'] = {'forged': 'payload'}
+                elif mutation == 'unknown': records[0]['unrecognized'] = 1
+                elif mutation == 'diagnostics': records[0]['issues'] = ['not admitted']
+                elif mutation == 'extra_payload': output.write_text(output.read_text() + output.read_text().splitlines()[0] + '\n')
+                elif mutation == 'payload':
+                    payloads = [json.loads(line) for line in output.read_text().splitlines()]
+                    payloads[0]['host']['name'] = 'changed'
+                    output.write_text(''.join(json.dumps(row) + '\n' for row in payloads))
+                elif mutation == 'missing_payload': output.write_text(output.read_text().splitlines()[0] + '\n')
+                elif mutation == 'missing_declaration': del receipt['evidence']
+                write_outcomes(output.parent, receipt, records)
+                receipt['output_sha256'] = normalization.digest(output)
+                normalization.verify_receipt(receipt, source, output, require_all_accepted=False)
+                with self.assertRaises(normalization.PipelineFailure):
+                    normalization.read_artifacts(output.parent, receipt)
 
 
 class ArtifactTests(unittest.TestCase):

@@ -13,7 +13,8 @@ Use Python 3.10+, Docker, the pinned upstream checkout and the runner dependenci
 from the [runner guide](../../rsigma-antalya-runner/README.md). Supply an explicit
 Normalizr binary implementing `normalizr.event/3`, `windows-zeek/3` and
 `normalizr.windows-zeek/3`, with JSONL output. Older flat-output contracts are
-refused. Build both local drivers:
+refused. Current `normalizr.evidence/1` compact journals and historical expanded
+v3 outcomes are supported with their matching producer verifier. Build both local drivers:
 
 ```sh
 cargo build --locked --manifest-path local/upstream/rsigma/Cargo.toml \
@@ -68,6 +69,16 @@ fixture's EventRecordID and SystemTime; this does not qualify a binary EVTX deco
 Normalizr receives JSON only. Its real verifier checks the committed artifacts;
 the controller independently binds source, accepted payloads, all outcomes and
 layout to their receipt and checks ordered payload/outcome agreement.
+For compact evidence, accepted outcomes reference sequential `payload_row`
+positions and canonical payload SHA-256 values. The controller verifies these
+bindings and reconstructs `object_id:ordinal` identities without changing the
+payload. Rejected and unsupported outcomes keep their original positions.
+The `.raw` receipt and `.sources` blob are required shared dependencies: retain
+them alongside the normalized object directories. Their source identity, size
+and content digest must agree with the normalized receipt. Unknown evidence
+versions, mixed representations and reused or unreferenced payload rows fail
+qualification. Raw decoding and schema validation still run in the real
+Normalizer verifier; this reader does not implement normalization.
 
 Both engines receive the complete accepted nested payload, with reserved
 `event_id` and `timestamp` transport fields added explicitly. Collisions are refused.

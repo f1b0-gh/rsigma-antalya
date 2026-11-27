@@ -38,6 +38,14 @@ controller both check them before any event is delivered. Complete payloads ente
 the engines with explicit reserved transport identity/time; no legacy flat aliases
 are manufactured. Dotted rule fields access the nested canonical paths.
 
+Current `normalizr.evidence/1` outcomes reference accepted payload rows by
+position and canonical content digest. The controller checks their ordered
+bijection and reconstructs `object_id:ordinal`; rejected and unsupported records
+retain their original ordinals. The referenced `normalizr.raw/1` receipt and
+archived source bytes remain required dependencies. Historical expanded v3
+outcomes require their matching verifier. No representation is inferred from
+missing fields when a physical evidence version is declared.
+
 This is a direct runner/daemon qualification. Detectr has a prepared-task library
 adapter alongside its planning CLI; this fixture does not qualify execution through
 that consumer or S3 handoffs. See the [runner consumer contract](runner-consumer.md).
