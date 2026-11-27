@@ -25,6 +25,8 @@ use tokio::{
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
+    Registry(#[from] rsigma_antalya_runner::registry::RegistryError),
+    #[error(transparent)]
     Catalog(#[from] rsigma_antalya_runner::catalog::CatalogError),
     #[error(transparent)]
     Engine(#[from] lo_tasks::domain_task::domain::Error),
@@ -1574,3 +1576,6 @@ mod detection_batch;
 
 #[path = "execution/read_pin.rs"]
 mod read_pin;
+
+#[path = "execution/registry.rs"]
+mod registry;

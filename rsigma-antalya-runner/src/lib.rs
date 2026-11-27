@@ -17,6 +17,7 @@ pub mod deployment;
 pub mod execution;
 pub mod output;
 pub use output::lo;
+pub mod registry;
 pub mod scheduler;
 pub mod source;
 mod statement;
@@ -32,6 +33,8 @@ use std::{
 
 #[derive(thiserror::Error)]
 pub enum Error {
+    #[error("registry package admission failed")]
+    Admission(#[from] registry::AdmissionError),
     #[error("Sigma filter validation failed")]
     Filter(#[from] rsigma_data::FilterError),
     #[error("unsupported execution profile")]
@@ -119,6 +122,7 @@ impl From<antalya_rs::Error> for Error {
 pub use rsigma_convert::backends::clickhouse::DistinctMode;
 
 pub struct PreparedSelect {
+    admission: Option<registry::AdmissionValidity>,
     detection_plan: Option<batch::DetectionPlan>,
     distinct_mode: DistinctMode,
     confirmation_of: Option<[u8; 32]>,
@@ -137,6 +141,7 @@ pub struct PreparedSelect {
 
 /// Immutable approved SELECT, with the rule identity retained for its result.
 pub struct ApprovedSelect {
+    admission: Option<registry::AdmissionValidity>,
     distinct_mode: DistinctMode,
     confirmation_of: Option<[u8; 32]>,
     original_event_column: Option<String>,
@@ -151,6 +156,9 @@ pub struct ApprovedSelect {
 }
 
 impl ApprovedSelect {
+    pub fn admission_valid_until(&self) -> Option<i64> {
+        self.admission.map(|v| v.until)
+    }
     /// Actual output accuracy, including estimated dependencies.
     pub fn distinct_mode(&self) -> DistinctMode {
         self.distinct_mode
@@ -197,6 +205,9 @@ impl fmt::Debug for PreparedSelect {
 }
 
 impl PreparedSelect {
+    pub fn admission_valid_until(&self) -> Option<i64> {
+        self.admission.map(|v| v.until)
+    }
     /// Actual output accuracy, including estimated dependencies.
     pub fn distinct_mode(&self) -> DistinctMode {
         self.distinct_mode
@@ -240,6 +251,9 @@ impl PreparedSelect {
         endpoint: Endpoint,
         authorization: AuthorizationContext,
     ) -> Result<ApprovedSelect, Error> {
+        if let Some(validity) = self.admission {
+            validity.check()?;
+        }
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         fn field(hash: &mut Sha256, value: &[u8]) -> Result<(), Error> {
@@ -311,6 +325,11 @@ impl PreparedSelect {
             hash.update(b"exact-confirmation-v1");
             hash.update(original);
         }
+        if let Some(validity) = self.admission {
+            hash.update(b"registry-admission-v1");
+            hash.update(validity.from.to_be_bytes());
+            hash.update(validity.until.to_be_bytes());
+        }
         let fingerprint = hash.finalize().into();
         let mut query = Query::new(self.sql, self.query_id)?;
         if let Some(database) = self.database {
@@ -326,6 +345,7 @@ impl PreparedSelect {
             query = query.parameter(&name, value)?;
         }
         Ok(ApprovedSelect {
+            admission: self.admission,
             distinct_mode: self.distinct_mode,
             confirmation_of: self.confirmation_of,
             original_event_column: self.original_event_column,
@@ -551,6 +571,7 @@ pub fn prepare_with_output(
         )?;
         statement::validate(&sql)?;
         prepared.push(PreparedSelect {
+            admission: None,
             detection_plan: None,
             distinct_mode,
             confirmation_of: None,

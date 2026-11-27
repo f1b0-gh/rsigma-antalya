@@ -138,8 +138,17 @@ impl PreparedDetectionBatch {
             .as_ref()
             .ok_or(BatchError::Unsupported)?;
         let prefix = plan.source(&first.sql)?;
+        let mut admission: Option<crate::registry::AdmissionValidity> = None;
         let mut limit = limits.max_query_bytes;
         for draft in &drafts {
+            if let Some(validity) = draft.admission {
+                admission = Some(match admission {
+                    Some(previous) => previous
+                        .intersection(validity)
+                        .map_err(crate::Error::from)?,
+                    None => validity,
+                });
+            }
             if draft.rule_id.is_empty()
                 || draft.rule_id.len() > 256
                 || draft.rule_id.chars().any(char::is_control)
@@ -244,6 +253,7 @@ impl PreparedDetectionBatch {
         }
         let mut inner = drafts.into_iter().next().ok_or(BatchError::Limit)?;
         inner.sql = sql;
+        inner.admission = admission;
         let mut identity = String::from("rsigma-batch-");
         for byte in hash.finalize() {
             write!(&mut identity, "{byte:02x}")?;
@@ -255,6 +265,9 @@ impl PreparedDetectionBatch {
             inner,
             members: members.into(),
         })
+    }
+    pub fn admission_valid_until(&self) -> Option<i64> {
+        self.inner.admission_valid_until()
     }
     pub fn sql(&self) -> &str {
         self.inner.sql()

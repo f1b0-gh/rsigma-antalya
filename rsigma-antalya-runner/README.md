@@ -382,3 +382,11 @@ scheduler or Detect dependency is introduced.
 publication against the pinned local engine, including truncated-history refusal.
 Run it explicitly with `RSIGMA_CLICKHOUSE_LOCAL`; these checks complement
 the HTTP/LO fixtures above.
+
+## Scoped registry packages
+
+The [registry adapter](../docs/registry-runner.md) prepares complete immutable
+Git/Lookout packages, binds source and scheduling context, and enforces exception
+validity through queued, batched and detached execution. Use `prepare_all` for a
+collection to share one conversion pass. The [local demonstration](../tests/registry/README.md)
+exercises PostgreSQL exception lifecycle and actual Antalya predicates.

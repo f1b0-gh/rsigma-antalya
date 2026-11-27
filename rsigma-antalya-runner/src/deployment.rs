@@ -80,6 +80,7 @@ pub struct DeploymentConfig {
     pub session_history: Option<i64>,
 }
 pub(crate) struct Binding {
+    pub(crate) admission: Option<crate::registry::AdmissionValidity>,
     pub(crate) tenant: String,
     pub(crate) stream: String,
     pub(crate) revision: String,
@@ -88,8 +89,8 @@ pub struct Deployment {
     distinct_mode: DistinctMode,
     output: CorrelationOutput,
     config: DeploymentConfig,
-    yaml: Box<str>,
-    rules: SigmaCollection,
+    yaml: Arc<str>,
+    rules: Arc<SigmaCollection>,
     schedule: Schedule,
     binding: Arc<Binding>,
 }
@@ -140,10 +141,54 @@ impl Deployment {
     }
     fn build(
         config: DeploymentConfig,
-        yaml: Box<str>,
+        yaml: Arc<str>,
         expected: Option<&str>,
         output: CorrelationOutput,
         distinct_mode: DistinctMode,
+    ) -> Result<Self, DeploymentError> {
+        Self::build_shared(config, yaml, expected, output, distinct_mode, None, None)
+    }
+    /// Share validated immutable rule data across a registry package's selections.
+    pub(crate) fn compile_managed(
+        config: DeploymentConfig,
+        yaml: &str,
+        admission: crate::registry::AdmissionValidity,
+    ) -> Result<Self, DeploymentError> {
+        if yaml.len() > MAX_YAML_BYTES {
+            return Err(DeploymentError::Limit);
+        }
+        Self::build_shared(
+            config,
+            yaml.into(),
+            None,
+            CorrelationOutput::WindowAggregates,
+            DistinctMode::Exact,
+            None,
+            Some(admission),
+        )
+    }
+    pub(crate) fn compile_sibling(
+        &self,
+        config: DeploymentConfig,
+    ) -> Result<Self, DeploymentError> {
+        Self::build_shared(
+            config,
+            Arc::clone(&self.yaml),
+            None,
+            self.output,
+            self.distinct_mode,
+            Some(Arc::clone(&self.rules)),
+            self.binding.admission,
+        )
+    }
+    fn build_shared(
+        config: DeploymentConfig,
+        yaml: Arc<str>,
+        expected: Option<&str>,
+        output: CorrelationOutput,
+        distinct_mode: DistinctMode,
+        shared: Option<Arc<SigmaCollection>>,
+        admission: Option<crate::registry::AdmissionValidity>,
     ) -> Result<Self, DeploymentError> {
         if yaml.len() > MAX_YAML_BYTES {
             return Err(DeploymentError::Limit);
@@ -185,6 +230,11 @@ impl Deployment {
         if distinct_mode == DistinctMode::Hll {
             hash.update(b"distinct-combined64-17-v1");
         }
+        if let Some(validity) = admission {
+            hash.update(b"registry-managed-admission-v1");
+            hash.update(validity.from.to_be_bytes());
+            hash.update(validity.until.to_be_bytes());
+        }
         let mut revision = String::with_capacity(REVISION_PREFIX.len() + 64);
         revision.push_str(REVISION_PREFIX);
         for byte in hash.finalize() {
@@ -193,16 +243,21 @@ impl Deployment {
         if expected.is_some_and(|expected| expected != revision) {
             return Err(DeploymentError::Mismatch);
         }
-        let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
-        if rules.len().saturating_add(rules.diagnostics.len())
-            > crate::PreparationLimits::default().max_rules
-        {
-            return Err(DeploymentError::Limit);
-        }
-        if !rules.diagnostics.is_empty() {
-            return Err(DeploymentError::Diagnostics(rules.diagnostics));
-        }
-        let rules = rsigma_data::expand_filters(&rules)?;
+        let rules = match shared {
+            Some(rules) => rules,
+            None => {
+                let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
+                if rules.len().saturating_add(rules.diagnostics.len())
+                    > crate::PreparationLimits::default().max_rules
+                {
+                    return Err(DeploymentError::Limit);
+                }
+                if !rules.diagnostics.is_empty() {
+                    return Err(DeploymentError::Diagnostics(rules.diagnostics));
+                }
+                Arc::new(rsigma_data::expand_filters(&rules)?)
+            }
+        };
         let selected = rules
             .rules
             .iter()
@@ -245,6 +300,7 @@ impl Deployment {
             )?,
         };
         let binding = Arc::new(Binding {
+            admission,
             tenant: config.tenant.clone(),
             stream: config.stream.clone(),
             revision,
@@ -306,6 +362,9 @@ impl Deployment {
     /// Retain these bytes durably before admitting this deployment. The bundle
     /// contains rule literals: it is confidential deployment data, not a log.
     pub fn encode(&self) -> Result<Vec<u8>, DeploymentError> {
+        if self.binding.admission.is_some() {
+            return Err(DeploymentError::Mismatch);
+        }
         let bytes = serde_json::to_vec(&Encoded {
             distinct_mode: self.distinct_mode,
             output: self.output,
@@ -364,18 +423,22 @@ impl Deployment {
         }
         Self::build(
             saved.config,
-            saved.yaml.into_boxed_str(),
+            saved.yaml.into(),
             Some(revision),
             saved.output,
             saved.distinct_mode,
         )
     }
-    fn bind(&self, mut draft: PreparedSelect) -> Result<PreparedSelect, DeploymentError> {
+    pub(crate) fn bind(
+        &self,
+        mut draft: PreparedSelect,
+    ) -> Result<PreparedSelect, DeploymentError> {
         let source = draft.source.as_ref().ok_or(DeploymentError::Mismatch)?;
         if draft.rule_id() != self.config.rule_id || source.tenant != self.config.tenant {
             return Err(DeploymentError::Mismatch);
         }
         self.validate_window(source.window)?;
+        draft.admission = self.binding.admission;
         draft.deployment = Some(Arc::clone(&self.binding));
         Ok(draft)
     }
@@ -437,6 +500,24 @@ impl Deployment {
                 .find(|draft| draft.rule_id() == self.config.rule_id)
                 .ok_or(DeploymentError::Rule)?,
         )
+    }
+    /// Compile the complete collection once, preserving converter `generate`
+    /// semantics. Registry binds each emitted query to its selected deployment.
+    pub(crate) fn prepare_collection(
+        &self,
+        source: &SourceManifest,
+        interval: ScheduledInterval,
+    ) -> Result<Vec<PreparedSelect>, DeploymentError> {
+        self.validate_window(interval.window())?;
+        let mut backend = rsigma_convert::backends::clickhouse::ClickHouseBackend::new();
+        backend.distinct_mode = self.distinct_mode;
+        Ok(crate::source::prepare_scan_backend_with_output(
+            &self.rules,
+            source,
+            interval.window(),
+            backend,
+            self.output,
+        )?)
     }
     /// Prepare full exact replay of an estimated request against its retained source.
     /// The host must keep that source immutable and use fresh authorization and

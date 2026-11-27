@@ -420,6 +420,9 @@ pub struct SourceManifest {
     clock_fallback: TimestampFallback,
 }
 impl SourceManifest {
+    pub(crate) fn registry_clock(&self) -> (&Option<CorrelationClock>, &TimestampFallback) {
+        (&self.restored_clock, &self.clock_fallback)
+    }
     /// Choose missing-clock behavior for rule metadata extraction. Recorded
     /// processing clocks must be nonnullable DateTime/DateTime64 (precision<=6)
     /// in every retained source. A restored clock policy cannot be relabelled.

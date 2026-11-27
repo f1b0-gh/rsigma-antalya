@@ -15,6 +15,8 @@ use std::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
+    #[error("registry package admission failed")]
+    Registry(#[from] crate::registry::AdmissionError),
     #[error("execution capacity exhausted")]
     Capacity,
     #[error("attempt does not exist")]
@@ -232,6 +234,7 @@ enum ResultKind {
 }
 
 struct Attempt {
+    admission: Option<crate::registry::AdmissionValidity>,
     kind: ResultKind,
     id: AttemptId,
     fingerprint: [u8; 32],
@@ -268,6 +271,12 @@ impl Attempt {
             return Err(RunError::InterruptedAdmission);
         }
         if self.state == RunState::Ready {
+            if let Some(validity) = self.admission
+                && let Err(error) = validity.check()
+            {
+                self.state = RunState::Rejected;
+                return Err(error.into());
+            }
             let request = self.request.take().ok_or(RunError::MissingAttempt)?;
             self.state = RunState::Opening;
             if let Some(source) = &self.source
@@ -359,6 +368,14 @@ impl Attempt {
             return Err(RunError::NotPrepared);
         }
         let ready = self.ready.take().ok_or(RunError::NotPrepared)?;
+        if let Some(validity) = self.admission
+            && let Err(error) = validity.check()
+        {
+            self.state = RunState::Rejected;
+            return Err(error.into());
+        }
+        // Package validity is a local admission lease. The separate `before`
+        // constraint is the host's reviewed receiver-credential refusal bound.
         let admitted = match before {
             Some(before) => ready.admit_arrow_before(before),
             None => ready.admit_arrow(),
@@ -756,11 +773,15 @@ impl Runner {
         approved: ApprovedSelect,
         kind: ResultKind,
     ) -> Result<AttemptId, RunError> {
+        if let Some(validity) = approved.admission {
+            validity.check()?;
+        }
         let slot = Slot::acquire(Arc::clone(&self.slots))?;
         let id = AttemptId(uuid::Uuid::parse_str(approved.query_id())?);
         let receipt_id = approved.receipt_id().to_owned();
         let principal = approved.request.expected_principal().to_owned();
         self.attempts.push(Attempt {
+            admission: approved.admission,
             kind,
             fingerprint: approved.fingerprint,
             recovery_receipt: None,

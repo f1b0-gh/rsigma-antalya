@@ -41,8 +41,8 @@ The [HTTP qualification harness](tests/http-performance/README.md) checks exact
 outputs and paired performance, with explicit rejection of contaminated measurements.
 The optional [ATT&CK context enricher](docs/attack-detection-strategies.md) attaches
 prepared Detection Strategy and Analytic references with separately retained details.
-The [Sigma registry proposal](sigma-registry.md) describes Git-managed rule
-packages, ATT&CK Detection Strategies and pipeline-specific exceptions.
+The [Sigma registry integration](sigma-registry.md) prepares immutable local Git
+packages with Lookout PostgreSQL exceptions and admission validity for SQL execution.
 
 ## Performance comparison
 
