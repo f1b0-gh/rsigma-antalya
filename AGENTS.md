@@ -1,14 +1,10 @@
 # Repository guidance
 
-- For Rust implementation or review, read [rust-skills](skills/rust-skills/SKILL.md)
-  and the rule files relevant to the change. This portable reference is copied
-  from `../lo`; [COPY.json](skills/rust-skills/COPY.json) records its exact scope
-  and file hashes. Repository contracts take precedence over generic examples.
 - Keep the pinned upstream checkout under ignored `local/`. Export upstream
   changes into the tracked patch and lock file using the
   [upstream workflow](docs/upstream.md).
-- For ClickHouse/Antalya SQL design, review or performance work, read
-  [clickhouse-sql](skills/clickhouse-sql/SKILL.md) and the relevant references.
+- For ClickHouse/Antalya SQL design, review or performance work, use the shared
+  ClickHouse skill and its relevant references.
 - Preserve crate portability and dependency boundaries. The runner is maintained
   integration code; a future Detect binding remains separate and experimental.
 - Use Jujutsu for version control. Publish only when explicitly requested;
@@ -21,3 +17,12 @@
   Propagate typed errors and retain their causes; avoid `Box<dyn Error>`,
   `anyhow` and string-only error results in maintained code. Upstream code that
   our patch does not change remains outside this policy.
+
+## Shared skills
+
+Use [skills-dev](https://github.com/f1b0-gh/skills-dev) for relevant work:
+`skills/rust-discipline/SKILL.md` for Rust policy, `skills/rust-skills/` for
+selected Rust references, and `skills/clickhouse-sql/SKILL.md` for ClickHouse.
+Read these in the shared repository or an installed copy; project contracts,
+dependency constraints and validation commands take precedence over examples.
+Keep maintained instructions and documentation in English.
