@@ -101,6 +101,48 @@ supported for Iceberg bounds and Parquet page/Bloom pruning on this build? Which
 settings and counters demonstrate page or Bloom exclusion independently of
 row-group pruning? Are there known predicate forms that prevent these paths?
 
+The native-writer control now checks actual Bloom bytes in every predicate-column
+chunk, with an independently verified no-Bloom file. One million unique even keys
+are spread across sixteen groups; key 42 is present and odd key 43 is absent but
+inside the bounds. Numeric, explicitly typed `Int64` and fixed-width string
+equalities return the exact expected identities. With page filtering disabled,
+both Iceberg and direct S3/Parquet reads still read **15 groups and prune one**
+with Bloom pruning on or off. The same absence of additional group pruning
+appears in two fresh numeric-control sessions. The extended file grows from
+about **10.27 MB without filters to 16.27 MB with filters**, without demonstrated
+Bloom exclusions. These results concern this writer/build/predicate cohort;
+they do not prove all Bloom implementations are ineffective.
+
+Is this an unsupported predicate/type path, a writer/reader compatibility issue,
+or an incomplete native-reader path? Which supported configuration should cause
+these verified filters to reject the absent key's groups? The native writer's
+required scalar chunks also omit explicit zero null counts; can that affect
+Bloom eligibility even when ordinary min/max exclusion works? The reproduction uses
+`run_iceberg_tuning.py --layouts pages16k --selective --bloom` and retains
+footers, exact SQL, plans and query counters. A separate 16 KiB-page-size control
+verifies column/offset indexes but observes the same groups, decoding tasks and
+S3 bytes with page/offset filtering on and off; independent page benefit remains
+unestablished.
+
+## 5. Small-file setup and filesystem-cache HEAD requests
+
+**Observed:** the million-event broad-scan fixture reads sixteen files with
+**16 GETs and 16 HEADs** per explicit-metadata query. A four-file clustered
+layout reads **4 GETs and 4 HEADs**. Warm filesystem-cache controls have positive
+cached-byte counters, zero source-read bytes and zero GETs, but retain four HEADs.
+The manifests already contain the data-file sizes. These are local-S3 observations
+on the pinned build; overlapping IO timers are not a wall-time decomposition.
+
+**Questions:**
+
+- Can the Iceberg reader use the manifest's immutable file-size information to
+  avoid per-file HEAD requests, or are these required for ETag/cache validation?
+- Is there a supported cache contract for immutable, retained Iceberg objects
+  that reduces this work without weakening snapshot, object-version or access
+  checks? Which settings and counters establish that contract?
+- Which counters distinguish page-index reads, page exclusions and Bloom-filter
+  exclusions from ordinary row-group min/max pruning on this build?
+
 ## Reproduction and scope
 
 See [the optimization inventory](iceberg-optim.md) and the owned laboratory in

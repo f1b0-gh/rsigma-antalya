@@ -33,9 +33,12 @@ a speed estimate. No handwritten query replaces a generated reference query.
 ### Dataset, physical access and timing contract
 
 Every route uses the same one-million-event, eight-pattern fixture. Per-file
-logical hashes check Elasticsearch input against Parquet input. Sixteen flat,
-non-partitioned Parquet files contain all eight timestamps, with verified file
-inventory, timestamp bounds and zero timestamp nulls. Hot MergeTree is copied
+logical hashes check Parquet input against the canonical event generator;
+Elasticsearch receives those events in ID order with fixed 2,000-event batches,
+independent of the Parquet layout. The selected `time256k` profile has four flat,
+non-partitioned files ordered by timestamp then ID, two timestamps per file,
+ZSTD/dictionary encoding and one 250,000-row group per file (262,144-row target).
+File inventory, timestamp bounds and zero timestamp nulls are verified. Hot MergeTree is copied
 from this Iceberg snapshot with identical column types, ordered by ID, without a
 text index, and consolidated into one part. Elasticsearch uses indexed keyword
 fields, a lowercase keyword multifield for caseless matching, one shard, no
@@ -52,10 +55,10 @@ caches are allowed. This is not a cold-cache or remote-cloud benchmark.
 
 Both Iceberg routes specify the same snapshot. **Iceberg** binds its metadata
 JSON explicitly; **Iceberg catalog** resolves it through the REST catalogue
-using DataLakeCatalog. Every timed Iceberg query reads **16 files and 128 Parquet
-row groups**. The Iceberg route has **32 S3 read requests and no engine REST
+using DataLakeCatalog. Every timed Iceberg query reads **4 files and 4 Parquet
+row groups**. The Iceberg route has **8 S3 read requests (4 GETs + 4 HEADs) and no engine REST
 table-metadata lookup**; Iceberg catalog has
-**34 S3 read requests and one lookup**. These are per-query counts verified in
+**10 S3 read requests (5 GETs + 5 HEADs) and one lookup**. These are per-query counts verified in
 both sessions. All files and row groups are read: this fixture does not measure
 selective time pruning. Iceberg's reported `read_rows` is 500,000 after filtering,
 while hot reports 1,000,000; that counter difference does not establish file or
@@ -72,25 +75,30 @@ through the runner.
 
 ### Preparation, storage and interpretation
 
-Complete million-event fixture preparation takes **164.2 / 158.5 s**, including data
+Complete million-event fixture preparation takes **127.0 / 111.8 s**, including data
 generation, upload, Elasticsearch bulk indexing, Iceberg import, hot materialization
 and both consolidations. This is a combined preparation cost, not an ingestion
 throughput comparison between engines. Recorded storage counters, decimal MB:
 
 | Stored representation | Session A / B, MB |
 |---|---:|
-| Parquet data files, excluding Iceberg metadata | 2.96 / 2.96 |
+| Parquet data files, excluding Iceberg metadata | 1.86 / 1.86 |
 | MergeTree compressed data, excluding other server storage | 10.99 / 10.99 |
-| Elasticsearch primary index store | 35.46 / 35.33 |
+| Elasticsearch primary index store | 35.46 / 35.35 |
 
 Repeated patterns compress especially well; these counters describe different
-representations, not total deployment footprints. Iceberg is slower than hot and
-the admitted Elasticsearch references for these broad scans. Explicit metadata
-binding removes the per-query engine catalogue lookup, but does not remove S3
-and Parquet work or improve every measured latency: approximate distinct in
-session B is slightly slower through the direct Iceberg route. Host CPU pressure
-and raw samples are retained; two sessions do not establish a universal engine
-ranking or production tail latency.
+representations, not total deployment footprints. Direct Iceberg beats ES|QL for
+event count and approx distinct in both sessions; substring detection still
+favors ES|QL and Lucene. Explicit metadata binding removes the per-query engine
+catalogue lookup, while the catalog route retains that overhead.
+
+The separate [paired layout qualification](../iceberg-optim.md#qualified-broad-scan-layout)
+measures **38–52% lower latency** against the original sixteen-file/128-group
+baseline. This is a physical-layout improvement on a highly compressible fixture,
+with higher per-query peak memory, not a new SQL algorithm or universal file-size
+recommendation. Reader defaults are retained; filesystem-cache experiments stay
+outside the README table. Host pressure and raw samples are retained; two sessions
+do not establish a universal engine ranking or production tail latency.
 
 SQL/settings, fixture and dependency hashes, converter build provenance,
 manifest metrics, physical counters, raw samples, storage/preparation costs and

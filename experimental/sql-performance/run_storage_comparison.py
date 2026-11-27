@@ -7,7 +7,6 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path
-import re
 import statistics
 import time
 import common
@@ -16,6 +15,8 @@ from conversion import convert, error_record
 from execution import execute, admit, SemanticMismatch
 from harness import Client, EngineError, failure_details
 from iceberg import Iceberg
+from iceberg_tuning import LAYOUTS, fixture_ids, reader_settings
+from iceberg_layout import bind_fixture
 from iceberg_access import upload, inspect_manifest
 from run_iceberg_runner import save
 from source_evidence import snapshot as snapshot_sources
@@ -65,34 +66,41 @@ def normalize_rows(rows):
     return sorted(result, key=lambda row: row['id'])
 
 
-def prepare(services, ice, client, out, size):
+def elastic_batches(size):
+    # Keep Lucene doc IDs and bulk boundaries independent of the Parquet layout.
+    for start in range(0, size, 2000):
+        yield [event(i) for i in range(start, min(start+2000, size))]
+
+
+def prepare(services, ice, client, out, size, layout=LAYOUTS['baseline']):
     started = time.perf_counter_ns()
     services.query_settings = {}
     services.es_request('DELETE', '/rsigma-bench?ignore_unavailable=true')
     services.es_request('PUT', '/rsigma-bench', MAPPING)
     paths, files = [], {}
     table = 'matched_'+str(size)
-    for part in range(min(size, 16)):
-        count = min(size, 16)
-        ids = range(part*size//count, (part+1)*size//count)
+    for part in range(min(size, layout.files)):
+        ids = fixture_ids(size, part, layout)
         path = out/f'{table}-{part}.parquet'
         target = f's3://warehouse/staging/{table}-{part}.parquet'
-        files[target] = write_fixture(path, ids)
+        files[target] = write_fixture(path, ids, layout)
         upload(ice, path, target)
         path.unlink()
         paths.append(target)
         digest = hashlib.sha256()
-        for start in range(ids.start, ids.stop, 2000):
-            rows = [event(i) for i in range(start, min(start+2000, ids.stop))]
-            lines = [json.dumps(row, sort_keys=True, separators=(',', ':'))+'\n' for row in rows]
-            for line in lines:
-                digest.update(line.encode())
-            bulk = ''.join(json.dumps({'index': {'_id': str(row['id'])}})+'\n'+line for row, line in zip(rows, lines)).encode()
-            response = services.es_request('POST', '/rsigma-bench/_bulk', raw=bulk)
-            if response.get('errors') or len(response.get('items', [])) != len(rows):
-                raise ValueError('Elasticsearch bulk response incomplete')
+        for i in ids:
+            digest.update((json.dumps(event(i), sort_keys=True, separators=(',', ':'))+'\n').encode())
         if digest.hexdigest() != files[target]['logical_sha256']:
-            raise ValueError('Elasticsearch and Parquet logical inputs differ')
+            raise ValueError('Parquet logical input differs from canonical events')
+    elastic_digest = hashlib.sha256()
+    for rows in elastic_batches(size):
+        lines = [json.dumps(row, sort_keys=True, separators=(',', ':'))+'\n' for row in rows]
+        for line in lines:
+            elastic_digest.update(line.encode())
+        bulk = ''.join(json.dumps({'index': {'_id': str(row['id'])}})+'\n'+line for row, line in zip(rows, lines)).encode()
+        response = services.es_request('POST', '/rsigma-bench/_bulk', raw=bulk)
+        if response.get('errors') or len(response.get('items', [])) != len(rows):
+            raise ValueError('Elasticsearch bulk response incomplete')
     ice.import_files(paths, table)
     document = ice.observe('namespaces/logs/tables/'+table)
     meta = document['metadata']
@@ -105,18 +113,7 @@ def prepare(services, ice, client, out, size):
     client.raw('DROP TABLE IF EXISTS events SYNC')
     client.raw('CREATE TABLE events ENGINE=MergeTree ORDER BY id AS SELECT * FROM '+relation, settings)
     client.raw('OPTIMIZE TABLE events FINAL')
-    client.raw('DROP TABLE IF EXISTS cold_pinned SYNC')
-    client.raw('DROP NAMED COLLECTION IF EXISTS comparison_ice')
-    location = meta['location']
-    pointer = document['metadata-location']
-    if not re.fullmatch(r's3://warehouse/[A-Za-z0-9_./-]+', location) or not pointer.startswith(location+'/metadata/'):
-        raise ValueError('Unexpected owned metadata location')
-    relative = pointer[len(location)+1:]
-    if not re.fullmatch(r'metadata/[A-Za-z0-9_.-]+', relative):
-        raise ValueError('Unsafe metadata filename')
-    url = 'http://rustfs:9000/'+location.removeprefix('s3://')
-    client.raw(f"CREATE NAMED COLLECTION comparison_ice AS url='{url}',access_key_id='rsigmaprobe',secret_access_key='rsigmaprobe-secret'")
-    client.raw("CREATE TABLE cold_pinned ENGINE=IcebergS3(comparison_ice,format='Parquet') SETTINGS iceberg_metadata_file_path='"+relative+"'", settings)
+    bind_fixture(client, document, 'cold_pinned', 'comparison_ice')
     columns = {}
     for label, name, options in [('hot', 'events', {}), ('catalogue', relation, settings), ('pin', 'cold_pinned', settings)]:
         columns[label] = [r[:2] for r in client.rows('DESCRIBE TABLE '+name, options)[0]]
@@ -143,7 +140,8 @@ def prepare(services, ice, client, out, size):
         if response.get('timed_out') or response['_shards']['failed']:
             raise ValueError('Incomplete identity control')
         admit(normalize_rows([hit['_source'] for hit in response['hits']['hits']]), oracle)
-    return {'rows': size, 'files': files, 'manifest_metrics': metrics, 'document': document,
+    return {'rows': size, 'layout': layout.record(), 'elastic_input_sha256': elastic_digest.hexdigest(),
+            'elastic_batch_size': 2000, 'elastic_order': 'id', 'files': files, 'manifest_metrics': metrics, 'document': document,
             'snapshot': snapshot, 'table': table, 'schema': columns, 'preparation_ns': time.perf_counter_ns()-started,
             'hot_parts': client.rows("SELECT name,rows,marks,data_compressed_bytes,data_uncompressed_bytes FROM system.parts WHERE active AND database='default' AND table='events' ORDER BY name")[0],
             'elastic_storage': services.es_request('GET', '/rsigma-bench/_stats/store,docs,segments')}
@@ -173,7 +171,8 @@ def route_queries(binary, workload, source):
 
 def timed(services, case, route, source, identities=False):
     snapshot = source['snapshot'] if route['tier'] in ('catalogue', 'pin') else None
-    services.query_settings = {} if snapshot is None else {'iceberg_snapshot_id': str(snapshot)}
+    services.query_settings = {} if snapshot is None else dict(
+        reader_settings(getattr(services, 'iceberg_reader_settings', {})), iceberg_snapshot_id=str(snapshot))
     actual, sample = execute(services, case, route['engine'], route['compiled'], identities)
     sample.update(tier=route['tier'], snapshot=snapshot)
     if route['tier'] != 'elastic':
@@ -212,6 +211,7 @@ def run(args):
     report = {'complete': False, 'rows': args.rows, 'source_hashes': source_hashes,
               'dependency_hashes': snapshot_dependencies(args.output),
               'binary_sha256': hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+              'layout': LAYOUTS[args.layout].record(), 'iceberg_reader_settings': reader_settings(dict(item.split('=', 1) for item in args.reader_setting)),
               'packages': {name: importlib.metadata.version(name) for name in ('pysigma', 'pysigma-backend-elasticsearch', 'pysigma-backend-clickhouse', 'pyarrow')},
               'scope': 'Matched generated query HTTP/JSON latency, full-span eight-pattern fixture; exact and approximate contracts separated. Host source checks/runner/triage/delivery excluded; local S3 and warm metadata/OS permitted.',
               'sessions': []}
@@ -222,13 +222,14 @@ def run(args):
             record = {'complete': False, 'host_start': host_state(), 'controls': {}, 'profiles': {}}
             report['sessions'].append(record)
             with ComparisonServices(out) as services:
+                services.iceberg_reader_settings = report['iceberg_reader_settings']
                 record['services'] = services.metadata
                 client = Client(services)
                 with Iceberg(services, client, out) as ice:
                     admitted = {}
                     for size in (8, args.rows):
                         print(index, 'preparing', size, flush=True)
-                        source = prepare(services, ice, client, out, size)
+                        source = prepare(services, ice, client, out, size, LAYOUTS[args.layout])
                         record['source_'+str(size)] = source
                         for workload in WORKLOADS:
                             case, routes, refusals = route_queries(args.binary, workload, source)
@@ -281,6 +282,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--layout', choices=tuple(LAYOUTS), default='baseline')
+    parser.add_argument('--reader-setting', action='append', default=[], metavar='NAME=VALUE')
     parser.add_argument('--rows', type=int, choices=(8192, 1000000), default=1000000)
     parser.add_argument('--sessions', type=int, choices=(1, 2), default=2)
     parser.add_argument('--samples', type=int, choices=range(1, 11), default=7)

@@ -39,15 +39,15 @@ state and arbitrary late arrivals. See the [rule support matrix](docs/rule-suppo
 ## Performance comparison
 
 Same **1 million events**, **4 GiB / 2 CPUs per query engine**. Query medians in
-**milliseconds, sessions A / B**, including HTTP/JSON. Iceberg scans all 16 files
-on local S3.
+**milliseconds, sessions A / B**, including HTTP/JSON. Iceberg scans four time-ordered
+files on local S3.
 
 | Workload | RSigma hot | RSigma Iceberg | RSigma Iceberg catalog | pySigma hot | pySigma ES\|QL | pySigma Lucene |
 |---|---:|---:|---:|---:|---:|---:|
-| Substring detection | 42.05 / 33.12 | 133.94 / 141.14 | 181.24 / 176.25 | 70.19 / 63.41 | 52.87 / 44.00 | 18.26 / 15.95 |
-| Event count | 111.43 / 137.47 | 192.28 / 225.56 | 245.92 / 275.54 | — | 138.72 / 176.70 | — |
-| Distinct, exact | 103.62 / 101.21 | 216.07 / 188.11 | 230.67 / 197.08 | — | — | — |
-| Distinct, approx | 120.18 / 92.41 | 251.36 / 193.98 | 294.83 / 178.29 | — | 171.46 / 154.57 | — |
+| Substring detection | 29.27 / 30.81 | 54.76 / 67.71 | 91.70 / 81.31 | 57.57 / 56.90 | 41.78 / 57.17 | 14.57 / 19.92 |
+| Event count | 95.33 / 95.21 | 114.43 / 92.19 | 173.78 / 126.28 | — | 139.89 / 110.34 | — |
+| Distinct, exact | 100.59 / 79.10 | 109.36 / 79.58 | 135.83 / 106.30 | — | — | — |
+| Distinct, approx | 114.64 / 96.13 | 118.71 / 128.04 | 156.41 / 143.88 | — | 182.38 / 150.25 | — |
 
 “—” means an unsupported output contract. See [methodology and limits](docs/performance.md).
 

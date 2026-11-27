@@ -95,9 +95,11 @@ def reference_contract(workload, route):
     return route == 'pysigma_ch'
 
 
-def write_fixture(path, ids):
+def write_fixture(path, ids, layout=None):
     import pyarrow as pa
     import pyarrow.parquet as pq
+    from iceberg_tuning import Layout
+    layout = Layout() if layout is None else layout
     source = [event(index) for index in ids]
     logical_hash = hashlib.sha256(''.join(json.dumps(row, sort_keys=True, separators=(',', ':'))+'\n' for row in source).encode()).hexdigest()
     for row in source:
@@ -107,8 +109,10 @@ def write_fixture(path, ids):
               ('Tags', pa.list_(pa.field('element', pa.string(), nullable=False))),
               ('Optional', pa.string()), ('Flag', pa.bool_())]
     schema = pa.schema([pa.field(name, kind, nullable=name == 'Optional') for name, kind in fields])
-    pq.write_table(pa.Table.from_pylist(source, schema=schema), path, row_group_size=8192,
-                   compression='zstd', write_page_index=True)
+    pq.write_table(pa.Table.from_pylist(source, schema=schema), path,
+                   row_group_size=layout.row_group_size, compression=layout.compression,
+                   use_dictionary=layout.dictionary, data_page_size=layout.page_bytes,
+                   write_page_index=True)
     meta = pq.read_metadata(path)
     if meta.num_rows != len(ids):
         raise ValueError('Parquet writer changed fixture size')
@@ -116,6 +120,11 @@ def write_fixture(path, ids):
     if any(s is None or s.null_count != 0 or not s.has_min_max for s in stats):
         raise ValueError('Timestamp statistics missing')
     return {'rows': meta.num_rows, 'row_groups': meta.num_row_groups, 'bytes': path.stat().st_size,
+            'writer': layout.record(),
+            'page_indexes': [{'column': meta.row_group(0).column(i).path_in_schema,
+                              'column_index': all(meta.row_group(g).column(i).has_column_index for g in range(meta.num_row_groups)),
+                              'offset_index': all(meta.row_group(g).column(i).has_offset_index for g in range(meta.num_row_groups))}
+                             for i in range(meta.num_columns)],
             'logical_sha256': logical_hash,
             'lower_micros': min(s.min_raw for s in stats), 'upper_micros': max(s.max_raw for s in stats),
             'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}

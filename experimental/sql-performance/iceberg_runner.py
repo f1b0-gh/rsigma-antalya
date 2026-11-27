@@ -92,6 +92,9 @@ def admit(rows, kind, ids):
 
 class IcebergServices(Services):
     """One query server; no unrelated Elasticsearch service or global Docker pruning."""
+    def _server_mounts(self):
+        return []
+
     def __enter__(self):
         try:
             self.network = True
@@ -100,7 +103,7 @@ class IcebergServices(Services):
             self.names.append(name)
             command(['docker', 'run', '-d', '--rm', '--name', name, '--network', self.prefix,
                      '--memory', '4g', '--memory-swap', '4g', '--cpus', '2',
-                     '-e', 'CLICKHOUSE_SKIP_USER_SETUP=1', CH_IMAGE])
+                     '-e', 'CLICKHOUSE_SKIP_USER_SETUP=1', *self._server_mounts(), CH_IMAGE])
             info = json.loads(command(['docker', 'inspect', name]))[0]
             self.ch = 'http://' + info['NetworkSettings']['Networks'][self.prefix]['IPAddress'] + ':8123'
             deadline = time.monotonic() + 120
