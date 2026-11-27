@@ -7647,10 +7647,10 @@ index 0000000000000000000000000000000000000000..95452e8721a87e56c9feca6dd097626d
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a1b4c11be5287550f44b1307062a8c8a28d90050
+index 0000000000000000000000000000000000000000..72dd9f9bdfeb4731194be26857f6880b04d308fa
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,546 @@
 +//! Read typed leaves from the logical JSON document. Native-incompatible numbers
 +//! follow serde admission; traversed fragments protect lexemes with reversible tags.
 +mod document;
@@ -7670,6 +7670,12 @@ index 0000000000000000000000000000000000000000..a1b4c11be5287550f44b1307062a8c8a
 +    ArrayQuantifier,
 +    fieldpath::{first_unescaped, unescape_brackets},
 +};
++
++#[derive(Clone)]
++pub(super) struct DecodedStringFields {
++    column: String,
++    fields: std::collections::HashSet<String>,
++}
 +
 +#[derive(Clone)]
 +pub(super) struct Location {
@@ -7836,6 +7842,72 @@ index 0000000000000000000000000000000000000000..a1b4c11be5287550f44b1307062a8c8a
 +}
 +
 +impl ClickHouseBackend {
++    /// Continue conversion over a source that already executes this backend's
++    /// tagged decoder for every admitted row, before canonical deduplication.
++    /// The caller must retain that decoder and its guards in the input relation.
++    /// This transition does not qualify arbitrary logical JSON as tagged input.
++    ///
++    /// Retains decoder settings and required scalar String information while
++    /// avoiding a second envelope decode. Other fields keep generic matching.
++    ///
++    /// # Errors
++    /// Preserves typed configuration and setting-allocation failures.
++    pub fn use_decoded_tagged_json(&mut self) -> Result<()> {
++        self.validate_options()?;
++        let Some(schema) = &self.tagged_json else {
++            return Ok(());
++        };
++        let column = self
++            .json_string_field
++            .as_ref()
++            .ok_or(super::TaggedJsonError::Schema)?
++            .clone();
++        let fields = schema
++            .fields
++            .iter()
++            .filter(|(_, field)| {
++                field.kind == super::TaggedJsonKind::String
++                    && !field.array
++                    && !field.scalar_or_array
++                    && !field.optional
++                    && !field.nullable
++            })
++            .map(|(name, _)| name.clone())
++            .collect();
++        self.settings = self.take_query_settings()?;
++        self.decoded_json_strings = Some(DecodedStringFields { column, fields });
++        self.tagged_json = None;
++        self.tagged_json_storage = super::TaggedJsonStorage::Json;
++        Ok(())
++    }
++
++    pub(super) fn decoded_string(&self, field: &str) -> Result<Option<String>> {
++        let Some(proof) = &self.decoded_json_strings else {
++            return Ok(None);
++        };
++        if self.json_scope.is_some()
++            || self.keyword_scope
++            || self.tagged_json.is_some()
++            || self.json_field.is_some()
++            || self.json_string_field.as_ref() != Some(&proof.column)
++            || self.array_fields.contains(field)
++            || self.state_fields.contains_key(field)
++            || !proof.fields.contains(field)
++            || !matches!(parse_path(field)?.as_slice(), [Op::Key(key)] if key == field)
++        {
++            return Ok(None);
++        }
++        let key = str_literal(field);
++        self.bind_document(None, |_| {
++            // Defend against stale metadata while preserving the complete
++            // logical-document validator, including unselected numeric leaves.
++            Ok(format!(
++                "if(throwIf(JSONType(__rsigma_original, {key}) != 'String', 'RSigma: decoded tagged JSON String field mismatch') = 0, JSONExtractString(__rsigma_original, {key}), '')"
++            ))
++        })
++        .map(Some)
++    }
++
 +    pub(super) fn has_json_storage(&self) -> bool {
 +        self.json_field.is_some() || self.json_string_field.is_some()
 +    }
@@ -9179,10 +9251,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e5c6368aef5489e2c9a3bdfb056644a605a00e4e
+index 0000000000000000000000000000000000000000..22a0385b7d7301dea0531502789eb1709fb13610
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2472 @@
+@@ -0,0 +1,2477 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -9762,6 +9834,7 @@ index 0000000000000000000000000000000000000000..e5c6368aef5489e2c9a3bdfb056644a6
 +    /// source projection. The paired json_string_field names that payload.
 +    pub tagged_json: Option<TaggedJsonSchema>,
 +    pub tagged_json_storage: TaggedJsonStorage,
++    decoded_json_strings: Option<json_text::DecodedStringFields>,
 +    json_scope: Option<Vec<json_text::Location>>,
 +    json_scope_depth: usize,
 +    keyword_scope: bool,
@@ -9986,6 +10059,7 @@ index 0000000000000000000000000000000000000000..e5c6368aef5489e2c9a3bdfb056644a6
 +            json_field: None,
 +            json_string_field: None,
 +            tagged_json: None,
++            decoded_json_strings: None,
 +            tagged_json_storage: TaggedJsonStorage::Json,
 +            state_fields: Default::default(),
 +            canonical_field_refs: false,
@@ -10495,6 +10569,9 @@ index 0000000000000000000000000000000000000000..e5c6368aef5489e2c9a3bdfb056644a6
 +        field: &str,
 +        predicate: impl FnOnce(&str) -> Result<String>,
 +    ) -> Result<String> {
++        if let Some(value) = self.decoded_string(field)? {
++            return predicate(&value);
++        }
 +        self.match_scalar(field, |value, dynamic| {
 +            let text = if dynamic {
 +                None
@@ -16071,10 +16148,10 @@ index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c
                  .into_iter()
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a3c3d56d5671cdb3a9dda332772cee1dbca51e6b
+index 0000000000000000000000000000000000000000..2c58c7f05dab2064db33c380adf057490baf6e79
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
-@@ -0,0 +1,2751 @@
+@@ -0,0 +1,2754 @@
 +//! End-to-end regressions discovered during the Antalya prototype review.
 +#![deny(clippy::unwrap_used, clippy::expect_used)]
 +use std::collections::HashMap;
@@ -18826,6 +18903,9 @@ index 0000000000000000000000000000000000000000..a3c3d56d5671cdb3a9dda332772cee1d
 +
 +#[path = "clickhouse_regressions/distinct_estimate.rs"]
 +mod distinct_estimate;
++
++#[path = "clickhouse_regressions/decoded_strings.rs"]
++mod decoded_strings;
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/assertions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/assertions.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..e725259dea18dd10f89b2a77ac0c5489390aa485
@@ -20952,6 +21032,329 @@ index 0000000000000000000000000000000000000000..8adf23d4fcc5c533286de578b1fd1c60
 +            .flat_map(|query| &query.queries)
 +            .all(|query| !query.contains(" SETTINGS "))
 +    );
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/decoded_strings.rs b/crates/rsigma-convert/tests/clickhouse_regressions/decoded_strings.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f4459f46f62d5c7c702f9a73460fbc7b50f732f
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/decoded_strings.rs
+@@ -0,0 +1,317 @@
++use super::*;
++
++fn backend(name: &str, field: serde_json::Value) -> ClickHouseBackend {
++    ClickHouseBackend::from_options(&HashMap::from([
++        ("json_string_field".into(), "payload".into()),
++        ("tagged_json_storage".into(), "text".into()),
++        (
++            "tagged_json_schema".into(),
++            serde_json::json!({
++                "contract_id":"a".repeat(64), "fields":{name:field}
++            })
++            .to_string(),
++        ),
++    ]))
++}
++
++fn query(backend: &ClickHouseBackend, selection: &str) -> TestResult<String> {
++    conditional_query(backend, selection, "sel")
++}
++
++fn conditional_query(
++    backend: &ClickHouseBackend,
++    selection: &str,
++    condition: &str,
++) -> TestResult<String> {
++    let yaml = format!(
++        "title: decoded string\nlogsource: {{category: test}}\ndetection:\n  sel: {selection}\n  condition: {condition}\n"
++    );
++    let rules = parse_sigma_yaml(&yaml)?;
++    let mut output = convert_collection(backend, &rules, &[], "default")?;
++    if let Some((_, error)) = output.errors.pop() {
++        return Err(error.into());
++    }
++    output
++        .queries
++        .first()
++        .and_then(|q| q.queries.first())
++        .cloned()
++        .ok_or(TestError::Missing("decoded string query"))
++}
++
++#[test]
++fn decoded_required_strings_reuse_document_guards_for_text_operators() -> TestResult<()> {
++    let mut backend = backend("E", serde_json::json!({"type":"string"}));
++    backend.use_decoded_tagged_json()?;
++    assert!(backend.tagged_json.is_none());
++    assert!(
++        backend
++            .settings
++            .iter()
++            .any(|(k, v)| k == "output_format_json_quote_64bit_integers" && v == "0")
++    );
++    for selection in [
++        "{E: attack}",
++        "{E|cased: Éva}",
++        "{E|contains: éVA}",
++        "{E|startswith: a}",
++        "{E|endswith: z}",
++        "{E|re: '^É.*$'}",
++        "{E|contains|all: [a, b]}",
++    ] {
++        let sql = query(&backend, selection)?;
++        assert!(
++            sql.contains("JSONExtractString(__rsigma_original, 'E')"),
++            "{selection}"
++        );
++        assert!(
++            sql.contains("invalid JSON text document or duplicate keys"),
++            "{selection}"
++        );
++        assert!(
++            sql.contains("JSON text requires bounded String storage"),
++            "{selection}"
++        );
++        assert!(
++            sql.contains("decoded tagged JSON String field mismatch"),
++            "{selection}"
++        );
++        assert!(
++            !sql.contains("nested JSON arrays are outside the scalar-array profile"),
++            "{selection}"
++        );
++    }
++    let before = query(&backend, "{E: attack}")?;
++    backend.use_decoded_tagged_json()?;
++    assert_eq!(before, query(&backend, "{E: attack}")?);
++    Ok(())
++}
++
++#[test]
++fn decoded_string_specialization_excludes_unproved_shapes_and_paths() -> TestResult<()> {
++    for field in [
++        serde_json::json!({"type":"string","optional":true}),
++        serde_json::json!({"type":"string","nullable":true}),
++        serde_json::json!({"type":"string","array":true}),
++        serde_json::json!({"type":"string","scalar_or_array":true}),
++        serde_json::json!({"type":"int64"}),
++    ] {
++        let mut backend = backend("E", field);
++        backend.use_decoded_tagged_json()?;
++        assert!(
++            query(&backend, "{E: attack}")?
++                .contains("nested JSON arrays are outside the scalar-array profile")
++        );
++    }
++    for name in ["E.Child", "E[0]", "E\\[0\\]"] {
++        let mut backend = backend(name, serde_json::json!({"type":"string"}));
++        backend.use_decoded_tagged_json()?;
++        let selection = serde_json::json!({name:"attack"}).to_string();
++        assert!(
++            query(&backend, &selection)?
++                .contains("nested JSON arrays are outside the scalar-array profile")
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn decoded_string_proof_is_bound_to_the_payload_column_and_transition() -> TestResult<()> {
++    let mut backend = backend("E", serde_json::json!({"type":"string"}));
++    let standalone = query(&backend, "{E: attack}")?;
++    assert!(standalone.contains("invalid native JSON envelope or contract identity"));
++    assert!(standalone.contains("nested JSON arrays are outside the scalar-array profile"));
++    backend.use_decoded_tagged_json()?;
++    backend.json_string_field = Some("other_payload".into());
++    assert!(
++        query(&backend, "{E: attack}")?
++            .contains("nested JSON arrays are outside the scalar-array profile")
++    );
++    Ok(())
++}
++
++#[test]
++fn decoded_transition_keeps_typed_configuration_refusals() {
++    let mut backend = backend("E", serde_json::json!({"type":"string"}));
++    backend
++        .settings
++        .push(("output_format_json_quote_64bit_integers".into(), "1".into()));
++    assert!(matches!(
++        backend.use_decoded_tagged_json(),
++        Err(rsigma_convert::error::ConvertError::ClickHouseConfiguration(_))
++    ));
++    assert!(backend.tagged_json.is_some());
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn decoded_required_string_guard_refuses_drift_without_the_decoder() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++
++    let mut backend = backend("E", serde_json::json!({"type":"string"}));
++    backend.table = "decoded_events".into();
++    backend.use_decoded_tagged_json()?;
++    // Populate the logical relation directly: no envelope decoder can reject
++    // these rows before the specialized predicate's own guard is evaluated.
++    for compiled in [0, 1] {
++        for (condition, expected) in [("sel", "empty"), ("not sel", "text")] {
++            let query = conditional_query(&backend, "{E: ''}", condition)?;
++            let setup = format!(
++                "SET compile_expressions={compiled},min_count_to_compile_expression=0; \
++                 CREATE TABLE decoded_events(id String,payload String) ENGINE=Memory;"
++            );
++            let mut valid = format!(
++                "{setup} INSERT INTO decoded_events VALUES ('empty',{}),('text',{});",
++                str_literal(r#"{"E":""}"#),
++                str_literal(r#"{"E":"attack"}"#),
++            );
++            for _ in 0..3 {
++                valid.push_str(&format!(
++                    "SELECT arrayStringConcat(arraySort(groupArray(id)), ',') FROM ({query});"
++                ));
++            }
++            assert_eq!(
++                execute(&valid)?.lines().collect::<Vec<_>>(),
++                vec![expected; 3],
++                "compiled={compiled}, condition={condition}"
++            );
++
++            for document in [
++                "{}",
++                r#"{"E":null}"#,
++                r#"{"E":42}"#,
++                r#"{"E":true}"#,
++                r#"{"E":[]}"#,
++                r#"{"E":{}}"#,
++            ] {
++                let sql = format!(
++                    "{setup} INSERT INTO decoded_events VALUES ('drift',{}); \
++                     SELECT count() FROM ({query});",
++                    str_literal(document),
++                );
++                match execute(&sql) {
++                    Err(TestError::Engine { status, stderr }) => {
++                        assert!(!status.success());
++                        assert!(
++                            stderr.lines().any(|line| line.starts_with(
++                                "Code: 395. DB::Exception: RSigma: decoded tagged JSON String field mismatch"
++                            )),
++                            "compiled={compiled}, condition={condition}, document={document}: {stderr}"
++                        );
++                    }
++                    Err(error) => return Err(error),
++                    Ok(_) => return Err(TestError::Missing("decoded String drift refusal")),
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn decoded_string_operators_match_complete_ids_with_the_real_decoder() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{TaggedJsonStorage, str_literal};
++    let mut generic = backend("E", serde_json::json!({"type":"string"}));
++    generic.table = "raw_events".into();
++    let decoder = generic
++        .tagged_json
++        .as_ref()
++        .ok_or(TestError::Missing("tagged schema"))?
++        .decode_column("payload", TaggedJsonStorage::Text)?;
++    let mut specialized = generic.clone();
++    specialized.table = "decoded_events".into();
++    specialized.use_decoded_tagged_json()?;
++    let values = ["attack", "ATTACK", "Éva", "éVa", "", "x\0y", "other"]
++        .iter()
++        .enumerate()
++        .map(|(index, value)| {
++            let envelope = serde_json::json!({"v":1,"c":"a".repeat(64),
++                "o":{"k45":{"t":2,"s":format!("s:{value}")}}});
++            format!("('{}',{})", index + 1, str_literal(&envelope.to_string()))
++        })
++        .collect::<Vec<_>>()
++        .join(",");
++    let selections = [
++        ("{E: attack}".to_owned(), "1,2"),
++        ("{E|cased: attack}".to_owned(), "1"),
++        ("{E|contains: Év}".to_owned(), "3,4"),
++        ("{E|startswith: at}".to_owned(), "1,2"),
++        ("{E|endswith: va}".to_owned(), "3,4"),
++        ("{E|re: '^É.*$'}".to_owned(), "3"),
++        ("{E|contains|all: [a, t]}".to_owned(), "1,2"),
++        ("{E: ''}".to_owned(), "5"),
++        ("{E|contains: x}".to_owned(), "6"),
++        ("{E: '*a*'}".to_owned(), "1,2,3,4"),
++    ];
++    for compiled in [0, 1] {
++        let mut sql = format!(
++            "SET compile_expressions={compiled},min_count_to_compile_expression=1; CREATE TABLE raw_events(id String,payload String) ENGINE=Memory; INSERT INTO raw_events VALUES {values}; CREATE VIEW decoded_events AS SELECT id,{decoder} AS payload FROM raw_events;"
++        );
++        let mut expected = Vec::new();
++        for _ in 0..3 {
++            for (selection, ids) in &selections {
++                for backend in [&generic, &specialized] {
++                    sql.push_str(&format!(
++                        "SELECT arrayStringConcat(arraySort(groupArray(id)), ',') FROM ({});",
++                        query(backend, selection)?
++                    ));
++                    expected.push(*ids);
++                }
++            }
++        }
++        let actual = execute(&sql)?;
++        assert_eq!(
++            actual.lines().collect::<Vec<_>>(),
++            expected,
++            "compiled={compiled}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn decoded_string_negated_cidr_keeps_invalid_addresses_as_nonmatches() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{TaggedJsonStorage, str_literal};
++    let mut generic = backend("E", serde_json::json!({"type":"string"}));
++    generic.table = "raw_events".into();
++    let decoder = generic
++        .tagged_json
++        .as_ref()
++        .ok_or(TestError::Missing("tagged schema"))?
++        .decode_column("payload", TaggedJsonStorage::Text)?;
++    let mut specialized = generic.clone();
++    specialized.table = "decoded_events".into();
++    specialized.use_decoded_tagged_json()?;
++    let values = ["10.1.2.3", "invalid", "192.168.1.1", "::1", ""]
++        .iter()
++        .enumerate()
++        .map(|(index, value)| {
++            let envelope = serde_json::json!({"v":1,"c":"a".repeat(64),
++                "o":{"k45":{"t":2,"s":format!("s:{value}")}}});
++            format!("('{}',{})", index + 1, str_literal(&envelope.to_string()))
++        })
++        .collect::<Vec<_>>()
++        .join(",");
++    for compiled in [0, 1] {
++        let mut sql = format!(
++            "SET compile_expressions={compiled},min_count_to_compile_expression=1; CREATE TABLE raw_events(id String,payload String) ENGINE=Memory; INSERT INTO raw_events VALUES {values}; CREATE VIEW decoded_events AS SELECT id,{decoder} AS payload FROM raw_events;"
++        );
++        for _ in 0..3 {
++            for backend in [&generic, &specialized] {
++                sql.push_str(&format!(
++                    "SELECT arrayStringConcat(arraySort(groupArray(id)), ',') FROM ({});",
++                    conditional_query(backend, "{E|cidr: '10.0.0.0/8'}", "not sel")?
++                ));
++            }
++        }
++        let actual = execute(&sql)?;
++        assert_eq!(
++            actual.lines().collect::<Vec<_>>(),
++            vec!["2,3,4,5"; 6],
++            "compiled={compiled}"
++        );
++    }
 +    Ok(())
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/distinct_estimate.rs b/crates/rsigma-convert/tests/clickhouse_regressions/distinct_estimate.rs
