@@ -362,6 +362,51 @@ It never changes production resources.
 See the [host contract](../../docs/iceberg-read-pin.md) before using this route;
 removing engine catalogue lookups is not permission to cache authority.
 
+### Matched hot, Iceberg and Elasticsearch comparison
+
+`run_storage_comparison.py` uses the standard eight-pattern fixture on all three
+storage paths. It checks complete eight-event rows and detection identities, then
+times detection counts and complete bucket/group/count correlations on one million
+events. Exact distinct and hybrid HLL have separate admission contracts; pySigma
+ES|QL is admitted only to the approximate distinct comparison. Its small per-group
+cardinality does not qualify estimator error bounds.
+
+Use Python 3.13+, `tests/performance/requirements.txt`, PyArrow 20.0.0 and a release
+build of `tests/performance`. Finish compilation before timing:
+
+```sh
+CARGO_TARGET_DIR="$PWD/local/comparison-target" \
+  cargo build --release --locked --manifest-path tests/performance/Cargo.toml
+python experimental/sql-performance/run_storage_comparison.py \
+  --binary "$PWD/local/comparison-target/release/rsigma-performance" \
+  --output "$PWD/local/storage-comparison"
+```
+
+Two fresh sequential sessions give Antalya and Elasticsearch 4 GiB and two CPUs
+each. Elasticsearch uses a 2 GiB heap; Antalya uses two query threads and a 1 GiB
+query limit. Local S3 (512 MiB) and the REST catalogue (384 MiB) are additional
+Iceberg resources. Sixteen flat Parquet files span the same eight timestamps;
+every query covers the full dataset. The hot table is copied from Iceberg with
+identical column types, ordered by ID and consolidated into one part. Elasticsearch
+uses the standard keyword/caseless mapping, one shard and one merged segment.
+Ingestion, consolidation, source checks and conversion are outside query clocks.
+
+Two warmups precede seven rotating samples per route. Recorded time covers query
+HTTP/JSON decoding, including any engine catalogue/metadata reads. The pin route
+uses an explicit metadata JSON binding and snapshot; the REST-catalogue route
+uses that same snapshot. This benchmark does not execute the runner's host-side
+read-pin authority checks, triage or delivery. It does not measure selective time
+pruning, cold-cache object storage or remote-cloud latency.
+
+Every timed output must match the fixture oracle. Manifest inventory, timestamp
+bounds/null counts, input hashes, physical query counters, source dependencies,
+service versions, preparation/storage costs and cleanup receipts remain in the
+output directory. Query/result caches are disabled; warm metadata and OS caches
+are allowed. Unsupported output contracts remain explicit refusals. Use
+`--rows 8192 --sessions 1 --warmups 1 --samples 1` for live smoke qualification.
+The fixture deletes local Parquet after upload and removes its owned services and
+object-store volumes on exit. Remove the owned build target after qualification.
+
 ### Combined optimizations and concurrent rule execution
 
 `run_iceberg_combined.py` combines native timestamp bounds, explicit file metrics,

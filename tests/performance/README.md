@@ -7,6 +7,9 @@ one local Elasticsearch server. This harness does not read Iceberg or dispatch
 queries through an Antalya swarm. Reports identify the storage and deployment
 profiles explicitly. The [experimental laboratory](../../experimental/sql-performance/README.md)
 keeps cold Iceberg and combined hot/cold measurements separate.
+The [matched storage comparison](../../experimental/sql-performance/README.md#matched-hot-iceberg-and-elasticsearch-comparison)
+reuses this converter, fixture and pySigma adapters to compare hot MergeTree,
+Iceberg and Elasticsearch under the same resource and output contracts.
 
 The RSigma routes explicitly select `distinct_mode=exact`; Elasticsearch
 `COUNT_DISTINCT` remains approximate. The small-set oracle verifies the measured
