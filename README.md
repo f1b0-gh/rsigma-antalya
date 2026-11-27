@@ -43,6 +43,10 @@ The optional [ATT&CK context enricher](docs/attack-detection-strategies.md) atta
 prepared Detection Strategy and Analytic references with separately retained details.
 The [Sigma registry integration](sigma-registry.md) prepares immutable local Git
 packages with Lookout PostgreSQL exceptions and admission validity for SQL execution.
+The [continuous host contract](docs/continuous-host.md) connects durable scheduling
+to selectable PostgreSQL/Elasticsearch delivery. The [local deployment and
+synthetic historical qualification](docs/deployment-qualification.md) provides
+container restart checks and reproducible functional and volume workloads.
 
 ## Performance comparison
 

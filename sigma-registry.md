@@ -44,8 +44,12 @@ and catalogue download/discovery are not registry features.
 
 The [demonstration](tests/registry/README.md) links the storage and preparation
 APIs and checks actual SQL exclusions and correlation contributions. The host
-still owns activation orchestration, durable progress and alert delivery under
-the [runner consumer contract](docs/runner-consumer.md). Production deployment,
-continuous recovery and PostgreSQL alert delivery remain separate qualification
-work. The detailed lifecycle design discussion stays in Lookout's ignored local
-notes.
+owns activation orchestration, durable progress and alert delivery under
+the [runner consumer contract](docs/runner-consumer.md). The
+[local activation bridge](docs/registry-activation.md) connects attributed analyst
+proposals, compiler tests, separate human approval and automatic lease refresh.
+Pipelinr's [continuous host adapter](docs/continuous-host.md) retains scheduled
+work and delivery progress with a configurable PostgreSQL or Elasticsearch
+destination. These host adapters require installed execution authority; local
+qualification does not establish a production rollout. The detailed lifecycle
+design discussion stays in Lookout's ignored local notes.
