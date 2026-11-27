@@ -20,8 +20,13 @@ Reproduction: the `late-outside-window` case in
 rule. Deliver matching events at event times `10, 0, 11`; evaluate SQL at
 `10, 10, 11`. Both the daemon and SQL must select `(10,11)` with the original
 contribution identities. The same campaign checks the inclusive cutoff and
-historical snapshot restore. The expired occurrence at time 0 remains missing
-SQL evaluation coverage; agreeing alert outputs do not establish completeness.
+historical snapshot restore. With `--literal-windows`, the expired occurrence at
+time 0 remains missing SQL evaluation coverage; agreeing alert outputs do not
+establish completeness. The default mode preserves that original gap and performs
+verified read-only recovery at event times `0,10,11` over the complete three-event
+inventory. It retains the daemon's monotone-clock results and the fourth excluded
+source ordinal. This closes the local SQL-evaluation gap without changing daemon
+arrival-order semantics or establishing downstream publication.
 
 Signed clocks are covered by evaluator restart/eviction tests and
 the `signed_clock` SQL matrix, including epoch-crossing windows and chained
@@ -44,11 +49,21 @@ query after that occurrence has expired. Six of the eighteen declared cases
 expect this gap: count and ordered correlation, each with nominal, late and
 restart delivery. Detection is unwindowed and has a different coverage contract.
 
-Reproduction: run `tests/pipeline-comparison/run.py` in the disposable Antalya
-fixture. Inspect each periodic correlation case's `coverage.json` and
+Reproduction: run `tests/pipeline-comparison/run.py --literal-periodic` with the
+required binary/output arguments in the disposable Antalya fixture. Inspect each
+periodic correlation case's `coverage.json` and
 `replay.json`; source ordinal 2 is missing SQL evaluation for nominal/restart,
 and ordinal 0 for late delivery. The report must distinguish matched semantic
 expectations from `all_data_processed=false`.
+
+The default controller now preserves these six witnesses in `initial-coverage.json`
+and `initial-replay.json`, then recovers their missing reads by evaluating the
+complete finite inventory at all original event times. Source hashes, physical
+delivery identities/multiplicities, completed queries and independent expected
+results must agree before recovery receipts are verified. This local recovery
+closes the fixture's occurrence gaps without resending inputs; it does not repair
+the literal schedule itself or publish the recovered alerts. See
+[recovery evidence and limits](completeness.md#fixture-proof-limits).
 
 The separately declared [scheduled replay qualification](execution-contract.md#scheduled-event-time-replay)
 covers frozen accepted inventories with an explicit lateness policy, consecutive

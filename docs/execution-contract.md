@@ -161,6 +161,13 @@ This separately declared profile does not rewrite their expected outcomes. Run
 its [qualification command](../rsigma-antalya-runner/README.md#scheduled-replay-qualification)
 to verify the scheduling, source and output APIs together.
 
+The comparison controller also provides [finite SQL-read recovery](completeness.md#fixture-proof-limits)
+for its periodic and expired-late-input gaps. It retains the original incomplete
+receipts, verifies the final stored inventory and evaluates original event-time
+checkpoints against independent expected results. Its recovered evaluation receipts
+do not acknowledge publication of the resulting alerts. The literal-only switches
+preserve reproduction of the original scheduling gaps.
+
 ## What an acknowledgement establishes
 
 | Observation | Established | Not established by that observation alone |

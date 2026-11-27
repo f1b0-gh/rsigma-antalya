@@ -216,6 +216,10 @@ class CaseAudit:
                 selected.add(ordinal)
         return sorted(selected)
 
+    def sql_begin(self, step, asof, kind, delivered_rows):
+        for ordinal in self._eligible(asof, kind, delivered_rows):
+            self.begin('sql_evaluation', ordinal, f'q{step}', Operation.READ)
+
     def sql_completed(self, step, asof, kind, delivered_rows):
         attempt = f'q{step}'
         for ordinal in self._eligible(asof, kind, delivered_rows):
