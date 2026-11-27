@@ -222,3 +222,46 @@ local/performance-venv/bin/python experimental/sql-performance/run_iceberg_missi
 It checks full matching payloads and an empty window. All measured nonempty-file
 scans must retain query-log evidence of either decoded or pruned row groups;
 a query ID with no physical activity counters cannot qualify a campaign.
+
+## Iceberg access paths and shared scans
+
+These bounded experiments extend the generated-query fixture above. They require
+its query exporter, Docker and the optional `pyarrow==20.0.0` writer. Each command
+creates and cleans its own Antalya, RustFS and catalogue services. Run campaigns
+sequentially, without concurrent builds, and use a new output directory each time.
+
+```sh
+local/performance-venv/bin/python experimental/sql-performance/run_iceberg_access.py \
+  --exporter "$CURRENT_EXPORTER" --rows 262144 --samples 5 \
+  --output local/iceberg-access
+local/performance-venv/bin/python experimental/sql-performance/run_iceberg_pipeline.py \
+  --exporter "$CURRENT_EXPORTER" --samples 5 \
+  --output local/iceberg-pipeline
+```
+
+The access campaign compares contiguous ClickHouse-written files, contiguous and
+interleaved PyArrow files, and a day partition rewrite. It decodes the actual Avro
+manifest metrics by field ID, retains footer evidence, and checks complete event
+payloads for selective, empty and broader windows. Controls disable partition/file
+pruning, page filtering and Bloom filtering separately; additional controls vary
+remote read buffers and seek thresholds. Native point-query witnesses deliberately
+omit the runner's duplicate guard and are diagnostics only. Query-log counters
+must cover every timed query, including empty results whose files are all pruned.
+
+The pipeline campaign uses 65,536 events with a 256-byte payload, an 8,192-event
+window and two generated detection rules. The hot fixture copies the same data to
+MergeTree and substitutes only the physical source in the SQL; it is not a hot
+source-manifest restoration test. It compares full payloads, two-stage retrieval,
+separate/shared rule scans, and reused/fresh Python HTTP sessions. Every timed
+result includes the complete requested rows and, for batches, the rule ID. The
+candidate-first route deliberately bypasses source validation: a conflicting
+nonmatching duplicate must expose that shortcut as unsafe. It is never a
+production replacement. The shared scan is limited to flat detections with
+byte-identical source prefixes and settings; generalized correlations, mixed
+sources and authorization are outside its scope.
+
+Timers include all HTTP stages and JSON decoding; preparation, Rust SQL export,
+oracle validation and final ordering are excluded. The pooling comparison does
+not benchmark `ureq` against `reqwest`: the production Arrow route already uses
+pooled Hyper, with `reqwest` for control/catalogue calls. Results and promotion
+limits are described in [the optimization inventory](../../iceberg-optim.md).

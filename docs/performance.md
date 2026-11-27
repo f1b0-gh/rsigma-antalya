@@ -344,6 +344,9 @@ query-log counters, and eight deliberate conflict cases refuse as expected.
 These results qualify Parquet row-group pruning, not partition evolution,
 position/equality deletes, remote object-store latency or swarm execution. File
 metadata still returns four candidates; no file-level pruning gain is claimed.
+The separate [access-path audit](../iceberg-optim.md#access-path-audit-metrics-layout-and-transport)
+reproduces this limitation, identifies missing explicit zero null counts, and
+tests writer metrics, layout, reader settings, payload retrieval and shared scans.
 `read_rows` can count rows after Parquet filtering: use `ParquetReadRowGroups`,
 `ParquetPrunedRowGroups` and object-store counters to assess physical work.
 A 65,536-event full-span control retains all eight row groups; its latency varies

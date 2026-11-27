@@ -56,7 +56,9 @@ class Iceberg:
         except BaseException:
             self.__exit__();raise
 
-    def import_files(self,paths,table):
+    def import_files(self,paths,table,partition=None):
+        if partition not in (None, "day", "hour"):
+            raise ValueError("Unsupported fixture partition transform")
         self.names.append(self.loader)
         try:
             return command(['docker','run','--rm','--name',self.loader,'--network',self.services.prefix,
@@ -64,7 +66,8 @@ class Iceberg:
                 '-e','AWS_REGION=us-east-1','-e','AWS_ACCESS_KEY_ID=rsigmaprobe','-e','AWS_SECRET_ACCESS_KEY=rsigmaprobe-secret',
                 '-e','AWS_ENDPOINT_URL_S3=http://'+self.address(self.s3)+':9000',
                 '-v',str((self.output/'cli.yaml').resolve())+':/etc/ice/cli.yaml:ro',fixture.ICE_IMAGE,
-                '--config','/etc/ice/cli.yaml','insert','logs.'+table,'-p','--force-no-copy',*paths])
+                '--config','/etc/ice/cli.yaml','insert','logs.'+table,'-p',
+                *(['--partition',json.dumps([{'column':'ts','transform':partition}])] if partition else ['--force-no-copy']),*paths])
         finally:
             # --rm normally removes it; retain ownership if a timed-out process left it behind.
             state=subprocess.run(['docker','inspect',self.loader],capture_output=True,timeout=10)

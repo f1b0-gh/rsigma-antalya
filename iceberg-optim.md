@@ -40,7 +40,7 @@ Selective detection decodes **one instead of 116 Parquet row groups**, reduces S
 read-buffer bytes **32.72 to 4.20 MB**, and reduces S3 read requests **14 to 11**.
 **All four files remain candidates.** These counters establish row-group pruning;
 they do not establish a file-level pruning improvement or explain every remaining
-millisecond. Establishing why those files survive is the first audit priority.
+millisecond. The access-path audit below explains this fixture limitation.
 
 All 160 timed executions pass complete-output admission. Snapshot-append controls
 retain the pinned results, and eight deliberate conflicting-identity cases refuse.
@@ -53,6 +53,172 @@ remote-S3 measurements. The larger-window case covers 6.25% of the million-event
 dataset. A separate 65,536-event full-span control retains all its row groups and
 does not establish a broad-scan speedup. Gains from different cohorts must not be
 added together. See [measurements and limits](docs/performance.md#iceberg-source-window-pruning).
+
+## Access-path audit: metrics, layout and transport
+
+The separate access-path fixture contains 262,144 events, one per second, with a
+256-byte payload in addition to the event fields. It compares four physical
+layouts on the same logical events: ClickHouse-written contiguous files,
+PyArrow-written contiguous files, PyArrow-written interleaved files, and a day
+partition rewrite of the contiguous PyArrow files. Each initial layout has four
+files and 32 row groups; the day rewrite has seven files. This is a different
+cohort from the million-event baseline above; do not combine their timings.
+The server remains limited to 4 GiB/two CPUs and generated queries to
+512 MiB/two threads/30 seconds. Query, condition, uncompressed and filesystem
+caches are disabled; metadata and OS caches can be warm. Other host workloads
+remain active. These are local-S3 diagnostics, not remote-S3 or cold-cache tests.
+
+### Why four files survived
+
+The original writer supplies valid, disjoint timestamp lower/upper bounds but
+omits `null_count` in Parquet and the resulting Iceberg field metrics. The
+`ts` field is required and its field ID and signed microsecond bounds are valid.
+The min/max pruning implementation referenced by this engine's build metadata
+requires an explicit zero null count before excluding a file. Requiredness alone
+does not satisfy that check. Native and literal timestamp predicates reproduce
+the same four surviving files, so generated parameter syntax is not the cause.
+See the pinned [manifest pruning implementation](https://github.com/Altinity/ClickHouse/blob/bc7f520bc366fac69d3ff7323fecc35197a9b2c6/src/Storages/ObjectStorage/DataLakes/Iceberg/ManifestFilesPruning.cpp).
+
+PyArrow 20 writes explicit zero null counts for these same required fields; the
+importer preserves them in the manifests. On the contiguous layout, Antalya
+then prunes three of four files and reads one row group. Disabling
+`use_iceberg_partition_pruning` on those **same unpartitioned files** restores
+four candidates and eleven S3 read requests instead of five. On this build the
+setting gates file min/max pruning too. The similarly named
+`allow_experimental_iceberg_read_optimization` is not an equivalent control.
+
+The corrective action belongs at the writer/importer boundary: preserve valid
+bounds, field IDs and observed null counts. Verify existing files and rewrite
+where necessary. Do not fabricate zero null counts for unknown or nullable data.
+Changing writers also changes encoding and physical layout, so a writer-to-writer
+latency difference cannot be attributed solely to that metric.
+
+### Layout and reader results
+
+Two fresh sessions, two warmups and five rotating samples per route give these
+client medians, including HTTP and JSON decoding. The selective window covers
+512 seconds; the broader window covers the first 65,536 events (25%). Every
+execution checks the complete matching payloads, not only counts.
+
+| Layout | Selective ms A / B | Broader ms A / B | Selective candidate files / decoded groups |
+|---|---:|---:|---:|
+| ClickHouse contiguous, missing null counts | 141.86 / 134.69 | 549.54 / 607.84 | 4 / 1 |
+| PyArrow contiguous, explicit zero null counts | 111.81 / 106.22 | 510.79 / 576.26 | 1 / 1 |
+| PyArrow interleaved | 171.46 / 170.63 | 491.90 / 622.42 | 4 / 4 |
+| Day rewrite of PyArrow contiguous files | 95.25 / 98.87 | 537.99 / 562.14 | 1 / 1 |
+
+Within the same contiguous PyArrow snapshot, disabling file pruning changes the
+selective reader-control medians from **104.51 to 125.37 ms** in A and **109.53 to
+138.18 ms** in B. Sorted versus interleaved files demonstrate the benefit of
+reducing time overlap. There is no consistent broader-window advantage across
+layouts. The day rewrite changes file/group sizes and writer behavior as well
+as partitioning; its recorded exclusions are `IcebergMinMaxIndexPrunedFiles`,
+so this does not isolate a partition-transform speedup. Preparation takes
+21–29 seconds for the initial layouts and an additional 32–46 seconds for the
+day rewrite, excluding service startup; these are fixture costs, not ingestion
+throughput estimates. Partition evolution, multiple tenants and delete files
+remain unqualified.
+
+Page indexes are present. Disabling page filtering increases the contiguous
+PyArrow selective `ParquetRowsFilterExpression` counter from 2,048 to 16,384,
+but leaves S3 bytes and requests unchanged. These are filter-work counters,
+not unique event counts. ClickHouse-written files also contain Bloom filters.
+For a native equality witness on a high-cardinality hash, enabling them reduces
+`ParquetDecodingTasks` from 144 to 50 while all eight groups remain counted as
+read. S3 bytes are unchanged and medians are **109.68 ms enabled versus 107.80 ms
+disabled** in that session. The generated rule still performs its full canonical
+identity check: its 453.74 ms result cannot be replaced by that 109.68 ms witness
+without proving the same refusal behavior. PyArrow files have no Bloom filters
+in this fixture. Presence and reduced decoding do not establish a latency win.
+
+The additional buffer controls in session B expose substantial over-reading:
+
+| Contiguous PyArrow, selective | S3 buffer bytes | S3 read requests | Median ms |
+|---|---:|---:|---:|
+| Default | 3,293,966 | 5 | 109.53 |
+| 64 KiB remote buffer and seek threshold | 187,755 | 8 | 121.41 |
+
+On the broader window, the same smaller-buffer combination changes **531.97 to
+738.74 ms**, with requests increasing from 5 to 21. The ClickHouse-written
+layout also slows on its broader control (526.45 to 596.14 ms). Smaller reads
+therefore remain an experiment, not a default. Disabling remote prefetch reduces
+selective requests and has a promising single-session result, but lacks a
+broader-window and remote-S3 qualification. Footer size changes do not reduce
+bytes in these warm metadata-cache runs. Keep the existing page/Bloom defaults;
+no new global reader setting is promoted by this audit.
+
+### Payload retrieval and shared scans
+
+A separate 65,536-event fixture uses an 8,192-event window, the same 256-byte
+payload, a pinned Iceberg snapshot and an identical hot MergeTree copy ordered
+by `(tenant, ts, id)`. The hot SQL is a physical-source substitution witness,
+not a restored runner source manifest. Two fresh sessions each use two warmups
+and five rotating samples; all requested event fields are returned.
+
+| Route | Iceberg ms A / B | Hot ms A / B |
+|---|---:|---:|
+| One rule, full payload | 164.45 / 153.95 | 79.90 / 100.63 |
+| One rule, validated candidates then payload lookup | 242.62 / 234.00 | 108.05 / 108.50 |
+| Two rules, separate scans | 472.56 / 477.52 | 286.65 / 299.55 |
+| Two rules, shared scan | 312.50 / 314.72 | 243.75 / 236.58 |
+
+The two-stage route includes both HTTP queries. Its first stage must still read
+the fields needed for canonical duplicate validation, so it adds a lookup without
+removing that work. An additional candidate-first shortcut filters on the rule
+before validation. A contradictory duplicate outside that rule is then silently
+accepted: this route is rejected for promotion regardless of its latency.
+Full, validated two-stage and shared routes all refuse that duplicate in both
+sessions (six expected refusals).
+
+The shared prototype retains the generated source prefix and evaluates two flat
+detection predicates in one scan, returning each match with its rule ID. Physical
+counters confirm reuse: Iceberg reads two groups/6.59 MB/ten S3 requests for
+separate scans versus one group/3.29 MB/five requests for the shared scan. Hot
+reads two marks/16,384 rows versus one mark/8,192 rows. This is a **33.9–34.1%**
+Iceberg and **15.0–21.0%** hot batch latency reduction for these two rules.
+
+The implementation is retained in the experimental harness, not installed as a
+general runner batch API. Promotion needs compatible source/snapshot/tenant/window
+and settings grouping, overlap/multiplicity controls, bounded output expansion,
+authorization and correlation coverage. The prototype rejects different source
+prefixes or settings and accepts only its narrow generated detection SQL shape.
+The exact identity check remains necessary unless a separately qualified source
+contract establishes equivalent integrity before rule filtering.
+
+### Transport ownership
+
+The runner's Antalya route already uses asynchronous clients: `antalya-rs`
+provides pooled `reqwest` for Antalya control HTTP and `clickhouse::Client` backed
+by a pooled Hyper client for Arrow query responses. The runner's `Catalogs` owns
+a separate pooled `reqwest` client for catalogue HTTP. The upstream CLI's `ureq` calls
+serve schema/status/reload/visibility/metrics utilities. Replacing those calls
+with `reqwest` would not change hot or Iceberg query execution.
+
+The HTTP diagnostic therefore compares reused and fresh Python `requests`
+sessions on identical generated queries and full JSON responses. It measures
+session lifecycle, including fresh session/client construction and session close,
+not Rust library performance, Arrow decoding or bounded
+concurrent runner throughput. A Rust transport replacement is not justified by
+this audit; production concurrency, connection limits, cancellation and decoding
+need their own measurements if transport remains significant.
+
+The Python pooling probe gives these client medians (sessions A / B):
+
+| Tier | Reused session, ms | Fresh session per query, ms |
+|---|---:|---:|
+| Iceberg | 179.33 / 179.59 | 170.78 / 156.39 |
+| Hot | 78.03 / 76.34 | 81.67 / 82.83 |
+
+Compare these with each query's server duration, not with a separate timing series.
+In session A the median client-minus-server gap is 6.33/6.56 ms on Iceberg and
+4.27/7.67 ms on hot (reused/fresh). Server variation dominates the Iceberg
+comparison. These five-sample local HTTP series do not establish a production
+throughput gain, TLS behavior or a reason to change the Rust query transport.
+
+Across both layout sessions and both pipeline sessions, 450 timed results pass
+full-output admission, with query-log counter coverage. The broader buffer and
+point/Bloom diagnostics occur only in the second layout session and are not
+independent replicated speedup claims. No new Elasticsearch ratio is inferred.
 
 ## Priorities and status
 
@@ -75,8 +241,8 @@ what is skipped at each level rather than treating all of them as one feature.
 
 | ID | Priority | Opportunity | Investigation and admission condition |
 |---|---|---|---|
-| I01 | P0 | Iceberg file metrics | Inspect `lower_bounds`, `upper_bounds`, value/null counts and field-ID bindings for the actual files. Determine whether their bounds exclude the scan window and whether the reader uses them before opening Parquet data. |
-| I02 | P0 | Writer/importer statistics quality | Trace metrics from the writer through import and manifests. Distinguish absent, truncated, overly broad and unused bounds. Configure useful metrics without assuming that every column needs full statistics. |
+| I01 | P0 | Iceberg file metrics | Missing explicit zero null counts identified in the fixture; see the access-path audit above. Inspect `lower_bounds`, `upper_bounds`, value/null counts and field-ID bindings for the actual files. Determine whether their bounds exclude the scan window and whether the reader uses them before opening Parquet data. |
+| I02 | P0 | Writer/importer statistics quality | PyArrow/importer control preserves zero null counts and enables file pruning; production writer qualification remains open. Trace metrics from the writer through import and manifests. Distinguish absent, truncated, overly broad and unused bounds. Configure useful metrics without assuming that every column needs full statistics. |
 | I03 | P0 | Partition pruning | Test time partitions and, where justified, tenant/source partitioning. Verify transforms, time zones, negative timestamps, partition evolution and engine support. Avoid excessive partition cardinality. |
 | I04 | P0 | Manifest pruning | Test whether manifest-list partition summaries can avoid reading manifests. Count metadata requests and bytes separately from data reads. |
 | I05 | P0 | Parquet row-group min/max | Native time bounds already help. Extend qualification to other admissible filters and mapped columns, preserving source and rule semantics. |
@@ -103,7 +269,7 @@ statistics. Measure write, maintenance and storage costs alongside query savings
 
 | ID | Priority | Opportunity | Investigation and admission condition |
 |---|---|---|---|
-| L01 | P0 | Sort at write time | Compare time/tenant/source and tenant/source/time orders against actual workloads. Narrow file and group bounds should translate into fewer reads. |
+| L01 | P0 | Sort at write time | Contiguous/interleaved fixture measured; no universal layout promoted. Compare time/tenant/source and tenant/source/time orders against actual workloads. Narrow file and group bounds should translate into fewer reads. |
 | L02 | P0 | Reduce time overlap between files | Avoid having every file span the entire queried period. Quantify overlap and surviving files for narrow and broad windows. |
 | L03 | P1 | File sizing | Balance small-file metadata/request overhead against excessive read amplification from large files. Do not choose a universal file size without measurement. |
 | L04 | P1 | Row-group and page sizing | Reduce selective-read amplification while charging extra metadata, compression loss and broad-scan costs. |
@@ -144,7 +310,7 @@ to reintroduce those changes as new gains. See [current optimizations](docs/opti
 |---|---|---|---|
 | Q01 | P0 | Remove expressions hiding physical columns | Extend qualified native predicates and removable identity casts. Confirm folding and pruning in the executed plan; shorter SQL alone is insufficient. |
 | Q02 | P0 | Reduce columns actually read | Separate filter, identity, duplicate-validation and evidence requirements. Dropping fields from the exact canonical duplicate comparison changes the contract. |
-| Q03 | P1 | Share scans across rules | Batch compatible rules by source, snapshot, tenant, window and data contract. Measure complete batch throughput as well as individual latency. |
+| Q03 | P1 | Share scans across rules | Two-rule prototype halves physical scans in hot and Iceberg; generalized runner promotion remains open. Batch compatible rules by source, snapshot, tenant, window and data contract. Measure complete batch throughput as well as individual latency. |
 | Q04 | P1 | Share extraction and normalization | Decode common fields once when the executed plan really reuses the result. A CTE does not itself prove materialization or reuse. |
 | Q05 | P1 | Common candidate prefilter | Reject events that cannot satisfy any participating rule. Preserve conservative coverage and required identity refusals. |
 | Q06 | P1 | Two-stage execution | Select candidates, then retrieve full payloads and proofs. Include both stages, snapshot binding and transfer costs in the clock. |
