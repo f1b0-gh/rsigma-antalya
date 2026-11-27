@@ -93,6 +93,17 @@ where necessary. Do not fabricate zero null counts for unknown or nullable data.
 Changing writers also changes encoding and physical layout, so a writer-to-writer
 latency difference cannot be attributed solely to that metric.
 
+Two further writer controls rule out shortcuts on the pinned engine. Setting
+`output_format_parquet_use_custom_encoder=0` still produces absent timestamp
+null counts and four surviving file candidates. The generated detection and
+correlation queries retain their complete outputs across 45 timed checks, but
+this setting does not repair file pruning. Making the timestamp nullable with
+`toNullable(ts)` does produce an observed zero null count; however, the resulting
+`Nullable(DateTime64(...))` schema is refused by the runner's flat-source contract.
+It is not an admissible replacement for the required timestamp. Preserve that
+refusal: fix statistics while retaining the schema contract, or qualify a reader
+change that uses requiredness correctly. Neither writer shortcut is promoted.
+
 ### Layout and reader results
 
 Two fresh sessions, two warmups and five rotating samples per route give these
