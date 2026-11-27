@@ -10,7 +10,7 @@ from contract import DeliveryLedger, canonical_json, compare_rows, execution_con
 from audit import CaseAudit
 from failures import FailureContext, Operation, ProtocolFailure, from_exception
 from normalization import digest, normalize
-from run import assess_coverage, canonical_daemon, canonical_sql, fixture, sql, write
+from run import assess_coverage, canonical_daemon, canonical_sql, fixture, recover_late_window, sql, write
 from runtime import Daemon, command, http, json_response
 from scenarios import ACCESS, COUNT, Scenario, aggregate
 
@@ -142,6 +142,7 @@ def run_window_case(args, endpoint, token, name, definition, report):
             write(directory / f'query-{step}-request.json', request)
             context = FailureContext('sql_evaluation', attempt_id=f'q{step}', operation=Operation.READ)
             try:
+                audit.sql_begin(step, base + offset, 'correlation', delivered)
                 raw = command([args.query], directory / f'query-{step}',
                               stdin=json.dumps(request).encode(), timeout=90, context=context)
                 actual = canonical_sql(json_response(raw, context), SCENARIO, rows)
@@ -162,6 +163,12 @@ def run_window_case(args, endpoint, token, name, definition, report):
         case['daemon_rows'] = trace
         case['comparison'] = compare_case(name, trace, sql_rows, restored_entries)
         expected_missing = [audit.raw_id(1)] if name == 'late-outside-window' else []
+        case['initial_coverage_check'] = assess_coverage(audit.report(), expected_missing)
+        if (expected_missing and not getattr(args, 'literal_windows', False)
+                and case['initial_coverage_check']['matched'] and case['comparison']['matched']):
+            case['recovery'] = recover_late_window(args, endpoint, token, database, SCENARIO,
+                                                  base, rows, delivered, audit)
+            expected_missing = []
         case['coverage_check'] = assess_coverage(audit.report(), expected_missing)
         case['all_data_processed'] = case['coverage_check']['all_data_processed']
         case['matched'] = case['comparison']['matched'] and case['coverage_check']['matched']
@@ -207,6 +214,8 @@ def campaign(args, report):
     report['upstream_lock_sha256'] = digest(Path(__file__).resolve().parents[2] / 'upstream.lock.json')
     report['time_policy'] = TIME_POLICY
     report['scope'] = 'three finite window cases; graceful restore; no capacity or crash-durability claim'
+    report['recovery_policy'] = ('literal windows only' if args.literal_windows
+                                 else 'verified original-event-time recovery for expired late input')
     for name, definition in CASES.items():
         run_window_case(args, endpoint, token, name, definition, report)
     report['summary'] = {
@@ -214,6 +223,7 @@ def campaign(args, report):
         'passed': sum(case['matched'] for case in report['cases']),
         'failed': sum(not case['matched'] for case in report['cases']),
         'cases_with_coverage_gaps': sum(not case['coverage']['all_successful'] for case in report['cases']),
+        'cases_recovered': sum('recovery' in case and case['recovery']['matched'] for case in report['cases']),
         'expected_refusals': 0, 'ignored': 0, 'unavailable': 0,
     }
     report['all_data_processed'] = report['summary']['cases_with_coverage_gaps'] == 0
@@ -224,9 +234,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ('normalizr', 'rsigma', 'query', 'output'):
         parser.add_argument('--' + flag, type=lambda value: Path(value).resolve(), required=True)
+    parser.add_argument('--literal-windows', action='store_true',
+                        help='retain the original expired late-input coverage gap without recovery')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    report = {'schema': 'pipeline-window-boundaries/3', 'cases': [], 'status': 'running'}
+    report = {'schema': 'pipeline-window-boundaries/4', 'cases': [], 'status': 'running'}
     try:
         result = campaign(args, report)
         report['status'] = ('passed' if report['all_data_processed'] else 'qualified_with_coverage_gaps') if result == 0 else 'failed'

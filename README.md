@@ -35,6 +35,10 @@ by default; select `distinct_mode=exact` for exact cardinality.
 Coverage remains incomplete, particularly for some runtime attributes, incremental
 state and arbitrary late arrivals. See the [rule support matrix](docs/rule-support.md),
 [execution contract](docs/execution-contract.md) and [qualification limits](docs/known-issues.md).
+For event-evaluation deployments, see [daemon operations](docs/daemon-operations.md)
+for HTTP admission, supervision, checkpointing and optional transport checks.
+The [Sigma registry proposal](sigma-registry.md) describes Git-managed rule
+packages, ATT&CK Detection Strategies and pipeline-specific exceptions.
 
 ## Performance comparison
 

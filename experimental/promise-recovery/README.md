@@ -23,12 +23,15 @@ problems.
 
 ## Run
 
-Python 3.11 or later, a daemon-enabled rsigma executable, and a compatible
-lo-promise server executable are required. The harness has no third-party Python
+Python 3.11 or later and a daemon-enabled rsigma executable are required. The
+default full comparison also requires a compatible lo-promise server executable.
+The harness has no third-party Python
 dependencies and performs no builds or downloads. This applies to `compare.py`
 and the unit tests; the S3 runner additionally requires boto3. On Unix, it launches servers
 on loopback ports, sends SIGKILL at explicit boundaries, and uses SIGINT for
 graceful shutdown. Use disposable local evidence directories.
+Graceful shutdown has a five-second deadline. Exceeding it kills and reaps the
+process and fails the campaign, even if its earlier effects were observed.
 
 ```sh
 python3 experimental/promise-recovery/compare.py \
@@ -38,11 +41,24 @@ python3 experimental/promise-recovery/compare.py \
 ```
 
 The work directory must not exist. It retains process logs, SQLite databases,
-SlateDB objects, emitted alerts, and `report.json`. The report identifies both
+SlateDB objects, emitted alerts, and `report.json`. The report identifies selected
 executables and the rule fixture by SHA-256; these hashes identify the tested
 artifacts, not their source revision. Build provenance remains the caller's
 responsibility. An incompatible API or failed observation fails the run rather
 than silently skipping a scenario.
+
+To qualify only the daemon's SQLite process-crash boundaries, without a Promise
+service, select the explicit profile:
+
+```sh
+python3 experimental/promise-recovery/compare.py --profile sqlite \
+  --rsigma-bin /absolute/path/to/rsigma \
+  --work-dir local/promise-recovery/sqlite-001
+```
+
+The default `full` profile still requires `--promise-bin`. Reports separate
+requested and completed profiles; a successful `sqlite` report does not include
+Promise replay or S3 publication. A missing binary fails the selected campaign.
 
 Focused harness regression checks run without servers:
 
@@ -75,6 +91,7 @@ to confirm evaluation before stopping rsigma.
 | SQLite, kill after a checkpoint containing the input | Restart retains one entry |
 | SQLite, graceful shutdown | Restart retains one entry |
 | SQLite, submit the same source ID again after restart | Count increases to two; HTTP ingestion does not deduplicate that field |
+| SQLite, reopen a saved checkpoint with a changed source generation | Old state is refused with a source-identity diagnostic; zero entries are restored |
 | Promise, retry creation with the same ID and payload | Original record is returned |
 | Promise, same ID with different payload | Adapter refuses the conflicting input |
 | Kill both servers after retained input was evaluated | Promise retains the original input; replay rebuilds one entry in fresh rsigma |
@@ -84,6 +101,10 @@ SQLite inspection is read-only. The first scenario checks that no checkpoint
 exists; the second waits until the actual saved window contains the input. It
 does not infer persistence from elapsed time. The one-second save interval is
 used only for the periodic checkpoint scenario; the others use one hour.
+Each SQLite fixture declares a stable namespace, stream and generation across
+restarts. The current snapshot contract refuses unbound input sources, even when
+the database and rule paths match. The changed-generation control verifies the
+specific refusal reason in the daemon log, as well as the empty live state.
 
 The journal stores canonical event JSON in the Promise's `param.data`, keyed by
 `rsigma:<source_id>`, with a fixed timeout in 2100. The service's duplicate-create

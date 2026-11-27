@@ -4,17 +4,29 @@ use super::*;
 #[ignore = "requires Antalya + Iceberg fixtures with RSIGMA_ICEBERG_NATIVE=1"]
 async fn tagged_native_json_executes_through_iceberg_snapshots_and_hot_overlap() -> Result<(), Error>
 {
-    native_snapshots(false).await
+    native_snapshots(false, false).await
 }
 
 #[tokio::test]
 #[ignore = "requires Antalya + Iceberg fixtures with RSIGMA_ICEBERG_MAPPING=1"]
 async fn mapped_native_json_executes_through_iceberg_snapshots_and_hot_overlap() -> Result<(), Error>
 {
-    native_snapshots(true).await
+    native_snapshots(true, false).await
 }
 
-async fn native_snapshots(mapped: bool) -> Result<(), Error> {
+#[tokio::test]
+#[ignore = "requires Antalya + Iceberg fixtures with RSIGMA_ICEBERG_NATIVE=1"]
+async fn decoded_strings_keep_old_new_old_snapshots_and_hot_overlap() -> Result<(), Error> {
+    native_snapshots(false, true).await
+}
+
+#[tokio::test]
+#[ignore = "requires Antalya + Iceberg fixtures with RSIGMA_ICEBERG_MAPPING=1"]
+async fn decoded_strings_keep_mapped_old_new_old_snapshots_and_hot_overlap() -> Result<(), Error> {
+    native_snapshots(true, true).await
+}
+
+async fn native_snapshots(mapped: bool, scalar: bool) -> Result<(), Error> {
     let mut bytes = Vec::new();
     std::fs::File::open(std::env::var("RSIGMA_ICEBERG_METADATA")?)?
         .take(524289)
@@ -101,14 +113,28 @@ async fn native_snapshots(mapped: bool) -> Result<(), Error> {
     let contract = rsigma_data::Contract::from_json(include_bytes!(
         "../../../rsigma-data/examples/native-contract.json"
     ))?;
-    let rules = rsigma_parser::parse_sigma_yaml(
-        "title: native\nname: native\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {category: test}\ndetection: {sel: ['-0.0'], condition: sel}\n---\ntitle: count\ngenerate: true\nid: 22222222-2222-4222-8222-222222222222\ncorrelation: {type: event_count, rules: [native], window: tumbling, timespan: 10s, condition: {gte: 1}}\n",
-    )?;
+    let selection = if scalar {
+        "{S|startswith: '2026-11-25'}"
+    } else {
+        "['-0.0']"
+    };
+    let rules = rsigma_parser::parse_sigma_yaml(&format!(
+        "title: native\nname: native\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {{category: test}}\ndetection: {{sel: {selection}, condition: sel}}\n---\ntitle: count\ngenerate: true\nid: 22222222-2222-4222-8222-222222222222\ncorrelation: {{type: event_count, rules: [native], window: tumbling, timespan: 10s, condition: {{gte: 1}}}}\n",
+    ))?;
     let window = ScanWindow::new(0, 10_000_000, 10_000_000)?;
-    for (snapshot, expected) in [
-        (original_snapshot, vec!["0"]),
-        (current_snapshot, vec!["0", "3"]),
-    ] {
+    let snapshots = if scalar {
+        vec![
+            (original_snapshot, vec!["0", "1"]),
+            (current_snapshot, vec!["0", "1", "3"]),
+            (original_snapshot, vec!["0", "1"]),
+        ]
+    } else {
+        vec![
+            (original_snapshot, vec!["0"]),
+            (current_snapshot, vec!["0", "3"]),
+        ]
+    };
+    for (snapshot, expected) in snapshots {
         for overlap in [false, true] {
             let mut specs = vec![map(
                 SourceSpec::new(
@@ -147,6 +173,13 @@ async fn native_snapshots(mapped: bool) -> Result<(), Error> {
                 &contract, &rules, &source, window,
             )?;
             assert_eq!(qualified.queries.len(), 2);
+            if scalar {
+                assert!(qualified.queries.iter().all(|query| {
+                    query
+                        .sql()
+                        .contains("JSONExtractString(__rsigma_original, 'S')")
+                }));
+            }
             // Restore the saved physical metadata and snapshot before execution.
             let saved = qualified.queries[0]
                 .source_manifest()

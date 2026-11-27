@@ -14,6 +14,8 @@ import time
 import urllib.error
 import urllib.request
 
+SHUTDOWN_TIMEOUT_SECONDS = 5
+
 
 class ExperimentError(Exception):
     """A failed experiment precondition or observation."""
@@ -129,7 +131,7 @@ class Process:
             self.raise_exit(result, "before requested stop")
         self.child.send_signal(signal.SIGKILL if hard else signal.SIGINT)
         try:
-            result = self.child.wait(timeout=20)
+            result = self.child.wait(timeout=SHUTDOWN_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired as error:
             self.child.kill()
             self.child.wait()
@@ -165,7 +167,10 @@ class Rsigma:
                         "--input", "http", "--api-addr", self.base.removeprefix("http://"),
                         "--timestamp-field", "timestamp", "--output", f"file://{self.output}"]
         if database:
-            self.command += ["--state-db", str(self.db), "--state-save-interval", str(interval)]
+            self.command += ["--state-db", str(self.db), "--state-save-interval", str(interval),
+                             "--state-source-namespace", "recovery-fixture",
+                             "--state-source-stream", name,
+                             "--state-source-generation", root.name]
 
     def process(self):
         return Process(self.command, self.directory, self.directory / "daemon.log",
@@ -257,12 +262,11 @@ class Promise:
         return json.loads(record["param"]["data"])
 
 
-def run(rsigma_binary, promise_binary, root, observations=None):
+def run_sqlite(rsigma_binary, root, observations=None):
     from failure_support import set_context
 
     now = int(time.time())
     first = {"source_id": "one", "kind": "recovery", "host": "fixture", "timestamp": now}
-    second = dict(first, source_id="two", timestamp=now + 1)
     observations = {} if observations is None else observations
     set_context(stage="sqlite.before_checkpoint", occurrence_id="one")
 
@@ -295,6 +299,36 @@ def run(rsigma_binary, promise_binary, root, observations=None):
         require("graceful snapshot recovery", graceful.entries(), 1)
         graceful.ingest(first, 2)
         observations["sqlite_duplicate_source_id_entries"] = graceful.entries()
+
+    set_context(stage="sqlite.changed_generation")
+    changed = Rsigma(rsigma_binary, root, "sqlite-generation", database=True)
+    with changed.process():
+        changed.ingest(first, 1)
+    require("saved generation has one input", changed.saved_entries(), 1)
+    generation_index = changed.command.index("--state-source-generation") + 1
+    changed.command[generation_index] += "-replacement"
+    with changed.process():
+        observations["sqlite_changed_generation_entries"] = changed.entries()
+        require("changed generation cannot restore old input", changed.entries(), 0)
+    rejected = [record["fields"].get("error")
+                for line in (changed.directory / "daemon.log").read_text().splitlines() if line
+                for record in [json.loads(line)]
+                if record.get("fields", {}).get("message") ==
+                "Correlation snapshot rejected, starting with fresh state"]
+    require("generation refusal is source-specific", rejected,
+            ["snapshot source differs from the loaded source identity"])
+    observations["sqlite_changed_generation_refusal"] = rejected[0]
+    return observations
+
+
+def run(rsigma_binary, promise_binary, root, observations=None, completed_profiles=None):
+    from failure_support import set_context
+
+    observations = run_sqlite(rsigma_binary, root, observations)
+    completed_profiles = [] if completed_profiles is None else completed_profiles
+    completed_profiles.append("sqlite")
+    first = {"source_id": "one", "kind": "recovery", "host": "fixture", "timestamp": int(time.time())}
+    second = dict(first, source_id="two", timestamp=first["timestamp"] + 1)
 
     set_context(stage="promise.input_replay")
     durable = Promise(promise_binary, root)
@@ -335,6 +369,7 @@ def run(rsigma_binary, promise_binary, root, observations=None):
         require("replay duplicates correlation output", len(replay.alerts()), before + 1)
         require_replayed_alerts(first_alerts, replay.alerts())
         observations["promise_replayed_alert_payload_equal"] = True
+    completed_profiles.append("promise")
     return observations
 
 
@@ -357,18 +392,31 @@ def main():
     set_context(stage="checkpoint_recovery")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rsigma-bin", type=Path, required=True)
-    parser.add_argument("--promise-bin", type=Path, required=True)
+    parser.add_argument("--promise-bin", type=Path)
+    parser.add_argument("--profile", choices=("full", "sqlite"), default="full",
+                        help="full comparison (default), or only the SQLite crash boundaries")
     parser.add_argument("--work-dir", type=Path, required=True,
                         help="new evidence directory (use ignored local/promise-recovery/RUN)")
     args = parser.parse_args()
+    if args.profile == "full" and args.promise_bin is None:
+        parser.error("--promise-bin is required for the full comparison")
     root = args.work_dir.resolve()
     root.mkdir(parents=True, exist_ok=False)
-    report = {"scope": "local process crash; two-event bounded replay", "observations": {}}
+    report = {"scope": "local process crash; bounded fixture inputs",
+              "requested_profiles": ["sqlite", "promise"] if args.profile == "full" else ["sqlite"],
+              "completed_profiles": [],
+              "shutdown_timeout_seconds": SHUTDOWN_TIMEOUT_SECONDS,
+              "observations": {}}
     try:
-        report["binaries"] = {"rsigma": identity(args.rsigma_bin.resolve()),
-                              "lo_promise": identity(args.promise_bin.resolve())}
+        report["binaries"] = {"rsigma": identity(args.rsigma_bin.resolve())}
         report["fixture"] = identity(Path(__file__).with_name("rules.yml"))
-        run(args.rsigma_bin.resolve(), args.promise_bin.resolve(), root, report["observations"])
+        if args.profile == "full":
+            report["binaries"]["lo_promise"] = identity(args.promise_bin.resolve())
+            run(args.rsigma_bin.resolve(), args.promise_bin.resolve(), root,
+                report["observations"], report["completed_profiles"])
+        else:
+            run_sqlite(args.rsigma_bin.resolve(), root, report["observations"])
+            report["completed_profiles"].append("sqlite")
         report["status"] = "passed"
     except BaseException as error:
         fail_report(report, error)
