@@ -50,10 +50,11 @@ workload has two warmups and seven rotating samples per admitted route.
 Query/request/condition and filesystem caches are disabled; warm metadata and OS
 caches are allowed. This is not a cold-cache or remote-cloud benchmark.
 
-Both Iceberg routes specify the same snapshot. The pin binds its metadata JSON
-explicitly; the catalogue route resolves it through DataLakeCatalog. Every timed
-Iceberg query reads **16 files and 128 Parquet row groups**. The pin has **32 S3
-read requests and no engine REST table-metadata lookup**; the catalogue route has
+Both Iceberg routes specify the same snapshot. **Iceberg** binds its metadata
+JSON explicitly; **Iceberg catalog** resolves it through the REST catalogue
+using DataLakeCatalog. Every timed Iceberg query reads **16 files and 128 Parquet
+row groups**. The Iceberg route has **32 S3 read requests and no engine REST
+table-metadata lookup**; Iceberg catalog has
 **34 S3 read requests and one lookup**. These are per-query counts verified in
 both sessions. All files and row groups are read: this fixture does not measure
 selective time pruning. Iceberg's reported `read_rows` is 500,000 after filtering,
@@ -87,9 +88,9 @@ representations, not total deployment footprints. Iceberg is slower than hot and
 the admitted Elasticsearch references for these broad scans. Explicit metadata
 binding removes the per-query engine catalogue lookup, but does not remove S3
 and Parquet work or improve every measured latency: approximate distinct in
-session B is slightly slower through the pin. Host CPU pressure and raw samples
-are retained; two sessions do not establish a universal engine ranking or
-production tail latency.
+session B is slightly slower through the direct Iceberg route. Host CPU pressure
+and raw samples are retained; two sessions do not establish a universal engine
+ranking or production tail latency.
 
 SQL/settings, fixture and dependency hashes, converter build provenance,
 manifest metrics, physical counters, raw samples, storage/preparation costs and

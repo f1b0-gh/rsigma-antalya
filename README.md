@@ -42,7 +42,7 @@ Same **1 million events**, **4 GiB / 2 CPUs per query engine**. Query medians in
 **milliseconds, sessions A / B**, including HTTP/JSON. Iceberg scans all 16 files
 on local S3.
 
-| Workload | RSigma hot | RSigma Iceberg pin | RSigma Iceberg catalogue | pySigma hot | pySigma ES\|QL | pySigma Lucene |
+| Workload | RSigma hot | RSigma Iceberg | RSigma Iceberg catalog | pySigma hot | pySigma ES\|QL | pySigma Lucene |
 |---|---:|---:|---:|---:|---:|---:|
 | Substring detection | 42.05 / 33.12 | 133.94 / 141.14 | 181.24 / 176.25 | 70.19 / 63.41 | 52.87 / 44.00 | 18.26 / 15.95 |
 | Event count | 111.43 / 137.47 | 192.28 / 225.56 | 245.92 / 275.54 | — | 138.72 / 176.70 | — |
