@@ -35,3 +35,47 @@ cargo test --locked --offline -p ecspect-sdk-core --features analytics \
 
 The complete SDK suite additionally requires `ECSPECT_NATIVE_CATALOGUE` to name
 the native catalogue root for selected-projection integration tests.
+
+## Explicit clustering
+
+Apply `0002-bounded-time-clustering.patch` **after** the statistics patch.
+`clustering-baseline.json` records the required intermediate writer hash, new
+files and final hashes. As with the first patch, check hashes and use a dry run
+before applying; do not overwrite a changed staging checkout.
+
+`parquet_native::clustering::ClusteringPolicy` produces a permutation of immutable
+row indices grouped into files. Supply event microseconds from the host's
+qualified clock mapping, separately for each source/tenant. Sorting is by time
+then original ordinal, preserving repeated timestamps and all late rows. Optional
+epoch-aligned time bands use signed floor division, including before 1970.
+
+```rust
+use ecspect_sdk_core::parquet_native::clustering::{ClusterError, ClusteringPolicy};
+
+fn example(event_micros: &[i64]) -> Result<Vec<Vec<usize>>, ClusterError> {
+    let layout = ClusteringPolicy::new(4096, Some(3_600_000_000))?
+        .plan(event_micros)?;
+    Ok(layout.files().map(|indices| indices.to_vec()).collect())
+}
+```
+
+For each returned slice, pass the corresponding original documents to the existing
+`ParquetDataset::write`. Validate all documents and commit the resulting files
+atomically using the host's Iceberg publication workflow. The plan itself performs
+no I/O, validation, clock conversion or catalogue mutation. It never substitutes
+key hints for statistics: the native writer records bounds from actual values.
+The original write API continues to preserve input order.
+
+Limits are 65,536 input rows, 1–4,096 rows per file (the writer's existing ceiling),
+and 1,024 files per plan. Empty input produces no files; invalid policies and
+oversized plans return typed errors before a plan is returned. These are bounded
+SDK batches, not a recommended production Iceberg file size. The host must handle
+later compaction, overlapping late batches, byte sizing and retention explicitly.
+There is no automatic producer-wide sort or partition default.
+
+`native_parquet_clustering` checks complete native SDK roundtrips and observed
+bounds for 1,024 shuffled rows. To export both arrival-order and clustered files
+for the Iceberg diagnostic, set `ECSPECT_CLUSTER_OUTPUT` to a new owned directory
+and run that test with analytics enabled. The clustered files are at the directory
+root; the unchanged-order control is in `arrival/`. This is a functional/file-access
+qualification, not an ingestion throughput measurement.

@@ -333,3 +333,31 @@ is not installed in the engine, so reference exclusions are not measured avoided
 reads. Partition evolution, delete application, production ingestion throughput
 and multi-tenant authorization remain outside this fixture's qualification.
 See [current findings](../../iceberg-optim.md#p0-disposition) for admitted scope.
+
+### Producer clustering and explicit metadata reads
+
+`run_iceberg_read_pin.py` compares actual Rust arrival-order/clustered files and
+the ordinary catalogue/explicit metadata routes. It uses the same pinned engine
+and complete three-field native fixture rows. First apply the two ECSpect patches
+and export `native_parquet_clustering` with `ECSPECT_CLUSTER_OUTPUT` as documented
+[in the producer patch](../../patches/ecspect/README.md#explicit-clustering).
+Build the runner's `read_pin` test target; pass its executable to `--exporter`.
+The script runs the explicitly ignored pin-export test itself.
+
+```sh
+python3 experimental/sql-performance/run_iceberg_read_pin.py \
+  --files local/clustered-files \
+  --exporter /path/to/owned-target/debug/deps/read_pin-HASH \
+  --output local/read-pin-run
+```
+
+The laboratory verifies exact rows, schema/physical identity, per-query catalogue
+requests and physical read counts. Timings include one fresh host REST GET,
+schema/physical metadata lookup and SELECT; provisioning, LO admission and
+completion receipts are separate. It also checks old/new/old snapshots, catalogue
+removal, the explicit `MODIFY_SETTING`/schema-copy refusals, and physical table
+replacement. It also checks concurrent independent generated pins, surviving
+reads after peer removal, and source-object hashes across owned `DROP SYNC`.
+It never changes production resources.
+See the [host contract](../../docs/iceberg-read-pin.md) before using this route;
+removing engine catalogue lookups is not permission to cache authority.

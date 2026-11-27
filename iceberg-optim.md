@@ -303,12 +303,12 @@ reader capability gaps**. Increasing batch width does not repair these costs.
 | P0 IDs | Current finding | Next acceptance gate / owner |
 |---|---|---|
 | I01, I02 | A scoped [ECSpect writer correction](patches/ecspect/README.md) emits bounded chunk statistics for nonrepeated admitted scalar leaves. Actual corrected Rust files survive no-copy import with useful Iceberg metrics: narrow/crossing/broad windows read 1/2/4 files out of 4 with exact logical results. | Qualify deployment adoption and additional physical types/clocks. Repeated, float and decimal leaves remain excluded; this is not a general native-clock or ingestion-throughput claim. |
-| L01, L02 | Time-first layout reads 1 instead of 2 files and about half the S3 bytes in the controlled narrow window. Two fresh sessions do not show a consistent latency gain. | Retain bounded time clustering as a qualified access-path recipe, not a universal default. Production write cost, late-file compaction and broader tenant workloads remain to qualify. |
+| L01, L02 | Time-first layout reads 1 instead of 2 files and about half the S3 bytes in the controlled narrow window. Two fresh sessions do not show a consistent latency gain. | An explicit bounded ECSpect clustering API now groups original row indices by time and optional epoch-aligned bands; native writer roundtrips and observed bounds are tested. Host adoption, write cost, late-file compaction and broader tenant workloads remain to qualify; no universal default. |
 | I03 | The hour rewrite preserves complete pre-epoch outputs but creates 8 files instead of 4. Exclusions register as file min/max pruning; the partition-pruned counter remains zero. | No isolated partition-transform speedup is established. Keep evolution and delete qualification open; do not promote hour partitioning globally. |
-| I04 | A conservative [C++ prototype](experimental/iceberg-manifest-pruning/README.md) and real Avro diagnostic can exclude 2 of 4 manifests for the tested window. The engine still opens those manifests. | Integrate snapshot/spec binding, bounded summary parsing and the pre-open predicate in Antalya, then qualify the complete reader. No engine gain is claimed by the standalone helper. |
+| I04 | A conservative [C++ prototype](experimental/iceberg-manifest-pruning/README.md) and real Avro diagnostic can exclude 2 of 4 manifests for the tested window. The engine still opens those manifests. | Keep the supported engine unchanged. Ask Antalya about supported/upcoming manifest-summary pruning and a focused upstream contribution; see [questions](antalya-question.md). No engine gain is claimed by the standalone helper. |
 | I05, Q01 | Native timestamp bounds are maintained. Extra casts and other mapped filters are candidates, not demonstrated remaining wins. | Inspect actual actions/read counters for each admitted physical type; retain fallback and required refusals. Never push an arbitrary rule filter ahead of canonical identity validation. |
 | Q02 | Exact duplicate validation needs every canonical field; the tested candidate-first route misses contradictory copies, and the valid two-stage route is slower. | Preserve current complete validation. Any narrower path needs an explicit source integrity contract or equivalent full validation, not a blanket column drop. |
-| E01, E02 | A five-second engine metadata TTL still requests REST table metadata once per query. Old/new/old pins remain correct; both cached/fresh reads refuse a removed table with `UNKNOWN_TABLE`. | No default TTL change: catalogue overhead remains. Any reader/catalogue reuse must retain fresh authority and retention checks; table removal alone is not full authorization qualification. |
+| E01, E02 | A five-second engine metadata TTL still requests REST table metadata once per query. Old/new/old pins remain correct; both cached/fresh reads refuse a removed table with `UNKNOWN_TABLE`. | The opt-in [explicit read binding](docs/iceberg-read-pin.md) avoids engine REST resolution while preserving fresh host catalogue and physical-source checks. It requires immutable host-owned metadata, table and named collection; the ordinary DataLakeCatalog route is unchanged. See the qualification below and [upstream questions](antalya-question.md). |
 | X01 (hot) | Qualified inverted indexes help rare predicates, not all selectivities. | Continue the hot inventory separately; do not treat this as an Iceberg index or extrapolate a new Elasticsearch ratio. |
 
 The retained baseline diagnosis combines source inspection with direct footer
@@ -369,7 +369,36 @@ six partitions. Preparation, upload and import costs are recorded separately;
 startup order and rewriting shared inputs prevent treating them as ingestion
 throughput measurements. Lower read volume is real, but it does not establish a
 consistent latency win on this small fixture. No global sort/partition change is
-made in the runner or writer.
+made automatically in the runner or writer. An explicit bounded producer layout plan is available in the [second ECSpect patch](patches/ecspect/README.md#explicit-clustering).
+
+The opt-in [read binding](docs/iceberg-read-pin.md) and the actual Rust clustering
+API have a separate 1,024-row qualification, with 36 complete-result checks across
+arrival-order/clustered files and catalogue/pinned routes. In the narrow window,
+clustering reduces file and row-group reads from **2 to 1**. On the same clustered
+snapshot, the ordinary schema-plus-data path makes **two engine REST metadata
+requests**; the explicit binding makes **zero**. Both retain **one fresh host REST
+observation**, so the measured request budget falls from **3 to 1 per checked scan**.
+Crossing and broad windows continue to read 2 and 4 files. No result is admitted
+from counters alone.
+
+This is a restricted host integration, not a new global default. The qualified
+engine refuses `MODIFY_SETTING` on Iceberg storage (code 48). A schema-copy
+`CREATE TABLE ... AS` also refuses the existing Iceberg path (code 57); that is not
+the schema-inference DDL emitted by the read-pin API. Retain each binding until
+all its users finish. Two generated aliases at the same root pass independent
+old/new/old snapshot checks (1,024/2,048/1,024 complete fixture rows); dropping the
+newer alias preserves the older result and source-object hashes. The host must
+retain the metadata object, snapshot, physical binding and named collection.
+A pointer that leaves current metadata/history is conservatively refused. The
+ordinary catalogue route remains available for incompatible binding or
+lifetime requirements; these restrictions and possible alternatives are in
+[the questions for Antalya](antalya-question.md). Manifest-summary pruning remains
+unimplemented in the engine used here.
+
+The small fixture's timings are diagnostic only: the clock includes fresh REST,
+schema/physical inspection and SELECT HTTP calls, but excludes provisioning, LO
+admission and completion receipts. Shared-host load and a single short series do
+not establish production tail latency or a new Elasticsearch ratio.
 
 With the same pinned time layout, the default/five-second metadata TTL gives
 **67.50/67.47 ms** in session A and **72.42/66.84 ms** in B. Every measured query

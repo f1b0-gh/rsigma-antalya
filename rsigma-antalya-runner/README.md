@@ -24,6 +24,9 @@ Compatible flat detections can explicitly share one scan with
 completion. See the [batch consumer contract](../docs/runner-consumer.md#share-a-scan-across-detections)
 for limits, authorization and the dedicated LO intent.
 
+For an opt-in explicit-metadata Iceberg route that retains fresh catalogue and
+physical-source checks, see [read bindings](../docs/iceberg-read-pin.md).
+
 ## Setup
 
 First run `python3 scripts/upstream.py prepare` from the repository root.

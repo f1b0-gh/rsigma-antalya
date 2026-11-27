@@ -25,6 +25,8 @@ use tokio::{
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
+    Catalog(#[from] rsigma_antalya_runner::catalog::CatalogError),
+    #[error(transparent)]
     Engine(#[from] lo_tasks::domain_task::domain::Error),
     #[error(transparent)]
     Clock(#[from] std::time::SystemTimeError),
@@ -1569,3 +1571,6 @@ async fn durable_recovery_is_scoped_to_endpoint_and_principal() -> TestResult {
 
 #[path = "execution/detection_batch.rs"]
 mod detection_batch;
+
+#[path = "execution/read_pin.rs"]
+mod read_pin;
