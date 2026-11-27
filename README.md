@@ -85,10 +85,13 @@ it does not compare Iceberg with Elasticsearch or measure end-to-end runner thro
 See [methodology and full comparisons](docs/performance.md) and
 [optimizations, eligibility and exact confirmation](docs/optimizations.md).
 Shared scans are maintained for compatible detections: 16 rules by default,
-up to 64 explicitly. On a separate Iceberg fixture with 65,536 events and an
-8,192-event window, groups of 16 execute a 64-rule catalog with full payloads in
-**1.90 / 1.69 s**, versus **6.62 / 6.27 s** individually. These are SQL HTTP/JSON
-timings; see [batch sizing and output budgets](iceberg-optim.md#runner-batch-sizing).
+up to 64 explicitly. On a separate **1,048,576-event Iceberg fixture**, 64 mixed
+detection rules return **62,651 full-payload matches** in **3.31 / 1.55 s** with
+clustered files, read pins and four concurrent batches of 16, versus
+**36.07 / 25.94 s** individually on interleaved files. These two-session medians
+include source checks and SQL HTTP/JSON execution, not the full runner/SIEM
+pipeline. See the [combined benchmark and limits](iceberg-optim.md#combined-million-event-catalog)
+and [batch sizing](iceberg-optim.md#runner-batch-sizing).
 Physical layouts and incremental state remain
 [experimental](experimental/sql-performance/README.md).
 

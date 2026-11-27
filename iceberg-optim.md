@@ -647,6 +647,92 @@ profiles. See [the maintained comparison](docs/performance.md).
 - General persistent incremental state, external lake indexes and automatic
   production layout installation are not established capabilities of this change.
 
+## Combined million-event catalog
+
+The combined profile measures **1,048,576 stored events in 16 files**, a fixed
+64-rule detection catalog, two tenants (7:1), fractional timestamps and complete
+original payloads. Rules include overlapping and empty matches, substring and
+regex predicates, and four dense predicates. Every grouping must execute every
+rule exactly once, including the empty rule. This is a larger synthetic
+qualification, not a replay of the original event corpus.
+
+Both starting and optimized routes use native time bounds and valid file
+statistics. The changes below isolate layout, groups of 16, explicit metadata
+read pins and then concurrent requests. Each request retains a fresh host
+catalogue observation and a schema or physical-source check. SQL is exported
+directly for the admitted relation, without query-text substitution.
+
+Two fresh sequential sessions use byte-identical flat PyArrow 20 files, local S3
+and Antalya 26.6.8.20004 at **4 GiB / two CPUs**. Data queries keep the runner's
+512 MiB/two-thread/30-second limits; source checks keep 64 MiB/one thread/one second
+and 65 result rows. The 8,192-event window produces **62,651 rule/event matches**
+from 7,168 tenant-A events. The boundary window spans two clustered files and
+produces **3,937 matches**; its fractional endpoints exclude the first occupied
+second's event and include the last one's. Both are selective windows, not full
+scans of all stored events.
+
+Whole-catalog client median **seconds, sessions A / B**, including source checks,
+queueing, SELECT HTTP/JSON decoding and rule dispatch:
+
+| Route | 8,192-event window | Boundary window |
+|---|---:|---:|
+| Interleaved, individual, concurrency 1 | 36.07 / 25.94 | 28.17 / 23.40 |
+| Clustered, individual, concurrency 1 | 18.07 / 12.93 | 13.15 / 8.97 |
+| Clustered, batches of 16, concurrency 1 | 4.86 / 2.91 | 2.29 / 1.57 |
+| Read pins, batches of 16, concurrency 1 | 4.45 / 2.87 | 2.25 / 1.48 |
+| Read pins, batches of 16, concurrency 2 | 4.33 / 2.42 | 1.44 / 0.87 |
+| Read pins, batches of 16, concurrency 4 | **3.31 / 1.55** | **1.14 / 0.87** |
+
+Each route has two warmups and five rotating measured samples per session and
+window. All **168 full-catalog executions** pass the independent output oracle
+and query-counter gates: 120 measured executions and 48 warmups. Per-request
+service and queue times, SQL/settings, file hashes, raw samples, preparation costs
+and cleanup receipts remain in ignored local evidence.
+
+For the 8,192-event window, median physical work across the whole catalog is:
+
+| Route | File reads | Row-group reads | S3 requests, A / B | Catalogue calls, host + engine |
+|---|---:|---:|---:|---:|
+| Interleaved individual | 896 | 896 | 2,948 / 2,944 | 192 |
+| Clustered individual | 64 | 128 | 448 / 448 | 192 |
+| Clustered batches of 16 | 4 | 8 | 28 / 28 | 12 |
+| Pinned batches, any tested concurrency | 4 | 8 | 12 / 12 | 4 |
+
+These are repeated reads across queries, not counts of unique source files. S3
+totals include guard and SELECT activity. The four retained catalogue calls in
+the pinned route are fresh host checks; engine catalogue calls are zero. The
+interleaved layout also groups tenant/equality values by ID modulo, allowing two
+tenant-B-only files to be excluded; this measures the complete layout change,
+not timestamp ordering alone. All 16 paths, record counts and exact timestamp/null
+metrics are verified against the generated files before timing.
+
+The main gain is eliminating repeated scans. Read pins reduce metadata work but
+provide only a small additional median latency gain in several series; their
+earlier tiny-fixture speedup does not multiply through the full catalog. Four
+concurrent batches help the larger output window, while the boundary medians in
+session B are effectively equal at concurrency two and four. No global concurrency
+or read-pin default is changed from these measurements.
+
+The active-window batched responses contain about **28.17 MB of decoded SELECT
+JSON**. Median per-query peak memory is about **56.4 MB** on the pinned route,
+versus 18.1 MB for clustered individual queries; these are per-query peaks, not
+total process memory at concurrency four. Guard memory and logical read bytes
+are recorded separately. Avoid interpreting summed concurrent server times as
+elapsed wall time.
+
+The host is shared and unpinned: sampled CPU PSI `avg10` spans **25.65–73.32%** in
+A and **5.78–56.41%** in B. Active-window concurrency-four sample maxima are
+**4.29 / 2.67 s**, compared with medians of 3.31 / 1.55 s. With five samples,
+nearest-rank p95 is the maximum, not a production tail estimate. Timings establish
+this fixture's behavior, not a dedicated-host latency guarantee.
+
+Preparation, oracle normalization/checks, Rust Arrow admission/completion,
+correlations, triage, alert-envelope serialization and delivery to PostgreSQL or
+Elasticsearch are outside these clocks. The native nested ECSpect writer remains
+separately qualified; this combined profile uses flat PyArrow statistics/layout.
+This is not a new Elasticsearch comparison or end-to-end pipeline throughput
+claim. See the [reproduction command](experimental/sql-performance/README.md#combined-optimizations-and-concurrent-rule-execution).
+
 ## Reproduction entry points
 
 - [Runner-generated snapshot benchmark and missing-statistics control](experimental/sql-performance/README.md#runner-generated-iceberg-scans).

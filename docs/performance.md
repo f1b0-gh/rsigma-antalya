@@ -237,8 +237,10 @@ payloads. Projection use is disabled in the other variants. Layout controls
 disable automatic PREWHERE; the explicit PREWHERE gain is not a comparison with
 ClickHouse's default automatic plan. Stored Unicode
 normalization is measured separately, retaining original and case-sensitive fields.
-These profiles remain experimental: synthetic filters do not select a production
-ordering key, and shared scans still lack a general maintained batch interface.
+The physical-layout and incremental-state profiles remain experimental: synthetic
+filters do not select a production ordering key. Shared scans are now maintained
+for compatible detections, with per-rule outputs and provenance; see
+[batch sizing](../iceberg-optim.md#runner-batch-sizing).
 
 Preaggregation is valid only for the admitted immutable/append-once profile.
 Replaying an occurrence makes the prototype count three events where canonical
@@ -364,3 +366,23 @@ measured separately.
 
 This is a separate Iceberg before/after comparison, not a new Elasticsearch
 ranking: the hot comparison above has different output and storage contracts.
+
+## Combined Iceberg catalog and concurrency
+
+The [combined million-event benchmark](../iceberg-optim.md#combined-million-event-catalog)
+measures 64 mixed detection rules with complete original payloads, fresh source
+checks and 1/2/4 concurrent requests. Two fresh sessions over byte-identical
+Parquet files admit all **168 catalog executions**: 120 measured and 48 warmups.
+
+For an 8,192-event source window producing 62,651 rule/event matches, median
+whole-catalog time falls from **36.07 / 25.94 s** for interleaved individual queries
+to **3.31 / 1.55 s** for clustered files, read pins and four concurrent batches of
+16. Both starting and optimized routes already have native time bounds and valid
+file statistics. The detailed comparison separates layout, batching, read pins
+and concurrency; their gains must not be added to earlier isolated measurements.
+
+This is an experimental SQL HTTP/JSON workload on local S3, not a production
+throughput or tail-latency qualification. It excludes Rust Arrow admission and
+completion, correlations, triage, alert-envelope serialization and SIEM delivery.
+The producer is flat PyArrow 20; the nested Rust producer remains separately
+qualified. The existing hot Elasticsearch comparison is unchanged.

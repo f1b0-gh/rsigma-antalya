@@ -361,3 +361,59 @@ reads after peer removal, and source-object hashes across owned `DROP SYNC`.
 It never changes production resources.
 See the [host contract](../../docs/iceberg-read-pin.md) before using this route;
 removing engine catalogue lookups is not permission to cache authority.
+
+### Combined optimizations and concurrent rule execution
+
+`run_iceberg_combined.py` combines native timestamp bounds, explicit file metrics,
+clustered layout, groups of 16 detections and verified metadata read bindings.
+The fixed catalog has 64 rules: overlapping and empty matches, substring and
+regex predicates, and four dense predicates. Every execution must return the
+same complete `(rule, original row)` multiset, including original payloads.
+
+The default fixture contains 1,048,576 events, two tenants (7:1), fractional
+microsecond timestamps and 16 files. Interleaved and clustered layouts contain
+identical logical rows. PyArrow 20 produces flat columns with checked zero null
+counts and timestamp bounds; this does not benchmark the nested ECSpect writer.
+One window reads 8,192 events before tenant filtering; another crosses a clustered
+file boundary. Tenant exclusion, overlap and empty-rule behavior are oracle gated.
+That boundary bisects occupied microseconds: truncating timestamps to whole
+seconds changes the expected result. The interleaved layout also groups tenant
+and equality values by file through the ID modulo; this is a complete layout
+comparison, not an isolated timestamp-sort effect.
+
+Build the unchanged runner test targets `iceberg_queries` and `read_pin` in an
+owned target directory. Use Python 3.13+, the pinned performance requirements and
+PyArrow 20.0.0. Preparation and Rust compilation must finish before timing.
+
+```sh
+python experimental/sql-performance/run_iceberg_combined.py \
+  --exporter /path/to/owned-target/debug/deps/iceberg_queries-HASH \
+  --pin-exporter /path/to/owned-target/debug/deps/read_pin-HASH \
+  --sessions 2 --samples 5 --output local/iceberg-combined
+```
+
+The six routes isolate layout, batching, read binding and then concurrency of
+1/2/4 requests. Each request includes a fresh host catalogue read, a schema or
+physical-source check, SELECT HTTP/JSON decoding and rule dispatch. Each worker
+owns its HTTP session. Exported SQL targets the admitted relation directly;
+the harness never rewrites an approved query. Runner query resource caps remain
+unchanged. Results retain whole-catalog time, per-request service and queue times,
+payload bytes, query counters, raw samples, source hashes and host CPU pressure.
+Guard limits match the runner: one thread, 64 MiB, one second and 65 rows, with
+snapshot settings preserved. Guard and SELECT counters are reported separately;
+read bytes are logical bytes, memory is a per-query peak, and response bytes cover
+decoded SELECT JSON only. All 16 files and exact timestamp/null metrics, physical
+column inventory and every rule's membership are checked before timing.
+
+Two fresh sequential service sessions use two warmups and five rotating samples
+per route. Reported p95 values are observed sample statistics, not production tail
+estimates. Queue time includes preceding requests from the same submitted catalog;
+server times can overlap and must not be summed as wall time. This is a bounded
+SQL workload on one local Antalya server and local S3. It excludes Rust Arrow
+admission/completion, correlation workloads, triage, alert-envelope serialization
+and delivery to PostgreSQL or Elasticsearch. It establishes no Elasticsearch
+ranking. A 16,384-row mode is available for live functional qualification.
+
+Local Parquet files are deleted after upload; owned services and object-store
+volumes are removed by the fixture contexts. Keep compact reports and remove the
+owned build target after qualification.
