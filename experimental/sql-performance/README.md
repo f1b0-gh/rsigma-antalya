@@ -297,3 +297,39 @@ timer. These are HTTP/JSON SQL measurements; the real Arrow lifecycle has separa
 functional tests. Large result sets can exceed the runner's default 8 MiB attempt
 budget even when SQL is faster. This campaign neither raises that budget nor
 establishes end-to-end Rust/Arrow throughput or an Elasticsearch comparison.
+
+## P0 producer, layout and metadata qualification
+
+`run_producer_statistics.py` imports four files exported by the corrected
+[ECSpect writer](../../patches/ecspect/README.md) without rewriting them. It
+checks complete logical rows in narrow, boundary-crossing and broad windows,
+retaining actual footers, Iceberg metrics and file-pruning counters.
+
+`run_iceberg_p0.py` requires PyArrow 20.0.0 and a retained selective query from
+`run_iceberg_access.py`. It rebinds that generated SQL to new owned snapshots.
+The fixture contains skewed tenants, out-of-order arrivals and negative timestamps.
+It compares arrival, time-first, tenant-first and hour-partitioned layouts with
+complete payload oracles. Preparation time and file sizes remain separate from
+query time. Each route uses one warmup and three rotating measured samples;
+repeat in a fresh session before interpreting small latency differences.
+
+```sh
+python experimental/sql-performance/run_producer_statistics.py \
+  --files local/producer-files --output local/producer-statistics
+python experimental/sql-performance/run_iceberg_p0.py \
+  --template local/iceberg-access/clickhouse/queries.json \
+  --output local/iceberg-p0-a --rows 16384
+```
+
+The metadata experiment compares default freshness against a five-second engine
+TTL, then tests old/new/old pinned snapshots and removal of an owned catalogue
+entry. TTL never replaces runner authorization or retention validation. An engine
+that still reads a removed entry is not qualified for a default TTL change.
+No production catalogue is modified.
+
+The manifest diagnostic classifies actual Avro summaries and independently checks
+any exclusions against full file metrics. The [C++ predicate](../iceberg-manifest-pruning/README.md)
+is not installed in the engine, so reference exclusions are not measured avoided
+reads. Partition evolution, delete application, production ingestion throughput
+and multi-tenant authorization remain outside this fixture's qualification.
+See [current findings](../../iceberg-optim.md#p0-disposition) for admitted scope.

@@ -302,17 +302,17 @@ reader capability gaps**. Increasing batch width does not repair these costs.
 
 | P0 IDs | Current finding | Next acceptance gate / owner |
 |---|---|---|
-| I01, I02 | Fixture file-pruning failure is explained. The current `ecspect-next` Rust `ParquetDataset::write` explicitly selects `EnabledStatistics::None`; retained native Rust Parquet has statistics on 0/38 column chunks, versus 17/17 in the separate Python scalar fixture. | Qualify the actual deployed writer and importer: preserve schema/field IDs, emit measured null counts and useful bounds on admitted scalar/time columns, then verify Parquet footers, Iceberg metrics and excluded files. Producer change belongs in ECSpect; RSigma verifies the resulting read contract. |
-| L01, L02 | Contiguous files prune better than interleaved files; the broad-window gain is inconsistent. | Qualify bounded time clustering and overlap on producer output, with tenant skew, late arrivals, write cost and compaction. Do not silently sort publications inside the runner. |
-| I03 | The day rewrite did not isolate partition-transform pruning from min/max and file-size changes. | Use a controlled partitioned fixture with recorded metrics and partition-pruned counters; include negative timestamps, boundaries, evolution and complete outputs. Open. |
-| I04 | The pinned reader loads each matching-content manifest before applying file predicates; its manifest-list cache key carries no partition summaries. | Reader-side investigation or patch/new-build qualification, not an RSigma SQL setting. Keep metadata request counts and test multiple manifests before claiming a speedup. |
+| I01, I02 | A scoped [ECSpect writer correction](patches/ecspect/README.md) emits bounded chunk statistics for nonrepeated admitted scalar leaves. Actual corrected Rust files survive no-copy import with useful Iceberg metrics: narrow/crossing/broad windows read 1/2/4 files out of 4 with exact logical results. | Qualify deployment adoption and additional physical types/clocks. Repeated, float and decimal leaves remain excluded; this is not a general native-clock or ingestion-throughput claim. |
+| L01, L02 | Time-first layout reads 1 instead of 2 files and about half the S3 bytes in the controlled narrow window. Two fresh sessions do not show a consistent latency gain. | Retain bounded time clustering as a qualified access-path recipe, not a universal default. Production write cost, late-file compaction and broader tenant workloads remain to qualify. |
+| I03 | The hour rewrite preserves complete pre-epoch outputs but creates 8 files instead of 4. Exclusions register as file min/max pruning; the partition-pruned counter remains zero. | No isolated partition-transform speedup is established. Keep evolution and delete qualification open; do not promote hour partitioning globally. |
+| I04 | A conservative [C++ prototype](experimental/iceberg-manifest-pruning/README.md) and real Avro diagnostic can exclude 2 of 4 manifests for the tested window. The engine still opens those manifests. | Integrate snapshot/spec binding, bounded summary parsing and the pre-open predicate in Antalya, then qualify the complete reader. No engine gain is claimed by the standalone helper. |
 | I05, Q01 | Native timestamp bounds are maintained. Extra casts and other mapped filters are candidates, not demonstrated remaining wins. | Inspect actual actions/read counters for each admitted physical type; retain fallback and required refusals. Never push an arbitrary rule filter ahead of canonical identity validation. |
 | Q02 | Exact duplicate validation needs every canonical field; the tested candidate-first route misses contradictory copies, and the valid two-stage route is slower. | Preserve current complete validation. Any narrower path needs an explicit source integrity contract or equivalent full validation, not a blanket column drop. |
-| E01, E02 | Warm metadata-cache hits are already observed. Every selective query still requests REST table metadata. | Separate engine catalogue refresh from runner catalogue validation; qualify snapshot/retention/authorization semantics before sharing or caching these operations. |
+| E01, E02 | A five-second engine metadata TTL still requests REST table metadata once per query. Old/new/old pins remain correct; both cached/fresh reads refuse a removed table with `UNKNOWN_TABLE`. | No default TTL change: catalogue overhead remains. Any reader/catalogue reuse must retain fresh authority and retention checks; table removal alone is not full authorization qualification. |
 | X01 (hot) | Qualified inverted indexes help rare predicates, not all selectivities. | Continue the hot inventory separately; do not treat this as an Iceberg index or extrapolate a new Elasticsearch ratio. |
 
-The producer finding combines current source inspection with direct footer
-inspection by pinned Antalya of two retained files: the Rust-written
+The retained baseline diagnosis combines source inspection with direct footer
+inspection by pinned Antalya of two unchanged regression files: the Rust-written
 [`ecspect-native` fixture](rsigma-antalya-runner/tests/fixtures/ecspect-native/README.md)
 has no statistics in any of its 38 column chunks; the Python-written
 [`ecspect-scalar` fixture](rsigma-antalya-runner/tests/fixtures/ecspect-scalar/README.md)
@@ -325,11 +325,67 @@ all-column statistics indiscriminately is not an admitted fix. In particular,
 statistics alone do not make a nested/string clock usable by a native timestamp
 predicate: its qualified physical expression must also reach the reader.
 
+The corrected writer keeps its physical layout, field IDs and row order. It
+records observed null counts and min/max statistics on admitted leaves. UTF-8
+statistics are omitted for a physical column if any non-null value in the batch
+exceeds 64 bytes: Parquet truncation alone cannot guarantee a hard bound.
+Repeated-leaf statistics remain disabled. Tests cover canonical roundtrips,
+nullable scalar values, exact short-string bounds and lossless omission of
+long-string statistics, including unincrementable Unicode prefixes. In a separate
+1,024-row, four-file qualification using **actual corrected Rust output**, the
+nested PID intervals `[0,16)`, `[250,270)` and `[0,1024)` read respectively
+**1 / 2 / 4 files and row groups**, with **3 / 2 / 0 files pruned** by Iceberg.
+The three complete logical result sets match their independent oracle. This
+qualifies nested integer file pruning, not a latency comparison with the distinct
+flat Python fixture or a general Sigma source-admission change.
+
 For manifest pruning, this is a scoped conclusion from the pinned
 [iterator](https://github.com/Altinity/ClickHouse/blob/bc7f520bc366fac69d3ff7323fecc35197a9b2c6/src/Storages/ObjectStorage/DataLakes/Iceberg/IcebergIterator.cpp)
 and [manifest-list cache representation](https://github.com/Altinity/ClickHouse/blob/bc7f520bc366fac69d3ff7323fecc35197a9b2c6/src/Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadataFilesCache.h).
 File pruning after a manifest has been read is distinct from avoiding that
 manifest read. No manifest-summary pruning gain is currently measured.
+
+A separate **16,384-event layout qualification** uses the same generated
+complete-payload query on owned snapshots. It preserves all late/out-of-order
+rows, an 87.5%/12.5% tenant skew and signed pre-epoch microsecond timestamps.
+Two fresh sequential sessions use one warmup and three rotating measured samples
+per route, on the pinned 4 GiB/two-CPU local service and shared host. These short
+series establish physical behavior, not production tail latency. They are
+independent of the different 65,536-event workload below.
+
+| Layout | Narrow files / row groups | Narrow S3 bytes, approx. | Narrow client ms A / B | Broad client ms A / B |
+|---|---:|---:|---:|---:|
+| Arrival order | 2 / 2 | 347,300 | 58.24 / 77.65 | 107.66 / 155.64 |
+| Time first | 1 / 1 | 174,800 | 67.01 / 83.85 | 118.03 / 139.03 |
+| Tenant first | 2 / 1 | 348,600 | 59.91 / 86.58 | 125.75 / 142.81 |
+| Hour rewrite | 1 / 1 | 25,100 | 57.93 / 80.46 | 149.32 / 136.81 |
+
+The narrow majority-tenant window is 128 seconds before the epoch. The minority-
+tenant control reads one file and one group for every layout. Broad windows read
+all 4 unpartitioned files (16/16/14 groups for arrival/time/tenant) or all 8 hour-
+partitioned files (8 groups). S3 bytes include metadata traffic. Stored data sizes
+are 690,162 / 690,221 / 691,794 / 713,027 bytes respectively; the hour rewrite has
+six partitions. Preparation, upload and import costs are recorded separately;
+startup order and rewriting shared inputs prevent treating them as ingestion
+throughput measurements. Lower read volume is real, but it does not establish a
+consistent latency win on this small fixture. No global sort/partition change is
+made in the runner or writer.
+
+With the same pinned time layout, the default/five-second metadata TTL gives
+**67.50/67.47 ms** in session A and **72.42/66.84 ms** in B. Every measured query
+still performs **one REST table-metadata request**. The old/new/old snapshot
+control returns the exact expected rows; deletion of the owned catalogue entry
+produces HTTP 404, code 60 (`UNKNOWN_TABLE`) for both cached and fresh requests.
+The hardened laboratory rejects successful reads or unrelated errors in that
+control. This does not qualify retention changes or general multi-tenant
+authorization. TTL remains experimental and is not enabled by default.
+
+Four separately committed manifests provide a real summary-control fixture.
+The standalone predicate retains two and excludes two, with each exclusion
+independently confirmed by the full file bounds. Unknown/null flags, invalid
+signed partition domains, unsupported transforms, deletes and unqualified
+bindings retain candidates. Full engine results remain exact, but the pinned
+reader still opens all four manifests: **reader integration is outstanding**.
 
 In the two existing selective sorted-layout sessions, median counters show six
 Iceberg metadata-cache hits and one Parquet metadata-cache hit per query, with
@@ -373,7 +429,7 @@ what is skipped at each level rather than treating all of them as one feature.
 | ID | Priority | Opportunity | Investigation and admission condition |
 |---|---|---|---|
 | I01 | P0 | Iceberg file metrics | Missing explicit zero null counts identified in the fixture; see the access-path audit above. Inspect `lower_bounds`, `upper_bounds`, value/null counts and field-ID bindings for the actual files. Determine whether their bounds exclude the scan window and whether the reader uses them before opening Parquet data. |
-| I02 | P0 | Writer/importer statistics quality | PyArrow/importer control preserves zero null counts and enables file pruning; production writer qualification remains open. Trace metrics from the writer through import and manifests. Distinguish absent, truncated, overly broad and unused bounds. Configure useful metrics without assuming that every column needs full statistics. |
+| I02 | P0 | Writer/importer statistics quality | PyArrow/importer control preserves zero null counts and enables file pruning; the scoped native Rust scalar correction is also qualified above. Broader producer types/deployment remain open. Trace metrics from the writer through import and manifests. Distinguish absent, truncated, overly broad and unused bounds. Configure useful metrics without assuming that every column needs full statistics. |
 | I03 | P0 | Partition pruning | Test time partitions and, where justified, tenant/source partitioning. Verify transforms, time zones, negative timestamps, partition evolution and engine support. Avoid excessive partition cardinality. |
 | I04 | P0 | Manifest pruning | Pinned iterator/cache inspection finds no summary predicate before opening each matching-content manifest. A reader change or new build needs multi-manifest qualification; count metadata requests separately from data reads. |
 | I05 | P0 | Parquet row-group min/max | Native time bounds already help. Extend qualification to other admissible filters and mapped columns, preserving source and rule semantics. |
