@@ -5,7 +5,9 @@ The Git [package builder](registry-package.md), `rsigma_data::registry`, and
 scoped rule packages. Lookout's `lookout-store` registry persists operational
 exceptions, desired packages and acknowledgements in PostgreSQL. The trusted
 host connects these application APIs; there is no registry HTTP service or
-background activation controller in RSigma.
+background activation controller in the RSigma library. The separate trusted
+[local activation bridge](registry-activation.md) implements a file-host control
+plane with pre-expiry refresh and explicit acknowledgement.
 
 ## Preparation and activation
 
