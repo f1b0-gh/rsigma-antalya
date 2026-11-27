@@ -4,6 +4,9 @@
 hashes, and the exact reconstructed Git tree. `prepare` requires Git, Jujutsu and
 Python 3.10+. The committed Cargo locks pin registry dependencies separately.
 
+Upstream RSigma retains its MIT licence; our contributions use Apache 2.0.
+See [licensing and third-party notices](../THIRD_PARTY_NOTICES.md).
+
 ## Edit our changes
 
 ```sh
