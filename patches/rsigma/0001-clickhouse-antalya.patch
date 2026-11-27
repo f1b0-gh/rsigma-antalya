@@ -21036,10 +21036,10 @@ index 0000000000000000000000000000000000000000..8adf23d4fcc5c533286de578b1fd1c60
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/decoded_strings.rs b/crates/rsigma-convert/tests/clickhouse_regressions/decoded_strings.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..aa333d3c041890e7bbe495452ebb262205a08d74
+index 0000000000000000000000000000000000000000..4f4459f46f62d5c7c702f9a73460fbc7b50f732f
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/decoded_strings.rs
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,317 @@
 +use super::*;
 +
 +fn backend(name: &str, field: serde_json::Value) -> ClickHouseBackend {
@@ -21183,6 +21183,71 @@ index 0000000000000000000000000000000000000000..aa333d3c041890e7bbe495452ebb2622
 +        Err(rsigma_convert::error::ConvertError::ClickHouseConfiguration(_))
 +    ));
 +    assert!(backend.tagged_json.is_some());
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn decoded_required_string_guard_refuses_drift_without_the_decoder() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++
++    let mut backend = backend("E", serde_json::json!({"type":"string"}));
++    backend.table = "decoded_events".into();
++    backend.use_decoded_tagged_json()?;
++    // Populate the logical relation directly: no envelope decoder can reject
++    // these rows before the specialized predicate's own guard is evaluated.
++    for compiled in [0, 1] {
++        for (condition, expected) in [("sel", "empty"), ("not sel", "text")] {
++            let query = conditional_query(&backend, "{E: ''}", condition)?;
++            let setup = format!(
++                "SET compile_expressions={compiled},min_count_to_compile_expression=0; \
++                 CREATE TABLE decoded_events(id String,payload String) ENGINE=Memory;"
++            );
++            let mut valid = format!(
++                "{setup} INSERT INTO decoded_events VALUES ('empty',{}),('text',{});",
++                str_literal(r#"{"E":""}"#),
++                str_literal(r#"{"E":"attack"}"#),
++            );
++            for _ in 0..3 {
++                valid.push_str(&format!(
++                    "SELECT arrayStringConcat(arraySort(groupArray(id)), ',') FROM ({query});"
++                ));
++            }
++            assert_eq!(
++                execute(&valid)?.lines().collect::<Vec<_>>(),
++                vec![expected; 3],
++                "compiled={compiled}, condition={condition}"
++            );
++
++            for document in [
++                "{}",
++                r#"{"E":null}"#,
++                r#"{"E":42}"#,
++                r#"{"E":true}"#,
++                r#"{"E":[]}"#,
++                r#"{"E":{}}"#,
++            ] {
++                let sql = format!(
++                    "{setup} INSERT INTO decoded_events VALUES ('drift',{}); \
++                     SELECT count() FROM ({query});",
++                    str_literal(document),
++                );
++                match execute(&sql) {
++                    Err(TestError::Engine { status, stderr }) => {
++                        assert!(!status.success());
++                        assert!(
++                            stderr.lines().any(|line| line.starts_with(
++                                "Code: 395. DB::Exception: RSigma: decoded tagged JSON String field mismatch"
++                            )),
++                            "compiled={compiled}, condition={condition}, document={document}: {stderr}"
++                        );
++                    }
++                    Err(error) => return Err(error),
++                    Ok(_) => return Err(TestError::Missing("decoded String drift refusal")),
++                }
++            }
++        }
++    }
++    Ok(())
 +}
 +
 +#[test]
