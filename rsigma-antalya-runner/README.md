@@ -213,6 +213,10 @@ original physical schemas remain bound and checked. Required backend settings
 and correlation planning defaults are kept in `PreparedSelect::settings` and
 forwarded by the runner. Explicit host options can override implicit planning
 defaults; conflicting explicit backend/host options remain errors.
+After tagged decoding, required top-level scalar String fields use direct JSON
+string extraction for text predicates. Complete event validation and runtime
+type guards remain; optional, nullable, nested and array fields keep the generic
+matching path.
 Preparation also forwards its SQL byte ceiling to the HTTP parser, reserving the
 client's fixed format suffix. The local SQL ceiling remains at most 1 MiB;
 a smaller explicit parser limit is enforced before authorization, including
