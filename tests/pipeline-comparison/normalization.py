@@ -161,7 +161,8 @@ def read_artifacts(directory, receipt):
     payloads = [json_response(line, context) for line in bounded_bytes(directory / 'events.ndjson').splitlines()]
     if len(records) != receipt['records']:
         raise CorruptionFailure('outcome count disagrees with receipt', context=context)
-    if compact_evidence(receipt, context) is not None:
+    evidence = compact_evidence(receipt, context)
+    if evidence is not None:
         records = expand_compact_outcomes(records, payloads, receipt['id'], context)
     accepted = []
     for ordinal, record in enumerate(records):
@@ -170,7 +171,10 @@ def read_artifacts(directory, receipt):
             raise IdentityFailure('normalization occurrence order mismatch', context=context)
         if record.get('status') == 'accepted':
             accepted.append(record.get('fields'))
-    if canonical_json(payloads) != canonical_json(accepted):
+    # Compact expansion binds every accepted fields object directly to its
+    # sequential, hash-verified payload. Expanded journals decode two independent
+    # representations and still require this equality check.
+    if evidence is None and canonical_json(payloads) != canonical_json(accepted):
         raise CorruptionFailure('accepted payloads disagree with ordered outcomes', context=context)
     rows, counts = project(records)
     if counts != {key: receipt[key] for key in ('accepted', 'rejected', 'unsupported')}:

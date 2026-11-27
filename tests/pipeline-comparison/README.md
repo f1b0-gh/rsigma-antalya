@@ -133,7 +133,7 @@ objects after qualification.
 
 ## Explicit execution profile and window boundaries
 
-Each case in report version `pipeline-comparison/4` includes the rule hash and
+Each case in report version `pipeline-comparison/5` includes the rule hash and
 versioned `rsigma-comparison/2` contract. A delivery ledger rejects conflicting
 payloads for one occurrence ID before either path and records exact retries,
 lateness and eligibility for ordered-window comparison. See the
@@ -146,8 +146,16 @@ output directory. These cover the exact cutoff, late input outside the window,
 and historical snapshot restore. For arrivals `10,0,11`, the monotone daemon
 watermark and independent SQL checkpoints both select `10,11`. The late-input
 case remains an exploratory delivery profile even when these outputs agree:
-the expired occurrence still lacks SQL evaluation coverage. Agreement does not
-establish general late replay, scheduling completeness or arbitrary rule parity.
+the original snapshots leave the expired occurrence without SQL evaluation.
+The controller preserves that gap, then evaluates the three delivered observations
+at their original event times (`0,10,11`) against the retained inventory. The fourth
+normalized observation remains explicitly excluded. Recovery requires no match
+at `0` or `10` and exactly contributions `e0,e2` at `11`; it adds three queries and
+two inventory reads. Report version `pipeline-window-boundaries/4` records this
+recovery separately from the original daemon/snapshot comparisons.
+Use `--literal-windows` to retain the original gap without recovery. Agreement
+does not establish general late replay, scheduling completeness or arbitrary rule
+parity.
 
 ## Processing completeness and retained errors
 
@@ -159,8 +167,23 @@ attempt and recovery action. Unknown failures stop qualification; missing
 acknowledgements require effect verification before redelivery.
 
 Semantic expectations can pass while scheduled periodic correlation windows
-leave an input unevaluated. The campaign checks those gaps explicitly and reports
-`qualified_with_coverage_gaps`, with `all_data_processed=false`; it does not call
-the chain complete. See [completeness and verified replay selection](../../docs/completeness.md)
-and the [open issues](../../docs/known-issues.md). These local audit files qualify
-the finite fixture; production durable receipts remain a separate integration.
+leave an input unevaluated. By default, the controller preserves each of the six
+expected gaps in `initial-coverage.json` and `initial-replay.json`, then performs
+read-only recovery on the complete retained inventory. It verifies the raw source
+hash first, then checks every physical delivery, including exact retransmissions,
+before and after querying all four original event-time checkpoints. Independent expected
+results and successful query completion are required before recording recovery
+receipts. `recovery.json` retains the comparisons; the final `coverage.json` and
+campaign `all_data_processed` describe the reconciled result.
+
+Recovery adds four queries and two physical-inventory reads per affected case.
+It neither redelivers inputs nor publishes alerts. It qualifies this finite,
+isolated inventory; it is not a continuous scheduler or a throughput optimization.
+Changed source bytes, missing or extra physical rows, uncertain ingestion,
+incomplete queries and unexpected results fail the campaign.
+
+Use `--literal-periodic` to reproduce the original six gaps without recovery.
+That mode reports `qualified_with_coverage_gaps` and `all_data_processed=false`.
+See [completeness and verified replay selection](../../docs/completeness.md)
+and the [open issues](../../docs/known-issues.md). Production durable receipts
+remain a separate integration.

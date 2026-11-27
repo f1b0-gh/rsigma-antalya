@@ -1207,14 +1207,9 @@ pub(crate) fn prepare_scan_backend_with_output(
     } else {
         clock_prefix.clone()
     };
-    if backend.tagged_json.is_some() {
-        // Retain the prefix decoder's required settings after removing its schema.
-        // Preparation still checks their counts/bytes and host-setting conflicts.
-        backend.settings = backend.take_query_settings()?;
-    }
     // The prefix already decoded each carrier before canonical deduplication.
-    backend.tagged_json = None;
-    backend.tagged_json_storage = TaggedJsonStorage::Json;
+    // Retain its settings and scalar proofs without decoding the envelope twice.
+    backend.use_decoded_tagged_json()?;
     let mut prepared = crate::prepare_with_output(collection, backend, settings, limits, output)?;
     let mut total = 0_usize;
     for draft in &mut prepared {
