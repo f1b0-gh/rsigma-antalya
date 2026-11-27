@@ -74,6 +74,8 @@ variables. Source configuration declares refresh and error policy; a cached-valu
 fallback is distinct from accepting a new source revision. Analyst dispositions
 and capture are opt-in; capture spools provide replayable true/false-positive
 examples for `rule tune --from-dispositions`.
+Use the [rule quality gates](rule-quality.md) to check rule changes and their
+embedded examples locally or from GitLab.
 
 MITRE/STIX enrichment uses a locally imported store, `--stix-store`, and a
 `type: stix` enricher. `attack_technique: true` searches using the first technique
