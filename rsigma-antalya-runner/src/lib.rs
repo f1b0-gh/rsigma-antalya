@@ -10,6 +10,7 @@
 )]
 
 pub mod alerts;
+pub mod batch;
 pub mod catalog;
 pub mod data;
 pub mod deployment;
@@ -118,6 +119,7 @@ impl From<antalya_rs::Error> for Error {
 pub use rsigma_convert::backends::clickhouse::DistinctMode;
 
 pub struct PreparedSelect {
+    detection_plan: Option<batch::DetectionPlan>,
     distinct_mode: DistinctMode,
     confirmation_of: Option<[u8; 32]>,
     original_event_column: Option<String>,
@@ -549,6 +551,7 @@ pub fn prepare_with_output(
         )?;
         statement::validate(&sql)?;
         prepared.push(PreparedSelect {
+            detection_plan: None,
             distinct_mode,
             confirmation_of: None,
             original_event_column: backend.correlation_event_field.clone(),

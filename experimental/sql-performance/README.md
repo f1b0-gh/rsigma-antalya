@@ -164,3 +164,256 @@ The staged harness's fixed 1,536 MiB service envelope activates automatic immedi
 allocator purging on the pinned Antalya image. Treat its output as a constrained
 memory profile, not a general engine ranking. The [performance comparison](../../docs/performance.md)
 separates this profile from the 4 GiB follow-up and records the allocator diagnostic.
+
+## Runner-generated Iceberg scans
+
+`run_iceberg_runner.py` compares the actual SQL, settings and typed parameters
+exported by two runner revisions on the same pinned Iceberg snapshot. It uses a
+4 GiB / two-CPU Antalya container, local RustFS and the pinned REST catalogue.
+It returns full detection rows or complete correlation results with contribution
+evidence; the timer includes HTTP and JSON decoding. Preparation, Rust query
+export, admission checks and result ordering are outside that timer. This is
+query execution, not end-to-end runner throughput or a new Elasticsearch comparison.
+
+Build the `iceberg_queries` test helper against each reviewed runner revision:
+
+```sh
+cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml \
+  --test iceberg_queries --no-run
+```
+
+Keep the two executable paths printed by Cargo as `BASELINE_EXPORTER` and
+`CURRENT_EXPORTER`; copy them under `local/` before rebuilding the same target.
+Use the same test helper in both workspaces when the baseline predates it.
+The executables export queries only; they do not grant dispatch authority.
+
+```sh
+local/performance-venv/bin/python experimental/sql-performance/run_iceberg_runner.py \
+  --baseline "$BASELINE_EXPORTER" --current "$CURRENT_EXPORTER" \
+  --rows 1048576 --sessions 2 --samples 5 --output local/iceberg-runner
+```
+
+The output directory must be new. The campaign checks detection payloads,
+correlation counts and complete contribution identities on cold-only and mixed
+hot/cold inputs. It appends a conflicting row in a new Iceberg snapshot after
+pinning, then verifies that the pinned results remain stable. After timing, a
+conflicting hot duplicate must fail even when its payload does not match the rule.
+A separate control disables pruning and must return the same complete result.
+
+Read `ParquetReadRowGroups`, `ParquetPrunedRowGroups`, object-store bytes/requests
+and file metadata counters together. The reader can report post-filter
+`read_rows`, so identical row counts do not establish identical decoding work.
+Files are unpartitioned; this fixture does not qualify partition evolution,
+position/equality deletes or swarm execution. It preserves existing source
+integrity checks and does not infer a new production table layout.
+
+A separate untimed control writes four Parquet row groups **without timestamp
+statistics**, verifies their footers, and compares old/current generated detection
+queries with pruning enabled. It needs the optional `pyarrow==20.0.0` fixture
+writer in the same Python environment:
+
+```sh
+local/performance-venv/bin/python -m pip install pyarrow==20.0.0
+local/performance-venv/bin/python experimental/sql-performance/run_iceberg_missing_stats.py \
+  --baseline "$BASELINE_EXPORTER" --current "$CURRENT_EXPORTER" \
+  --output local/iceberg-missing-statistics
+```
+
+It checks full matching payloads and an empty window. All measured nonempty-file
+scans must retain query-log evidence of either decoded or pruned row groups;
+a query ID with no physical activity counters cannot qualify a campaign.
+
+## Iceberg access paths and shared scans
+
+These bounded experiments extend the generated-query fixture above. They require
+its query exporter, Docker and the optional `pyarrow==20.0.0` writer. Each command
+creates and cleans its own Antalya, RustFS and catalogue services. Run campaigns
+sequentially, without concurrent builds, and use a new output directory each time.
+
+```sh
+local/performance-venv/bin/python experimental/sql-performance/run_iceberg_access.py \
+  --exporter "$CURRENT_EXPORTER" --rows 262144 --samples 5 \
+  --output local/iceberg-access
+local/performance-venv/bin/python experimental/sql-performance/run_iceberg_pipeline.py \
+  --exporter "$CURRENT_EXPORTER" --samples 5 \
+  --output local/iceberg-pipeline
+```
+
+The access campaign compares contiguous ClickHouse-written files, contiguous and
+interleaved PyArrow files, and a day partition rewrite. It decodes the actual Avro
+manifest metrics by field ID, retains footer evidence, and checks complete event
+payloads for selective, empty and broader windows. Controls disable partition/file
+pruning, page filtering and Bloom filtering separately; additional controls vary
+remote read buffers and seek thresholds. Native point-query witnesses deliberately
+omit the runner's duplicate guard and are diagnostics only. Query-log counters
+must cover every timed query, including empty results whose files are all pruned.
+
+The pipeline campaign uses 65,536 events with a 256-byte payload, an 8,192-event
+window and two generated detection rules. The hot fixture copies the same data to
+MergeTree and substitutes only the physical source in the SQL; it is not a hot
+source-manifest restoration test. It compares full payloads, two-stage retrieval,
+separate/shared rule scans, and reused/fresh Python HTTP sessions. Every timed
+result includes the complete requested rows and, for batches, the rule ID. The
+candidate-first route deliberately bypasses source validation: a conflicting
+nonmatching duplicate must expose that shortcut as unsafe. It is never a
+production replacement. The shared scan is limited to flat detections with
+byte-identical source prefixes and settings; generalized correlations, mixed
+sources and authorization are outside its scope.
+
+Timers include all HTTP stages and JSON decoding; preparation, Rust SQL export,
+oracle validation and final ordering are excluded. The pooling comparison does
+not benchmark `ureq` against `reqwest`: the production Arrow route already uses
+pooled Hyper, with `reqwest` for control/catalogue calls. Results and promotion
+limits are described in [the optimization inventory](../../iceberg-optim.md).
+
+## Runner batch sizing
+
+`run_detection_batch_scale.py` executes the same 64-rule catalog with different
+group sizes, using the actual `PreparedDetectionBatch` SQL exported by the runner.
+The individual reference executes all 64 rules sequentially. Each sample must return
+the complete independent Python oracle, including original payloads, overlapping
+matches and an empty member. The source has 65,536 events in four contiguous
+PyArrow files. Profiles cover literal predicates in 512/8,192-event windows,
+regular expressions in an 8,192-event window and dense overlapping results in a
+512-event window.
+
+```sh
+local/performance-venv/bin/python experimental/sql-performance/run_detection_batch_scale.py \
+  --exporter "$CURRENT_EXPORTER" --sizes 1 2 4 8 16 --samples 3 \
+  --output local/iceberg-batch-a
+```
+
+Repeat in a fresh output directory for an independent service session. The
+harness also accepts sizes 32 and 64. Its exporter explicitly sets `max_rules`
+to each requested group size; the production default remains 16 and the supported
+ceiling is 64. Retain the exporter hash and all generated queries. No generated
+SQL is rewritten after export.
+
+One warmup and rotating measured routes check full output on every execution.
+Reports retain client wall latency, response bytes, SQL bytes, server duration,
+read rows/bytes, query memory and Parquet/S3 counters for each measured query.
+Preparation, query export, final sorting and oracle validation are outside the
+timer. These are HTTP/JSON SQL measurements; the real Arrow lifecycle has separate
+functional tests. Large result sets can exceed the runner's default 8 MiB attempt
+budget even when SQL is faster. This campaign neither raises that budget nor
+establishes end-to-end Rust/Arrow throughput or an Elasticsearch comparison.
+
+## P0 producer, layout and metadata qualification
+
+`run_producer_statistics.py` imports four files exported by the corrected
+[ECSpect writer](../../patches/ecspect/README.md) without rewriting them. It
+checks complete logical rows in narrow, boundary-crossing and broad windows,
+retaining actual footers, Iceberg metrics and file-pruning counters.
+
+`run_iceberg_p0.py` requires PyArrow 20.0.0 and a retained selective query from
+`run_iceberg_access.py`. It rebinds that generated SQL to new owned snapshots.
+The fixture contains skewed tenants, out-of-order arrivals and negative timestamps.
+It compares arrival, time-first, tenant-first and hour-partitioned layouts with
+complete payload oracles. Preparation time and file sizes remain separate from
+query time. Each route uses one warmup and three rotating measured samples;
+repeat in a fresh session before interpreting small latency differences.
+
+```sh
+python experimental/sql-performance/run_producer_statistics.py \
+  --files local/producer-files --output local/producer-statistics
+python experimental/sql-performance/run_iceberg_p0.py \
+  --template local/iceberg-access/clickhouse/queries.json \
+  --output local/iceberg-p0-a --rows 16384
+```
+
+The metadata experiment compares default freshness against a five-second engine
+TTL, then tests old/new/old pinned snapshots and removal of an owned catalogue
+entry. TTL never replaces runner authorization or retention validation. An engine
+that still reads a removed entry is not qualified for a default TTL change.
+No production catalogue is modified.
+
+The manifest diagnostic classifies actual Avro summaries and independently checks
+any exclusions against full file metrics. The [C++ predicate](../iceberg-manifest-pruning/README.md)
+is not installed in the engine, so reference exclusions are not measured avoided
+reads. Partition evolution, delete application, production ingestion throughput
+and multi-tenant authorization remain outside this fixture's qualification.
+See [current findings](../../iceberg-optim.md#p0-disposition) for admitted scope.
+
+### Producer clustering and explicit metadata reads
+
+`run_iceberg_read_pin.py` compares actual Rust arrival-order/clustered files and
+the ordinary catalogue/explicit metadata routes. It uses the same pinned engine
+and complete three-field native fixture rows. First apply the two ECSpect patches
+and export `native_parquet_clustering` with `ECSPECT_CLUSTER_OUTPUT` as documented
+[in the producer patch](../../patches/ecspect/README.md#explicit-clustering).
+Build the runner's `read_pin` test target; pass its executable to `--exporter`.
+The script runs the explicitly ignored pin-export test itself.
+
+```sh
+python3 experimental/sql-performance/run_iceberg_read_pin.py \
+  --files local/clustered-files \
+  --exporter /path/to/owned-target/debug/deps/read_pin-HASH \
+  --output local/read-pin-run
+```
+
+The laboratory verifies exact rows, schema/physical identity, per-query catalogue
+requests and physical read counts. Timings include one fresh host REST GET,
+schema/physical metadata lookup and SELECT; provisioning, LO admission and
+completion receipts are separate. It also checks old/new/old snapshots, catalogue
+removal, the explicit `MODIFY_SETTING`/schema-copy refusals, and physical table
+replacement. It also checks concurrent independent generated pins, surviving
+reads after peer removal, and source-object hashes across owned `DROP SYNC`.
+It never changes production resources.
+See the [host contract](../../docs/iceberg-read-pin.md) before using this route;
+removing engine catalogue lookups is not permission to cache authority.
+
+### Combined optimizations and concurrent rule execution
+
+`run_iceberg_combined.py` combines native timestamp bounds, explicit file metrics,
+clustered layout, groups of 16 detections and verified metadata read bindings.
+The fixed catalog has 64 rules: overlapping and empty matches, substring and
+regex predicates, and four dense predicates. Every execution must return the
+same complete `(rule, original row)` multiset, including original payloads.
+
+The default fixture contains 1,048,576 events, two tenants (7:1), fractional
+microsecond timestamps and 16 files. Interleaved and clustered layouts contain
+identical logical rows. PyArrow 20 produces flat columns with checked zero null
+counts and timestamp bounds; this does not benchmark the nested ECSpect writer.
+One window reads 8,192 events before tenant filtering; another crosses a clustered
+file boundary. Tenant exclusion, overlap and empty-rule behavior are oracle gated.
+That boundary bisects occupied microseconds: truncating timestamps to whole
+seconds changes the expected result. The interleaved layout also groups tenant
+and equality values by file through the ID modulo; this is a complete layout
+comparison, not an isolated timestamp-sort effect.
+
+Build the unchanged runner test targets `iceberg_queries` and `read_pin` in an
+owned target directory. Use Python 3.13+, the pinned performance requirements and
+PyArrow 20.0.0. Preparation and Rust compilation must finish before timing.
+
+```sh
+python experimental/sql-performance/run_iceberg_combined.py \
+  --exporter /path/to/owned-target/debug/deps/iceberg_queries-HASH \
+  --pin-exporter /path/to/owned-target/debug/deps/read_pin-HASH \
+  --sessions 2 --samples 5 --output local/iceberg-combined
+```
+
+The six routes isolate layout, batching, read binding and then concurrency of
+1/2/4 requests. Each request includes a fresh host catalogue read, a schema or
+physical-source check, SELECT HTTP/JSON decoding and rule dispatch. Each worker
+owns its HTTP session. Exported SQL targets the admitted relation directly;
+the harness never rewrites an approved query. Runner query resource caps remain
+unchanged. Results retain whole-catalog time, per-request service and queue times,
+payload bytes, query counters, raw samples, source hashes and host CPU pressure.
+Guard limits match the runner: one thread, 64 MiB, one second and 65 rows, with
+snapshot settings preserved. Guard and SELECT counters are reported separately;
+read bytes are logical bytes, memory is a per-query peak, and response bytes cover
+decoded SELECT JSON only. All 16 files and exact timestamp/null metrics, physical
+column inventory and every rule's membership are checked before timing.
+
+Two fresh sequential service sessions use two warmups and five rotating samples
+per route. Reported p95 values are observed sample statistics, not production tail
+estimates. Queue time includes preceding requests from the same submitted catalog;
+server times can overlap and must not be summed as wall time. This is a bounded
+SQL workload on one local Antalya server and local S3. It excludes Rust Arrow
+admission/completion, correlation workloads, triage, alert-envelope serialization
+and delivery to PostgreSQL or Elasticsearch. It establishes no Elasticsearch
+ranking. A 16,384-row mode is available for live functional qualification.
+
+Local Parquet files are deleted after upload; owned services and object-store
+volumes are removed by the fixture contexts. Keep compact reports and remove the
+owned build target after qualification.

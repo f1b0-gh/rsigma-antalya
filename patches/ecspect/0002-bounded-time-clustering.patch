@@ -1,0 +1,322 @@
+--- a/crates/ecspect-sdk-core/src/parquet_native.rs
++++ b/crates/ecspect-sdk-core/src/parquet_native.rs
+@@ -2,6 +2,7 @@
+ //! File installation is not an Iceberg transaction or a durable event receipt.
+ pub mod arrow_schema;
+ pub mod arrow_values;
++pub mod clustering;
+ pub mod dictionary_nodes;
+ pub mod field_ids;
+ pub mod layout;
+--- /dev/null
++++ b/crates/ecspect-sdk-core/src/parquet_native/clustering.rs
+@@ -0,0 +1,178 @@
++//! Explicit, bounded time clustering for one producer publication batch.
++//!
++//! Keys are host-supplied event microseconds, used only to choose row order.
++//! They do not establish an event-clock contract or replace writer statistics.
++//! Plan each source/tenant separately; late batches remain valid and may overlap
++//! older files. The host owns validation, atomic Iceberg publication and compaction.
++use std::{collections::TryReserveError, error::Error, fmt, ops::Range};
++
++#[derive(Debug)]
++pub enum ClusterError {
++    Policy,
++    Rows,
++    Files,
++    Allocation(TryReserveError),
++}
++impl fmt::Display for ClusterError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Policy => f.write_str("invalid producer clustering policy"),
++            Self::Rows => f.write_str("producer clustering row limit exceeded"),
++            Self::Files => f.write_str("producer clustering file limit exceeded"),
++            Self::Allocation(e) => write!(f, "producer clustering allocation failed: {e}"),
++        }
++    }
++}
++impl Error for ClusterError {
++    fn source(&self) -> Option<&(dyn Error + 'static)> {
++        match self {
++            Self::Allocation(e) => Some(e),
++            _ => None,
++        }
++    }
++}
++impl From<TryReserveError> for ClusterError {
++    fn from(e: TryReserveError) -> Self {
++        Self::Allocation(e)
++    }
++}
++
++#[derive(Clone, Copy, Debug)]
++pub struct ClusteringPolicy {
++    rows_per_file: usize,
++    span_micros: Option<i64>,
++}
++impl ClusteringPolicy {
++    pub const MAX_ROWS: usize = 65_536;
++    pub const MAX_FILES: usize = 1024;
++    /// File sizes cannot exceed the native writer's 4096-row admission ceiling.
++    pub fn new(rows_per_file: usize, span_micros: Option<i64>) -> Result<Self, ClusterError> {
++        if !(1..=4096).contains(&rows_per_file) || span_micros.is_some_and(|s| s <= 0) {
++            return Err(ClusterError::Policy);
++        }
++        Ok(Self {
++            rows_per_file,
++            span_micros,
++        })
++    }
++    /// Sort by time then original ordinal; retain every equal-key occurrence.
++    /// No file, descriptor or catalogue publication occurs during planning.
++    pub fn plan(self, event_micros: &[i64]) -> Result<ClusterPlan, ClusterError> {
++        if event_micros.len() > Self::MAX_ROWS {
++            return Err(ClusterError::Rows);
++        }
++        let mut order = Vec::new();
++        order.try_reserve_exact(event_micros.len())?;
++        order.extend(0..event_micros.len());
++        // Ordinals are private and originate exclusively in the input range.
++        order.sort_unstable_by_key(|i| (event_micros[*i], *i));
++        let mut groups = Vec::new();
++        groups.try_reserve_exact(event_micros.len().min(Self::MAX_FILES))?;
++        let mut start = 0;
++        while start < order.len() {
++            if groups.len() == Self::MAX_FILES {
++                return Err(ClusterError::Files);
++            }
++            let band = self
++                .span_micros
++                .map(|span| event_micros[order[start]].div_euclid(span));
++            let mut end = start + 1;
++            while end < order.len()
++                && end - start < self.rows_per_file
++                && self
++                    .span_micros
++                    .map(|span| event_micros[order[end]].div_euclid(span))
++                    == band
++            {
++                end += 1;
++            }
++            groups.push(start..end);
++            start = end;
++        }
++        Ok(ClusterPlan { order, groups })
++    }
++}
++#[derive(Debug)]
++pub struct ClusterPlan {
++    order: Vec<usize>,
++    groups: Vec<Range<usize>>,
++}
++impl ClusterPlan {
++    /// Each slice identifies one file's rows in deterministic physical order.
++    pub fn files(&self) -> impl ExactSizeIterator<Item = &[usize]> {
++        self.groups.iter().map(|group| &self.order[group.clone()])
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn ordering_preserves_every_occurrence_and_ties() -> Result<(), ClusterError> {
++        let plan = ClusteringPolicy::new(3, None)?.plan(&[9, -1, 4, -1, 0, 8, 3])?;
++        assert_eq!(
++            plan.files().collect::<Vec<_>>(),
++            vec![&[1, 3, 4][..], &[6, 2, 5][..], &[0][..]]
++        );
++        let mut indices = plan.files().flatten().copied().collect::<Vec<_>>();
++        indices.sort_unstable();
++        assert_eq!(indices, (0..7).collect::<Vec<_>>());
++        Ok(())
++    }
++    #[test]
++    fn time_bands_use_signed_floor_and_do_not_overflow() -> Result<(), ClusterError> {
++        let plan =
++            ClusteringPolicy::new(4, Some(10))?.plan(&[10, 0, -1, -10, -11, i64::MIN, i64::MAX])?;
++        assert_eq!(
++            plan.files().collect::<Vec<_>>(),
++            vec![
++                &[5][..],
++                &[4][..],
++                &[3, 2][..],
++                &[1][..],
++                &[0][..],
++                &[6][..]
++            ]
++        );
++        assert_eq!(
++            ClusteringPolicy::new(1, Some(1))?
++                .plan(&[])?
++                .files()
++                .count(),
++            0
++        );
++        Ok(())
++    }
++    #[test]
++    fn resource_and_policy_limits_refuse_before_returning_a_plan() -> Result<(), ClusterError> {
++        assert!(matches!(
++            ClusteringPolicy::new(0, None),
++            Err(ClusterError::Policy)
++        ));
++        assert!(matches!(
++            ClusteringPolicy::new(4097, None),
++            Err(ClusterError::Policy)
++        ));
++        assert!(matches!(
++            ClusteringPolicy::new(1, Some(0)),
++            Err(ClusterError::Policy)
++        ));
++        assert!(matches!(
++            ClusteringPolicy::new(1, Some(-1)),
++            Err(ClusterError::Policy)
++        ));
++        assert!(matches!(
++            ClusteringPolicy::new(4096, None)?.plan(&vec![0; 65537]),
++            Err(ClusterError::Rows)
++        ));
++        assert!(matches!(
++            ClusteringPolicy::new(1, None)?.plan(&vec![0; 1025]),
++            Err(ClusterError::Files)
++        ));
++        assert!(matches!(
++            ClusteringPolicy::new(4096, Some(1))?.plan(&(0..1025).collect::<Vec<_>>()),
++            Err(ClusterError::Files)
++        ));
++        Ok(())
++    }
++}
+--- /dev/null
++++ b/crates/ecspect-sdk-core/tests/native_parquet_clustering.rs
+@@ -0,0 +1,128 @@
++#![cfg(feature = "analytics")]
++#[path = "support/native_parquet.rs"]
++mod fixture;
++use ecspect_sdk_core::{parquet_native::ParquetDataset, raw_document::RawDocument};
++use fixture::{Fixture, compiled, registry};
++use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
++use std::{error::Error as StdError, fmt, fs};
++
++#[derive(Debug)]
++enum TestError {
++    Sdk(ecspect_sdk_core::Error),
++    Io(std::io::Error),
++    Parquet(parquet::errors::ParquetError),
++    MissingStatistics,
++    Cluster(ecspect_sdk_core::parquet_native::clustering::ClusterError),
++}
++impl fmt::Display for TestError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Sdk(e) => write!(f, "SDK fixture: {e}"),
++            Self::Io(e) => write!(f, "fixture I/O: {e}"),
++            Self::Parquet(e) => write!(f, "Parquet footer: {e}"),
++            Self::Cluster(e) => write!(f, "clustering: {e}"),
++            Self::MissingStatistics => f.write_str("required fixture statistics missing"),
++        }
++    }
++}
++impl StdError for TestError {
++    fn source(&self) -> Option<&(dyn StdError + 'static)> {
++        match self {
++            Self::Sdk(e) => Some(e),
++            Self::Io(e) => Some(e),
++            Self::Parquet(e) => Some(e),
++            Self::MissingStatistics => None,
++            Self::Cluster(e) => Some(e),
++        }
++    }
++}
++impl From<ecspect_sdk_core::Error> for TestError {
++    fn from(e: ecspect_sdk_core::Error) -> Self {
++        Self::Sdk(e)
++    }
++}
++impl From<std::io::Error> for TestError {
++    fn from(e: std::io::Error) -> Self {
++        Self::Io(e)
++    }
++}
++impl From<parquet::errors::ParquetError> for TestError {
++    fn from(e: parquet::errors::ParquetError) -> Self {
++        Self::Parquet(e)
++    }
++}
++
++#[test]
++fn clustered_files_preserve_rows_and_have_disjoint_observed_bounds() -> Result<(), TestError> {
++    use ecspect_sdk_core::parquet_native::clustering::ClusteringPolicy;
++    let f = Fixture::new()?;
++    let plan = compiled(&f)?;
++    let codec = ParquetDataset::compile(&plan)?;
++    let (_, registry) = registry(&f)?;
++    let keys = (0..1024_i64)
++        .step_by(2)
++        .chain((1..1024_i64).step_by(2))
++        .collect::<Vec<_>>();
++    let clustered = ClusteringPolicy::new(256, None)?.plan(&keys)?;
++    let docs=keys.iter().map(|i|format!("{{\"event\":{{\"action\":\"a\",\"dataset\":\"test.raw\"}},\"process\":{{\"pid\":{i}}}}}")).collect::<Vec<_>>();
++    let export = std::env::var_os("ECSPECT_CLUSTER_OUTPUT").map(std::path::PathBuf::from);
++    if let Some(path) = &export {
++        fs::create_dir(path)?;
++        let arrival = path.join("arrival");
++        fs::create_dir(&arrival)?;
++        for (part, chunk) in docs.chunks(256).enumerate() {
++            let rows = chunk.iter().map(|r| r.as_bytes()).collect::<Vec<_>>();
++            let file = arrival.join(format!("{part}.parquet"));
++            codec.write(&file, &registry, "raw", &rows)?;
++            let expected = rows
++                .iter()
++                .map(|r| RawDocument::parse(r)?.write_compact())
++                .collect::<Result<Vec<_>, _>>()?;
++            assert_eq!(codec.read(&file, &registry)?, expected);
++        }
++    }
++    let mut observed = Vec::new();
++    for (part, indices) in clustered.files().enumerate() {
++        let rows = indices
++            .iter()
++            .map(|i| docs[*i].as_bytes())
++            .collect::<Vec<_>>();
++        let file = f.0.join(format!("clustered-{part}.parquet"));
++        codec.write(&file, &registry, "raw", &rows)?;
++        let expected = rows
++            .iter()
++            .map(|r| RawDocument::parse(r)?.write_compact())
++            .collect::<Result<Vec<_>, _>>()?;
++        assert_eq!(codec.read(&file, &registry)?, expected);
++        observed.extend(indices.iter().map(|i| keys[*i]));
++        let reader = ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&file)?)?;
++        let column = reader
++            .metadata()
++            .row_group(0)
++            .columns()
++            .iter()
++            .find(|c| c.column_path().string() == "process.value.pid.value.value")
++            .ok_or(TestError::MissingStatistics)?;
++        let statistics = column.statistics().ok_or(TestError::MissingStatistics)?;
++        assert_eq!(
++            statistics.min_bytes_opt(),
++            Some(((part * 256) as i64).to_le_bytes().as_slice())
++        );
++        assert_eq!(
++            statistics.max_bytes_opt(),
++            Some(((part * 256 + 255) as i64).to_le_bytes().as_slice())
++        );
++        assert_eq!(statistics.null_count_opt(), Some(0));
++        if let Some(path) = &export {
++            fs::copy(&file, path.join(format!("{part}.parquet")))?;
++        }
++    }
++    assert_eq!(observed, (0..1024).collect::<Vec<_>>());
++    Ok(())
++}
++
++impl From<ecspect_sdk_core::parquet_native::clustering::ClusterError> for TestError {
++    fn from(e: ecspect_sdk_core::parquet_native::clustering::ClusterError) -> Self {
++        Self::Cluster(e)
++    }
++}

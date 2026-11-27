@@ -1,0 +1,17 @@
+{
+  "files": {
+    "crates/ecspect-sdk-core/src/parquet_native.rs": {
+      "before_sha256": "ea6f87f9fe550ba7b41249793c84e13cd089808fb0022502b3ebc981fd4bdee3",
+      "after_sha256": "23544a40346411140602a47143eeacd5efcabcf4eb8c225481810a6159982918"
+    },
+    "crates/ecspect-sdk-core/src/parquet_native/statistics.rs": {
+      "before_sha256": null,
+      "after_sha256": "301efc661a833c486c51646fdf6b1f43825fd57eb536cdad8a22a36b45d0c6a8"
+    },
+    "crates/ecspect-sdk-core/tests/native_parquet_statistics.rs": {
+      "before_sha256": null,
+      "after_sha256": "a4792fdf6ca9cd4cd2513586baf85ccd59b2c9db85c0404ecb458bc30ce58b22"
+    }
+  },
+  "cargo_lock_sha256": "155ecf59457809e9b68b05eb711d7ab4a80144188aaacb2f1c2e7d41df351569"
+}

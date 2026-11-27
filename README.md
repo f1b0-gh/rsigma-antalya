@@ -77,10 +77,22 @@ In a separate **server-time** probe with 1 million unique values, HLL reduces
 error**. At 2,500 distinct values per group it takes 136 ms versus 125 ms exact:
 the gain is not universal, and observed error is not a guaranteed bound.
 
-These measurements cover hot queries, not Iceberg or end-to-end runner throughput.
+A separate **Iceberg** comparison executes full runner-generated results on
+1,048,576 events. Native time bounds reduce selective detection from
+**422 / 384 ms to 181 / 165 ms** across two sessions, decoding **1 instead of
+116 Parquet row groups**. This is a before/after comparison on pinned snapshots;
+it does not compare Iceberg with Elasticsearch or measure end-to-end runner throughput.
 See [methodology and full comparisons](docs/performance.md) and
 [optimizations, eligibility and exact confirmation](docs/optimizations.md).
-Physical layouts, shared scans and incremental state remain
+Shared scans are maintained for compatible detections: 16 rules by default,
+up to 64 explicitly. On a separate **1,048,576-event Iceberg fixture**, 64 mixed
+detection rules return **62,651 full-payload matches** in **3.31 / 1.55 s** with
+clustered files, read pins and four concurrent batches of 16, versus
+**36.07 / 25.94 s** individually on interleaved files. These two-session medians
+include source checks and SQL HTTP/JSON execution, not the full runner/SIEM
+pipeline. See the [combined benchmark and limits](iceberg-optim.md#combined-million-event-catalog)
+and [batch sizing](iceberg-optim.md#runner-batch-sizing).
+Physical layouts and incremental state remain
 [experimental](experimental/sql-performance/README.md).
 
 MIT — [LICENSE](LICENSE). Regular code updates; no packaged releases.

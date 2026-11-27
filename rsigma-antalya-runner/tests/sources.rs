@@ -10,6 +10,9 @@ mod mapping;
 #[path = "sources/projection.rs"]
 mod projection;
 
+#[path = "sources/pruning.rs"]
+mod pruning;
+
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]

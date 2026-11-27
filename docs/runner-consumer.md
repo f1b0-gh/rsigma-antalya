@@ -28,6 +28,50 @@ Restoring that receipt permits reconciliation, not authorization to execute a
 new query. Retain host authorization separately. Credentials are not part of
 the persisted receipt.
 
+## Share a scan across detections
+
+`batch::PreparedDetectionBatch::new` consumes unapproved, source-bound flat
+detection drafts: 2–16 by default, up to 64 with an explicit `BatchLimits.max_rules`.
+It requires the same source manifest, snapshot, tenant, window,
+parameters, settings, database and hit profile. Deployment-bound members must
+share a tenant and stream; each retains its own rule revision. Duplicate rule IDs,
+mixed bound/unbound deployments, correlations, confirmation queries and unsupported
+original-event profiles are refused. The SQL limit is 1 MiB or the smaller effective
+parser limit. This is an explicit host grouping choice, not a total rule-set limit.
+Shared scans retain the existing output limits: by default 100,000 rows, 8 MiB
+per attempt, 4 MiB per Arrow batch and 32 MiB total buffered data. Overlap multiplies
+result rows, so even a small rule group can reach these limits. The host must size
+groups and explicitly budget any larger output; faster SQL does not relax those
+completion or memory limits.
+
+Authorize the final batch once. Create `BatchMatchRun` from the approved batch,
+a distinct host batch-run identity and one `BatchMemberRun` per deployment/logical
+run, then call `Runner::admit_batch`. Retain the batch descriptor and every member
+dependency before dispatch. The descriptor serializes the source manifest once;
+the approved fingerprint binds the ordered membership and member revisions.
+
+The usual prepare, cancellation, reconciliation and verified-completion lifecycle
+applies to the one physical request. `BatchMatchRun::decode` borrows that accounted
+Arrow result and dispatches its reserved UInt16 ordinals to genuine rule contexts.
+Overlapping matches remain separate findings, with the same occurrence identities
+as individual execution. No member completes until the entire cursor is exhausted
+successfully. `BatchOutputCompletion` includes every member, including zero matches;
+member `result_rows` counts dispatched rows, while the root counts the physical
+result. An invalid or null ordinal, a late decoding error or a failed remote query
+prevents completion for the whole batch. Host publication still needs complete
+evidence and downstream accounting.
+
+For LO dispatch, explicitly register the `BatchRunIntent` version-2 argument schema
+for `antalya.query` in the host domain. Retain it under the batch logical run and
+use its `start_admitted` method with the original invocation, binding and receiver
+permit. Single-rule `RunIntent` remains version 1 and rejects batch arguments;
+member `MatchRun` contexts cannot be used for single-rule intake or decoding.
+The verified result retains its batch kind; the legacy `alerts::decode_verified`
+API also refuses it, even if a caller supplies the physical batch ID as a rule ID.
+The batch descriptor and batch completion use version 1 in their own schemas.
+This API does not add batching to Detectr's existing consumer automatically and
+does not batch correlations; those keep their individual execution route.
+
 ## Complete, decode and publish
 
 HTTP admission and Arrow EOF are insufficient. Only `take_verified` exposes a
@@ -37,8 +81,9 @@ it returns `None`; a decoding failure or an unfinished cursor cannot produce
 `OutputCompletion`. A fully decoded zero-match query produces a completion
 record with zero matches.
 
-The serialized `RunDescriptor`, `MatchEnvelope` and `OutputCompletion` each use
-`version: 1`. These are separate from source-manifest and evaluator-snapshot
+`MatchEnvelope` and `OutputCompletion` use `version: 1`. An exact original
+`RunDescriptor` uses version 1; estimated or confirmation contexts use version 2
+with their accuracy binding. These are separate from source-manifest and evaluator-snapshot
 versions. Consumers must check the record's version and schema in its expected
 context; an output completion is neither an S3 commit nor a task acknowledgement.
 Store contribution/event evidence and output envelopes before advancing host
@@ -60,6 +105,12 @@ after a later query fails. `tests/live_antalya/output.rs` checks the public
 decoding/output path against the actual engine, including zero matches and
 unfinished-cursor refusal. Run the runner checks and live fixture described in
 the [runner guide](../rsigma-antalya-runner/README.md).
+
+`tests/detection_batch.rs` checks grouping and authorization. The batch cases in
+`tests/execution.rs` check Arrow dispatch, complete/empty output, malformed tags,
+memory ownership and real LO permits/refusals. `tests/detection_batch_live.rs`
+compares complete individual/batch occurrence identities on two pinned Iceberg
+snapshots through the actual bearer, catalog, Arrow and completion path.
 
 The [pipeline comparison](../tests/pipeline-comparison/README.md) independently
 qualifies actual Normalizr v3 nested JSON, dotted rule paths, Windows path

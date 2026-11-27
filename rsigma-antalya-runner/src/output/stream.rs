@@ -8,6 +8,7 @@ use antalya_rs::RecoveryReceipt;
 use arrow_array::{Array, Float64Array, RecordBatch, TimestampMicrosecondArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use rsigma_parser::CorrelationType;
+pub(super) mod batch;
 #[cfg(test)]
 mod tests;
 
@@ -20,7 +21,8 @@ impl MatchRun {
         retained: &RecoveryReceipt,
     ) -> Result<OccurrenceCursor<'a>, OutputError> {
         let actual = result.recovery_receipt();
-        if result.fingerprint() != &self.fingerprint
+        if self.batch_member
+            || result.fingerprint() != &self.fingerprint
             || result.rule_id() != self.scope.rule_id()
             || result.receipt_id() != self.authorization_receipt
             || actual.query_id() != self.query_id

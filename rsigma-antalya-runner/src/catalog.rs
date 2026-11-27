@@ -14,6 +14,7 @@ use std::{
 };
 use url::Url;
 
+pub mod read_pin;
 pub mod retention;
 
 const MAX_DOCUMENT: usize = 262144;
@@ -21,6 +22,8 @@ const MAX_SNAPSHOTS: usize = 1024;
 
 #[derive(thiserror::Error)]
 pub enum CatalogError {
+    #[error("pinned Iceberg read binding changed or is outside the supported profile")]
+    ReadPin,
     #[error("catalog response buffer reservation failed")]
     Allocation(#[from] TryReserveError),
     #[error("invalid catalog configuration")]
@@ -63,8 +66,19 @@ pub struct CatalogTarget {
     table: String,
     url: Url,
     authorization: HeaderValue,
+    read_pin: Option<read_pin::ReadPin>,
 }
 impl CatalogTarget {
+    /// Bind an immutable physical read table to this original catalogue route.
+    /// The host restores the original pin and retains its objects/collection.
+    pub fn with_read_pin(mut self, pin: read_pin::ReadPin) -> Result<Self, CatalogError> {
+        if !pin.matches_route(&self.database, &self.table) {
+            return Err(CatalogError::ReadPin);
+        }
+        self.read_pin = Some(pin);
+        Ok(self)
+    }
+
     pub fn new(
         database: &str,
         table: &str,
@@ -92,6 +106,7 @@ impl CatalogTarget {
             table: table.into(),
             url,
             authorization,
+            read_pin: None,
         })
     }
 }
@@ -154,7 +169,10 @@ impl Catalogs {
     ) -> Result<(), CatalogError> {
         let target = self.target(database, table)?;
         let bytes = self.observe(target).await?;
-        validate_snapshot(&bytes, uuid, snapshot)
+        match &target.read_pin {
+            Some(pin) => pin.verify_observation(&bytes, uuid, snapshot),
+            None => validate_snapshot(&bytes, uuid, snapshot),
+        }
     }
     /// Select the current snapshot only for a new logical acquisition. None is
     /// a verified empty table, never an observation failure. Persist the result
@@ -167,6 +185,26 @@ impl Catalogs {
     ) -> Result<Option<i64>, CatalogError> {
         let bytes = self.observe(self.target(database, table)?).await?;
         read_head(&bytes, uuid)
+    }
+    /// Prepare from a fresh authenticated observation. This performs one GET;
+    /// it does not create the physical table or acquire snapshot retention.
+    pub async fn prepare_read_pin(
+        &self,
+        database: &str,
+        table: &str,
+        collection: &str,
+        uuid: uuid::Uuid,
+        snapshot: i64,
+    ) -> Result<read_pin::ReadPin, CatalogError> {
+        let bytes = self.observe(self.target(database, table)?).await?;
+        read_pin::ReadPin::from_observation(database, table, collection, &bytes, uuid, snapshot)
+    }
+    pub(crate) fn read_pin(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Option<&read_pin::ReadPin>, CatalogError> {
+        Ok(self.target(database, table)?.read_pin.as_ref())
     }
     fn target(&self, database: &str, table: &str) -> Result<&CatalogTarget, CatalogError> {
         self.targets

@@ -891,6 +891,16 @@ impl SourceManifest {
                 .collect::<Result<Vec<_>, SourceError>>()?;
             let time_filter = if backend.timestamp_clock.is_some() {
                 String::new()
+            } else if source.projection.is_none() {
+                // Keep the admitted native timestamp visible to Iceberg/Parquet
+                // range pruning. Cast the bound, not each row. The SELECT still
+                // normalizes values and preflight still checks physical types.
+                // Derived ECSpect timestamps retain their validation expression.
+                format!(
+                    " AND {} >= fromUnixTimestamp64Micro({{rsigma_scan_from:Int64}}) AND {} <= fromUnixTimestamp64Micro({{rsigma_as_of:Int64}})",
+                    quote_ident(&self.timestamp)?,
+                    quote_ident(&self.timestamp)?
+                )
             } else {
                 format!(
                     " AND toUnixTimestamp64Micro(toDateTime64({},6,'UTC')) >= {{rsigma_scan_from:Int64}} AND toUnixTimestamp64Micro(toDateTime64({},6,'UTC')) <= {{rsigma_as_of:Int64}}",
@@ -1262,6 +1272,9 @@ pub(crate) fn prepare_scan_backend_with_output(
             return Err(SourceError::Limit);
         }
         let mut sql = String::with_capacity(size);
+        if correlation.is_none() {
+            draft.detection_plan = crate::batch::DetectionPlan::capture(prefix, &draft.sql);
+        }
         sql.push_str(prefix);
         sql.push_str(&draft.sql);
         sql.push_str(suffix);
@@ -1384,11 +1397,20 @@ async fn validate_manifest(
                 )
                 .await?;
         }
-        // DataLakeCatalog tables are not enumerated in system.tables or
+        let pin = if hot {
+            None
+        } else {
+            catalogs
+                .ok_or(crate::catalog::CatalogError::MissingBinding)?
+                .read_pin(database, table)?
+        };
+        let physical = hot || pin.is_some();
+        // A pinned IcebergS3 table is physical: verify its UUID, exact engine
+        // definition and schema. DataLakeCatalog tables are not enumerated in system.tables or
         // system.columns on the qualified Antalya version. DESCRIBE resolves
         // their catalog schema under the same principal and snapshot setting.
-        let sql = if hot {
-            "SELECT toString(t.uuid) AS source_uuid,t.engine AS source_engine,toString(match(t.create_table_query,'(?i)(^|[[:space:]])TTL([[:space:]]|$)')) AS has_ttl,c.name AS column_name,c.type AS column_type FROM system.tables t INNER JOIN system.columns c ON t.database=c.database AND t.name=c.table WHERE t.database={db:String} AND t.name={table:String} ORDER BY c.position LIMIT 65".into()
+        let sql = if physical {
+            "SELECT toString(t.uuid) AS source_uuid,t.engine AS source_engine,t.engine_full AS engine_definition,toString(match(t.create_table_query,'(?i)(^|[[:space:]])TTL([[:space:]]|$)')) AS has_ttl,c.name AS column_name,c.type AS column_type FROM system.tables t INNER JOIN system.columns c ON t.database=c.database AND t.name=c.table WHERE t.database={db:String} AND t.name={table:String} ORDER BY c.position LIMIT 65".into()
         } else {
             format!(
                 "DESCRIBE TABLE {}.{}",
@@ -1404,11 +1426,12 @@ async fn validate_manifest(
             .setting("result_overflow_mode", "throw")?
             .setting("max_memory_usage", "67108864")?
             .setting("max_threads", "1")?;
-        if hot {
+        if physical {
             query = query
                 .parameter("db", Parameter::String(database.into()))?
                 .parameter("table", Parameter::String(table.into()))?;
-        } else {
+        }
+        if !hot {
             query = query.iceberg_snapshot(
                 version
                     .get("snapshot_id")
@@ -1434,8 +1457,8 @@ async fn validate_manifest(
                     .and_then(|c| c.as_any().downcast_ref::<StringArray>())
                     .ok_or(SourceError::ChangedSource)
             };
-            let names = column(if hot { "column_name" } else { "name" })?;
-            let types = column(if hot { "column_type" } else { "type" })?;
+            let names = column(if physical { "column_name" } else { "name" })?;
+            let types = column(if physical { "column_type" } else { "type" })?;
             if types.len() != names.len() {
                 return Err(SourceError::ChangedSource);
             }
@@ -1455,7 +1478,28 @@ async fn validate_manifest(
                     return Err(SourceError::ChangedSource);
                 }
             }
-            if hot {
+            if let Some(pin) = pin {
+                let identities = column("source_uuid")?;
+                let engines = column("source_engine")?;
+                let definitions = column("engine_definition")?;
+                if [identities.len(), engines.len(), definitions.len()]
+                    .iter()
+                    .any(|n| *n != names.len())
+                {
+                    return Err(SourceError::ChangedSource);
+                }
+                for ((identity, engine), definition) in identities
+                    .iter()
+                    .zip(engines.iter())
+                    .zip(definitions.iter())
+                {
+                    pin.verify_physical(
+                        identity.ok_or(SourceError::ChangedSource)?,
+                        engine.ok_or(SourceError::ChangedSource)?,
+                        definition.ok_or(SourceError::ChangedSource)?,
+                    )?;
+                }
+            } else if hot {
                 let identities = column("source_uuid")?;
                 let engines = column("source_engine")?;
                 let ttls = column("has_ttl")?;

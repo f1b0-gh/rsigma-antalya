@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fmt, io};
+mod batch;
 mod dispatch;
+pub use batch::BatchRunIntent;
 
 pub const OPERATION: &str = "antalya.query";
 pub(crate) const ARGUMENT_BYTES: usize = 2048; // LO Engine::propose's existing bound.
@@ -80,6 +82,9 @@ impl RunIntent {
         receipt: &RecoveryReceipt,
         descriptor_reference: &str,
     ) -> Result<Self, Error> {
+        if run.batch_member {
+            return Err(Error::Conflict);
+        }
         text(descriptor_reference, 256)?;
         let value = Self {
             version: 1,
@@ -101,13 +106,16 @@ impl RunIntent {
     /// JSON reads/parsing. Refuse nested fields before recursive serialization
     /// or owned decoding; shape and hashes do not authenticate the task or store.
     pub fn restore(arguments: &Value) -> Result<Self, Error> {
+        Self::restore_version(arguments, 1)
+    }
+    fn restore_version(arguments: &Value, version: u8) -> Result<Self, Error> {
         let fields = arguments.as_object().ok_or(Error::Record)?;
         if fields.len() != 11 {
             return Err(Error::Record);
         }
         for (name, value) in fields {
             match name.as_str() {
-                "version" if value.as_u64() == Some(1) => {}
+                "version" if value.as_u64() == Some(u64::from(version)) => {}
                 "intent_digest" | "descriptor_digest" => {
                     let bytes = value.as_array().ok_or(Error::Record)?;
                     if bytes.len() != 32 || bytes.iter().any(|v| v.as_u64().is_none_or(|v| v > 255))
@@ -132,7 +140,7 @@ impl RunIntent {
         }
         digest(arguments, ARGUMENT_BYTES)?;
         let value = Self::deserialize(arguments)?;
-        value.check()?;
+        value.check_version(version)?;
         Ok(value)
     }
     pub fn arguments(&self) -> Result<Value, Error> {
@@ -153,7 +161,8 @@ impl RunIntent {
     }
     pub fn validate(&self, run: &MatchRun) -> Result<(), Error> {
         self.check()?;
-        if self.logical_run != run.scope.run_id()
+        if run.batch_member
+            || self.logical_run != run.scope.run_id()
             || self.tenant != run.scope.tenant()
             || self.dataset != run.dataset
             || self.intent_digest != run.intent_digest()?
@@ -186,7 +195,10 @@ impl RunIntent {
         )
     }
     fn check(&self) -> Result<(), Error> {
-        if self.version != 1 || !lo_tasks::domain_task::validation::label(&self.logical_run) {
+        self.check_version(1)
+    }
+    fn check_version(&self, version: u8) -> Result<(), Error> {
+        if self.version != version || !lo_tasks::domain_task::validation::label(&self.logical_run) {
             return Err(Error::Record);
         }
         text(&self.tenant, 128)?;
