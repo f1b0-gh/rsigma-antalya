@@ -165,6 +165,7 @@ impl Drop for Charge {
 /// Complete, verified data. Retain this owner while using its batch arrays.
 /// Cloning arrays out of the borrowed view bypasses the host lifetime budget.
 pub struct VerifiedResult {
+    kind: ResultKind,
     id: AttemptId,
     fingerprint: [u8; 32],
     recovery_receipt: RecoveryReceipt,
@@ -176,6 +177,9 @@ pub struct VerifiedResult {
     charge: Charge,
 }
 impl VerifiedResult {
+    pub(crate) fn is_detection_batch(&self) -> bool {
+        self.kind == ResultKind::DetectionBatch
+    }
     pub fn attempt_id(&self) -> AttemptId {
         self.id
     }
@@ -221,7 +225,14 @@ impl fmt::Debug for VerifiedResult {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultKind {
+    SingleRule,
+    DetectionBatch,
+}
+
 struct Attempt {
+    kind: ResultKind,
     id: AttemptId,
     fingerprint: [u8; 32],
     recovery_receipt: Option<RecoveryReceipt>,
@@ -536,6 +547,7 @@ impl Attempt {
             .as_ref()
             .and_then(AdmittedArrow::shared_schema);
         Ok(VerifiedResult {
+            kind: self.kind,
             schema,
             id: self.id,
             fingerprint: self.fingerprint,
@@ -726,12 +738,30 @@ impl Runner {
         })
     }
 
+    /// Admit one physical request for the complete immutable detection batch.
+    /// Its verified result retains one memory charge until the owner is dropped.
+    pub fn admit_batch(
+        &mut self,
+        approved: crate::batch::ApprovedDetectionBatch,
+    ) -> Result<AttemptId, RunError> {
+        self.admit_with_kind(approved.inner, ResultKind::DetectionBatch)
+    }
+
     pub fn admit(&mut self, approved: ApprovedSelect) -> Result<AttemptId, RunError> {
+        self.admit_with_kind(approved, ResultKind::SingleRule)
+    }
+
+    fn admit_with_kind(
+        &mut self,
+        approved: ApprovedSelect,
+        kind: ResultKind,
+    ) -> Result<AttemptId, RunError> {
         let slot = Slot::acquire(Arc::clone(&self.slots))?;
         let id = AttemptId(uuid::Uuid::parse_str(approved.query_id())?);
         let receipt_id = approved.receipt_id().to_owned();
         let principal = approved.request.expected_principal().to_owned();
         self.attempts.push(Attempt {
+            kind,
             fingerprint: approved.fingerprint,
             recovery_receipt: None,
             source: approved.source,

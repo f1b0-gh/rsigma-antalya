@@ -265,3 +265,35 @@ oracle validation and final ordering are excluded. The pooling comparison does
 not benchmark `ureq` against `reqwest`: the production Arrow route already uses
 pooled Hyper, with `reqwest` for control/catalogue calls. Results and promotion
 limits are described in [the optimization inventory](../../iceberg-optim.md).
+
+## Runner batch sizing
+
+`run_detection_batch_scale.py` executes the same 64-rule catalog with different
+group sizes, using the actual `PreparedDetectionBatch` SQL exported by the runner.
+The individual reference executes all 64 rules sequentially. Each sample must return
+the complete independent Python oracle, including original payloads, overlapping
+matches and an empty member. The source has 65,536 events in four contiguous
+PyArrow files. Profiles cover literal predicates in 512/8,192-event windows,
+regular expressions in an 8,192-event window and dense overlapping results in a
+512-event window.
+
+```sh
+local/performance-venv/bin/python experimental/sql-performance/run_detection_batch_scale.py \
+  --exporter "$CURRENT_EXPORTER" --sizes 1 2 4 8 16 --samples 3 \
+  --output local/iceberg-batch-a
+```
+
+Repeat in a fresh output directory for an independent service session. The
+harness also accepts sizes 32 and 64. Its exporter explicitly sets `max_rules`
+to each requested group size; the production default remains 16 and the supported
+ceiling is 64. Retain the exporter hash and all generated queries. No generated
+SQL is rewritten after export.
+
+One warmup and rotating measured routes check full output on every execution.
+Reports retain client wall latency, response bytes, SQL bytes, server duration,
+read rows/bytes, query memory and Parquet/S3 counters for each measured query.
+Preparation, query export, final sorting and oracle validation are outside the
+timer. These are HTTP/JSON SQL measurements; the real Arrow lifecycle has separate
+functional tests. Large result sets can exceed the runner's default 8 MiB attempt
+budget even when SQL is faster. This campaign neither raises that budget nor
+establishes end-to-end Rust/Arrow throughput or an Elasticsearch comparison.

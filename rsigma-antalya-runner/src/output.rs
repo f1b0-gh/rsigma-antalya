@@ -10,7 +10,9 @@ use crate::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{collections::TryReserveError, fmt, sync::Arc};
+mod batch;
 mod contributions;
+pub use batch::{BatchMatchRun, BatchMemberRun, BatchRunDescriptor};
 mod display;
 pub use display::{CorrelationDisplay, DisplayReference};
 pub mod lo;
@@ -18,6 +20,7 @@ mod stream;
 pub use contributions::{ContributionDigest, ContributionManifest};
 #[cfg(test)]
 mod contribution_tests;
+pub use stream::batch::{BatchOccurrenceCursor, BatchOutputCompletion};
 pub use stream::{
     EvidenceKind, EvidenceRef, EvidenceScope, MatchEnvelope, OccurrenceCursor, OccurrenceDraft,
     OutputCompletion,
@@ -85,6 +88,7 @@ impl OccurrenceId {
 /// hashed from the retained YAML bundle; the compiler/deployment revision remains
 /// separate. The logical run ID must come from LO's retained invocation.
 pub struct MatchRun {
+    batch_member: bool,
     distinct_mode: crate::DistinctMode,
     confirmation_of: Option<[u8; 32]>,
     scope: HitScope,
@@ -110,14 +114,37 @@ impl MatchRun {
     ) -> Result<Self, OutputError> {
         label(logical_run)?;
         let binding = approved.deployment.as_ref().ok_or(OutputError::Context)?;
+        let profile = approved.hit_profile().ok_or(OutputError::Context)?;
+        if approved.rule_id() != deployment.rule_id() {
+            return Err(OutputError::Context);
+        }
+        Self::from_binding(
+            deployment,
+            approved,
+            logical_run,
+            contracts,
+            binding,
+            profile,
+            false,
+        )
+    }
+
+    fn from_binding(
+        deployment: &Deployment,
+        approved: &ApprovedSelect,
+        logical_run: &str,
+        contracts: Option<ContractBinding>,
+        binding: &crate::deployment::Binding,
+        profile: &crate::alerts::HitProfile,
+        batch_member: bool,
+    ) -> Result<Self, OutputError> {
+        label(logical_run)?;
         let source = approved.source.as_ref().ok_or(OutputError::Context)?;
         if binding.revision != deployment.revision()
             || binding.tenant != deployment.tenant()
             || binding.stream != deployment.stream()
             || source.tenant != deployment.tenant()
-            || approved.rule_id() != deployment.rule_id()
             || approved.evaluation_time_micros() != source.window.as_of_micros()
-            || approved.hit_profile().is_none()
         {
             return Err(OutputError::Context);
         }
@@ -129,6 +156,7 @@ impl MatchRun {
             .ok_or(OutputError::Context)?;
         label(dataset)?;
         Ok(Self {
+            batch_member,
             distinct_mode: approved.distinct_mode(),
             confirmation_of: approved.confirmation_of().copied(),
             scope: HitScope::new(
@@ -145,7 +173,7 @@ impl MatchRun {
             rule_bundle_digest: deployment.rule_bundle_digest(),
             fingerprint: *approved.fingerprint(),
             contracts,
-            profile: approved.hit_profile().ok_or(OutputError::Context)?.clone(),
+            profile: profile.clone(),
             metric: deployment.correlation_type(),
             display: deployment
                 .correlation_rule()

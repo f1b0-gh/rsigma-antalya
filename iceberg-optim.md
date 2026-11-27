@@ -188,13 +188,64 @@ separate scans versus one group/3.29 MB/five requests for the shared scan. Hot
 reads two marks/16,384 rows versus one mark/8,192 rows. This is a **33.9–34.1%**
 Iceberg and **15.0–21.0%** hot batch latency reduction for these two rules.
 
-The implementation is retained in the experimental harness, not installed as a
-general runner batch API. Promotion needs compatible source/snapshot/tenant/window
-and settings grouping, overlap/multiplicity controls, bounded output expansion,
-authorization and correlation coverage. The prototype rejects different source
-prefixes or settings and accepts only its narrow generated detection SQL shape.
+The runner now provides an explicit bounded flat-detection batch API with
+source/snapshot/tenant/window and settings compatibility, immutable membership,
+one physical authorization and rule-specific Arrow output. See the
+[consumer contract](docs/runner-consumer.md#share-a-scan-across-detections).
+Correlations remain individual queries. Native Iceberg qualification compares
+individual and shared occurrence identities on two pinned snapshots; repeated
+actual generated SQL checks preserve complete payloads and contradictory-duplicate
+refusals with JIT off/on. The timing figures above remain the two-rule prototype's
+measurements; they do not establish the capacity of the runner API or a larger batch.
 The exact identity check remains necessary unless a separately qualified source
 contract establishes equivalent integrity before rule filtering.
+
+### Runner batch sizing
+
+The runner keeps **16 rules per scan by default**, with an explicit supported
+ceiling of **64**. This is a grouping limit, not a limit on the rule catalog.
+Larger groups need compatible contexts and adequate host output budgets; the API
+does not automatically regroup correlations or silently raise execution limits.
+
+Two fresh sessions execute the same **64-rule catalog**, changing only the group
+size. The source contains 65,536 events in four contiguous PyArrow 20 files,
+with valid timestamp/null metrics. Each logical run returns all original fields
+and rule matches, including overlaps and an empty member. The local Antalya/S3
+fixture has 4 GiB/two CPUs; queries retain the runner's 512 MiB/two-thread limits.
+One warmup and three rotating samples per route produce the following **client
+median milliseconds, A / B**, including HTTP, JSON decoding and rule dispatch:
+
+| Predicate/window | Individual | Groups of 2 | Groups of 4 | Groups of 8 | Groups of 16 | Groups of 32 | Group of 64 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Literal, 512 events | 3567 / 3864 | 2110 / 2037 | 1292 / 1477 | 1087 / 1109 | 878 / 980 | 808 / 886 | 779 / 1003 |
+| Literal, 8,192 events | 6617 / 6268 | 3809 / 4089 | 2646 / 2625 | 2281 / 2054 | 1899 / 1692 | 1789 / 1554 | 1724 / 1497 |
+| Regex, 8,192 events | 6156 / 6788 | 3615 / 4259 | 2581 / 2485 | 1959 / 1931 | 1599 / 1487 | 1650 / 1427 | 1243 / 1446 |
+| Dense overlap, 512 events | 3555 / 3332 | 2266 / 2068 | 1787 / 1550 | 1346 / 1203 | 1196 / 953 | 1121 / 949 | 1066 / 981 |
+
+These profiles return 3,547 / 57,482 / 25,003 / 31,248 complete rule/event rows.
+Literal and regex profiles use distinct patterns; the dense profile deliberately
+repeats its predicate across many rules to exercise output expansion. All **224
+catalog executions (4,064 SQL queries, including warmups)** match the independent
+oracle. The individual and grouped queries run sequentially: this does not compare
+against an independently tuned concurrent scheduler.
+
+Grouping by 16 reduces 64 Parquet group reads to four; grouping by 64 reduces them
+to one. Between 16 and 64, S3 read requests fall from 16 to four, while query-log
+peak memory rises from approximately **22–39 MB to 80–103 MB**. Literal SQL grows
+from about **38 KB at 16 to 147 KB at 64**. The wider group is faster for both
+broad-window profiles in both sessions, but is slightly slower for the short and
+dense windows in session B. This supports an explicit wider option, not a universal
+64-rule default.
+
+The group-of-64 JSON responses range from 1.59 MB to 25.85 MB. JSON bytes are not
+Arrow allocation sizes, but they illustrate why SQL latency alone cannot qualify
+the default **8 MiB per-attempt / 4 MiB per-Arrow-batch** result budget. The host must
+select groups and explicit bounded budgets. Real Arrow tests separately qualify
+64-member dispatch, genuine rule/event identities, zero-match completion and
+budget ownership on small pinned snapshots; they are not large-output throughput
+measurements. Preparation, SQL export, final ordering and oracle validation are
+outside the benchmark timer. No new Elasticsearch ratio follows from this test.
+See the [reproduction commands](experimental/sql-performance/README.md#runner-batch-sizing).
 
 ### Transport ownership
 
@@ -321,7 +372,7 @@ to reintroduce those changes as new gains. See [current optimizations](docs/opti
 |---|---|---|---|
 | Q01 | P0 | Remove expressions hiding physical columns | Extend qualified native predicates and removable identity casts. Confirm folding and pruning in the executed plan; shorter SQL alone is insufficient. |
 | Q02 | P0 | Reduce columns actually read | Separate filter, identity, duplicate-validation and evidence requirements. Dropping fields from the exact canonical duplicate comparison changes the contract. |
-| Q03 | P1 | Share scans across rules | Two-rule prototype halves physical scans in hot and Iceberg; generalized runner promotion remains open. Batch compatible rules by source, snapshot, tenant, window and data contract. Measure complete batch throughput as well as individual latency. |
+| Q03 | P1 | Share scans across rules | Two-rule prototype halves physical scans in hot and Iceberg; the runner has explicit flat-detection batching. Larger batch sizing and throughput require separate qualification. Batch compatible rules by source, snapshot, tenant, window and data contract. Measure complete batch throughput as well as individual latency. |
 | Q04 | P1 | Share extraction and normalization | Decode common fields once when the executed plan really reuses the result. A CTE does not itself prove materialization or reuse. |
 | Q05 | P1 | Common candidate prefilter | Reject events that cannot satisfy any participating rule. Preserve conservative coverage and required identity refusals. |
 | Q06 | P1 | Two-stage execution | Select candidates, then retrieve full payloads and proofs. Include both stages, snapshot binding and transfer costs in the clock. |
@@ -330,6 +381,7 @@ to reintroduce those changes as new gains. See [current optimizations](docs/opti
 | Q09 | P2 | Persistent preaggregations | Reuse compatible buckets with explicit late-arrival, correction, replay and retention semantics. Count insertion and maintenance costs. |
 | Q10 | P2 | Incremental correlation state | Avoid rescanning complete lookbacks while providing expiration, restart, idempotency and source-revision handling. |
 | Q11 | P2 | Reusable distinct state | Hybrid HLL is already the default; exact mode remains available. Explore merging compatible sketches or exact states. Do not sum distinct counts across buckets or assume HLL supports subtraction for sliding expiration. |
+| Q12 | P1 | Reduce generated predicate syntax | The literal batch grows from about 38 KB at 16 rules to 147 KB at 64. Generic canonical float-text fallback syntax is repeated even for bound String fields, where the engine can fold it. Evaluate schema-qualified rendering or shared expressions with type-drift refusals; measure planning and execution separately before attributing a gain. |
 
 Exact confirmation of approximate distinct results must replay the complete
 retained source/window/dependency graph, not only estimated positives. Approximate

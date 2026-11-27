@@ -19,6 +19,11 @@ correlation lookbacks remain part of the source contract. Derived ECSpect
 projections and explicit logical rule clocks retain their existing validation
 paths. See [Iceberg measurements and limits](../docs/performance.md#iceberg-source-window-pruning).
 
+Compatible flat detections can explicitly share one scan with
+`PreparedDetectionBatch`, retaining separate rule identities and whole-batch
+completion. See the [batch consumer contract](../docs/runner-consumer.md#share-a-scan-across-detections)
+for limits, authorization and the dedicated LO intent.
+
 ## Setup
 
 First run `python3 scripts/upstream.py prepare` from the repository root.
@@ -69,6 +74,9 @@ directory:
 ```sh
 python3 ../../antalya-rs/scripts/fixture.py \
   cargo test --locked --test live_antalya -- --ignored --test-threads=1
+python3 ../../antalya-rs/scripts/fixture.py \
+  python3 scripts/iceberg_fixture.py \
+  cargo test --locked --test detection_batch_live -- --ignored --nocapture
 RSIGMA_ICEBERG_ECSPECT=1 RSIGMA_ICEBERG_ECSPECT_NATIVE=1 \
 RSIGMA_ICEBERG_NATIVE=1 RSIGMA_ICEBERG_MAPPING=1 \
 RSIGMA_ICEBERG_ECSPECT_STATES=1 RSIGMA_ICEBERG_ECSPECT_ARRAYS=1 \

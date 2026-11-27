@@ -84,7 +84,12 @@ A separate **Iceberg** comparison executes full runner-generated results on
 it does not compare Iceberg with Elasticsearch or measure end-to-end runner throughput.
 See [methodology and full comparisons](docs/performance.md) and
 [optimizations, eligibility and exact confirmation](docs/optimizations.md).
-Physical layouts, shared scans and incremental state remain
+Shared scans are maintained for compatible detections: 16 rules by default,
+up to 64 explicitly. On a separate Iceberg fixture with 65,536 events and an
+8,192-event window, groups of 16 execute a 64-rule catalog with full payloads in
+**1.90 / 1.69 s**, versus **6.62 / 6.27 s** individually. These are SQL HTTP/JSON
+timings; see [batch sizing and output budgets](iceberg-optim.md#runner-batch-sizing).
+Physical layouts and incremental state remain
 [experimental](experimental/sql-performance/README.md).
 
 MIT — [LICENSE](LICENSE). Regular code updates; no packaged releases.

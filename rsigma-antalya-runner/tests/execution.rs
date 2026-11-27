@@ -25,6 +25,26 @@ use tokio::{
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
+    Engine(#[from] lo_tasks::domain_task::domain::Error),
+    #[error(transparent)]
+    Clock(#[from] std::time::SystemTimeError),
+    #[error(transparent)]
+    Utf8(#[from] std::string::FromUtf8Error),
+    #[error(transparent)]
+    Lo(#[from] rsigma_antalya_runner::lo::Error),
+    #[error(transparent)]
+    DetectionBatch(#[from] rsigma_antalya_runner::batch::BatchError),
+    #[error(transparent)]
+    Source(#[from] rsigma_antalya_runner::source::SourceError),
+    #[error(transparent)]
+    Deployment(#[from] rsigma_antalya_runner::deployment::DeploymentError),
+    #[error(transparent)]
+    Schedule(#[from] rsigma_antalya_runner::scheduler::ScheduleError),
+    #[error(transparent)]
+    Output(#[from] rsigma_antalya_runner::output::OutputError),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Arrow(#[from] arrow_schema::ArrowError),
@@ -172,7 +192,11 @@ async fn per_attempt_credentials_freeze_once_and_preserve_detached_capacity() ->
 }
 
 struct Responses {
+    receiver_token: Mutex<Option<String>>,
     body: Vec<u8>,
+    metadata: Option<Vec<u8>>,
+    metadata_rows: u64,
+    metadata_identity: Mutex<Option<(String, String)>>,
     rows: u64,
     terminal: AtomicU8, // 0 success, 1 unknown, 2 failed, 3 cancelled
     data_calls: AtomicUsize,
@@ -217,6 +241,31 @@ impl Server {
                 [7, 8].get(..rows).ok_or(TestError::Fixture)?.to_vec(),
             )) as ArrayRef,
         )])?;
+        Self::with_batch(terminal, status, truncate, principal, delay, batch, None).await
+    }
+
+    async fn with_batch(
+        terminal: u8,
+        status: u16,
+        truncate: bool,
+        principal: &'static str,
+        delay: Duration,
+        batch: RecordBatch,
+        metadata: Option<RecordBatch>,
+    ) -> TestResult<Self> {
+        let rows = batch.num_rows();
+        let metadata_rows = metadata.as_ref().map_or(0, |batch| batch.num_rows() as u64);
+        let metadata = metadata
+            .map(|batch| -> TestResult<Vec<u8>> {
+                let mut bytes = Vec::new();
+                let mut writer =
+                    arrow_ipc::writer::StreamWriter::try_new(&mut bytes, &batch.schema())?;
+                writer.write(&batch)?;
+                writer.finish()?;
+                drop(writer);
+                Ok(bytes)
+            })
+            .transpose()?;
         let mut body = Vec::new();
         let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut body, &batch.schema())?;
         if rows != 0 {
@@ -225,7 +274,11 @@ impl Server {
         writer.finish()?;
         drop(writer);
         let responses = Arc::new(Responses {
+            receiver_token: Mutex::new(None),
             body,
+            metadata,
+            metadata_rows,
+            metadata_identity: Mutex::new(None),
             rows: rows as u64,
             terminal: AtomicU8::new(terminal),
             data_calls: AtomicUsize::new(0),
@@ -313,7 +366,9 @@ async fn serve(mut socket: TcpStream, state: &Responses) -> TestResult {
             return Ok(());
         }
         request.extend_from_slice(chunk.get(..n).ok_or(TestError::Fixture)?);
-        if request.len() > 128 * 1024 {
+        // Accept the runner's bounded 1 MiB SQL plus headers/typed parameters.
+        // A 64-rule batch can exceed the former 128 KiB fixture-only ceiling.
+        if request.len() > 2 * 1024 * 1024 {
             return Err(TestError::Fixture);
         }
         if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -337,24 +392,36 @@ async fn serve(mut socket: TcpStream, state: &Responses) -> TestResult {
         }
     }
     let request = String::from_utf8_lossy(&request);
+    let receiver_token = state
+        .receiver_token
+        .lock()
+        .map_err(|_| TestError::Fixture)?
+        .clone();
     if !request.lines().any(|line| {
         line.split_once(':').is_some_and(|(key, value)| {
             key.eq_ignore_ascii_case("authorization")
-                && value
-                    .trim()
-                    .strip_prefix("Bearer ")
-                    .is_some_and(|token| token == "fixture-secret" || token == RECEIVER_TOKEN)
+                && value.trim().strip_prefix("Bearer ").is_some_and(|token| {
+                    token == "fixture-secret"
+                        || token == RECEIVER_TOKEN
+                        || Some(token) == receiver_token.as_deref()
+                })
         })
     }) {
         return Err(TestError::Fixture);
     }
+    let metadata_control =
+        parameter(&request, "param_id").is_some_and(|id| id.starts_with("rsigma-source-check-"));
     let response;
     if request.contains("system.query_log") || request.contains("KILL QUERY") {
-        state.control_calls.fetch_add(1, Ordering::AcqRel);
-        let identity = state
-            .execution_identity
-            .lock()
-            .map_err(|_| TestError::Fixture)?;
+        if !metadata_control {
+            state.control_calls.fetch_add(1, Ordering::AcqRel);
+        }
+        let identity = if metadata_control {
+            &state.metadata_identity
+        } else {
+            &state.execution_identity
+        };
+        let identity = identity.lock().map_err(|_| TestError::Fixture)?;
         let (id, marker) = identity.as_ref().ok_or(TestError::Fixture)?;
         if parameter(&request, "param_id") != Some(id.as_str())
             || parameter(&request, "param_nonce") != Some(marker.as_str())
@@ -367,6 +434,8 @@ async fn serve(mut socket: TcpStream, state: &Responses) -> TestResult {
             .is_some_and(|principal| principal != state.principal);
         let terminal = if scope_mismatch {
             1
+        } else if metadata_control {
+            0
         } else {
             state.terminal.load(Ordering::Acquire)
         };
@@ -376,13 +445,29 @@ async fn serve(mut socket: TcpStream, state: &Responses) -> TestResult {
             2 => (1, 0, 1, 0),
             _ => (1, 0, 1, 1),
         };
-        let rows = state.rows;
+        let rows = if metadata_control {
+            state.metadata_rows
+        } else {
+            state.rows
+        };
         response = format!(r#"{{"data":[{{"starts":{starts},"finishes":{finishes},"errors":{errors},"cancelled":{cancelled},"result_rows":{rows},"read_rows":{rows},"read_bytes":8}}]}}"#).into_bytes();
         (200, response.as_slice(), false)
     } else if request.contains("SYSTEM FLUSH LOGS") {
         (200, b"".as_slice(), false)
     } else if request.contains("KILL QUERY") {
         (200, b"{}".as_slice(), false)
+    } else if request.contains("rsigma-source-check-") {
+        let id = parameter(&request, "query_id").ok_or(TestError::Fixture)?;
+        let marker = parameter(&request, "log_comment").ok_or(TestError::Fixture)?;
+        *state
+            .metadata_identity
+            .lock()
+            .map_err(|_| TestError::Fixture)? = Some((id.into(), marker.into()));
+        (
+            200,
+            state.metadata.as_deref().ok_or(TestError::Fixture)?,
+            false,
+        )
     } else if request.contains("currentUser() AS principal") {
         let delay = u64::try_from(state.identity_delay_ms.load(Ordering::Acquire))
             .map_err(|_| TestError::Fixture)?;
@@ -1481,3 +1566,6 @@ async fn durable_recovery_is_scoped_to_endpoint_and_principal() -> TestResult {
     assert_eq!(server.responses.data_calls.load(Ordering::Acquire), 1);
     server.finish().await
 }
+
+#[path = "execution/detection_batch.rs"]
+mod detection_batch;

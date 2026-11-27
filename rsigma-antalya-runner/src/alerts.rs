@@ -43,6 +43,8 @@ pub enum AlertError {
     Bounds,
     #[error("result does not belong to the selected rule")]
     RuleMismatch,
+    #[error("shared detection results require the batch decoder")]
+    BatchResult,
     #[error("hit cursor has already failed")]
     FailedCursor,
 }
@@ -258,6 +260,9 @@ pub fn decode_verified<'a>(
     profile: &'a HitProfile,
     scope: &'a HitScope,
 ) -> Result<HitCursor<'a>, AlertError> {
+    if result.is_detection_batch() {
+        return Err(AlertError::BatchResult);
+    }
     if result.rule_id() != scope.rule_id {
         return Err(AlertError::RuleMismatch);
     }
@@ -340,7 +345,7 @@ fn time_field(schema: &Schema, name: &str) -> Result<(), AlertError> {
         Err(AlertError::FieldType)
     }
 }
-fn validate_schema(schema: &Schema, profile: &HitProfile) -> Result<(), AlertError> {
+pub(crate) fn validate_schema(schema: &Schema, profile: &HitProfile) -> Result<(), AlertError> {
     profile.validate()?;
     match profile {
         HitProfile::Detection {
@@ -501,7 +506,7 @@ fn alert_key(scope: &HitScope, identity: &HitIdentity) -> Result<[u8; 32], Alert
     }
     Ok(hash.finalize().into())
 }
-fn decode_row<'a>(
+pub(crate) fn decode_row<'a>(
     batch: &RecordBatch,
     row: usize,
     profile: &HitProfile,

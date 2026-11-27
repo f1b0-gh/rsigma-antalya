@@ -1,5 +1,6 @@
 //! Query export for the owned Iceberg performance fixture, without dispatch authority.
 #![deny(clippy::unwrap_used, clippy::expect_used)]
+use rsigma_antalya_runner::batch::{BatchLimits, PreparedDetectionBatch};
 use rsigma_antalya_runner::source::{
     ScanWindow, SourceManifest, SourceSpec, SourceVersion, prepare_scan,
 };
@@ -9,6 +10,8 @@ use std::{collections::BTreeMap, fs::OpenOptions, io::Read};
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[error(transparent)]
+    Batch(#[from] rsigma_antalya_runner::batch::BatchError),
     #[error(transparent)]
     Env(#[from] std::env::VarError),
     #[error(transparent)]
@@ -40,6 +43,8 @@ struct Case {
     from: i64,
     to: i64,
     history: i64,
+    #[serde(default)]
+    batch: bool,
     #[serde(default)]
     hot: Option<HotSource>,
     #[serde(default)]
@@ -105,24 +110,23 @@ fn export_snapshot_queries() -> Result<(), Error> {
         let window = ScanWindow::new(case.from, case.to, case.history)?;
         let rules = rsigma_parser::parse_sigma_yaml(&case.yaml)?;
         let mut queries = Vec::new();
-        for query in prepare_scan(&rules, &manifest, window)? {
-            let parameters = query
-                .parameters()
-                .iter()
-                .map(|(name, value)| {
-                    let value = match value {
-                        antalya_rs::Parameter::String(v) => json!(v),
-                        antalya_rs::Parameter::Int64(v) => json!(v),
-                        antalya_rs::Parameter::UInt64(v) => json!(v),
-                        antalya_rs::Parameter::Bool(v) => json!(v),
-                        antalya_rs::Parameter::Null => serde_json::Value::Null,
-                    };
-                    (name.clone(), value)
-                })
-                .collect::<BTreeMap<_, _>>();
-            queries.push(json!({"rule_id":query.rule_id(),"sql":query.sql(),"settings":query.settings(),"parameters":parameters,"manifest":query.source_manifest()}));
+        let drafts = prepare_scan(&rules, &manifest, window)?;
+        for query in &drafts {
+            queries.push(json!({"rule_id":query.rule_id(),"sql":query.sql(),"settings":query.settings(),"parameters":parameters(query.parameters()),"manifest":query.source_manifest()}));
         }
-        results.push(json!({"name":case.name,"queries":queries}));
+        let batch = if case.batch {
+            let limits = BatchLimits {
+                max_rules: drafts.len(),
+                ..Default::default()
+            };
+            let query = PreparedDetectionBatch::new(drafts, limits)?;
+            Some(
+                json!({"sql":query.sql(),"settings":query.settings(),"parameters":parameters(query.parameters()),"manifest":query.source_manifest(),"members":query.members().iter().map(|m|m.rule_id()).collect::<Vec<_>>()}),
+            )
+        } else {
+            None
+        };
+        results.push(json!({"name":case.name,"queries":queries,"batch":batch}));
     }
     let file = OpenOptions::new()
         .write(true)
@@ -130,4 +134,22 @@ fn export_snapshot_queries() -> Result<(), Error> {
         .open(output)?;
     serde_json::to_writer_pretty(file, &results)?;
     Ok(())
+}
+
+fn parameters(
+    values: &BTreeMap<String, antalya_rs::Parameter>,
+) -> BTreeMap<&str, serde_json::Value> {
+    values
+        .iter()
+        .map(|(name, value)| {
+            let value = match value {
+                antalya_rs::Parameter::String(v) => json!(v),
+                antalya_rs::Parameter::Int64(v) => json!(v),
+                antalya_rs::Parameter::UInt64(v) => json!(v),
+                antalya_rs::Parameter::Bool(v) => json!(v),
+                antalya_rs::Parameter::Null => serde_json::Value::Null,
+            };
+            (name.as_str(), value)
+        })
+        .collect()
 }

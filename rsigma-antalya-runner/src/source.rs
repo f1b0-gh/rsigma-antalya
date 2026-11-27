@@ -1272,6 +1272,9 @@ pub(crate) fn prepare_scan_backend_with_output(
             return Err(SourceError::Limit);
         }
         let mut sql = String::with_capacity(size);
+        if correlation.is_none() {
+            draft.detection_plan = crate::batch::DetectionPlan::capture(prefix, &draft.sql);
+        }
         sql.push_str(prefix);
         sql.push_str(&draft.sql);
         sql.push_str(suffix);
