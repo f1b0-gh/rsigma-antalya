@@ -295,6 +295,75 @@ establish that the query reader uses it. Some candidates already have isolated
 probes in the [experimental laboratory](experimental/sql-performance/README.md);
 that does not promote them into general runner behavior.
 
+### P0 disposition
+
+The immediate order is **producer statistics and layout → catalogue overhead →
+reader capability gaps**. Increasing batch width does not repair these costs.
+
+| P0 IDs | Current finding | Next acceptance gate / owner |
+|---|---|---|
+| I01, I02 | Fixture file-pruning failure is explained. The current `ecspect-next` Rust `ParquetDataset::write` explicitly selects `EnabledStatistics::None`; retained native Rust Parquet has statistics on 0/38 column chunks, versus 17/17 in the separate Python scalar fixture. | Qualify the actual deployed writer and importer: preserve schema/field IDs, emit measured null counts and useful bounds on admitted scalar/time columns, then verify Parquet footers, Iceberg metrics and excluded files. Producer change belongs in ECSpect; RSigma verifies the resulting read contract. |
+| L01, L02 | Contiguous files prune better than interleaved files; the broad-window gain is inconsistent. | Qualify bounded time clustering and overlap on producer output, with tenant skew, late arrivals, write cost and compaction. Do not silently sort publications inside the runner. |
+| I03 | The day rewrite did not isolate partition-transform pruning from min/max and file-size changes. | Use a controlled partitioned fixture with recorded metrics and partition-pruned counters; include negative timestamps, boundaries, evolution and complete outputs. Open. |
+| I04 | The pinned reader loads each matching-content manifest before applying file predicates; its manifest-list cache key carries no partition summaries. | Reader-side investigation or patch/new-build qualification, not an RSigma SQL setting. Keep metadata request counts and test multiple manifests before claiming a speedup. |
+| I05, Q01 | Native timestamp bounds are maintained. Extra casts and other mapped filters are candidates, not demonstrated remaining wins. | Inspect actual actions/read counters for each admitted physical type; retain fallback and required refusals. Never push an arbitrary rule filter ahead of canonical identity validation. |
+| Q02 | Exact duplicate validation needs every canonical field; the tested candidate-first route misses contradictory copies, and the valid two-stage route is slower. | Preserve current complete validation. Any narrower path needs an explicit source integrity contract or equivalent full validation, not a blanket column drop. |
+| E01, E02 | Warm metadata-cache hits are already observed. Every selective query still requests REST table metadata. | Separate engine catalogue refresh from runner catalogue validation; qualify snapshot/retention/authorization semantics before sharing or caching these operations. |
+| X01 (hot) | Qualified inverted indexes help rare predicates, not all selectivities. | Continue the hot inventory separately; do not treat this as an Iceberg index or extrapolate a new Elasticsearch ratio. |
+
+The producer finding combines current source inspection with direct footer
+inspection by pinned Antalya of two retained files: the Rust-written
+[`ecspect-native` fixture](rsigma-antalya-runner/tests/fixtures/ecspect-native/README.md)
+has no statistics in any of its 38 column chunks; the Python-written
+[`ecspect-scalar` fixture](rsigma-antalya-runner/tests/fixtures/ecspect-scalar/README.md)
+has statistics in all 17, including a zero null count and bounds for its string
+clock. Both contain four rows in one row group. They have different schemas and
+are not a performance comparison. This does not establish which writer the
+production ingestion deployment uses. The bounded reader, nested representations
+and field-ID binding must remain valid when enabling statistics; turning on
+all-column statistics indiscriminately is not an admitted fix. In particular,
+statistics alone do not make a nested/string clock usable by a native timestamp
+predicate: its qualified physical expression must also reach the reader.
+
+For manifest pruning, this is a scoped conclusion from the pinned
+[iterator](https://github.com/Altinity/ClickHouse/blob/bc7f520bc366fac69d3ff7323fecc35197a9b2c6/src/Storages/ObjectStorage/DataLakes/Iceberg/IcebergIterator.cpp)
+and [manifest-list cache representation](https://github.com/Altinity/ClickHouse/blob/bc7f520bc366fac69d3ff7323fecc35197a9b2c6/src/Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadataFilesCache.h).
+File pruning after a manifest has been read is distinct from avoiding that
+manifest read. No manifest-summary pruning gain is currently measured.
+
+In the two existing selective sorted-layout sessions, median counters show six
+Iceberg metadata-cache hits and one Parquet metadata-cache hit per query, with
+zero misses. REST table metadata is still requested once per query, consuming
+**15.79 / 17.34 ms** in its dedicated counter, against **109 / 105 ms** median
+server duration and **111.81 / 106.22 ms** client duration. Metadata update and
+iterator initialization are each below 0.5 ms; Avro parsing is zero in these warm
+samples. These counters identify work to investigate: overlapping CPU/IO timers
+must not be summed or subtracted to manufacture a residual SQL time. In particular,
+changing the HTTP client does not explain this server-side catalogue request.
+
+A separate **single-session cache control** uses 65,536 events in four
+ClickHouse-written files, eight row groups and a 512-second window. It reuses the
+retained generated detection SQL with fixture snapshot pins, compares complete
+original rows against the oracle, and retains the same 4 GiB/two-CPU service and
+512 MiB/two-thread query limits. One warmup and three rotating measured samples
+per route give:
+
+| Metadata caches | Client median ms | Median S3 read requests | Median Avro parses |
+|---|---:|---:|---:|
+| Existing defaults, both enabled | 105.35 | 10 | 0 |
+| Iceberg disabled | 137.18 | 22 | 3 |
+| Parquet disabled | 120.03 | 10 | 0 |
+| Both disabled | 169.65 | 22 | 3 |
+
+All 16 executions return the same eight complete matches and decode one Parquet
+row group. After appending a matching event, cache-enabled old/new/old snapshot
+queries return **8 / 9 / 8** complete rows. This validates that replay control on
+this fixture, not arbitrary schema evolution, retention or authorization changes.
+Disabling a cache does not increment its miss counter; read/parsing counters are
+needed to interpret the control. Keep both existing defaults. No new cache
+setting is promoted, and these SQL HTTP/JSON measurements exclude Rust runner
+preflight, ingestion, conversion and downstream delivery.
+
 ## 1. Eliminate work through Iceberg and Parquet metadata
 
 The levels are distinct: manifest summaries, partition values, file metrics,
@@ -306,7 +375,7 @@ what is skipped at each level rather than treating all of them as one feature.
 | I01 | P0 | Iceberg file metrics | Missing explicit zero null counts identified in the fixture; see the access-path audit above. Inspect `lower_bounds`, `upper_bounds`, value/null counts and field-ID bindings for the actual files. Determine whether their bounds exclude the scan window and whether the reader uses them before opening Parquet data. |
 | I02 | P0 | Writer/importer statistics quality | PyArrow/importer control preserves zero null counts and enables file pruning; production writer qualification remains open. Trace metrics from the writer through import and manifests. Distinguish absent, truncated, overly broad and unused bounds. Configure useful metrics without assuming that every column needs full statistics. |
 | I03 | P0 | Partition pruning | Test time partitions and, where justified, tenant/source partitioning. Verify transforms, time zones, negative timestamps, partition evolution and engine support. Avoid excessive partition cardinality. |
-| I04 | P0 | Manifest pruning | Test whether manifest-list partition summaries can avoid reading manifests. Count metadata requests and bytes separately from data reads. |
+| I04 | P0 | Manifest pruning | Pinned iterator/cache inspection finds no summary predicate before opening each matching-content manifest. A reader change or new build needs multi-manifest qualification; count metadata requests separately from data reads. |
 | I05 | P0 | Parquet row-group min/max | Native time bounds already help. Extend qualification to other admissible filters and mapped columns, preserving source and rule semantics. |
 | I06 | P1 | Parquet page indexes | Test whether column and offset indexes let the reader skip pages inside surviving groups. Verify that the writer emits them and that range requests avoid the corresponding bytes. |
 | I07 | P1 | Parquet Bloom filters | Test selective equality and `IN` predicates on identifiers, hashes or host names. Measure filter-read overhead and false positives. Whole-value Bloom filters do not directly accelerate arbitrary substring searches. |
@@ -372,7 +441,7 @@ to reintroduce those changes as new gains. See [current optimizations](docs/opti
 |---|---|---|---|
 | Q01 | P0 | Remove expressions hiding physical columns | Extend qualified native predicates and removable identity casts. Confirm folding and pruning in the executed plan; shorter SQL alone is insufficient. |
 | Q02 | P0 | Reduce columns actually read | Separate filter, identity, duplicate-validation and evidence requirements. Dropping fields from the exact canonical duplicate comparison changes the contract. |
-| Q03 | P1 | Share scans across rules | Two-rule prototype halves physical scans in hot and Iceberg; the runner has explicit flat-detection batching. Larger batch sizing and throughput require separate qualification. Batch compatible rules by source, snapshot, tenant, window and data contract. Measure complete batch throughput as well as individual latency. |
+| Q03 | P1 | Share scans across rules | Maintained explicit flat-detection batching supports 16 members by default and up to 64; the sizing section qualifies a fixed 64-rule catalog in two sessions. Concurrent scheduling and large-output Arrow throughput remain unqualified. Batch compatible rules by source, snapshot, tenant, window and data contract. Measure complete batch throughput as well as individual latency. |
 | Q04 | P1 | Share extraction and normalization | Decode common fields once when the executed plan really reuses the result. A CTE does not itself prove materialization or reuse. |
 | Q05 | P1 | Common candidate prefilter | Reject events that cannot satisfy any participating rule. Preserve conservative coverage and required identity refusals. |
 | Q06 | P1 | Two-stage execution | Select candidates, then retrieve full payloads and proofs. Include both stages, snapshot binding and transfer costs in the clock. |
