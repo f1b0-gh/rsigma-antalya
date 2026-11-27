@@ -15,8 +15,9 @@ from audit import CaseAudit
 from failures import (FailureContext, IdentityFailure, Operation, PipelineFailure,
                       ProtocolFailure, SchemaFailure, UnexpectedFailure, from_exception)
 from normalization import digest, normalize
+from replay import selection
 from runtime import CampaignError, Daemon, command, http, json_response
-from scenarios import SCENARIOS, deliveries, expected_sql, expected_trace
+from scenarios import OFFSETS, SCENARIOS, aggregate, deliveries, expected_sql, expected_trace
 
 
 def write(path, value):
@@ -149,6 +150,117 @@ def assess_coverage(coverage, expected_missing_ids=()):
             'problems': comparison}
 
 
+def recover_periodic(args, endpoint, token, database, scenario, base, rows, delivered, audit):
+    if (scenario.name not in ('count', 'ordered')
+            or [row['timestamp'] for row in rows] != [base + value for value in OFFSETS]
+            or audit.selected_ordinals != (0, 1, 2, 3)):
+        raise SchemaFailure('recovery requires the declared periodic fixture',
+                            context=FailureContext('sql_recovery', operation=Operation.READ))
+    checkpoints = [(base + offset, [aggregate(['e0', 'e2'])] if offset == 2 else [])
+                   for offset in OFFSETS]
+    return recover_sql_inventory(args, endpoint, token, database, scenario, rows, delivered,
+                                 audit, checkpoints)
+
+
+def recover_late_window(args, endpoint, token, database, scenario, base, rows, delivered, audit):
+    if (scenario.name != 'count'
+            or [row['timestamp'] for row in rows] != [base + value for value in (10, 0, 11, 20)]
+            or audit.selected_ordinals != (0, 1, 2)):
+        raise SchemaFailure('recovery requires the declared late-window fixture',
+                            context=FailureContext('sql_recovery', operation=Operation.READ))
+    checkpoints = [(base, []), (base + 10, []), (base + 11, [aggregate(['e0', 'e2'])])]
+    return recover_sql_inventory(args, endpoint, token, database, scenario, rows, delivered,
+                                 audit, checkpoints)
+
+
+def recover_sql_inventory(args, endpoint, token, database, scenario, rows, delivered, audit, checkpoints):
+    """Re-evaluate this finite inventory at its original event times, without writes.
+
+    The original periodic evidence remains separate. Only absent SQL read receipts
+    are admitted here; uncertain ingestion or daemon effects require reconciliation
+    by their owners, never a resend through this recovery path.
+    Callers supply independent checkpoint expectations from the declared fixture.
+    """
+    context = FailureContext('sql_recovery', operation=Operation.READ)
+    initial = audit.report()
+    verified = selection(initial, initial['replay_manifest'], args.output)
+    if (not verified['items']
+            or any(item['stage'] != 'sql_evaluation'
+                   or item['failure_code'] != 'completeness.missing_receipt'
+                   or item['attempt_id'] is not None
+                   for item in verified['items'])):
+        raise SchemaFailure('recovery requires the finite original inventory and missing SQL reads', context=context)
+    for name, evidence in (('initial-coverage.json', initial),
+                           ('initial-replay.json', initial['replay_manifest'])):
+        path = audit.directory / name
+        if path.exists():
+            raise IdentityFailure('recovery evidence already exists; retain the original attempt', context=context)
+        write(path, evidence)
+    # Validate every delivery against the normalized occurrence before retaining
+    # physical multiplicities. The SQL view intentionally deduplicates exact
+    # retransmissions; checking that view alone would hide extra physical writes.
+    selected_rows = [rows[ordinal] for ordinal in audit.selected_ordinals]
+    audit._eligible(max(row['timestamp'] for row in selected_rows), 'detection', delivered)
+    expected_inventory = [{'event_id': row['event_id'], 'timestamp': row['timestamp'] * 1_000_000,
+                           'data': canonical_json(row)} for row in delivered]
+    if {row['event_id'] for row in delivered} != {row['event_id'] for row in selected_rows}:
+        raise IdentityFailure('recovery inventory omits an admitted occurrence', context=context)
+
+    def inventory(label):
+        raw = sql(endpoint, token,
+                  f'SELECT event_id,toUnixTimestamp64Micro(timestamp) AS timestamp,data '
+                  f'FROM {database}.deliveries ORDER BY event_id '
+                  'SETTINGS output_format_json_quote_64bit_integers=0 FORMAT JSONEachRow', context=context)
+        actual = [json_response(line, context) for line in raw.splitlines() if line.strip()]
+        write(audit.directory / f'recovery-inventory-{label}.json', actual)
+        if not compare_rows(actual, expected_inventory)['matched']:
+            raise IdentityFailure('recovery source differs from the complete admitted inventory', context=context)
+
+    inventory('before')
+    result = {'schema': 'pipeline-sql-recovery/1', 'matched': False,
+              'policy': 'frozen inventory at original event-time checkpoints',
+              'redelivered_inputs': 0, 'published_alerts': False, 'checkpoints': []}
+    pending = []
+    try:
+        for index, (asof, expected) in enumerate(checkpoints):
+            step = f'recovery-{index}'
+            request = {'rules': scenario.rules, 'database': database,
+                       'as_of_unix_micros': asof * 1_000_000}
+            audit.sql_begin(step, asof, 'correlation', selected_rows)
+            pending.append((step, asof))
+            query_context = FailureContext('sql_evaluation', attempt_id=f'q{step}', operation=Operation.READ)
+            raw = command([args.query], audit.directory / f'query-{step}',
+                          stdin=json.dumps(request).encode(), timeout=90, context=query_context)
+            actual = canonical_sql(json_response(raw, query_context), scenario, rows)
+            comparison = compare_rows(actual, expected)
+            result['checkpoints'].append({'event_time': asof, 'sql_rows': actual,
+                                           'expected_rows': expected, 'comparison': comparison})
+            if not comparison['matched']:
+                raise ProtocolFailure('recovery query disagrees with declared event-time results', context=query_context)
+        inventory('after')
+        for step, asof in pending:
+            audit.sql_completed(step, asof, 'correlation', selected_rows)
+        result['matched'] = audit.report()['all_successful']
+        if not result['matched']:
+            raise ProtocolFailure('recovery leaves unresolved occurrence evidence', context=context)
+    except BaseException as error:
+        failure = from_exception(error, context)
+        result['error'] = failure.to_record().to_dict()
+        for step, asof in pending:
+            # Verified receipts are immutable. A later reporting failure must not
+            # turn completed reads into failed effects.
+            if not any(receipt['stage'] == 'sql_evaluation'
+                       and receipt['attempt_id'] == f'q{step}' and receipt['outcome'] == 'verified'
+                       for receipt in audit.to_dict()['receipts']):
+                audit.sql_failed(failure, step, asof, 'correlation', selected_rows)
+        if failure is error:
+            raise
+        raise failure from error
+    finally:
+        write(audit.directory / 'recovery.json', result)
+    return result
+
+
 def finalize_case(case, report, directory, output, audit, cleanup_actions, primary_error=None):
     """Attempt every cleanup and retain failures before rethrowing incomplete work."""
     failures = [] if primary_error is None else [primary_error]
@@ -261,6 +373,7 @@ def run_case(args, endpoint, token, scenario, variant, mode, report):
                            'as_of_unix_micros': (base+offset)*1_000_000}
                 context = FailureContext('sql_evaluation', attempt_id=f'q{step}', operation=Operation.READ)
                 try:
+                    audit.sql_begin(step, base+offset, kind, delivered)
                     raw = command([args.query], directory / f'query-{step}',
                                   stdin=json.dumps(request).encode(), timeout=90, context=context)
                     actual = canonical_sql(json_response(raw, context), scenario, rows)
@@ -283,6 +396,15 @@ def run_case(args, endpoint, token, scenario, variant, mode, report):
         expected_missing = []
         if mode == 'periodic' and kind == 'correlation':
             expected_missing = [audit.raw_id(0 if variant == 'late' else 2)]
+        case['initial_coverage_check'] = assess_coverage(coverage, expected_missing)
+        if (expected_missing and not getattr(args, 'literal_periodic', False)
+                and case['initial_coverage_check']['matched']
+                and case['daemon']['matched']
+                and all(point.get('sql', {'matched': True})['matched'] for point in case['checkpoints'])):
+            case['recovery'] = recover_periodic(args, endpoint, token, database, scenario,
+                                                base, rows, delivered, audit)
+            coverage = audit.report()
+            expected_missing = []
         case['coverage_check'] = assess_coverage(coverage, expected_missing)
         case['matched'] = case['daemon']['matched'] and case['coverage_check']['matched'] and all(
             point.get('sql', {'matched': True})['matched'] for point in case['checkpoints'])
@@ -306,6 +428,8 @@ def campaign(args, report):
     report['clock'] = 'whole-second controlled event time; accelerated delivery; no capacity claim'
     report['source_identity'] = 'raw deliveries retained; SQL view removes exact retransmissions; daemon keeps them'
     report['resources'] = {'cpu_rss_io': 'not measured; timing covers this finite fixture only'}
+    report['periodic_policy'] = ('literal snapshots only' if args.literal_periodic
+                                else 'literal snapshots followed by verified event-time recovery')
     for scenario in SCENARIOS:
         for variant in ('nominal', 'late', 'restart'):
             for mode in ('paired', 'periodic'):
@@ -314,6 +438,7 @@ def campaign(args, report):
                          'passed': sum(case['matched'] for case in report['cases']),
                          'failed': sum(not case['matched'] for case in report['cases']),
                          'cases_with_coverage_gaps': sum(not case['coverage']['all_successful'] for case in report['cases']),
+                         'cases_recovered': sum('recovery' in case and case['recovery']['matched'] for case in report['cases']),
                          'expected_refusals': 0, 'ignored': 0, 'unavailable': 0}
     report['all_data_processed'] = report['summary']['cases_with_coverage_gaps'] == 0
     return 0 if report['summary']['failed'] == 0 else 1
@@ -323,9 +448,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ('normalizr', 'rsigma', 'query', 'output'):
         parser.add_argument('--'+flag, type=lambda value: Path(value).resolve(), required=True)
+    parser.add_argument('--literal-periodic', action='store_true',
+                        help='reproduce the six original periodic gaps without recovery')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
-    report = {'schema': 'pipeline-comparison/4', 'cases': [], 'status': 'running'}
+    report = {'schema': 'pipeline-comparison/5', 'cases': [], 'status': 'running'}
     try:
         result = campaign(args, report)
         report['status'] = ('passed' if report['all_data_processed'] else 'qualified_with_coverage_gaps') if result == 0 else 'failed'

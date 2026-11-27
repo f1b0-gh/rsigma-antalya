@@ -324,6 +324,18 @@ fn tagged_scan_normalizes_mixed_carriers_and_requires_the_contract() -> Result<(
             .count(),
         1 // Shared validation after physical-carrier normalization.
     );
+    // The source decoder already proves E is a required scalar String. Keep its
+    // guards while avoiding the generic scalar/array traversal in the predicate.
+    assert!(
+        query
+            .sql()
+            .contains("JSONExtractString(__rsigma_original, 'E')")
+    );
+    assert!(
+        !query
+            .sql()
+            .contains("RSigma: nested JSON arrays are outside the scalar-array profile")
+    );
     let (restored, window) = SourceManifest::restore(
         query
             .source_manifest()

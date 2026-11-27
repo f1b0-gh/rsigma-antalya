@@ -89,8 +89,34 @@ evaluation nor durable detector state, and absent alerts establish neither.
 A completion-verified SQL query covers only delivered occurrences eligible for
 that query's declared window. Periodic correlation queries can leave occurrences
 outside every completed window, even when the expected alert comparisons pass.
-Those occurrences remain missing at the SQL-evaluation stage. Unwindowed
-detection queries and closed correlation windows have separate coverage rules.
+Those occurrences remain missing at the SQL-evaluation stage until a verified
+recovery evaluates them. Unwindowed detection queries and closed correlation
+windows have separate coverage rules.
+
+The comparison controller's default periodic mode performs a separate finite
+recovery after preserving the original missing receipts. It validates the replay
+selection against the original source bytes, then compares the physical SQL
+deliveries with the entire admitted inventory, including retransmission counts.
+It executes all four original event-time checkpoints against that frozen
+inventory, checking independent expected positive and negative results. A second
+inventory comparison must pass before recovery receipts become verified.
+`initial-coverage.json`, `initial-replay.json`, both inventory captures and
+`recovery.json` retain the evidence. `--literal-periodic` disables this recovery
+to reproduce the original six gaps. The standalone `replay.py` command remains
+a selector; it does not execute these queries.
+
+The window-boundary controller uses the same checks for its expired late input,
+with three original checkpoints (`0,10,11`) and three delivered observations.
+The fourth normalized observation stays excluded from the declared selection.
+`--literal-windows` retains the original gap without recovery.
+
+This recovery accepts only missing SQL-read receipts for these declared finite
+fixtures. It refuses uncertain writes or ingestion, changes to source or stored
+events, incomplete query results and semantic mismatches. It does not rewrite
+timestamps, redeliver inputs or publish alerts. The two inventory captures rely
+on the fixture's isolated writer; they are not a concurrent-source snapshot
+protocol. The additional three or four queries and two inventory reads per
+recovered case are recovery cost.
 
 The layer is a fixture reconciler and replay selector. It is not a durable
 production coordinator, an exactly-once output protocol, or proof that source
