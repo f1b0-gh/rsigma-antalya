@@ -1,8 +1,9 @@
-# Open execution issues
+# Execution issues and qualification limits
 
-These entries separate reproducible failures from unqualified deployment behavior.
-Finite fixture success does not establish continuous production coverage. Keep
-logs and execution reports under ignored `local/`.
+These entries track supported recovery paths, preserved failure witnesses and
+remaining deployment and provider limits. See the [test completeness matrix](test-completeness.md)
+for the qualification scope and commands. Keep logs and execution reports under
+ignored `local/`.
 
 ## RSIGMA-WINDOW-001: late-event qualification boundary
 
@@ -18,10 +19,11 @@ Reproduce with `tests/pipeline-comparison/window_cases.py`, case
 Both paths must select `(10,11)` without rewriting evidence timestamps.
 `--literal-windows` retains the missing SQL evaluation of time 0. Default mode
 preserves that witness, then verifies read-only recovery over the frozen inventory
-at `0,10,11`. The finite reconstruction accounts for every original input, including duplicates
-and their original timestamps. The continuous-host qualification also cuts over
-between two frozen sources of the same rule revision, cold-recovers an overlapping
-threshold, and checks the exact original contributor identities in both receipts. See the
+at `0,10,11`. The finite reconstruction accounts for each delivered occurrence
+and its original timestamp, including duplicates. The continuous-host fixture
+also cuts over between two frozen sources of the same rule revision and recovers
+an overlapping threshold after cold reopen. Both receipts retain the exact
+original contributor identities. See the
 [event-time replay contract](execution-contract.md#scheduled-event-time-replay).
 
 ## PIPELINE-COVERAGE-001: gaps between periodic evaluation windows
@@ -53,10 +55,11 @@ current authorization and an explicit late-arrival policy. See
 
 **Component:** the explicitly supplied `lo-promise-server` and its workflow storage adapter.
 
-A final memtable flush can wait for L0 capacity. The corrected LO SlateDB
-adapter selects a final WAL flush. Its full-L0 recovery test verifies retained
-and updated values and a deletion after reopen. Other provider work can still
-exceed the server's shared five-second shutdown budget.
+A final memtable flush can wait for L0 capacity. The LO SlateDB adapter
+selects a final WAL flush. Its full-L0 recovery test verifies retained and
+updated values and a deletion after reopen. The local RustFS campaign exercised
+the corrected standalone server and passed the original five-second process-exit
+gate. Other provider work can still exceed the shared shutdown budget.
 
 Run the [RustFS recovery campaign](../experimental/promise-recovery/README.md)
 with explicit Promise and RSigma executables. Retain the executable hashes,
