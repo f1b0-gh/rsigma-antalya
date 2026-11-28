@@ -190,7 +190,7 @@ class Services:
         try:
             for name in reversed(self.names):
                 attempt(name + ":logs", lambda name=name: logs(name))
-                attempt(name, lambda name=name: remove(["docker", "rm", "-f", name]))
+                attempt(name, lambda name=name: remove(["docker", "rm", "-fv", name]))
             if self.network:
                 attempt(
                     self.prefix,

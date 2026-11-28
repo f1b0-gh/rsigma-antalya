@@ -23,6 +23,31 @@ DDL: `CREATE TABLE ... AS` copies column declarations and is not an equivalent
 way to create a read alias. That schema-copy form refuses an existing Iceberg path
 on the qualified build; it does not establish a general concurrency restriction.
 
+## Equality deletes
+
+Antalya 26.6.8.20004 can lose a timestamp expression when it moves a predicate
+to PREWHERE while reading Iceberg v2 equality deletes. A runner scan containing
+an Iceberg source binds `optimize_move_to_prewhere=0` before approval, alongside
+the selected snapshot. This covers direct reads, catalogue reads, and mixed
+hot/Iceberg queries, including replay. At preparation time the manifest records
+the snapshot identity but carries no verified delete inventory. A hot-only
+scan uses the engine's configured PREWHERE policy. The setting applies to the
+data query, and the SQL still contains its native time bounds. For standalone
+SQL generation against these Iceberg tables, pass the ClickHouse backend option
+`-O settings=optimize_move_to_prewhere=0`. [Engine reproducer](../antalya-question.md#9-iceberg-equality-deletes-and-automatic-prewhere)
+
+On a four-file, 131,072-row fixture with an equality delete, the corrected
+direct Iceberg aggregate took a median 112 ms for the selective time range
+and 106 ms for the full range. Both ranges failed with the engine default.
+On the clean snapshot, the selective query read one
+Parquet row group and made four S3 GETs under both policies. ClickHouse reported
+79 read rows with automatic PREWHERE and 8,192 with it disabled. Use row-group
+and byte counters alongside `read_rows` when assessing physical I/O. In this
+fixture both Iceberg queries returned their full results even with
+`max_rows_to_read=32` and `read_overflow_mode=throw`. A MergeTree control
+refused the same limit. Deployments relying on a hard row ceiling should
+qualify it on their actual reader.
+
 ## Host workflow
 
 1. Select the logical Iceberg table UUID and snapshot, retain the snapshot, and

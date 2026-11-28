@@ -26,16 +26,6 @@ grows from 72.1 to 87.6 MB. Peak tracked query memory is about 318 MB on Iceberg
 but the hot path's peak increases from about 279–282 to 313 MB. This is a CPU
 optimization with bounded exact states, not a universal memory reduction.
 
-Current Iceberg dispatch through response completion, including server execution,
-takes 3.01 / 3.37 s, followed by **7.68 / 7.67 s
-waiting for identity-bound terminal proof**. The default fixture publishes query
-logs every 7.5 s. In one same-fixture diagnostic, a restart with a one-second
-publication interval reduces the proof wait to 0.48 s and complete Iceberg time
-to **4.49 s**, with identical results/evidence; hot completes in 4.41 s. This
-changes server logging frequency and is not a runner default or a repeated
-production qualification. A supported remedy for the publication delay remains an
-[Antalya question](../antalya-question.md#8-response-completion-versus-query-log-publication).
-
 Each route has two warmups and three measured runs per session. The host is shared
 and unpinned; phase timings, especially hot encoding and tail samples, vary with
 contention. The complete clock includes planning, admission, Arrow, terminal
@@ -48,6 +38,42 @@ accuracy at high cardinality or establish a new Elasticsearch ranking.
 See [reproduction](../experimental/sql-performance/README.md#runner-correlations-with-complete-evidence),
 [canonical/spill boundaries](../iceberg-optim.md#full-runner-costs-and-bounded-aggregation)
 and [catalogue eligibility](runner-consumer.md#automatically-plan-correlation-scans).
+
+### Time to confirmed completion
+
+The runner waits for a matching terminal query-log record before accepting the
+Arrow result. To test the cost of that wait, two fresh Antalya 26.6.8.20004
+sessions ran the three-rule, million-event scan on the runner with the Iceberg
+equality-delete fix. The two profiles used different values of
+the server setting `query_log.flush_interval_milliseconds`. The sessions
+reversed the setting order. All 72 requests (48 measured and 24 warmups)
+returned 2,931 occurrences and 93,750 evidence contributions per request.
+
+| Source | Simultaneous requests | Median confirmed time at 7,500 ms | At 1,000 ms |
+|---|---:|---:|---:|
+| Hot MergeTree | 1 | 8.43 s | 4.49 s |
+| Direct Iceberg | 1 | 12.05 s | 4.95 s |
+| Hot MergeTree | 2 | 10.88 s | 7.01 s |
+| Direct Iceberg | 2 | 12.83 s | 6.82 s |
+
+With one client, the median wait for proof fell from 3.88 to 0.85 seconds on
+hot and from 7.65 to 0.61 seconds on direct Iceberg. At two clients, query time
+and alignment with the flush interval also affected the result. For a deployment
+trial, use this ClickHouse server configuration fragment and measure completed
+requests, new query-log parts and merge output.
+
+```xml
+<clickhouse>
+    <query_log>
+        <flush_interval_milliseconds>1000</flush_interval_milliseconds>
+    </query_log>
+</clickhouse>
+```
+
+The benchmark restarted the owned server and verified the effective interval
+before timing each profile. The shorter interval cut terminal polls from 32.4 to 8.7 per
+request, while combined new-part and merge output rose 16%. Both profiles used
+two CPUs and 4 GiB per server, on a shared host. [Completion protocol](../antalya-question.md#8-response-completion-versus-query-log-publication)
 
 ## Matched hot, Iceberg and Elasticsearch
 
@@ -292,6 +318,14 @@ hid the index. Index use, selected marks, candidate selectivity and latency are
 separate measurements: a broad match can use an index without becoming faster.
 Build/mutation time and index bytes are charged separately, not hidden in a
 query-only speedup. The numeric Bloom probe is a different index mechanism.
+
+For a hot `CommandLine|contains: whoami` detection over 524,288 replayed
+Scenar rows, the trigram index read 1 of 64 granules with a single injected
+positive and returned the correct ID. Median client time fell from 18.82 to
+10.34 ms and from 49.94 to 20.86 ms in the two sessions. A hit every 69 rows
+kept all 64 granules. The index added 19.35 MB to the 2.84 MB field projection
+and took an estimated 70 or 27 sparse queries per load to repay its extra
+insert time. Measure this trade-off for each field and hit distribution.
 
 ## Physical and execution profiles
 

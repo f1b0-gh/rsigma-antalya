@@ -196,11 +196,40 @@ waiting a full interval while preserving both `QueryStart` and `QueryFinish`,
 query ID, nonce and principal checks? Does that policy differ for Arrow streaming?
 The client also exposes `ObserveFirst` (observe once, then flush if needed),
 but it has not been qualified here as a remedy for this timing-sensitive case.
-A same-fixture restart with a one-second log interval reduces the median Iceberg
-proof wait to 0.48 s (complete runner: 4.49 s), with identical results/evidence.
-This is a deployment diagnostic with increased log-publication frequency, not a
-production setting change. The exact cause remains unproven; terminal proof is
-still required.
+With one client in two fresh services, publishing the log every second reduced
+median direct-Iceberg proof time from 7.65 to 0.61 seconds. Combined new-part
+and merge output increased by 16% per request across the tested workloads.
+[Paired results and deployment scope](docs/performance.md#time-to-confirmed-completion)
+
+## 9. Iceberg equality deletes and automatic PREWHERE
+
+On Antalya 26.6.8.20004 a seven-row Iceberg v2 table has two rows with
+`Signed < 0`. Both clocks are Unix microsecond 1,000,000. An equality delete
+removes one of these rows. On that snapshot this query should return
+`(1000000, 1)`.
+
+```sql
+SELECT toUnixTimestamp64Micro(`@timestamp`) AS t, count()
+FROM events
+WHERE Signed < 0 AND t <= 1000000
+GROUP BY t
+```
+
+The default query fails in `ReadFromObjectStorage` with code 10,
+`NOT_FOUND_COLUMN_IN_BLOCK`, for the timestamp expression. Adding
+`SETTINGS optimize_move_to_prewhere=0` returns the expected group. Reading the
+surviving ID also succeeds. Is there a narrower supported setting or an engine
+build that fixes automatic PREWHERE on these snapshots?
+
+## 10. Which row-read limits are enforced by the direct Iceberg reader?
+
+A four-file, 131,072-row Iceberg v2 snapshot returned all 2,048 matching events
+as bucket counts with `max_rows_to_read=32` and `read_overflow_mode=throw`.
+This happened with automatic PREWHERE both enabled and disabled. The
+corresponding `query_log.read_rows` values were 2,048 and 131,072. A MergeTree
+positive control on the same engine with the same limit returned code 158
+(`TOO_MANY_ROWS`). Which read-limit settings and accounting points apply
+to `IcebergS3` on this build?
 
 ## Reproduction and scope
 

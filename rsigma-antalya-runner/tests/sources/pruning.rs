@@ -55,3 +55,43 @@ fn physical_scan_bounds_keep_native_timestamps_and_snapshot_parameters() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn prewhere_policy_follows_iceberg_sources_on_prepare_and_replay() -> Result<(), TestError> {
+    let rules = parse_sigma_yaml(DETECTION)?;
+    let window = ScanWindow::new(0, 100, 0)?;
+    for (sources, expected) in [
+        (vec![source("hot", false)?], None),
+        (vec![source("cold", true)?], Some("0")),
+        (
+            vec![source("hot", false)?, source("cold", true)?],
+            Some("0"),
+        ),
+    ] {
+        let manifest = SourceManifest::new(
+            "events".into(),
+            "dmz".into(),
+            "host_group".into(),
+            "event_id".into(),
+            "ts".into(),
+            sources,
+        )?;
+        let query = prepare_scan(&rules, &manifest, window)?
+            .pop()
+            .ok_or(TestError::Missing)?;
+        assert_eq!(
+            query
+                .settings()
+                .get("optimize_move_to_prewhere")
+                .map(String::as_str),
+            expected
+        );
+        let (restored, saved_window) =
+            SourceManifest::restore(query.source_manifest().ok_or(TestError::Missing)?)?;
+        let replay = prepare_scan(&rules, &restored, saved_window)?
+            .pop()
+            .ok_or(TestError::Missing)?;
+        assert_eq!(replay.settings(), query.settings());
+    }
+    Ok(())
+}

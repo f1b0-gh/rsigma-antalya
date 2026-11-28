@@ -68,6 +68,13 @@ fn automatically_groups_compatible_correlations_with_complete_evidence() -> Resu
             .map(String::as_str),
         Some("42")
     );
+    assert_eq!(
+        shared
+            .settings()
+            .get("optimize_move_to_prewhere")
+            .map(String::as_str),
+        Some("0")
+    );
     Ok(())
 }
 #[test]

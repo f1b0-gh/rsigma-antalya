@@ -414,6 +414,11 @@ rsigma backend convert rules/windows -t antalya \
   -O settings=use_iceberg_metadata_files_cache=1,use_parquet_metadata_cache=1
 ```
 
+For standalone queries on Antalya 26.6.8.20004, include
+`optimize_move_to_prewhere=0` in the settings list when an Iceberg snapshot
+may contain equality deletes. The source-bound runner applies this setting
+automatically. [Equality-delete behavior](iceberg-read-pin.md#equality-deletes)
+
 Per-logsource routing works through pipelines (`set_state` of `table` / `database`) or the per-rule custom attributes:
 
 ```yaml
