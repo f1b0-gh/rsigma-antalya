@@ -2324,7 +2324,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-as"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=e242577ffff8e11fc3b60e9b34518ae8c0a28959#e242577ffff8e11fc3b60e9b34518ae8c0a28959"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=8d78ffd28a7472ae1bb5c58d90610e31a4deee24#8d78ffd28a7472ae1bb5c58d90610e31a4deee24"
 dependencies = [
  "base64 0.22.1",
  "lo-appkey",
@@ -2352,7 +2352,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-authority"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=e242577ffff8e11fc3b60e9b34518ae8c0a28959#e242577ffff8e11fc3b60e9b34518ae8c0a28959"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=8d78ffd28a7472ae1bb5c58d90610e31a4deee24#8d78ffd28a7472ae1bb5c58d90610e31a4deee24"
 dependencies = [
  "bytes",
  "cedar-policy",
@@ -2381,7 +2381,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-client"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=e242577ffff8e11fc3b60e9b34518ae8c0a28959#e242577ffff8e11fc3b60e9b34518ae8c0a28959"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=8d78ffd28a7472ae1bb5c58d90610e31a4deee24#8d78ffd28a7472ae1bb5c58d90610e31a4deee24"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2411,7 +2411,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-core"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=e242577ffff8e11fc3b60e9b34518ae8c0a28959#e242577ffff8e11fc3b60e9b34518ae8c0a28959"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=8d78ffd28a7472ae1bb5c58d90610e31a4deee24#8d78ffd28a7472ae1bb5c58d90610e31a4deee24"
 dependencies = [
  "base64 0.22.1",
  "lo-parser",
@@ -2424,7 +2424,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-db"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=e242577ffff8e11fc3b60e9b34518ae8c0a28959#e242577ffff8e11fc3b60e9b34518ae8c0a28959"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=8d78ffd28a7472ae1bb5c58d90610e31a4deee24#8d78ffd28a7472ae1bb5c58d90610e31a4deee24"
 dependencies = [
  "lo-did",
  "lo-gnap-core",
@@ -2445,7 +2445,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-http"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=e242577ffff8e11fc3b60e9b34518ae8c0a28959#e242577ffff8e11fc3b60e9b34518ae8c0a28959"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=8d78ffd28a7472ae1bb5c58d90610e31a4deee24#8d78ffd28a7472ae1bb5c58d90610e31a4deee24"
 dependencies = [
  "base64 0.22.1",
  "lo-appkey",
@@ -2471,7 +2471,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-jwt"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=e242577ffff8e11fc3b60e9b34518ae8c0a28959#e242577ffff8e11fc3b60e9b34518ae8c0a28959"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=8d78ffd28a7472ae1bb5c58d90610e31a4deee24#8d78ffd28a7472ae1bb5c58d90610e31a4deee24"
 dependencies = [
  "base64 0.22.1",
  "jsonschema",
@@ -2485,7 +2485,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-policy"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=e242577ffff8e11fc3b60e9b34518ae8c0a28959#e242577ffff8e11fc3b60e9b34518ae8c0a28959"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=8d78ffd28a7472ae1bb5c58d90610e31a4deee24#8d78ffd28a7472ae1bb5c58d90610e31a4deee24"
 dependencies = [
  "cedar-policy",
  "lo-gnap-core",
@@ -2499,7 +2499,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-validation"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=e242577ffff8e11fc3b60e9b34518ae8c0a28959#e242577ffff8e11fc3b60e9b34518ae8c0a28959"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=8d78ffd28a7472ae1bb5c58d90610e31a4deee24#8d78ffd28a7472ae1bb5c58d90610e31a4deee24"
 dependencies = [
  "jsonschema",
  "lo-gnap-core",
@@ -2599,7 +2599,7 @@ dependencies = [
 [[package]]
 name = "lo-pdp-sdk"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=e242577ffff8e11fc3b60e9b34518ae8c0a28959#e242577ffff8e11fc3b60e9b34518ae8c0a28959"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=8d78ffd28a7472ae1bb5c58d90610e31a4deee24#8d78ffd28a7472ae1bb5c58d90610e31a4deee24"
 dependencies = [
  "lo-gnap-policy",
  "lo-parser",
@@ -2624,7 +2624,7 @@ dependencies = [
 [[package]]
 name = "lo-promise"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/promise.git?rev=c2a3eb77f3d98c4ba726ead98df1bd14ab3e8395#c2a3eb77f3d98c4ba726ead98df1bd14ab3e8395"
+source = "git+https://github.com/f1b0-gh/promise.git?rev=0c5889b21b3822b4eb76bf7104ec4a0097f2578c#0c5889b21b3822b4eb76bf7104ec4a0097f2578c"
 dependencies = [
  "lo-sharedlog",
  "serde",
@@ -2633,7 +2633,7 @@ dependencies = [
 [[package]]
 name = "lo-promise-runtime"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/promise.git?rev=c2a3eb77f3d98c4ba726ead98df1bd14ab3e8395#c2a3eb77f3d98c4ba726ead98df1bd14ab3e8395"
+source = "git+https://github.com/f1b0-gh/promise.git?rev=0c5889b21b3822b4eb76bf7104ec4a0097f2578c#0c5889b21b3822b4eb76bf7104ec4a0097f2578c"
 dependencies = [
  "chrono",
  "cron",
@@ -2782,7 +2782,7 @@ dependencies = [
 [[package]]
 name = "lo-tasks"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/promise.git?rev=c2a3eb77f3d98c4ba726ead98df1bd14ab3e8395#c2a3eb77f3d98c4ba726ead98df1bd14ab3e8395"
+source = "git+https://github.com/f1b0-gh/promise.git?rev=0c5889b21b3822b4eb76bf7104ec4a0097f2578c#0c5889b21b3822b4eb76bf7104ec4a0097f2578c"
 dependencies = [
  "base64 0.22.1",
  "lo-appkey",
@@ -2805,7 +2805,7 @@ dependencies = [
 [[package]]
 name = "lo-tasks-core"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/promise.git?rev=c2a3eb77f3d98c4ba726ead98df1bd14ab3e8395#c2a3eb77f3d98c4ba726ead98df1bd14ab3e8395"
+source = "git+https://github.com/f1b0-gh/promise.git?rev=0c5889b21b3822b4eb76bf7104ec4a0097f2578c#0c5889b21b3822b4eb76bf7104ec4a0097f2578c"
 dependencies = [
  "jsonschema",
  "lo-host-validation",
