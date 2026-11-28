@@ -60,6 +60,34 @@ data SELECT was faster in both sessions, while its confirmed completion time
 moved by +1.6% and −0.1%. The full clock includes the wait for the terminal
 query-log record.
 
+### Identity-sorted hot tables
+
+The runner uses ordinary aggregation by default. A dedicated sealed-hot runner
+reading MergeTree tables sorted by event ID can reduce memory during identity
+deduplication with the following ClickHouse profile settings.
+
+```sql
+SETTINGS optimize_aggregation_in_order = 1,
+         aggregation_in_order_max_block_bytes = 1048576,
+         read_in_order_two_level_merge_threshold = 2
+```
+
+Use the three settings together in a deployment-specific ClickHouse profile.
+On the million-event, three-rule scan with 1, 4, 16 and 64 parts, median peak
+query memory fell from 297–307 MiB to 63–189 MiB. The profile eliminated
+13–15 MiB of compressed spill per query. On the single-part table, median
+confirmed runner time fell from 3.44 to 2.03 seconds and from 4.14 to 2.61
+seconds in two sessions with reversed treatment order.
+
+Enabling only `optimize_aggregation_in_order` exceeded the 512 MiB limit on
+four parts. At 256 parts the faster setting varied between sessions. At 1,024
+parts the bounded profile consumed 30% more query CPU time while still avoiding
+spill. Check `EXPLAIN PIPELINE` for
+`AggregatingInOrderTransform`, then compare complete runner latency on the
+deployment's active-part distribution. A different sorting key can leave the
+hash aggregation plan in place. The runner creates its own hot window copies
+with `ORDER BY tuple()`.
+
 ### Time to confirmed completion
 
 The runner waits for a matching terminal query-log record before accepting the
