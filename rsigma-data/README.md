@@ -373,3 +373,12 @@ identity. Reusing a prepared collection does not renew its lease.
 See the [registry responsibilities](../sigma-registry.md) and the
 [package reference](../docs/registry-package.md) for the wire schema, predicate
 semantics, preparation APIs and admission limits.
+
+With the `original-stream` feature, `Contract::observe_json` reports the state
+of every mapped Sigma field in one original object. It distinguishes a missing
+path, a literal null, an incompatible type or shape, and a present value. A
+scalar or array parent along a path counts as an incompatible type. A null
+ancestor makes its descendant path missing. Use the field's
+`optional` and `nullable` settings to decide whether a missing or null value
+prevents evaluation. Malformed documents and exhausted projection budgets return
+the same typed errors as strict projection.
