@@ -41,15 +41,14 @@ rsigma backend convert rsigma-data/examples/rule.yml -t clickhouse
 
 ## Performance comparison
 
-Median query latency in milliseconds for one million events, in two independent
-sessions (A / B). Unsupported workloads are marked explicitly.
+Query latency on one million events. Each range shows the lower and higher of two session medians, in milliseconds.
 
 | Workload | Rsigma hot (clickhouse) | Rsigma cold (iceberg) | pySigma hot | pySigma ES\|QL | pySigma Lucene |
 |---|---:|---:|---:|---:|---:|
-| Substring detection | 29.27 / 30.81 | 54.76 / 67.71 | 57.57 / 56.90 | 41.78 / 57.17 | 14.57 / 19.92 |
-| Event count | 95.33 / 95.21 | 114.43 / 92.19 | unsupported | 139.89 / 110.34 | unsupported |
-| Distinct, exact | 100.59 / 79.10 | 109.36 / 79.58 | unsupported | unsupported | unsupported |
-| Distinct, approx | 114.64 / 96.13 | 118.71 / 128.04 | unsupported | 182.38 / 150.25 | unsupported |
+| Substring detection | 29.27–30.81 | 54.76–67.71 | 56.90–57.57 | 41.78–57.17 | 14.57–19.92 |
+| Event count | 95.21–95.33 | 92.19–114.43 | unsupported | 110.34–139.89 | unsupported |
+| Distinct, exact | 79.10–100.59 | 79.58–109.36 | unsupported | unsupported | unsupported |
+| Distinct, approx | 96.13–114.64 | 118.71–128.04 | unsupported | 150.25–182.38 | unsupported |
 
 [Benchmark methodology](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
 
