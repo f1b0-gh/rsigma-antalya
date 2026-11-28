@@ -91,11 +91,68 @@ preserves semantic compatibility; a rule/exception change requires an explicit
 new deployment/state decision, following [registry execution](registry-runner.md).
 
 The controller tests exercise restart, uncertain execution, delivery reply loss,
-expiry, late corrections, cancellation and invalid retained state. Live tests use
-the real destinations with a synthetic finite executor. They establish the host
-adapter's persistence protocol, not an installed LO/GNAP deployment or end-to-end
-continuous SQL detection. Wiring a concrete installed executor to this public
-interface and qualifying its source retention remain deployment responsibilities.
+expiry, late corrections, cancellation and invalid retained state. Its original
+live destination tests use a synthetic finite executor. The separate
+`pipelinr-continuous-lo` package connects this interface to the actual LO Tasks
+network-provider protocol and the bounded Antalya runner.
+
+## LO Tasks SQL adapter
+
+Use `pipelinr_continuous_lo::LoExecutor` as the controller's executor and retain
+`ConfiguredDestination` for PostgreSQL or Elasticsearch publication. The optional
+host package keeps LO, SQL transport and retained result dependencies outside the
+portable controller. It uses the runner's `Deployment`, `MatchRun` and `RunIntent`;
+it does not reconstruct executable SQL from an untrusted plan document. Set the
+controller revision with `controller_revision(&deployment)`: the runner exposes a
+versioned artifact identifier, while the controller requires its validated digest.
+
+The trusted installation supplies original LO engines and custody, current claims,
+source-policy guards, receiver credentials and reviewed deployment/source settings.
+Those capabilities are selected by the host, never granted by the controller's
+serialized preparation receipt. `create` explicitly provisions private adapter
+state; `open` only reopens the original state and configuration. Missing state is
+an error, not permission to create another task.
+
+Preparation retains an original task and query identity without dispatch. SQL
+emission occurs inside `Engine::emit_network_dispatch`, under the original LO
+permit and current installed source policy. Source/identity preparation and
+terminal-status queries are separate host-authorized control operations. SQL EOF
+alone is insufficient: the adapter verifies remote completion, drains the result
+cursor, retains bounded output bytes and obtains the original LO provider's
+confirmed receipt before exposing a completion to the controller. Successful
+zero-match results follow the same path. The completion's `evaluated` field counts
+returned SQL rows, not every input event examined by the database.
+
+Reopening can recover retained verified results without another SELECT, including
+when publication has not finished. A query-log success with lost result rows cannot
+recover those rows and remains pending. Missing query-log entries do not prove
+nonexecution. The preparation's local start deadline accounts for the frozen
+receiver credential; the remote receiver refusal cutoff remains a separate permit
+bound. Renewal applies only to an original task whose dispatch history proves it
+never started; it durably retires the old preparation and selects an idempotent
+replacement for the same work and frozen source.
+
+This adapter supports the existing receiver-bounded SQL permit profile. The
+runner refuses owner-fenced SQL permits because the current Antalya receiver does
+not validate that ownership fence. Pipelinr's native ingestion service uses a
+different installation protocol and does not become a SQL service by enabling
+this crate. No permissive authority implementation or production custody is
+installed by the adapter.
+
+Each adapter generation pins one reviewed retained source. It does not discover
+new Iceberg snapshots or make an appendable table immutable. To change the source,
+stop new admission, finish the controller's pending work with its original adapter,
+verify that no pending work remains, and provision a new adapter generation with
+the reviewed source. Retain the old configuration, task custody and result store
+for original-work recovery. Never replace the source while reopening existing
+state. Production source retention, policy installation and service startup remain
+explicit deployment responsibilities.
+
+The adapter's disposable live qualification uses actual LO Tasks, Antalya and a
+PostgreSQL destination. It checks exact query counts across cold recovery, empty
+results, stable correction payloads, unstarted renewal, admission refusals and
+uncertain execution. The fixture uses test custody and credentials; it does not
+qualify a production installation or establish performance nonregression.
 
 The [deployment harness](deployment-qualification.md) separately checks daemon
 transports, TLS, SQLite and supervision. HTTP enqueue acknowledgement is not a
