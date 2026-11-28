@@ -8,6 +8,9 @@ description = "Typed event contracts and Sigma rule qualification"
 license = "Apache-2.0"
 publish = false
 [workspace]
+[features]
+original-stream = []
+
 [dependencies]
 rsigma-parser = { path = "../local/upstream/rsigma/crates/rsigma-parser" }
 rsigma-eval = { path = "../local/upstream/rsigma/crates/rsigma-eval" }
