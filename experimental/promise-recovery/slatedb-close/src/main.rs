@@ -90,7 +90,7 @@ impl Log for Diagnostic {
     fn log(&self, record: &Record<'_>) {
         let message = record.args().to_string();
         if message.contains("background task failed to clean up on shutdown")
-            && message.contains("Fenced")
+            && message.contains("[name=writer, error=Fenced,")
         {
             self.0.fetch_add(1, Ordering::SeqCst);
             println!("{message}");
@@ -99,9 +99,17 @@ impl Log for Diagnostic {
     fn flush(&self) {}
 }
 
+#[derive(Debug, thiserror::Error)]
+enum ProbeError {
+    #[error("could not install the diagnostic logger")]
+    Logger(#[from] log::SetLoggerError),
+    #[error("SlateDB operation failed")]
+    Provider(#[from] slatedb::Error),
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), slatedb::Error> {
-    assert!(log::set_logger(&DIAGNOSTIC).is_ok());
+async fn main() -> Result<(), ProbeError> {
+    log::set_logger(&DIAGNOSTIC)?;
     log::set_max_level(LevelFilter::Warn);
     let calls = Arc::new(AtomicUsize::new(0));
     let db = Db::builder("cleanup-fault", Arc::new(InMemory::new()))
@@ -113,12 +121,53 @@ async fn main() -> Result<(), slatedb::Error> {
         .await;
     let faults = DIAGNOSTIC.0.load(Ordering::SeqCst);
     let calls = calls.load(Ordering::SeqCst);
+    check_observation(close, calls, faults)
+}
+
+fn check_observation(
+    close: Result<(), slatedb::Error>,
+    calls: usize,
+    faults: usize,
+) -> Result<(), ProbeError> {
     println!("writer_close_calls={calls} logged_fenced_cleanup_errors={faults} close={close:?}");
+    close?;
     assert_eq!(calls, 1);
     assert_eq!(faults, 1, "expected one logged writer cleanup failure");
-    assert!(
-        close.is_ok(),
-        "provider began returning the injected cleanup failure"
-    );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_logger_registration_returns_an_error() -> Result<(), log::SetLoggerError> {
+        log::set_logger(&DIAGNOSTIC)?;
+        assert!(matches!(main(), Err(ProbeError::Logger(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn public_close_error_precedes_unobserved_writer_and_log_counts() {
+        let error = slatedb::Error::unavailable("injected close failure".into());
+        let outcome = check_observation(Err(error), 0, 0);
+        assert!(
+            matches!(outcome, Err(ProbeError::Provider(cause)) if cause.kind() == slatedb::ErrorKind::Unavailable)
+        );
+    }
+
+    #[test]
+    fn diagnostic_counts_only_the_writer_with_a_fenced_error() {
+        let diagnostic = Diagnostic(AtomicUsize::new(0));
+        for message in [
+            "background task failed to clean up on shutdown [name=compactor, error=Fenced, panic=None]",
+            "background task failed to clean up on shutdown [name=writer, error=Closed, panic=Fenced]",
+        ] {
+            diagnostic.log(&Record::builder().args(format_args!("{message}")).build());
+        }
+        assert_eq!(diagnostic.0.load(Ordering::SeqCst), 0);
+        let writer = "background task failed to clean up on shutdown [name=writer, error=Fenced, panic=None]";
+        diagnostic.log(&Record::builder().args(format_args!("{writer}")).build());
+        assert_eq!(diagnostic.0.load(Ordering::SeqCst), 1);
+    }
 }
