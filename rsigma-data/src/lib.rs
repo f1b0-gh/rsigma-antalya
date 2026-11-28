@@ -1,6 +1,10 @@
 //! Explicit data fidelity and rule applicability for the pinned Antalya backend.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used)]
+#[cfg(feature = "original-stream")]
+mod original_stream;
+#[cfg(feature = "original-stream")]
+pub use original_stream::{qualify_original_stream, validate_original_json};
 mod contract;
 mod filters;
 pub use filters::{FilterError, expand_filters};
