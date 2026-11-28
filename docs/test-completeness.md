@@ -70,7 +70,8 @@ evidence is missing or the measurement failed admission.
 |---|---|---|
 | ATT&CK Detection Strategies | **Historical.** Local import validated 26,699 objects with zero rejects or unresolved references. The prepared catalogue run compared 706 exact technique associations and alerts and 2,585 detailed objects. The daemon attaches compact references; explicitly declared Analytic mappings carry their own provenance. Live reference refresh and a paired enabled-route cost decision remain unqualified. | [Prepared catalogue and alert context](attack-detection-strategies.md) |
 | Governed site exceptions | **Executed.** Normalizr derives the site from an admitted route; native and SQL consumers retain distinct occurrences, compiler-specific V1 observation/enforcement approvals and original publication identities through failed refresh, lease expiry, linked replay and revocation. A failed refresh grants no new authority. **Expected refusals.** Unapproved context, spoofed site, invalid/stale generation, expired admission and changed immutable source. Continuous refresh remains an installation responsibility. | [Registry and Git provenance](../sigma-registry.md) · [Governed execution](runner-consumer.md#governed-site-exceptions) · [V1 service fixture](../tests/registry-lifecycle/README.md#run-locally) |
-| Scenar → Debinarizr → Normalizr → Detectr | **Historical.** A retained public Scenar pair replayed through the finite Pipelinr test with modeled Tasks ownership. Each EVTX file held 75 records, of which three were evaluated and 72 were explicitly unsupported. The independent predicate expected zero and one match, and cold reopening retained the same results after input copies were removed. Scenar verified 178 files in the frozen bundle. **Expected refusal.** Promotion under different generator sources was refused. A current-source rebuild, fresh generation and a deployed workflow remain unqualified. | [Scenar replay](#historical-scenar-replay) · [Execution boundaries](execution-contract.md#bucket-to-bucket-stage-boundaries) |
+| Scenar → Debinarizr → Normalizr → Detectr | **Executed.** Fresh finite generation and EVTX export produced 1,148 Windows records: 410 were evaluated, 738 were explicitly unsupported, none were rejected, and the 18 expected matching occurrences were preserved. A local Scenar live snapshot delivered two windows with 12 evaluated records, 21 unsupported records and two expected matches through an explicit XML-to-EVTX bridge. **Historical.** The separate finite Pipelinr replay exercised modeled Tasks ownership and cold reopening. A current-source Tasks rebuild, deployed live workflow, interruption recovery and throughput remain unqualified. | [Fresh chain and limits](#fresh-scenar-chain) · [Historical Tasks replay](#historical-scenar-replay) · [Execution boundaries](execution-contract.md#bucket-to-bucket-stage-boundaries) |
+| Logs that cannot be normalized | **Executed.** A mixed envelope/NDJSON object preserved two accepted records around one unsupported and one rejected candidate. **Expected refusals.** Malformed JSON and a different envelope shape each prevented publication of the entire object, including two valid neighbors. Exact raw bytes and raw receipts remained verifiable; a separate valid object succeeded afterward. Raw detection and deployed continuation remain unqualified. | [Normalization failure boundary](known-issues.md#normalizr-input-001-decode-failures-withhold-valid-neighboring-records) · [Completeness accounting](completeness.md) |
 | Promise shutdown and cleanup errors | **Executed.** Original and corrected Promise executables each passed the bounded RustFS effect/replay campaign and five-second exit gate. Detailed workflow and GNAP close results were exercised separately. **Expected provider witness.** SlateDB 0.18.1 logged a fenced writer cleanup and returned public close success. Arbitrary provider latency and errors omitted by the provider API remain open boundaries. | [Known issues and reproductions](known-issues.md) |
 | Performance nonregression | **Unqualified.** HTTP and SQL remain open after normal host admission refused before any samples. Functional harness and SQL controls passed. SQL has a separate paired decision protocol with before/before controls, repeated sessions and interference checks; admitted measurements remain required. | [Performance acceptance](#performance-acceptance) |
 | Cleanup and evidence retention | The fixture owns its disposable state and services. Preserve input/lock/executable hashes, result receipts, refusals and replay material under ignored `local/` before removing only owned resources. An interrupted run can require explicit cleanup using its retained service inventory. | [Deployment cleanup](deployment-qualification.md) · [SQL service cleanup](../tests/performance/README.md#run) · [Failure and incomplete receipts](../experimental/promise-recovery/README.md#structured-failures-and-incomplete-runs) |
@@ -116,12 +117,41 @@ snapshot for the same occurrence. Keep the corresponding catalogue, engine and
 source proof with the result.
 [Iceberg read binding](iceberg-read-pin.md)
 
+## Fresh Scenar chain
+
+The finite CLI check uses Scenar `00e84d0a5ed1aca3e0861c6c61df5804341cb403`,
+EvidenceForge `8a1d25daf0ce4757fb918a14f38582120c27be09` and a fresh Debinarizr
+build from `47c6b34e8af5f88c0ee6e008d06eaa956a867fe6`. It reuses the verified
+Normalizr and Detectr executables identified in the reproduction context above.
+The independent oracle reads original public XML before EVTX encoding and decoding;
+its predicate is Sysmon event 10 targeting `lsass.exe`, not an attack classification.
+Every accepted occurrence is projected and evaluated, including nonmatches.
+Original nanosecond timestamps are retained; native matching explicitly floors
+them to seconds and accounts for rounding in projection receipts.
+
+The bounded live check uses an archived local Scenar snapshot, not published main.
+It consumes completed immutable windows while the producer runs. Windows XML is
+explicitly encoded to EVTX before Debinarizr; direct XML input to Normalizr is
+refused. Live generation uses EvidenceForge
+`152fd17ea1f58ac0251422095d5a159ce2e6b7fb`, whose
+[quality evaluator fix](https://github.com/f1b0-gh/EvidenceForge/tree/fix/windows-4688-quality-user)
+handles an absent Windows 4688 target account without relaxing acceptance thresholds.
+The consumer's manifest deduplication is in memory; it establishes no crash-recovery
+or durable publication guarantee. Unsupported records are counted, not evaluated.
+
+These are retained local experiments, not a maintained end-to-end command in this
+repository. Reproduction requires their pinned inputs, executable archives, scripts
+and receipts. They do not qualify the deployed Pipelinr/Tasks chain or performance.
+The separate input-failure check uses the same Normalizr executable and verifies
+both successful publications and raw retention after the expected decode refusals.
+
 ## Historical Scenar replay
 
 From a Pipelinr checkout on Linux, set `SCENAR_EVIDENCE` to the directory
 holding the retained `task-workflow` executable and `public-evtx.tar.gz`.
-The executable's source revision is unknown. A build from the current source and
-fresh generation remain unqualified. Verify the public bundle separately with
+The executable's source revision is unknown. Rebuilding this Tasks fixture from
+current sources remains unqualified; the fresh CLI chain above is a separate check.
+Verify the public bundle separately with
 its Scenar manifest and supply only public observations to the test.
 
 ```sh
