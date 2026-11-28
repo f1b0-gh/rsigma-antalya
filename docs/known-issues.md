@@ -51,6 +51,29 @@ the forward cursor. This finite recovery requires retained immutable source byte
 current authorization and an explicit late-arrival policy. See
 [fixture proof limits](completeness.md#fixture-proof-limits).
 
+## NORMALIZR-INPUT-001: decode failures withhold valid neighboring records
+
+**Component:** the Normalizr input adapter, before Detectr projection.
+
+A decoded record can be `accepted`, `rejected` or `unsupported`. Rejected and
+unsupported records retain diagnostics; accepted neighbors can still be published.
+Detectr's normal projection path receives only accepted records.
+
+A decoding error has a wider effect. With the envelope/NDJSON adapter, malformed
+JSON or a different envelope shape fails the entire object's normalization, even
+when valid records precede and follow it. The raw input remains archived and
+verifiable, but no normalized publication is committed for that object. A separate
+valid object can subsequently be normalized in the same output directory; this
+does not establish that a deployed scheduler will continue past the failed work.
+
+Raw retention proves recoverability, not detection coverage. Do not count these
+records as evaluated or interpret absent alerts as a negative detection result.
+The current route has no automatic raw-text fallback. Per-record error isolation,
+raw detection and deployed continuation after a decoding failure remain open.
+Keep object-level failure distinct from per-record outcomes when decoding cannot
+establish the occurrence inventory. See [completeness accounting](completeness.md)
+and the [fresh Scenar qualification scope](test-completeness.md#fresh-scenar-chain).
+
 ## LO-PROMISE-SHUTDOWN-001: graceful shutdown deadline
 
 **Component:** the explicitly supplied `lo-promise-server` and its workflow storage adapter.
