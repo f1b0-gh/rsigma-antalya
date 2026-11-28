@@ -68,11 +68,22 @@ does not establish that a deployed scheduler will continue past the failed work.
 
 Raw retention proves recoverability, not detection coverage. Do not count these
 records as evaluated or interpret absent alerts as a negative detection result.
-The current route has no automatic raw-text fallback. Per-record error isolation,
-raw detection and deployed continuation after a decoding failure remain open.
+The normalization route has no automatic raw-text fallback. Per-record error
+isolation, raw-text detection and deployed continuation after a decoding failure
+remain open.
 Keep object-level failure distinct from per-record outcomes when decoding cannot
 establish the occurrence inventory. See [completeness accounting](completeness.md)
 and the [fresh Scenar qualification scope](test-completeness.md#fresh-scenar-chain).
+
+Valid JSON can instead use Pipelinr's explicitly admitted
+[original-stream route](https://github.com/f1b0-gh/pipelinr/blob/main/examples/deployment/original-stream.yaml).
+Its original-JSON contract maps source fields directly to the native detector;
+Normalizr is not required. The retained CLI check evaluates a positive and a
+negative command in a shape the Windows adapter refuses, and replays the original
+receipt after the caller's input files are removed. Malformed JSON and field types
+incompatible with the admitted contract remain refusals. Select this route and its
+rules explicitly: it is neither an automatic retry after normalization failure nor
+proof that normalized-field rules cover an arbitrary input format.
 
 ## LO-PROMISE-SHUTDOWN-001: graceful shutdown deadline
 
