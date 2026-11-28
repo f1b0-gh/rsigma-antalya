@@ -1,0 +1,703 @@
+{
+  "repository": "https://github.com/SigmaHQ/sigma",
+  "commit": "ddf1d4f87fd283513ac1dbf7e178c8a4064047df",
+  "archive_sha256": "2e4333dffb74f4f4618655842f5b9c96fa01c29da042a0710e68b40a253ed1f2",
+  "rules": [
+    {
+      "path": "rules-emerging-threats/2010/Exploits/CVE-2010-5278/web_cve_2010_5278_exploitation_attempt.yml",
+      "id": "a4a899e8-fd7a-49dd-b5a8-7044def72d61",
+      "sha256": "ddec720cd0a115c0b312e88572d121ddee7855854f31c3aac47f0d8812fcd963",
+      "title": "CVE-2010-5278 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2014/Exploits/CVE-2014-6287/web_cve_2014_6287_hfs_rce.yml",
+      "id": "a133193c-2daa-4a29-8022-018695fcf0ae",
+      "sha256": "6274872a01ecb1feaecb6e5e2ec5b7cfc6c98057a90821dd67585afb5fc0e612",
+      "title": "Rejetto HTTP File Server RCE",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2018/Exploits/CVE-2018-13379/web_cve_2018_13379_fortinet_preauth_read_exploit.yml",
+      "id": "a2e97350-4285-43f2-a63f-d0daff291738",
+      "sha256": "a53743b0b2f0ed609b3d8724568510f3a2bc851407e382e3b977a5bf26eab059",
+      "title": "Fortinet CVE-2018-13379 Exploitation",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2018/Exploits/CVE-2018-2894/web_cve_2018_2894_weblogic_exploit.yml",
+      "id": "37e8369b-43bb-4bf8-83b6-6dd43bda2000",
+      "sha256": "2471a5873d28c7a8dd137290285632e6068bfb2e8769bf9806b0a23c1dc78803",
+      "title": "Oracle WebLogic Exploit",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2019/Exploits/CVE-2019-11510/web_cve_2019_11510_pulsesecure_exploit.yml",
+      "id": "2dbc10d7-a797-49a8-8776-49efa6442e60",
+      "sha256": "f0e193650c4023bfde90e849eeb94b2be03498203e647d9cede2e7267cfa3d7a",
+      "title": "Pulse Secure Attack CVE-2019-11510",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2019/Exploits/CVE-2019-19781/web_cve_2019_19781_citrix_exploit.yml",
+      "id": "ac5a6409-8c89-44c2-8d64-668c29a2d756",
+      "sha256": "71dea2d9e07085b68013c5eee5901eb913b88d4ad0fd6924f34cd04b6bb58a0e",
+      "title": "Citrix Netscaler Attack CVE-2019-19781",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2019/Exploits/CVE-2019-3398/web_cve_2019_3398_confluence.yml",
+      "id": "e9bc39ae-978a-4e49-91ab-5bd481fc668b",
+      "sha256": "81a31374646997f6d825f33acf1e5e85f920be940d1ca098e6f5981231c3177d",
+      "title": "Confluence Exploitation CVE-2019-3398",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2020/Exploits/CVE-2020-0688/web_cve_2020_0688_exchange_exploit.yml",
+      "id": "7c64e577-d72e-4c3d-9d75-8de6d1f9146a",
+      "sha256": "2dc84ed57ae5c0b4403d931c338595249051ab4544a3962e116d7ea70dd0ca9a",
+      "title": "CVE-2020-0688 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2020/Exploits/CVE-2020-0688/web_cve_2020_0688_msexchange.yml",
+      "id": "fce2c2e2-0fb5-41ab-a14c-5391e1fd70a5",
+      "sha256": "268d595c286eaa4b604b9c25369c58527e3f8092424e46cba90348371d6921e5",
+      "title": "CVE-2020-0688 Exchange Exploitation via Web Log",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2020/Exploits/CVE-2020-10148/web_cve_2020_10148_solarwinds_exploit.yml",
+      "id": "5a35116f-43bc-4901-b62d-ef131f42a9af",
+      "sha256": "d6b0844e7f5551b65f8cbad2b88050c8f3f2ff460290c2f257bc39b195c3ffa6",
+      "title": "CVE-2020-10148 SolarWinds Orion API Auth Bypass",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2020/Exploits/CVE-2020-14882/web_cve_2020_14882_weblogic_exploit.yml",
+      "id": "85d466b0-d74c-4514-84d3-2bdd3327588b",
+      "sha256": "dbcfb705f2b353c0beba25e1ad2028b4ee97535775be185c44d0ed29838251fd",
+      "title": "Oracle WebLogic Exploit CVE-2020-14882",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2020/Exploits/CVE-2020-28188/web_cve_2020_28188_terramaster_rce_exploit.yml",
+      "id": "15c312b9-00d0-4feb-8870-7d940a4bdc5e",
+      "sha256": "6e5d4fd655a9fef566bcd58a46c2f91a963f159cd46e4533a778099ea6be1fd2",
+      "title": "TerraMaster TOS CVE-2020-28188",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2020/Exploits/CVE-2020-3452/web_cve_2020_3452_cisco_asa_ftd.yml",
+      "id": "aba47adc-4847-4970-95c1-61dce62a8b29",
+      "sha256": "4de0e9d11884fdb82938952d97ffa4fbb00eb214ba6f29acec2182ededc7198e",
+      "title": "Cisco ASA FTD Exploit CVE-2020-3452",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2020/Exploits/CVE-2020-5902/web_cve_2020_5902_f5_bigip.yml",
+      "id": "44b53b1c-e60f-4a7b-948e-3435a7918478",
+      "sha256": "53f5f15e953eb62d34026c960bdf532cec0f342a20e1625bcc5a255438aa446d",
+      "title": "CVE-2020-5902 F5 BIG-IP Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2020/Exploits/CVE-2020-8193/web_cve_2020_8193_8195_citrix_exploit.yml",
+      "id": "0d0d9a8a-a49e-4e27-b061-7ce4b936cfb7",
+      "sha256": "44f204c3f6d9b3d7312e0b2c0b1fa88bf16a2fb1073924076ac445281e01392a",
+      "title": "Citrix ADS Exploitation CVE-2020-8193 CVE-2020-8195",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2020/TA/SolarWinds-Supply-Chain/web_solarwinds_supernova_webshell.yml",
+      "id": "a2cee20b-eacc-459f-861d-c02e5d12f1db",
+      "sha256": "59bb8ea3ebc5746a80d713ab30c87a94302f886acb2ed663812895e2b76ea1d1",
+      "title": "Solarwinds SUPERNOVA Webshell Access",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-20090/web_cve_2021_20090_2021_20091_arcadyan_router_exploit.yml",
+      "id": "f0500377-bc70-425d-ac8c-e956cd906871",
+      "sha256": "8871f7e09b9da7e191966459f0fe4cb2f15d82cbdd2c3f30c79302174e8de5e4",
+      "title": "Arcadyan Router Exploitations",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-2109/web_cve_2021_2109_weblogic_rce_exploit.yml",
+      "id": "687f6504-7f44-4549-91fc-f07bab065821",
+      "sha256": "06752042887df91302a60f54afe9e2985650d796f602d2cbb96a129733b89a72",
+      "title": "Oracle WebLogic Exploit CVE-2021-2109",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-21972/web_cve_2021_21972_vsphere_unauth_rce_exploit.yml",
+      "id": "179ed852-0f9b-4009-93a7-68475910fd86",
+      "sha256": "5c6f08d7fb676329e761f77e422c7204cf654948a86a82493cdc3a4959706b9c",
+      "title": "CVE-2021-21972 VSphere Exploitation",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-21978/web_cve_2021_21978_vmware_view_planner_exploit.yml",
+      "id": "77586a7f-7ea4-4c41-b19c-820140b84ca9",
+      "sha256": "de23a9b20f21a02dd0221326b771e119cfdf0e4355f588106bbb4bcc75c754ed",
+      "title": "CVE-2021-21978 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-22005/web_cve_2021_22005_vmware_file_upload.yml",
+      "id": "b014ea07-8ea0-4859-b517-50a4e5b7ecec",
+      "sha256": "d630b86f72700e2460a21849de83032c9ffff2013b77bbec4234e6f813dcd374",
+      "title": "VMware vCenter Server File Upload CVE-2021-22005",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-22123/web_cve_2021_22123_fortinet_exploit.yml",
+      "id": "f425637f-891c-4191-a6c4-3bb1b70513b4",
+      "sha256": "213f7b719ad607b25cf86c8dd00230d6b3a69398118ff9e0e96513746510379c",
+      "title": "Fortinet CVE-2021-22123 Exploitation",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-22893/web_cve_2021_22893_pulse_secure_rce_exploit.yml",
+      "id": "5525edac-f599-4bfd-b926-3fa69860e766",
+      "sha256": "96b1609750d7248558bb99f8646e370bea2d6e136ca9d1ec49cae2b46f32e5a7",
+      "title": "Pulse Connect Secure RCE Attack CVE-2021-22893",
+      "status": "stable",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-26084/web_cve_2021_26084_confluence_rce_exploit.yml",
+      "id": "38825179-3c78-4fed-b222-2e2166b926b1",
+      "sha256": "3f847fe24d0dd6bef468f40f1e153501a218620d748e2ecd10d2a420aa732aaa",
+      "title": "Potential CVE-2021-26084 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-26814/web_cve_2021_26814_wzuh_rce.yml",
+      "id": "b9888738-29ed-4c54-96a4-f38c57b84bb3",
+      "sha256": "9c0990685106d2eca74233794bc8e3ac24c2f678195ba8d78a5cfa735375cb0f",
+      "title": "Exploitation of CVE-2021-26814 in Wazuh",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-26858/web_cve_2021_26858_iis_rce.yml",
+      "id": "effee1f6-a932-4297-a81f-acb44064fa3a",
+      "sha256": "655912a06188a2bdb08caa8d3288c5110295c1c4598ddf61b2a825fe7d77b5ed",
+      "title": "ProxyLogon Reset Virtual Directories Based On IIS Log",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-27905/web_cve_2021_27905_apache_solr_exploit.yml",
+      "id": "0bbcd74b-0596-41a4-94a0-4e88a76ffdb3",
+      "sha256": "276f857e3dec669d3f123d8bd4bf80fd630d21c900804365a4c2d611a1f1ea76",
+      "title": "Potential CVE-2021-27905 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-28480/web_cve_2021_28480_exchange_exploit.yml",
+      "id": "a2a9d722-0acb-4096-bccc-daaf91a5037b",
+      "sha256": "d4bff8787a2fbc04141997e4dad5322e849277158c188223f31f9aa1254f5bdd",
+      "title": "Exchange Exploitation CVE-2021-28480",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-33766/web_cve_2021_33766_msexchange_proxytoken.yml",
+      "id": "56973b50-3382-4b56-bdf5-f51a3183797a",
+      "sha256": "b2167885728679d433afa320a78dd32a2ffb369ec09de15382774e41fd6129db",
+      "title": "CVE-2021-33766 Exchange ProxyToken Exploitation",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-40539/web_cve_2021_40539_adselfservice.yml",
+      "id": "6702b13c-e421-44cc-ab33-42cc25570f11",
+      "sha256": "80978c72e5a5f7bdfe572135eb07acf6574fbabacb5321db9c78d15eb5ded567",
+      "title": "ADSelfService Exploitation",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-40539/web_cve_2021_40539_manageengine_adselfservice_exploit.yml",
+      "id": "fcbb4a77-f368-4945-b046-4499a1da69d1",
+      "sha256": "b1da9d67db67a92719c9b376ca1dab16a91b21f90486675a87a151978e15b82a",
+      "title": "CVE-2021-40539 Zoho ManageEngine ADSelfService Plus Exploit",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-41773/web_cve_2021_41773_apache_path_traversal.yml",
+      "id": "3007fec6-e761-4319-91af-e32e20ac43f5",
+      "sha256": "a23560e212596feb90aa305144da9b71f41cb56025ab5bcc147febded64bf8d7",
+      "title": "CVE-2021-41773 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-42237/web_cve_2021_42237_sitecore_report_ashx.yml",
+      "id": "20c6ed1c-f7f0-4ea3-aa65-4f198e6acb0f",
+      "sha256": "01f040fec3ccc1c86ed555753ea97e968a55419e77e20dcf8aea93132db5a88e",
+      "title": "Sitecore Pre-Auth RCE CVE-2021-42237",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-43798/web_cve_2021_43798_grafana.yml",
+      "id": "7b72b328-5708-414f-9a2a-6a6867c26e16",
+      "sha256": "6e8ae5329a178cab79ff45d6c6d924b8c6cfc4bbbcefb7fa3685e9a5881c826f",
+      "title": "Grafana Path Traversal Exploitation CVE-2021-43798",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-44228/web_cve_2021_44228_log4j.yml",
+      "id": "5ea8faa8-db8b-45be-89b0-151b84c82702",
+      "sha256": "bda3b7263b0f4e2a02b93da52388060573967856adbdcd0173db80d4226d561a",
+      "title": "Log4j RCE CVE-2021-44228 Generic",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/CVE-2021-44228/web_cve_2021_44228_log4j_fields.yml",
+      "id": "9be472ed-893c-4ec0-94da-312d2765f654",
+      "sha256": "71141f94390a87ca0e9c8eccc4a4327903c7f5af235821db0654a8d2f33d7a56",
+      "title": "Log4j RCE CVE-2021-44228 in Fields",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/ProxyShell-Exploit/web_exchange_proxyshell.yml",
+      "id": "23eee45e-933b-49f9-ae1b-df706d2d52ef",
+      "sha256": "e2c67214b90c8aae23d7f5b1c45f403c28cb8cd46d30bbb7e981810ec629e8a9",
+      "title": "Exchange ProxyShell Pattern",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/ProxyShell-Exploit/web_exchange_proxyshell_successful.yml",
+      "id": "992be1eb-e5da-437e-9a54-6d13b57bb4d8",
+      "sha256": "221c47ec16a819fc8e4daa4ed7b558add40d717b103849c4175820c19e1c2fea",
+      "title": "Successful Exchange ProxyShell Attack",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/Exploits/VisualDoor-Exploit/web_sonicwall_jarrewrite_exploit.yml",
+      "id": "6f55f047-112b-4101-ad32-43913f52db46",
+      "sha256": "13a628b86a3c1da4d91c2418c3216eb6be5e371582de25d5854a99e70c21b91a",
+      "title": "SonicWall SSL/VPN Jarrewrite Exploitation",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/TA/HAFNIUM/web_exchange_exploitation_hafnium.yml",
+      "id": "67bce556-312f-4c81-9162-c3c9ff2599b2",
+      "sha256": "94a07078e7366c038a83c36b3f00677c296425e7067bb7a9c0c0b3ea6c799b12",
+      "title": "Exchange Exploitation Used by HAFNIUM",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2021/TA/UNC2546/web_unc2546_dewmode_php_webshell.yml",
+      "id": "fdf96c90-42d5-4406-8a9c-14a2c9a016b5",
+      "sha256": "b1d617847b6bd4b209f42540a9fa68eb257279ff5200471dca034d8c0193095c",
+      "title": "DEWMODE Webshell Access",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2022/Exploits/CVE-2022-21587/web_cve_2022_21587_oracle_ebs.yml",
+      "id": "d033cb8a-8669-4a8e-a974-48d4185a8503",
+      "sha256": "af886cfa5776a0187c002d45f5f8c7cb4000f3da47d4fcecc90b898004630866",
+      "title": "Potential CVE-2022-21587 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2022/Exploits/CVE-2022-27925/web_cve_2022_27925_exploit.yml",
+      "id": "dd218fb6-4d02-42dc-85f0-a0a376072efd",
+      "sha256": "c7c670aaa1a37e5445ec85b61bf61c14362f0edd4a888788c372ee30c855c10e",
+      "title": "Zimbra Collaboration Suite Email Server Unauthenticated RCE",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2022/Exploits/CVE-2022-31656/web_cve_2022_31656_auth_bypass.yml",
+      "id": "fcf1101d-07c9-49b2-ad81-7e421ff96d80",
+      "sha256": "e1f6296feb825950ae15d983e36df6a46ee6247f106ad9b56d74f07b2787e6d0",
+      "title": "CVE-2022-31656 VMware Workspace ONE Access Auth Bypass",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2022/Exploits/CVE-2022-31659/web_cve_2022_31659_vmware_rce.yml",
+      "id": "efdb2003-a922-48aa-8f37-8b80021a9706",
+      "sha256": "b1a453ffd516b72ad81fb9f00a6f0916cc2742e8a8d124648028a81463f6ad46",
+      "title": "CVE-2022-31659 VMware Workspace ONE Access RCE",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2022/Exploits/CVE-2022-33891/web_cve_2022_33891_spark_shell_command_injection.yml",
+      "id": "1a9a04fd-02d1-465c-abad-d733fd409f9c",
+      "sha256": "6e3e67ef91a6951e221159d3d4387c90807d35bbb5e5ca3a08d2b19ea76f3915",
+      "title": "Apache Spark Shell Command Injection - Weblogs",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2022/Exploits/CVE-2022-36804/web_cve_2022_36804_atlassian_bitbucket_command_injection.yml",
+      "id": "65c0a0ab-d675-4441-bd6b-d3db226a2685",
+      "sha256": "3d19541cc1a385be8c860e49bfcd5066f4230bb09b7e5cc4cede7f48e5590844",
+      "title": "Atlassian Bitbucket Command Injection Via Archive API",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2022/Exploits/CVE-2022-41082/web_cve_2022_36804_exchange_owassrf_exploitation.yml",
+      "id": "181f49fa-0b21-4665-a98c-a57025ebb8c7",
+      "sha256": "7c73e7e609f991e6b33231d53f1dc7857bfc72318d80955ce1b550959923eef4",
+      "title": "Potential OWASSRF Exploitation Attempt - Webserver",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2022/Exploits/CVE-2022-41082/web_cve_2022_36804_exchange_owassrf_poc_exploitation.yml",
+      "id": "92d78c63-5a5c-4c40-9b60-463810ffb082",
+      "sha256": "1e7c2c7a5c46500bb394901fe26d8c2dcb32b61196a0c8220f1c121a403515c2",
+      "title": "OWASSRF Exploitation Attempt Using Public POC - Webserver",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2022/Exploits/CVE-2022-44877/web_cve_2022_44877_exploitation_attempt.yml",
+      "id": "1b2eeb27-949b-4704-8bfa-d8e5cfa045a1",
+      "sha256": "e1a2bb8bcb0abb42b1cd4a931ec3033825b4d3f48ece82fedc7c1c3acb3077cd",
+      "title": "Potential Centos Web Panel Exploitation Attempt - CVE-2022-44877",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2022/Exploits/CVE-2022-46169/web_cve_2022_46169_cacti_exploitation_attempt.yml",
+      "id": "738cb115-881f-4df3-82cc-56ab02fc5192",
+      "sha256": "a7b8d91680d1bc32224b77d80a5346c3866c3f6289bdd4b9633d405c16fd4743",
+      "title": "Potential CVE-2022-46169 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-22518/web_exploit_cve_2023_22518_confluence_auth_bypass.yml",
+      "id": "a902d249-9b9c-4dc4-8fd0-fbe528ef965c",
+      "sha256": "53783ca19e3bfee1a5d8b28c7d962ab2f5b2330e5f02a8a9b4b3cd1fe43b9181",
+      "title": "CVE-2023-22518 Exploitation Attempt - Vulnerable Endpoint Connection (Webserver)",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-23752/web_cve_2023_23752_joomla_exploit_attempt.yml",
+      "id": "0e1ebc5a-15d0-4bf6-8199-b2535397433a",
+      "sha256": "a7615f95426739813085c007746d129b3b16c74f2c889a716e7b04bdd6c1fba6",
+      "title": "Potential CVE-2023-23752 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-25157/web_cve_2023_25157_geoserver_sql_injection.yml",
+      "id": "c0341543-5ed0-4475-aabc-7eea8c52aa66",
+      "sha256": "eaba3c4a2bfdf8c9666afc16252438cff9248a38dd6ade61ef368196cb632fab",
+      "title": "Potential CVE-2023-25157 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-25717/web_cve_2023_25717_ruckus_wireless_admin_exploit_attempt.yml",
+      "id": "043c1609-0e32-4462-a6f2-5a0c2da3fafe",
+      "sha256": "6daf6b52aaf1882a70d4adf6d2ed8a2b9aa7247ed4e445e299748d75c9c98b12",
+      "title": "Potential CVE-2023-25717 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-27997/web_cve_2023_27997_pre_authentication_rce.yml",
+      "id": "31e4e649-7394-4fd2-9ae7-dbc61eebb550",
+      "sha256": "76bd5e43c3333919608d7750c51fff441d5bf2611d1cac3e008234fcf64ca469",
+      "title": "Potential CVE-2023-27997 Exploitation Indicators",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-34362-MOVEit-Transfer-Exploit/web_cve_2023_34362_known_payload_request.yml.yml",
+      "id": "435e41f2-48eb-4c95-8a2b-ed24b50ec30b",
+      "sha256": "276cea715e275768b83557c1c579373fbbc20f9d34de1516dcc65ad65514c35f",
+      "title": "MOVEit CVE-2023-34362 Exploitation Attempt - Potential Web Shell Request",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-43261/web_exploit_cve_2023_43261_milesight_information_disclosure.yml",
+      "id": "a2bcca38-9f3a-4d5e-b603-0c587e8569d7",
+      "sha256": "9354524991ef5cde0197f8bfb5da4e000b925796b13b36bbf7aea4aaa9cb81c6",
+      "title": "Potential Information Disclosure CVE-2023-43261 Exploitation - Web",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-46214/web_cve_2023_46214_rce_splunk_enterprise.yml",
+      "id": "04017cd5-621e-4ec4-a762-1f042fe3d3e5",
+      "sha256": "6b70b93a9c93a72bfed48f12b26e168bc21ee186eee30842590e60ac4ed67043",
+      "title": "Potential CVE-2023-46214 Exploitation Attempt",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-46214/web_cve_2023_46214_rce_splunk_enterprise_poc.yml",
+      "id": "ba5268de-4dd4-4d5c-8a90-2b5e6dc1aff8",
+      "sha256": "44838adc0bb1087319870d515e89cfb9ee929b2a9a904e88266792b9d93a7f44",
+      "title": "Exploitation Attempt Of CVE-2023-46214 Using Public POC Code",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-46747/web_cve_2023_46747_f5_remote_code_execution.yml",
+      "id": "e9928831-ba14-42ea-a4bc-33d352b9929a",
+      "sha256": "6be9590e6fc19f6bca341c8746f8d5adfba3fb569474d32148d7fea2c667ea7c",
+      "title": "CVE-2023-46747 Exploitation Activity - Webserver",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-4966/web_exploit_cve_2023_4966_citrix_sensitive_information_disclosure_exploit.yml",
+      "id": "87c83d8e-5390-44ce-aa4a-d3b37e54d0a0",
+      "sha256": "980d535d60794bba2ca7b6dc82052016a05ec0f1ee7fa8b9999f318bbe6a303a",
+      "title": "CVE-2023-4966 Potential Exploitation Attempt - Citrix ADC Sensitive Information Disclosure - Webserver",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2023/Exploits/CVE-2023-4966/web_exploit_cve_2023_4966_citrix_sensitive_information_disclosure_exploit_attempt.yml",
+      "id": "a4e068b5-e27c-4f21-85b3-e69e5a4f7ce1",
+      "sha256": "8d3e8d5255d8c29a8199db7c214bde2fde3265b34e073ef9fc4594641337ef1f",
+      "title": "CVE-2023-4966 Exploitation Attempt - Citrix ADC Sensitive Information Disclosure - Webserver",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2024/Exploits/CVE-2024-1212/web_exploit_cve_2024_1212_.yml",
+      "id": "eafb8bd5-7605-4bfe-a9ec-0442bc151f15",
+      "sha256": "5dad84792dcea0ff21887acfde23b9b649da3778ed0d8d3feb2d39a0e824a467",
+      "title": "CVE-2024-1212 Exploitation - Progress Kemp LoadMaster Unauthenticated Command Injection",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2024/Exploits/CVE-2024-1709/web_exploit_cve_2024_1709_screenconnect.yml",
+      "id": "d27eabad-9068-401a-b0d6-9eac744d6e67",
+      "sha256": "0b984f3637625ef3f33c20af265b131db45bba034bae9c3cd9968e1bcf1170b4",
+      "title": "CVE-2024-1709 - ScreenConnect Authentication Bypass Exploitation",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2025/Exploits/CVE-2025-31324/web_lnx_exploit_cve_2025_31324_sap_netviewer_webshell.yml",
+      "id": "94e12f41-6cb3-45c5-97b1-c783a7bf2e72",
+      "sha256": "f394eadb976b88ad7aa751f8a64d3d85a4e4ce99ff6c5072d02adf663644273d",
+      "title": "Potential SAP NetViewer Webshell Command Execution",
+      "status": "experimental",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2025/Exploits/CVE-2025-31324/web_lnx_exploit_cve_2025_31324_sap_netviewer_webshell_uploaded.yml",
+      "id": "639b893f-f93a-4e53-a7c8-f08cf73fe7f7",
+      "sha256": "39bca80ffd857e857e49db1f09303bf5b16bf785f60c7b1decd76ba8426b9ad6",
+      "title": "Potential Java WebShell Upload in SAP NetViewer Server",
+      "status": "experimental",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2025/Exploits/CVE-2025-4427/web_invanti_epmm_cve_2025_4427_and_cve_2025_4428.yml",
+      "id": "41956f7c-7a6b-46d6-b6bb-da6eb2e83fbe",
+      "sha256": "cff91238e8aa672a2f558efb734a6bd3df5b8a0d13a5450449663c13ba22db02",
+      "title": "Potential Exploitation of CVE-2025-4427/4428 Ivanti EPMM Pre-Auth RCE",
+      "status": "experimental",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2025/Exploits/CVE-2025-53770/web_win_iis_exploit_cve_2025_53770.yml",
+      "id": "48d053db-6a56-4866-b60d-0975647050ed",
+      "sha256": "b5b6861cb199b94a84fab5663c697ad899fbc28c277e2c5d01559de5f10bf7fd",
+      "title": "SharePoint ToolShell CVE-2025-53770 Exploitation - Web IIS",
+      "status": "experimental",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2026/Exploits/CVE-2026-63030/web_exploit_cve_2026_63030_batch_rest_route_abuse.yml",
+      "id": "b8d5f301-2c49-4e6d-af83-4a5b6c7d8e9f",
+      "sha256": "704ca960b0faed99c20dcd473e6fc64bff170d4305f227588b5d5052e6c9ea7b",
+      "title": "WordPress Wp2shell REST Batch Endpoint Exploitation",
+      "status": "experimental",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2026/Exploits/CVE-2026-63030/web_exploit_cve_2026_63030_webshell_plugin_access.yml",
+      "id": "c9e6f412-3d50-4f7e-bf94-5b6c7d8e9f0a",
+      "sha256": "c6b7411ef48dbaa256de6f260bf9543af6df2ddd838d39f2d6eb47a92fa5de4b",
+      "title": "WordPress Wp2shell Webshell Plugin Access",
+      "status": "experimental",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2026/Exploits/CVE-2026-63030/web_exploit_cve_2026_63030_wp2shell_tool_useragent.yml",
+      "id": "a7c4e2f9-1b38-4d5c-9e72-3f4a5b6c7d8e",
+      "sha256": "2bed4c6cc2dc26d471d2508c2d419f8f98f097d2c7c5e505bd48be5b24236e31",
+      "title": "WordPress Wp2shell Exploitation Tool User-Agent",
+      "status": "experimental",
+      "selection": "reference"
+    },
+    {
+      "path": "rules-emerging-threats/2026/Malware/RedTail-Cryptominer/web_malware_redtail_useragent.yml",
+      "id": "6fd25dd1-527b-47c8-baa4-2a0e77279c6f",
+      "sha256": "59cbba3fd69c75e4b3a95c39e1a53f3aae9d161da82e9c7815711771dee2bf4c",
+      "title": "RedTail Cryptominer User-Agent",
+      "status": "experimental",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_f5_tm_utility_bash_api_request.yml",
+      "id": "85254a62-22be-4239-b79c-2ec17e566c37",
+      "sha256": "f5ac1183c9197251de489417f35b5a7940eb38ab86666c4d689bc6cff935f088",
+      "title": "F5 BIG-IP iControl Rest API Command Execution - Webserver",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_iis_tilt_shortname_scan.yml",
+      "id": "7cb02516-6d95-4ffc-8eee-162075e111ac",
+      "sha256": "f89c3b95454e26a8896374efe6c2258fc7fe396b08784a03ce6c8e7a13c893e5",
+      "title": "Successful IIS Shortname Fuzzing Scan",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_java_payload_in_access_logs.yml",
+      "id": "583aa0a2-30b1-4d62-8bf3-ab73689efe6c",
+      "sha256": "aba3624d011e5006c97165749a97a8e32e2e822343887a3fe6299544ef51620d",
+      "title": "Java Payload Strings",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_jndi_exploit.yml",
+      "id": "412d55bc-7737-4d25-9542-5b396867ce55",
+      "sha256": "5dc8a77fa5c9310e08cdcd3dc92e7a2dc98e846dcc29ee03436e822c6d57d08e",
+      "title": "JNDIExploit Pattern",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_path_traversal_exploitation_attempt.yml",
+      "id": "7745c2ea-24a5-4290-b680-04359cb84b35",
+      "sha256": "ef44386f251d80a464d99bfc922b1769bd83c3ebe0deebbc92bdbe054b8c1a6c",
+      "title": "Path Traversal Exploitation Attempts",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_source_code_enumeration.yml",
+      "id": "953d460b-f810-420a-97a2-cfca4c98e602",
+      "sha256": "800ce8ce4590c55ba14b386ca6fcf1d2e761aa8f886869964a99e63650f8088b",
+      "title": "Source Code Enumeration Detection by Keyword",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_sql_injection_in_access_logs.yml",
+      "id": "5513deaf-f49a-46c2-a6c8-3f111b5cb453",
+      "sha256": "adcc5e10f6acbfaf7443b09eaf3d355978e48002cdbd9b0ad81031e3e4882af5",
+      "title": "SQL Injection Strings In URI",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_ssti_in_access_logs.yml",
+      "id": "ada3bc4f-f0fd-42b9-ba91-e105e8af7342",
+      "sha256": "ff52e770e73401f11324c58bebd736b031b1dbad4435e2761e9f4c504e55c44d",
+      "title": "Server Side Template Injection Strings",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_susp_useragents.yml",
+      "id": "19aa4f58-94ca-45ff-bc34-92e533c0994a",
+      "sha256": "8afd0e423146f28cdec89b3bc5d9802419d6a1c69df66b252aff1fcac5d1131f",
+      "title": "Suspicious User-Agents Related To Recon Tools",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_susp_windows_path_uri.yml",
+      "id": "9f6a34b4-2688-4eb7-a7f5-e39fef573d0e",
+      "sha256": "3dbc74593863651129a35b480df5f7a717e59d1c5c853d18609486f32beb1af5",
+      "title": "Suspicious Windows Strings In URI",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_webshell_regeorg.yml",
+      "id": "2ea44a60-cfda-11ea-87d0-0242ac130003",
+      "sha256": "b76510bdb9979e1336957b3504aa9bf0bdb888989c601510daa7e65ced9642e2",
+      "title": "Webshell ReGeorg Detection Via Web Logs",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_win_webshells_in_access_logs.yml",
+      "id": "7ff9db12-1b94-4a79-ba68-a2402c5d6729",
+      "sha256": "26afa54da065a0ffd7ffc31ff0c55e3b781fe1d25b9755e4bb6dba7551beea40",
+      "title": "Windows Webshell Strings",
+      "status": "test",
+      "selection": "reference"
+    },
+    {
+      "path": "rules/web/webserver_generic/web_xss_in_access_logs.yml",
+      "id": "65354b83-a2ea-4ea6-8414-3ab38be0d409",
+      "sha256": "37acab0274dfa7d5e5f32a9e6a6f80ed5295195b7f677498ddd3f7409fd246f5",
+      "title": "Cross Site Scripting Strings",
+      "status": "test",
+      "selection": "supplemental"
+    },
+    {
+      "path": "unsupported/web/web_multiple_susp_resp_codes_single_source.yml",
+      "id": "6fdfc796-06b3-46e8-af08-58f3505318af",
+      "sha256": "96ca32ab2ea3996c5c73950ce5d003715a3dfe0831844ff1364ac82132f463a4",
+      "title": "Multiple Suspicious Resp Codes Caused by Single Client",
+      "status": "unsupported",
+      "selection": "upstream_unsupported"
+    }
+  ]
+}

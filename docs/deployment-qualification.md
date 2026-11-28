@@ -82,8 +82,14 @@ mode must independently retain both exact correlation identities and threshold
 counts; repeated modes are not added together to count distinct correlations.
 Expected event/rule multiplicities and original payloads are checked. The historical text's inconsistent description
 of “42 requests” plus three legitimate controls is represented as separate
-populations. The 85-rule SigmaHQ loading claim and production bucket/normalization
-latency are outside this recreated rule set.
+populations. A separate [pinned SigmaHQ Webserver qualification](../tests/sigmahq-web/README.md)
+checks 85 explicitly identified reference rules and one supplemental rule at
+commit `ddf1d4f87fd283513ac1dbf7e178c8a4064047df`. It compares native and
+Antalya findings to 109 independently labeled request occurrences, including
+repeated payloads and negative controls. Its report includes the upstream
+legacy aggregation refusal and an incompatible SQL storage profile. The
+identities used in the historical 85-rule run and production bucket or
+normalization latency remain unverified.
 
 Generate amplified inputs without loading the population into memory:
 
