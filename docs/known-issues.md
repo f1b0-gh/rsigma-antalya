@@ -18,8 +18,10 @@ Reproduce with `tests/pipeline-comparison/window_cases.py`, case
 Both paths must select `(10,11)` without rewriting evidence timestamps.
 `--literal-windows` retains the missing SQL evaluation of time 0. Default mode
 preserves that witness, then verifies read-only recovery over the frozen inventory
-at `0,10,11`. Recovery closes this fixture's evaluation gap; it does not establish
-alert publication or an unbounded stream. See the
+at `0,10,11`. The finite reconstruction accounts for every original input, including duplicates
+and their original timestamps. The continuous-host qualification also cuts over
+between two frozen sources of the same rule revision, cold-recovers an overlapping
+threshold, and checks the exact original contributor identities in both receipts. See the
 [event-time replay contract](execution-contract.md#scheduled-event-time-replay).
 
 ## PIPELINE-COVERAGE-001: gaps between periodic evaluation windows
@@ -38,9 +40,13 @@ retain `all_data_processed=false`.
 
 Default mode retains `initial-coverage.json` and `initial-replay.json`, then
 verifies missing reads against complete immutable source identities, physical
-multiplicities and independent expected outputs. It neither repairs the literal
-schedule nor publishes recovered alerts. Continuous coverage requires the host's
-lateness/history policy and durable per-occurrence reconciliation. See
+multiplicities and independent expected outputs. For continuous publication the
+host binds the original installation before scheduling. After quiescence a
+source-only handover can correct a committed interval with rule-derived history
+and a new frozen snapshot. Immutable destination reconciliation reuses prior
+event payloads and publishes newly admitted occurrences. A correction preserves
+the forward cursor. This finite recovery requires retained immutable source bytes,
+current authorization and an explicit late-arrival policy. See
 [fixture proof limits](completeness.md#fixture-proof-limits).
 
 ## LO-PROMISE-SHUTDOWN-001: graceful shutdown deadline

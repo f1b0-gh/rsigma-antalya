@@ -78,7 +78,13 @@ payload carries occurrence, rule and registry identity. Raw and full normalized
 records remain available as separate evidence. Refusal probes cover unapproved and invalid
 replacements, stale context, removed exclusions, stale generation and expiry. The last
 acknowledged lease ends at its original deadline after an invalid refresh. The
-expired host refuses preparation, execution and renewal with zero query starts.
+expired host can rediscover an installed preparation. It refuses a fresh
+preparation, dispatch and renewal with zero query starts. A newly authorized
+package retains the original source and links a separate forward read to the
+expired interval in the same controller. After the original two alerts commit,
+the revoked generation takes over at the cursor and its historical correction
+publishes four occurrences under the new effective rule. Destination readback
+compares all six immutable identities and payloads.
 The fixture signs disposable LO authority locally and removes its private
 services and credentials on exit. Deployment of a continuous refresh service
 remains an installation responsibility.

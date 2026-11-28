@@ -724,13 +724,21 @@ class Campaign:
         self.report["revoked"] = {"snapshot": revoked, "engines": restored}
         self.audit_governance()
         self.audit_destination()
+        revoked_pin = sha(path.read_bytes())
+        correction = self.worker("handover", "revoked-sql-run", package_sha256=revoked_pin)
+        replay = self.report["forward_replay"]["result"]
+        expected = restored["sql"]["result"]["normal"]["alerts"]
+        require(correction["prior_package"] == replay["package_sha256"] and
+                correction["generation"] == revoked["generation"] and
+                correction["package_sha256"] == revoked_pin and
+                correction["source_sha256"] == replay["source_sha256"] and
+                correction["cursor"] == replay["cursor"] and
+                sorted(map(encoded, correction["alerts"])) == sorted(map(encoded, expected)),
+                "new-generation correction disagrees with frozen original occurrences")
+        self.report["handover"] = correction
+        self.audit_destination(expected)
 
     def failed_replacement(self, current):
-        snapshot = self.snapshot(25)
-        package = self.package("last-finite-lease", snapshot, "sql")
-        package, ack = self.install("original-lease", "sql", package)
-        retained = package.read_bytes()
-        pin = sha(retained)
         malformed = dict(
             current,
             revision=current["revision"] + 1,
@@ -739,6 +747,11 @@ class Campaign:
         self.change(
             "propose", "bad-guard", self.generation, save(self.root / "replacement.json", malformed)
         )
+        snapshot = self.snapshot(25)
+        package = self.package("last-finite-lease", snapshot, "sql")
+        package, ack = self.install("original-lease", "sql", package)
+        retained = package.read_bytes()
+        pin = sha(retained)
         active = self.snapshot()
         require(active["exceptions"] == [current], "invalid replacement changed exclusion")
         invalid = self.package("invalid-guard", dict(active, exceptions=[malformed]), "sql")
@@ -759,6 +772,19 @@ class Campaign:
         )
         (self.root / "current.json").write_bytes(retained)
         expired = self.worker("expire", "original-lease", package_sha256=pin)
+        fresh = self.snapshot()
+        require(fresh["generation"] == snapshot["generation"] and fresh["exceptions"] == snapshot["exceptions"],
+                "fresh authorization must retain the approved exception generation")
+        fresh_path, fresh_ack = self.install("fresh-lease", "sql", self.package("fresh-lease", fresh, "sql"))
+        fresh_pin = sha(fresh_path.read_bytes())
+        replay = self.worker("replay-forward", "fresh-lease", package_sha256=fresh_pin)
+        original_alerts = self.engine_results["sql", "enforce"]["normal"]["alerts"]
+        require(replay["prior_package"] == pin and replay["package_sha256"] == fresh_pin != pin
+                and replay["work"] != expired["work"] and replay["source_sha256"] == expired["source_sha256"]
+                and replay["generation"] == expired["generation"] and replay["lease"] > expired["lease"]
+                and sorted(map(encoded,replay["alerts"])) == sorted(map(encoded,original_alerts)),
+                "authorized forward replay changed source, effective outputs or provenance")
+        self.report["forward_replay"] = {"fresh_package_utf8":fresh_path.read_text(), "ack":fresh_ack, "result":replay}
         self.report["failed_replacement"] = {
             "candidate": refused,
             "active_exception": current,
@@ -807,8 +833,13 @@ class Campaign:
         )
         self.report["decisions"] = decisions
 
-    def audit_destination(self):
+    def audit_destination(self, corrected=()):
         self.stage = "verify destination readback"
+        accepted = self.engine_results["sql", "enforce"]["normal"]["alerts"]
+        immutable = {(a["tenant"], a["id"]): a for a in accepted}
+        for alert in corrected:
+            key = alert["tenant"], alert["id"]
+            require(immutable.setdefault(key, alert) == alert, "conflicting immutable occurrence")
         if self.args.destination == "postgresql":
             rows = json.loads(
                 run(
@@ -833,11 +864,10 @@ class Campaign:
                 origin + "/pipelinr-alerts/_search?size=10&track_total_hits=true", timeout=10
             ) as resp:
                 hits = json.load(resp)["hits"]
-            require(hits["total"] == {"value": 2, "relation": "eq"}, "ES occurrence count")
+            require(hits["total"] == {"value": len(immutable), "relation": "eq"}, "ES occurrence count")
             rows = [v["_source"] for v in hits["hits"]]
-        alerts = self.engine_results["sql", "enforce"]["normal"]["alerts"]
-        require(sorted(map(encoded, rows)) == sorted(map(encoded, alerts)), "destination immutable contents")
-        self.report["delivered"] = rows
+        require(sorted(map(encoded, rows)) == sorted(map(encoded, immutable.values())), "destination immutable contents")
+        self.report["delivered_after_handover" if corrected else "delivered"] = rows
 
 
 def launch(args, stack):
@@ -936,7 +966,7 @@ def main():
         finally:
             report.write(encoded(campaign.report) + b"\n")
     print(
-        f"Verified {args.destination}, four qualified revisions, two immutable alerts; evidence {args.evidence}"
+        f"Verified {args.destination}, four qualified revisions, two original and four successor-generation immutable alerts; evidence {args.evidence}"
     )
     return 0
 

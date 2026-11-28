@@ -148,14 +148,21 @@ different installation protocol and does not become a SQL service by enabling
 this crate. No permissive authority implementation or production custody is
 installed by the adapter.
 
-Each adapter generation pins one reviewed retained source. It does not discover
-new Iceberg snapshots or make an appendable table immutable. To change the source,
-stop new admission, finish the controller's pending work with its original adapter,
-verify that no pending work remains, and provision a new adapter generation with
-the reviewed source. Retain the old configuration, task custody and result store
-for original-work recovery. Never replace the source while reopening existing
-state. Production source retention, policy installation and service startup remain
-explicit deployment responsibilities.
+Create the spool with `Controller::create_bound` and the original executor's
+`installation_pin()`. The host binds its custody, deployment and immutable source
+before preparation. For a quiescent change use `Controller::handover` with the
+committed cursor, both installation pins and the successor history. A source-only
+change can preserve the rule revision. The original LO ledger, deployment, frozen
+source and receipt store remain in custody after cutover.
+
+If the controller lost the original preparation reply, the same host can recover
+that exact installed receipt after expiry. New execution still requires current
+authorization. For a single unpublished forward interval with no recoverable
+stage, `Controller::replay_forward` admits a separate read against the same
+frozen source under a freshly installed executor. Its single commit retains the
+old work, original preparation or uncertainty, new work and approval identity.
+Started or uncertain publication stays with the original output. The installation
+owns immutable source retention, policy and scheduler history.
 
 The adapter's disposable live qualification uses actual LO Tasks, Antalya and a
 PostgreSQL destination. It checks exact query counts across cold recovery, empty

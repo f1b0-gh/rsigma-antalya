@@ -11,10 +11,11 @@ Each runs in paired and periodic query modes: **18 cases**.
 
 Use Python 3.10+, Docker, the pinned upstream checkout and the runner dependencies
 from the [runner guide](../../rsigma-antalya-runner/README.md). Supply an explicit
-Normalizr binary implementing `normalizr.event/3`, `windows-zeek/3` and
-`normalizr.windows-zeek/3`, with JSONL output. Older flat-output contracts are
-refused. Current `normalizr.evidence/1` compact journals and historical expanded
-v3 outcomes are supported with their matching producer verifier. Build both local drivers:
+Normalizr binary producing the aligned event, mapping and schema profiles
+`normalizr.event/4`, `windows-zeek/4` and `normalizr.windows-zeek/4`, with
+JSONL output, compact evidence and `normalizr.raw/2` receipts. Historical aligned
+v3 profiles support expanded outcomes or compact journals with `normalizr.raw/1`.
+Each profile requires its matching producer verifier. Build both local drivers:
 
 ```sh
 cargo build --locked --manifest-path local/upstream/rsigma/Cargo.toml \
@@ -62,7 +63,7 @@ The included three public observations have source hashes and original indices
 in `fixtures/provenance.json`. Scenario derivatives change the System timestamp
 and repeat selected records; each derivation is retained separately. Private
 labels never enter either engine. The normalizer verifies committed objects;
-the controller additionally checks v3 contracts, artifact hashes and counts.
+the controller additionally checks profile versions, artifact hashes and counts.
 The explicit fixture adapter preserves System attributes and ordered EventData
 values in Windows JSON. Its transport record ID and timestamp derive from the
 fixture's EventRecordID and SystemTime; this does not qualify a binary EVTX decoder.
