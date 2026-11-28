@@ -75,7 +75,11 @@ the converter dependency lock change, strict Sigma Filter target/logsource parsi
 exact literal spelling, temporal selector evaluation, evaluator correctness fixes, precise JSON numeric
 parsing, bounded configurable daemon HTTP admission, exact ATT&CK external-reference
 matching before STIX result pagination, and the Rust toolchain
-adjustment. Unchanged parser/evaluator source and upstream documentation stay
+adjustment. It also includes the optional prepared ATT&CK Detection Strategy
+enricher, retention of top-level `x_*` properties through STIX store import/reload,
+and separate catalogue export described in
+[ATT&CK context](attack-detection-strategies.md).
+Unchanged parser/evaluator source and upstream documentation stay
 upstream.
 
 Before proposing upstream PRs, split it into focused changes (for example,

@@ -27,6 +27,101 @@ index f2a301f50fd1b758bac2cfa0f0b86573638b11d0..e5e71ac76325b803d1d1dadfd08ed3bf
  license = "MIT"
  repository = "https://github.com/timescale/rsigma"
  homepage = "https://github.com/timescale/rsigma"
+diff --git a/crates/rsigma-cli/src/commands/attack_catalogue.rs b/crates/rsigma-cli/src/commands/attack_catalogue.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e0aa099ec3735233578ef1b77c9ff913c4cc45e
+--- /dev/null
++++ b/crates/rsigma-cli/src/commands/attack_catalogue.rs
+@@ -0,0 +1,89 @@
++//! Export immutable ATT&CK details separately from compact alert references.
++use std::error::Error;
++use std::io::{self, Write};
++use std::path::PathBuf;
++
++use clap::Args;
++use rsigma_runtime::enrichment::attack::{AttackCatalogue, AttackCatalogueError};
++use rstix::model::ParseOptions;
++use rstix::store::{FsStore, StoreError};
++use serde::Serialize;
++
++#[derive(Args, Debug)]
++pub(crate) struct AttackCatalogueArgs {
++    /// Existing local STIX store with MITRE custom objects. Output is JSON.
++    #[arg(long, value_name = "DIR")]
++    stix_store: PathBuf,
++}
++
++#[derive(Debug)]
++enum ExportError {
++    Io(io::Error),
++    Store(StoreError),
++    Catalogue(AttackCatalogueError),
++    Json(serde_json::Error),
++    NotDirectory(PathBuf),
++}
++impl std::fmt::Display for ExportError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Io(e) => write!(f, "catalogue I/O failed: {e}"),
++            Self::Store(e) => write!(f, "cannot open catalogue store: {e}"),
++            Self::Catalogue(e) => write!(f, "cannot prepare catalogue: {e}"),
++            Self::Json(e) => write!(f, "cannot serialize catalogue: {e}"),
++            Self::NotDirectory(p) => write!(f, "STIX store is not a directory: {}", p.display()),
++        }
++    }
++}
++impl Error for ExportError {
++    fn source(&self) -> Option<&(dyn Error + 'static)> {
++        match self {
++            Self::Io(e) => Some(e),
++            Self::Store(e) => Some(e),
++            Self::Catalogue(e) => Some(e),
++            Self::Json(e) => Some(e),
++            Self::NotDirectory(_) => None,
++        }
++    }
++}
++#[derive(Serialize)]
++struct Export<'a> {
++    catalogue_id: &'a str,
++    catalogue: &'a serde_json::Value,
++}
++fn export(args: AttackCatalogueArgs) -> Result<(), ExportError> {
++    if !std::fs::metadata(&args.stix_store)
++        .map_err(ExportError::Io)?
++        .is_dir()
++    {
++        return Err(ExportError::NotDirectory(args.stix_store));
++    }
++    let store = FsStore::open_with_parse_options(
++        &args.stix_store,
++        ParseOptions::default().allow_custom(true),
++    )
++    .map_err(ExportError::Store)?;
++    let catalogue = AttackCatalogue::from_store(&store).map_err(ExportError::Catalogue)?;
++    let mut stdout = io::stdout().lock();
++    serde_json::to_writer(
++        &mut stdout,
++        &Export {
++            catalogue_id: catalogue.id(),
++            catalogue: catalogue.document(),
++        },
++    )
++    .map_err(ExportError::Json)?;
++    stdout.write_all(b"\n").map_err(ExportError::Io)?;
++    stdout.flush().map_err(ExportError::Io)
++}
++pub(crate) fn cmd_attack_catalogue(args: AttackCatalogueArgs) {
++    if let Err(error) = export(args) {
++        eprintln!("{error}");
++        let mut cause = error.source();
++        while let Some(source) = cause {
++            eprintln!("caused by: {source}");
++            cause = source.source();
++        }
++        std::process::exit(crate::exit_code::CONFIG_ERROR);
++    }
++}
 diff --git a/crates/rsigma-cli/src/commands/convert.rs b/crates/rsigma-cli/src/commands/convert.rs
 index 1c822555f181fde5a591b5cf0d7515b434d2b33d..4edf2e6911cb6728036081b79cff160bbc8af73e 100644
 --- a/crates/rsigma-cli/src/commands/convert.rs
@@ -354,6 +449,109 @@ index 0000000000000000000000000000000000000000..777e2c110b4c8aab8010c0ed36c2474e
 +        );
 +    }
 +}
+diff --git a/crates/rsigma-cli/src/commands/mod.rs b/crates/rsigma-cli/src/commands/mod.rs
+index 629f4222a40b6a4050b75e79f87f32c809b99a44..6d08a6244ef864abd25c9b1d4e6db5f72898f798 100644
+--- a/crates/rsigma-cli/src/commands/mod.rs
++++ b/crates/rsigma-cli/src/commands/mod.rs
+@@ -1,3 +1,5 @@
++#[cfg(feature = "stix-enrich")]
++mod attack_catalogue;
+ mod backtest;
+ mod classify;
+ mod convert;
+@@ -44,6 +46,8 @@ mod tune;
+ mod validate;
+ mod visibility;
+ 
++#[cfg(feature = "stix-enrich")]
++pub(crate) use attack_catalogue::{AttackCatalogueArgs, cmd_attack_catalogue};
+ pub(crate) use backtest::{BacktestArgs, apply_backtest_config, cmd_backtest};
+ pub(crate) use classify::{ClassifyArgs, cmd_classify};
+ pub(crate) use convert::{
+diff --git a/crates/rsigma-cli/src/commands/taxii/store.rs b/crates/rsigma-cli/src/commands/taxii/store.rs
+index 23fe14e7a58bf5cb63910052bfba022bf0f6c2c0..03a4ce85cc9286c2ce21f5688eeeb49206700779 100644
+--- a/crates/rsigma-cli/src/commands/taxii/store.rs
++++ b/crates/rsigma-cli/src/commands/taxii/store.rs
+@@ -100,7 +100,7 @@ struct ValidationRun {
+     objects_validated: usize,
+     objects_rejected: usize,
+     failures: Vec<ValidationFailure>,
+-    objects_to_import: Vec<rstix::model::stix_object::StixObject>,
++    objects_to_import: Vec<StixId>,
+ }
+ 
+ #[derive(Debug)]
+@@ -121,18 +121,30 @@ pub fn cmd_taxii_store(args: TaxiiStoreArgs, ctx: OutputCtx) {
+         process::exit(exit_code::CONFIG_ERROR);
+     });
+ 
+-    let store = FsStore::open(&args.store).unwrap_or_else(|err| {
+-        eprintln!("failed to open store at {}: {err}", args.store.display());
+-        process::exit(exit_code::CONFIG_ERROR);
+-    });
++    let store =
++        FsStore::open_with_parse_options(&args.store, parse_options).unwrap_or_else(|err| {
++            eprintln!("failed to open store at {}: {err}", args.store.display());
++            process::exit(exit_code::CONFIG_ERROR);
++        });
+ 
+     let validation = validate_for_import(
+         &bundle,
+         wrapper_id.clone(),
+         args.strict && !args.allow_invalid,
+-    );
+-    let import_bundle =
+-        Bundle::from_objects(wrapper_id.clone(), validation.objects_to_import.clone());
++    )
++    .unwrap_or_else(|err| {
++        eprintln!("cannot select objects for validation: {err}");
++        process::exit(exit_code::CONFIG_ERROR);
++    });
++    let import_bundle = bundle
++        .select_objects(
++            wrapper_id.clone(),
++            validation.objects_to_import.iter().cloned(),
++        )
++        .unwrap_or_else(|err| {
++            eprintln!("cannot select validated import objects: {err}");
++            process::exit(exit_code::CONFIG_ERROR);
++        });
+     let import_report = store.import_bundle(&import_bundle).unwrap_or_else(|err| {
+         eprintln!("store import failed: {err}");
+         process::exit(exit_code::CONFIG_ERROR);
+@@ -216,7 +228,11 @@ fn resolve_wrapper_id(explicit: &Option<String>, bundle: &Bundle) -> Result<Stix
+     Ok(bundle.id().clone())
+ }
+ 
+-fn validate_for_import(bundle: &Bundle, wrapper_id: StixId, reject_invalid: bool) -> ValidationRun {
++fn validate_for_import(
++    bundle: &Bundle,
++    wrapper_id: StixId,
++    reject_invalid: bool,
++) -> Result<ValidationRun, rstix::model::ModelError> {
+     let validator = Validator::producer_strict();
+     let mut run = ValidationRun {
+         objects_validated: 0,
+@@ -227,7 +243,7 @@ fn validate_for_import(bundle: &Bundle, wrapper_id: StixId, reject_invalid: bool
+ 
+     for object in bundle.objects() {
+         run.objects_validated += 1;
+-        let one_object = Bundle::from_objects(wrapper_id.clone(), vec![object.clone()]);
++        let one_object = bundle.select_objects(wrapper_id.clone(), [object.id().clone()])?;
+         let report = validator.validate_bundle(&one_object);
+         if !report.is_valid() {
+             run.failures.push(ValidationFailure {
+@@ -239,8 +255,8 @@ fn validate_for_import(bundle: &Bundle, wrapper_id: StixId, reject_invalid: bool
+                 continue;
+             }
+         }
+-        run.objects_to_import.push(object.clone());
++        run.objects_to_import.push(object.id().clone());
+     }
+ 
+-    run
++    Ok(run)
+ }
 diff --git a/crates/rsigma-cli/src/config/defaults.rs b/crates/rsigma-cli/src/config/defaults.rs
 index 2f2d3536b46b8898f390324c4657ef6c8d4c5b04..364eb5062654abd108bc61a003880b8e8a2a7ebc 100644
 --- a/crates/rsigma-cli/src/config/defaults.rs
@@ -501,7 +699,7 @@ index 96aa1d8393ee0917ea1294215ab5d7d7c52451db..e4a4ff5560f96c8670515d2aa1b17117
      format: auto
      # Default timezone offset for RFC 3164 syslog.
 diff --git a/crates/rsigma-cli/src/daemon/server.rs b/crates/rsigma-cli/src/daemon/server.rs
-index 724e835886f2c569167e3222742b04bd5c2f444f..63520da416b185676d50fd62d116bc057eac900e 100644
+index 724e835886f2c569167e3222742b04bd5c2f444f..f7224cff98125402d1749b5b50c41ddfe94a7558 100644
 --- a/crates/rsigma-cli/src/daemon/server.rs
 +++ b/crates/rsigma-cli/src/daemon/server.rs
 @@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -624,20 +822,44 @@ index 724e835886f2c569167e3222742b04bd5c2f444f..63520da416b185676d50fd62d116bc05
                          ),
                          None => {
                              processor.process_batch_with_format_detailed(&payloads, &format, None)
-@@ -4244,7 +4264,9 @@ async fn ingest_events(State(state): State<AppState>, body: String) -> Response
+@@ -4244,21 +4264,31 @@ async fn ingest_events(State(state): State<AppState>, body: String) -> Response
  
      const MAX_LINE_BYTES: usize = 1_048_576; // 1 MB
  
 -    let mut accepted = 0u64;
+-    for line in body.lines() {
+-        if line.trim().is_empty() {
+-            continue;
+-        }
+-        if line.len() > MAX_LINE_BYTES {
+-            return (
+-                StatusCode::PAYLOAD_TOO_LARGE,
+-                Json(serde_json::json!({
+-                    "error": "line exceeds maximum size",
+-                    "max_bytes": MAX_LINE_BYTES,
+-                })),
+-            )
+-                .into_response();
 +    // Validate the complete request before enqueueing any prefix. Otherwise a
 +    // later oversized line returns 413 after earlier events have taken effect,
 +    // making a corrected retry duplicate those events.
-     for line in body.lines() {
-         if line.trim().is_empty() {
-             continue;
-@@ -4259,6 +4281,10 @@ async fn ingest_events(State(state): State<AppState>, body: String) -> Response
-             )
-                 .into_response();
++    // Every line is a byte substring of the body. Small batches therefore
++    // satisfy this bound without an additional line traversal.
++    if body.len() > MAX_LINE_BYTES {
++        for line in body.lines() {
++            if line.trim().is_empty() {
++                continue;
++            }
++            if line.len() > MAX_LINE_BYTES {
++                return (
++                    StatusCode::PAYLOAD_TOO_LARGE,
++                    Json(serde_json::json!({
++                        "error": "line exceeds maximum size",
++                        "max_bytes": MAX_LINE_BYTES,
++                    })),
++                )
++                    .into_response();
++            }
          }
 +    }
 +
@@ -663,10 +885,29 @@ index 523f6687e233504a8a2a90cffb05b67aa6c8ab17..8e5e29619342e8afff2a0d54d0f3cbc7
              event_buffers: HashMap::new(),
              event_ref_buffers: HashMap::new(),
 diff --git a/crates/rsigma-cli/src/main.rs b/crates/rsigma-cli/src/main.rs
-index 317a812248a1aca65ff22733a4714591e80b7062..6dc3da06b2797d963adb44f6d5a01ebb12cde528 100644
+index 317a812248a1aca65ff22733a4714591e80b7062..1917765675937ac320951b29b8eff820637c5d08 100644
 --- a/crates/rsigma-cli/src/main.rs
 +++ b/crates/rsigma-cli/src/main.rs
-@@ -783,9 +783,30 @@ pub(crate) enum EventFilter {
+@@ -178,6 +178,9 @@ enum Commands {
+ #[derive(Subcommand)]
+ #[allow(clippy::large_enum_variant)]
+ enum EngineCommands {
++    /// Export prepared ATT&CK Strategy/Analytic details referenced by alerts (JSON)
++    #[cfg(feature = "stix-enrich")]
++    AttackCatalogue(commands::AttackCatalogueArgs),
+     /// Evaluate events against Sigma rules
+     Eval(EvalArgs),
+ 
+@@ -406,6 +409,8 @@ fn dispatch(command: Commands, matches: &ArgMatches, ctx: output::OutputCtx) {
+ 
+ fn dispatch_engine(cmd: EngineCommands, matches: &ArgMatches, ctx: output::OutputCtx) {
+     match cmd {
++        #[cfg(feature = "stix-enrich")]
++        EngineCommands::AttackCatalogue(args) => commands::cmd_attack_catalogue(args),
+         EngineCommands::Eval(args) => {
+             let em = matches
+                 .subcommand_matches("engine")
+@@ -783,9 +788,30 @@ pub(crate) enum EventFilter {
      /// No filter -- pass through the entire event.
      None,
      /// A compiled jq filter.
@@ -699,7 +940,7 @@ index 317a812248a1aca65ff22733a4714591e80b7062..6dc3da06b2797d963adb44f6d5a01ebb
  }
  
  /// Compile a jq event filter. The `env` builtin is left out, so a filter from
-@@ -816,7 +837,11 @@ pub(crate) fn build_event_filter(jq: Option<String>, jsonpath: Option<String>) -
+@@ -816,7 +842,11 @@ pub(crate) fn build_event_filter(jq: Option<String>, jsonpath: Option<String>) -
      if let Some(jq_expr) = jq {
          eprintln!("Event filter: jq '{jq_expr}'");
          match compile_jq_filter(&jq_expr) {
@@ -712,7 +953,7 @@ index 317a812248a1aca65ff22733a4714591e80b7062..6dc3da06b2797d963adb44f6d5a01ebb
              Err(e) => {
                  eprintln!("{e}");
                  process::exit(exit_code::CONFIG_ERROR);
-@@ -825,7 +850,11 @@ pub(crate) fn build_event_filter(jq: Option<String>, jsonpath: Option<String>) -
+@@ -825,7 +855,11 @@ pub(crate) fn build_event_filter(jq: Option<String>, jsonpath: Option<String>) -
      } else if let Some(jp_expr) = jsonpath {
          eprintln!("Event filter: jsonpath '{jp_expr}'");
          match JsonPath::parse(&jp_expr) {
@@ -725,7 +966,7 @@ index 317a812248a1aca65ff22733a4714591e80b7062..6dc3da06b2797d963adb44f6d5a01ebb
              Err(e) => {
                  eprintln!("Invalid JSONPath: {e}");
                  process::exit(exit_code::CONFIG_ERROR);
-@@ -912,7 +941,7 @@ pub(crate) fn apply_event_filter(
+@@ -912,7 +946,7 @@ pub(crate) fn apply_event_filter(
      match filter {
          EventFilter::None => vec![value],
  
@@ -734,7 +975,7 @@ index 317a812248a1aca65ff22733a4714591e80b7062..6dc3da06b2797d963adb44f6d5a01ebb
              let input = json_to_val(value);
              let ctx = Ctx::<data::JustLut<Val>>::new(&f.lut, Vars::new([]));
              f.id.run((ctx, input))
-@@ -927,7 +956,7 @@ pub(crate) fn apply_event_filter(
+@@ -927,7 +961,7 @@ pub(crate) fn apply_event_filter(
                  .collect()
          }
  
@@ -1275,6 +1516,261 @@ index 9d322c3bf2379224305f760c2056259e3514a090..8197c3d12c84975ebee5cb8c0a8cf090
  
  mod common;
  
+diff --git a/crates/rsigma-cli/tests/cli_daemon_detection_strategies.rs b/crates/rsigma-cli/tests/cli_daemon_detection_strategies.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a87eeccb3e8039f3a939dd7af2b8b4ec7c5ddfac
+--- /dev/null
++++ b/crates/rsigma-cli/tests/cli_daemon_detection_strategies.rs
+@@ -0,0 +1,249 @@
++//! Compact prepared Strategy/Analytic references through the actual daemon.
++#![cfg(all(feature = "daemon", feature = "stix-enrich"))]
++mod common;
++use common::{DaemonProcess, SIMPLE_RULE, http_get, http_post, poll_until, rsigma_bin};
++use rstix::model::{Bundle, ParseOptions};
++use rstix::store::{FsStore, StixStore};
++use serde_json::Value;
++use std::path::Path;
++use std::process::Command;
++use std::time::Duration;
++
++#[derive(Debug)]
++enum TestError {
++    Io(std::io::Error),
++    Parse(rstix::ParseError),
++    Store(rstix::store::StoreError),
++    Json(serde_json::Error),
++    Identifier(rstix::core::StixIdError),
++    Timeout,
++}
++impl std::fmt::Display for TestError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Io(e) => write!(f, "fixture I/O: {e}"),
++            Self::Parse(e) => write!(f, "fixture parse: {e}"),
++            Self::Store(e) => write!(f, "fixture store: {e}"),
++            Self::Json(e) => write!(f, "fixture JSON: {e}"),
++            Self::Identifier(e) => write!(f, "fixture identity: {e}"),
++            Self::Timeout => f.write_str("fixture observation deadline"),
++        }
++    }
++}
++impl std::error::Error for TestError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            Self::Io(e) => Some(e),
++            Self::Parse(e) => Some(e),
++            Self::Store(e) => Some(e),
++            Self::Json(e) => Some(e),
++            Self::Identifier(e) => Some(e),
++            Self::Timeout => None,
++        }
++    }
++}
++fn seed(path: &Path) -> Result<(), TestError> {
++    let options = ParseOptions::default().allow_custom(true);
++    let bundle =
++        Bundle::parse_with_options(include_str!("fixtures/attack-strategies.json"), &options)
++            .map_err(TestError::Parse)?;
++    let store = FsStore::open_with_parse_options(path, options).map_err(TestError::Store)?;
++    assert_eq!(
++        store
++            .import_bundle(&bundle)
++            .map_err(TestError::Store)?
++            .objects_added,
++        6
++    );
++    Ok(())
++}
++fn alerts(path: &Path, count: usize) -> Result<Vec<Value>, TestError> {
++    let text = poll_until(Duration::from_secs(5), || {
++        let text = std::fs::read_to_string(path).ok()?;
++        (text.lines().count() >= count).then_some(text)
++    })
++    .ok_or(TestError::Timeout)?;
++    text.lines()
++        .map(|line| serde_json::from_str(line).map_err(TestError::Json))
++        .collect()
++}
++#[test]
++fn export_and_daemon_share_compact_references_and_failed_reload_retains_them()
++-> Result<(), TestError> {
++    let root = tempfile::tempdir().map_err(TestError::Io)?;
++    let store_path = root.path().join("store");
++    seed(&store_path)?;
++    let export = Command::new(rsigma_bin())
++        .args(["engine", "attack-catalogue", "--stix-store"])
++        .arg(&store_path)
++        .output()
++        .map_err(TestError::Io)?;
++    assert!(
++        export.status.success(),
++        "{}",
++        String::from_utf8_lossy(&export.stderr)
++    );
++    let catalogue: Value = serde_json::from_slice(&export.stdout).map_err(TestError::Json)?;
++    assert_eq!(
++        catalogue["catalogue"]["schema"],
++        "rsigma.attack-catalogue/1"
++    );
++    assert!(
++        catalogue["catalogue"]
++            .to_string()
++            .contains("Tune against benign activity")
++    );
++    let rule = root.path().join("rule.yml");
++    std::fs::write(
++        &rule,
++        format!("{SIMPLE_RULE}\ntags:\n  - attack.t1059.001\n  - attack.t1059\n"),
++    )
++    .map_err(TestError::Io)?;
++    let enrichers = root.path().join("enrichers.yml");
++    std::fs::write(&enrichers,"enrichers:\n  - id: attack\n    type: attack_detection\n    kind: detection\n    inject_field: attack\n").map_err(TestError::Io)?;
++    let output = root.path().join("alerts.ndjson");
++    let daemon = DaemonProcess::spawn_http_with_args(
++        &rule.to_string_lossy(),
++        &[
++            "--stix-store",
++            &store_path.to_string_lossy(),
++            "--stix-store-allow-custom",
++            "--enrichers",
++            &enrichers.to_string_lossy(),
++            "--include-event",
++            "--output",
++            &format!("file://{}", output.display()),
++        ],
++    );
++    assert_eq!(
++        http_post(
++            &daemon.url("/api/v1/events"),
++            r#"{"CommandLine":"malware.exe","event_id":"first"}"#
++        )
++        .0,
++        200
++    );
++    let first = alerts(&output, 1)?;
++    let context = &first[0]["enrichments"]["attack"];
++    assert_eq!(context["catalogue_id"], catalogue["catalogue_id"]);
++    assert_eq!(context["basis"], "rule_technique_tags");
++    assert_eq!(
++        context["techniques"][0]["strategies"],
++        serde_json::json!([])
++    );
++    assert_eq!(
++        context["techniques"][1]["strategies"][0]["external_id"],
++        "DET0455"
++    );
++    assert_eq!(
++        context["techniques"][1]["strategies"][0]["analytics"][0]["external_id"],
++        "AN1252"
++    );
++    assert!(!context.to_string().contains("Synthetic analytic guidance"));
++    assert_eq!(first[0]["event"]["event_id"], "first");
++    let store =
++        FsStore::open_with_parse_options(&store_path, ParseOptions::default().allow_custom(true))
++            .map_err(TestError::Store)?;
++    let analytic =
++        rstix::core::StixId::parse("x-mitre-analytic--00000000-0000-4000-8000-000000000003")
++            .map_err(TestError::Identifier)?;
++    assert!(store.delete(&analytic).map_err(TestError::Store)?);
++    drop(store);
++    assert_eq!(http_post(&daemon.url("/api/v1/reload"), "{}").0, 200);
++    poll_until(Duration::from_secs(10), || {
++        let (_, metrics) = http_get(&daemon.url("/metrics"));
++        metrics
++            .lines()
++            .find_map(|line| {
++                line.strip_prefix("rsigma_reloads_failed_total ")?
++                    .parse::<u64>()
++                    .ok()
++            })
++            .filter(|n| *n >= 1)
++    })
++    .ok_or(TestError::Timeout)?;
++    assert_eq!(
++        http_post(
++            &daemon.url("/api/v1/events"),
++            r#"{"CommandLine":"malware.exe","event_id":"after-invalid-reload"}"#
++        )
++        .0,
++        200
++    );
++    let later = alerts(&output, 2)?;
++    assert_eq!(later.len(), 2);
++    assert_eq!(later[1]["enrichments"]["attack"], *context);
++    assert_eq!(later[1]["event"]["event_id"], "after-invalid-reload");
++    Ok(())
++}
++#[test]
++fn export_refuses_missing_store_without_creating_it() -> Result<(), TestError> {
++    let root = tempfile::tempdir().map_err(TestError::Io)?;
++    let path = root.path().join("missing");
++    let result = Command::new(rsigma_bin())
++        .args(["engine", "attack-catalogue", "--stix-store"])
++        .arg(&path)
++        .output()
++        .map_err(TestError::Io)?;
++    assert_eq!(result.status.code(), Some(3));
++    assert!(result.stdout.is_empty());
++    assert!(!path.exists());
++    Ok(())
++}
++
++#[cfg(feature = "taxii-sync")]
++#[test]
++fn taxii_import_preserves_strategy_properties_for_export() -> Result<(), TestError> {
++    let root = tempfile::tempdir().map_err(TestError::Io)?;
++    let store = root.path().join("store");
++    let fixture =
++        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/attack-strategies.json");
++    for attempt in 0..2 {
++        let imported = Command::new(rsigma_bin())
++            .args([
++                "--output-format",
++                "json",
++                "taxii",
++                "store",
++                "--allow-custom",
++                "--bundle",
++            ])
++            .arg(&fixture)
++            .arg("--store")
++            .arg(&store)
++            .output()
++            .map_err(TestError::Io)?;
++        assert!(
++            imported.status.success(),
++            "{}",
++            String::from_utf8_lossy(&imported.stderr)
++        );
++        let report: Value = serde_json::from_slice(&imported.stdout).map_err(TestError::Json)?;
++        assert_eq!(report["validation"]["objects_rejected"], 0);
++        assert_eq!(
++            report["import"]["objects_added"],
++            if attempt == 0 { 6 } else { 0 }
++        );
++        assert_eq!(
++            report["import"]["objects_deduplicated"],
++            if attempt == 0 { 0 } else { 6 }
++        );
++    }
++    let exported = Command::new(rsigma_bin())
++        .args(["engine", "attack-catalogue", "--stix-store"])
++        .arg(store)
++        .output()
++        .map_err(TestError::Io)?;
++    assert!(
++        exported.status.success(),
++        "{}",
++        String::from_utf8_lossy(&exported.stderr)
++    );
++    let document: Value = serde_json::from_slice(&exported.stdout).map_err(TestError::Json)?;
++    assert!(
++        document
++            .to_string()
++            .contains("Tune against benign activity")
++    );
++    Ok(())
++}
 diff --git a/crates/rsigma-cli/tests/cli_daemon_http_limits.rs b/crates/rsigma-cli/tests/cli_daemon_http_limits.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..c9c86a869e1459ee41429a747afb52ab51532aee
@@ -2300,6 +2796,119 @@ index 20bcf478513ef1d726d1f6a11d31594a4904bc99..dac2c78e726d8bac833a6a471fc6c339
 +        .code(3)
 +        .stderr(predicate::str::contains("without the 'daemon' feature"));
 +    Ok(())
++}
+diff --git a/crates/rsigma-cli/tests/fixtures/attack-strategies.json b/crates/rsigma-cli/tests/fixtures/attack-strategies.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..deec5f41725702e2ddcf429c4af759d4b4da5343
+--- /dev/null
++++ b/crates/rsigma-cli/tests/fixtures/attack-strategies.json
+@@ -0,0 +1,107 @@
++{
++  "type": "bundle",
++  "id": "bundle--00000000-0000-4000-8000-00000000000a",
++  "objects": [
++    {
++      "type": "attack-pattern",
++      "id": "attack-pattern--00000000-0000-4000-8000-000000000001",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "name": "T1059.001",
++      "external_references": [
++        {
++          "source_name": "mitre-attack",
++          "external_id": "T1059.001"
++        }
++      ]
++    },
++    {
++      "type": "x-mitre-detection-strategy",
++      "id": "x-mitre-detection-strategy--00000000-0000-4000-8000-000000000002",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "name": "DET0455",
++      "external_references": [
++        {
++          "source_name": "mitre-attack",
++          "external_id": "DET0455"
++        }
++      ],
++      "x_mitre_analytic_refs": [
++        "x-mitre-analytic--00000000-0000-4000-8000-000000000003"
++      ]
++    },
++    {
++      "type": "x-mitre-analytic",
++      "id": "x-mitre-analytic--00000000-0000-4000-8000-000000000003",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "name": "AN1252",
++      "external_references": [
++        {
++          "source_name": "mitre-attack",
++          "external_id": "AN1252"
++        }
++      ],
++      "description": "Synthetic analytic guidance",
++      "x_mitre_platforms": [
++        "Windows"
++      ],
++      "x_mitre_log_source_references": [
++        {
++          "x_mitre_data_component_ref": "x-mitre-data-component--00000000-0000-4000-8000-000000000004",
++          "name": "PowerShell",
++          "channel": "4104"
++        }
++      ],
++      "x_mitre_mutable_elements": [
++        {
++          "field": "Threshold",
++          "description": "Tune against benign activity"
++        }
++      ]
++    },
++    {
++      "type": "x-mitre-data-component",
++      "id": "x-mitre-data-component--00000000-0000-4000-8000-000000000004",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "name": "DC0001",
++      "external_references": [
++        {
++          "source_name": "mitre-attack",
++          "external_id": "DC0001"
++        }
++      ],
++      "description": "Script execution"
++    },
++    {
++      "type": "relationship",
++      "id": "relationship--00000000-0000-4000-8000-000000000005",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "relationship_type": "detects",
++      "source_ref": "x-mitre-detection-strategy--00000000-0000-4000-8000-000000000002",
++      "target_ref": "attack-pattern--00000000-0000-4000-8000-000000000001"
++    },
++    {
++      "type": "attack-pattern",
++      "id": "attack-pattern--00000000-0000-4000-8000-000000000006",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "name": "T1059",
++      "external_references": [
++        {
++          "source_name": "mitre-attack",
++          "external_id": "T1059"
++        }
++      ]
++    }
++  ]
 +}
 diff --git a/crates/rsigma-convert/Cargo.toml b/crates/rsigma-convert/Cargo.toml
 index 8f807b948aec40cf7e91619e446ce68035068c3b..f1c42a3aba57f8d325d6c70eb2113822be98c11a 100644
@@ -44307,6 +44916,751 @@ index af46d3dc875a4da49801ae63424a3923e36c6ca9..a40da54acdde911a7e2aa4a006a0b6b3
  }
  
  fn load_collection(path: &Path) -> Result<SigmaCollection, String> {
+diff --git a/crates/rsigma-runtime/src/enrichment/attack.rs b/crates/rsigma-runtime/src/enrichment/attack.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..83ce3943ce8690baead2708eadd785e86a3e69cd
+--- /dev/null
++++ b/crates/rsigma-runtime/src/enrichment/attack.rs
+@@ -0,0 +1,577 @@
++//! Frozen ATT&CK Detection Strategy context. Preparation owns all store access;
++//! alert resolution clones bounded compact references, never executable Analytics.
++use std::collections::{BTreeMap, BTreeSet};
++use std::io::{self, Write};
++use std::sync::Arc;
++use std::time::Duration;
++
++use async_trait::async_trait;
++use rsigma_eval::EvaluationResult;
++use rstix::core::{StixId, StixIdError, StixTimestamp, TimestampError};
++use rstix::store::{StixQuery, StixStore, StoreError};
++use serde_json::{Value, json};
++use sha2::{Digest, Sha256};
++
++use super::{
++    EnrichError, EnrichErrorKind, Enricher, EnricherKind, OnError, Scope, inject_enrichment,
++};
++
++const MAX_OBJECTS: usize = 32_768;
++const MAX_BYTES: usize = 64 * 1024 * 1024;
++const MAX_CONTEXT_BYTES: usize = 256 * 1024;
++const TECHNIQUE: &str = "attack-pattern";
++const STRATEGY: &str = "x-mitre-detection-strategy";
++const ANALYTIC: &str = "x-mitre-analytic";
++const COMPONENT: &str = "x-mitre-data-component";
++
++/// Preparation and resolution failures retain their underlying typed causes.
++#[derive(Debug, thiserror::Error)]
++pub enum AttackCatalogueError {
++    #[error("ATT&CK {resource} exceeds limit {limit}")]
++    Limit {
++        resource: &'static str,
++        limit: usize,
++    },
++    #[error("ATT&CK object {object_id} has invalid or absent {field}")]
++    Malformed {
++        object_id: String,
++        field: &'static str,
++    },
++    #[error("invalid ATT&CK object id {object_id}")]
++    Identifier {
++        object_id: String,
++        #[source]
++        source: StixIdError,
++    },
++    #[error("invalid ATT&CK version for {object_id}")]
++    Version {
++        object_id: String,
++        #[source]
++        source: TimestampError,
++    },
++    #[error("duplicate ATT&CK object id {object_id}")]
++    DuplicateId { object_id: String },
++    #[error("ambiguous active ATT&CK external id {external_id}")]
++    AmbiguousExternalId { external_id: String },
++    #[error("ATT&CK object {object_id} requires active {expected} reference {target}")]
++    Reference {
++        object_id: String,
++        target: String,
++        expected: &'static str,
++    },
++    #[error("ATT&CK catalogue has no active MITRE techniques")]
++    Empty,
++    #[error("ATT&CK store query failed")]
++    Store(#[from] StoreError),
++    #[error("ATT&CK serialization failed")]
++    Json(#[from] serde_json::Error),
++}
++
++fn malformed(object: &Value, field: &'static str) -> AttackCatalogueError {
++    AttackCatalogueError::Malformed {
++        object_id: object
++            .get("id")
++            .and_then(Value::as_str)
++            .unwrap_or("<unknown>")
++            .to_owned(),
++        field,
++    }
++}
++fn text<'a>(object: &'a Value, field: &'static str) -> Result<&'a str, AttackCatalogueError> {
++    object
++        .get(field)
++        .and_then(Value::as_str)
++        .filter(|s| !s.is_empty())
++        .ok_or_else(|| malformed(object, field))
++}
++fn array<'a>(object: &'a Value, field: &'static str) -> Result<&'a [Value], AttackCatalogueError> {
++    object
++        .get(field)
++        .and_then(Value::as_array)
++        .map(Vec::as_slice)
++        .ok_or_else(|| malformed(object, field))
++}
++fn optional_array<'a>(
++    object: &'a Value,
++    field: &'static str,
++) -> Result<&'a [Value], AttackCatalogueError> {
++    if object.get(field).is_none() {
++        Ok(&[])
++    } else {
++        array(object, field)
++    }
++}
++fn active(object: &Value) -> Result<bool, AttackCatalogueError> {
++    let mut result = true;
++    for flag in ["revoked", "x_mitre_deprecated"] {
++        if let Some(value) = object.get(flag) {
++            result &= !value.as_bool().ok_or_else(|| malformed(object, flag))?;
++        }
++    }
++    Ok(result)
++}
++fn technique_id(value: &str) -> bool {
++    let bytes = value.as_bytes();
++    (bytes.len() == 5 || bytes.len() == 9)
++        && bytes[0] == b'T'
++        && bytes[1..5].iter().all(u8::is_ascii_digit)
++        && (bytes.len() == 5 || (bytes[5] == b'.' && bytes[6..].iter().all(u8::is_ascii_digit)))
++}
++fn external(object: &Value) -> Result<Option<&str>, AttackCatalogueError> {
++    let Some(refs) = object.get("external_references") else {
++        return Ok(None);
++    };
++    let refs = refs
++        .as_array()
++        .ok_or_else(|| malformed(object, "external_references"))?;
++    let mut found = None;
++    for reference in refs {
++        if reference.get("source_name").and_then(Value::as_str) == Some("mitre-attack") {
++            let id = text(reference, "external_id")?;
++            if found.is_some_and(|previous| previous != id) {
++                return Err(malformed(object, "external_references"));
++            }
++            found = Some(id);
++        }
++    }
++    Ok(found)
++}
++fn reference(object: &Value) -> Result<Value, AttackCatalogueError> {
++    Ok(
++        json!({"id":text(object,"id")?, "modified":text(object,"modified")?,
++              "external_id":external(object)?.ok_or_else(||malformed(object,"external_references"))?}),
++    )
++}
++fn required<'a>(
++    objects: &'a BTreeMap<String, Value>,
++    owner: &Value,
++    id: &str,
++    kind: &'static str,
++) -> Result<&'a Value, AttackCatalogueError> {
++    objects
++        .get(id)
++        .filter(|o| o.get("type").and_then(Value::as_str) == Some(kind))
++        .ok_or_else(|| AttackCatalogueError::Reference {
++            object_id: owner
++                .get("id")
++                .and_then(Value::as_str)
++                .unwrap_or("<unknown>")
++                .to_owned(),
++            target: id.to_owned(),
++            expected: kind,
++        })
++}
++
++// Counts serialized bytes without first allocating an equally large buffer.
++struct Counter {
++    bytes: usize,
++    limit: usize,
++    exceeded: bool,
++}
++impl Write for Counter {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        match self
++            .bytes
++            .checked_add(bytes.len())
++            .filter(|n| *n <= self.limit)
++        {
++            Some(n) => {
++                self.bytes = n;
++                Ok(bytes.len())
++            }
++            None => {
++                self.exceeded = true;
++                Err(io::ErrorKind::FileTooLarge.into())
++            }
++        }
++    }
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++fn size(
++    value: &Value,
++    limit: usize,
++    resource: &'static str,
++) -> Result<usize, AttackCatalogueError> {
++    let mut counter = Counter {
++        bytes: 0,
++        limit,
++        exceeded: false,
++    };
++    let result = serde_json::to_writer(&mut counter, value);
++    if counter.exceeded {
++        return Err(AttackCatalogueError::Limit { resource, limit });
++    }
++    result?;
++    Ok(counter.bytes)
++}
++struct Hasher(Sha256);
++impl Write for Hasher {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        self.0.update(bytes);
++        Ok(bytes.len())
++    }
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++/// Immutable, content-addressed details and cached technique associations.
++/// Limits cover admitted serialized content, not upstream store materialization,
++/// already decoded input, allocator overhead or total process RSS.
++#[derive(Debug)]
++pub struct AttackCatalogue {
++    id: String,
++    document: Value,
++    contexts: BTreeMap<String, (Value, usize)>,
++}
++impl AttackCatalogue {
++    /// Read one store snapshot at preparation. No store handle is retained.
++    pub fn from_store(store: &dyn StixStore) -> Result<Self, AttackCatalogueError> {
++        let page = store.query(&StixQuery::new().max_results(MAX_OBJECTS + 1))?;
++        if page.next_cursor.is_some() || page.objects.len() > MAX_OBJECTS {
++            return Err(AttackCatalogueError::Limit {
++                resource: "source objects",
++                limit: MAX_OBJECTS,
++            });
++        }
++        let objects = page
++            .objects
++            .into_iter()
++            .map(serde_json::to_value)
++            .collect::<Result<Vec<_>, _>>()?;
++        Self::from_objects(objects)
++    }
++
++    /// Prepare active exact MITRE associations from a frozen source inventory.
++    /// Input ownership is transferred; this does not bound a caller's decoding.
++    pub fn from_objects(input: Vec<Value>) -> Result<Self, AttackCatalogueError> {
++        if input.len() > MAX_OBJECTS {
++            return Err(AttackCatalogueError::Limit {
++                resource: "source objects",
++                limit: MAX_OBJECTS,
++            });
++        }
++        let mut bytes = 0;
++        let mut objects = BTreeMap::new();
++        let mut inactive = BTreeMap::new();
++        let mut seen = BTreeSet::new();
++        let mut external_ids = BTreeSet::new();
++        for mut object in input {
++            bytes += size(&object, MAX_BYTES - bytes, "source bytes")?;
++            let kind = text(&object, "type")?;
++            if ![TECHNIQUE, STRATEGY, ANALYTIC, COMPONENT].contains(&kind)
++                && !(kind == "relationship"
++                    && object.get("relationship_type").and_then(Value::as_str) == Some("detects"))
++            {
++                continue;
++            }
++            let id = text(&object, "id")?.to_owned();
++            StixId::parse(&id).map_err(|source| AttackCatalogueError::Identifier {
++                object_id: id.clone(),
++                source,
++            })?;
++            if !id.starts_with(&format!("{kind}--")) {
++                return Err(malformed(&object, "id"));
++            }
++            if !seen.insert(id.clone()) {
++                return Err(AttackCatalogueError::DuplicateId { object_id: id });
++            }
++            if !active(&object)? {
++                inactive.insert(id, kind.to_owned());
++                continue;
++            }
++            let modified = text(&object, "modified")?;
++            if modified.len() > 64 {
++                return Err(malformed(&object, "modified"));
++            }
++            StixTimestamp::parse(modified).map_err(|source| AttackCatalogueError::Version {
++                object_id: id.clone(),
++                source,
++            })?;
++            if kind != "relationship" {
++                let Some(external_id) = external(&object)? else {
++                    if kind == TECHNIQUE {
++                        continue;
++                    }
++                    return Err(malformed(&object, "external_references"));
++                };
++                let valid = if kind == TECHNIQUE {
++                    technique_id(external_id)
++                } else {
++                    let prefix = match kind {
++                        STRATEGY => "DET",
++                        ANALYTIC => "AN",
++                        _ => "DC",
++                    };
++                    external_id.strip_prefix(prefix).is_some_and(|digits| {
++                        digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit())
++                    })
++                };
++                if !valid {
++                    return Err(malformed(&object, "external_references"));
++                }
++                if !external_ids.insert(external_id.to_owned()) {
++                    return Err(AttackCatalogueError::AmbiguousExternalId {
++                        external_id: external_id.to_owned(),
++                    });
++                }
++                text(&object, "name")?;
++            }
++            object.sort_all_objects();
++            objects.insert(id, object);
++        }
++        let mut analytics = BTreeMap::new();
++        let mut retained_bytes = 0;
++        for (id, object) in &objects {
++            if object.get("type").and_then(Value::as_str) != Some(ANALYTIC) {
++                continue;
++            }
++            text(object, "description")?;
++            for platform in array(object, "x_mitre_platforms")? {
++                if platform.as_str().is_none_or(str::is_empty) {
++                    return Err(malformed(object, "x_mitre_platforms"));
++                }
++            }
++            for source in optional_array(object, "x_mitre_log_source_references")? {
++                let component = text(source, "x_mitre_data_component_ref")?;
++                required(&objects, object, component, COMPONENT)?;
++                text(source, "name")?;
++                text(source, "channel")?;
++            }
++            for element in optional_array(object, "x_mitre_mutable_elements")? {
++                text(element, "field")?;
++                text(element, "description")?;
++            }
++            let compact = reference(object)?;
++            let length = size(&compact, MAX_CONTEXT_BYTES, "analytic reference bytes")?;
++            retained_bytes += length;
++            analytics.insert(id.clone(), (compact, length));
++        }
++        let mut strategies = BTreeMap::new();
++        for (id, object) in &objects {
++            if object.get("type").and_then(Value::as_str) != Some(STRATEGY) {
++                continue;
++            }
++            let mut refs = BTreeMap::new();
++            let mut budget = 512;
++            for value in array(object, "x_mitre_analytic_refs")? {
++                let target = value
++                    .as_str()
++                    .ok_or_else(|| malformed(object, "x_mitre_analytic_refs"))?;
++                required(&objects, object, target, ANALYTIC)?;
++                let (analytic, length) = analytics
++                    .get(target)
++                    .ok_or_else(|| malformed(object, "x_mitre_analytic_refs"))?;
++                if refs.insert(target, analytic).is_none() {
++                    budget += length + 1;
++                }
++                if budget > MAX_CONTEXT_BYTES {
++                    return Err(AttackCatalogueError::Limit {
++                        resource: "strategy context bytes",
++                        limit: MAX_CONTEXT_BYTES,
++                    });
++                }
++            }
++            retained_bytes += budget;
++            if retained_bytes > MAX_BYTES {
++                return Err(AttackCatalogueError::Limit {
++                    resource: "cached context bytes",
++                    limit: MAX_BYTES,
++                });
++            }
++            let mut compact = reference(object)?;
++            compact["analytics"] = Value::Array(refs.into_values().cloned().collect());
++            strategies.insert(id.clone(), (compact, budget));
++        }
++        let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
++        let mut excluded_edges = Vec::new();
++        for (id, object) in &objects {
++            if object.get("type").and_then(Value::as_str) != Some("relationship") {
++                continue;
++            }
++            let source = text(object, "source_ref")?;
++            let target = text(object, "target_ref")?;
++            if !source.starts_with("x-mitre-detection-strategy--")
++                || !target.starts_with("attack-pattern--")
++            {
++                return Err(malformed(object, "source_ref/target_ref"));
++            }
++            if inactive.get(source).is_some_and(|kind| kind == STRATEGY)
++                || inactive.get(target).is_some_and(|kind| kind == TECHNIQUE)
++            {
++                excluded_edges.push(id.clone());
++                continue;
++            }
++            required(&objects, object, source, STRATEGY)?;
++            required(&objects, object, target, TECHNIQUE)?;
++            edges
++                .entry(target.to_owned())
++                .or_default()
++                .insert(source.to_owned());
++        }
++        for id in excluded_edges {
++            objects.remove(&id);
++        }
++        let mut contexts = BTreeMap::new();
++        for (id, object) in &objects {
++            if object.get("type").and_then(Value::as_str) != Some(TECHNIQUE) {
++                continue;
++            }
++            let mut context = reference(object)?;
++            let mut budget = 512;
++            for strategy in edges.get(id).into_iter().flatten() {
++                let (_, length) = strategies
++                    .get(strategy)
++                    .ok_or_else(|| malformed(object, "detects"))?;
++                budget += length + 1;
++                if budget > MAX_CONTEXT_BYTES {
++                    return Err(AttackCatalogueError::Limit {
++                        resource: "technique context bytes",
++                        limit: MAX_CONTEXT_BYTES,
++                    });
++                }
++            }
++            retained_bytes += budget;
++            if retained_bytes > MAX_BYTES {
++                return Err(AttackCatalogueError::Limit {
++                    resource: "cached context bytes",
++                    limit: MAX_BYTES,
++                });
++            }
++            let related = edges
++                .get(id)
++                .into_iter()
++                .flatten()
++                .map(|strategy| {
++                    strategies
++                        .get(strategy)
++                        .map(|(value, _)| value.clone())
++                        .ok_or_else(|| malformed(object, "detects"))
++                })
++                .collect::<Result<Vec<_>, _>>()?;
++            context["strategies"] = Value::Array(related);
++            let length = size(&context, MAX_CONTEXT_BYTES, "technique context bytes")?;
++            let external_id = text(&context, "external_id")?.to_owned();
++            contexts.insert(external_id, (context, length));
++        }
++        if contexts.is_empty() {
++            return Err(AttackCatalogueError::Empty);
++        }
++        let mut document = json!({"schema":"rsigma.attack-catalogue/1","policy":"active-exact-mitre-attack/1",
++                                  "objects":objects.into_values().collect::<Vec<_>>()});
++        document.sort_all_objects();
++        size(&document, MAX_BYTES, "catalogue bytes")?;
++        let mut hasher = Hasher(Sha256::new());
++        serde_json::to_writer(&mut hasher, &document)?;
++        let id = format!("sha256:{}", hex::encode(hasher.0.finalize()));
++        Ok(Self {
++            id,
++            document,
++            contexts,
++        })
++    }
++    /// Identity of this prepared catalogue, not the original bundle byte hash.
++    pub fn id(&self) -> &str {
++        &self.id
++    }
++    /// Detailed versioned document for separate retention/inspection.
++    pub fn document(&self) -> &Value {
++        &self.document
++    }
++    /// Resolve every distinct valid lowercase Sigma technique tag from the cache.
++    pub fn resolve(&self, tags: &[String]) -> Result<Value, AttackCatalogueError> {
++        if tags.len() > 128 {
++            return Err(AttackCatalogueError::Limit {
++                resource: "input tags",
++                limit: 128,
++            });
++        }
++        let techniques: BTreeSet<String> = tags
++            .iter()
++            .filter_map(|tag| {
++                let suffix = tag.strip_prefix("attack.t")?;
++                if suffix.len() != 4 && suffix.len() != 8 {
++                    return None;
++                }
++                let id = format!("T{suffix}");
++                technique_id(&id).then_some(id)
++            })
++            .collect();
++        if techniques.len() > 32 {
++            return Err(AttackCatalogueError::Limit {
++                resource: "technique tags",
++                limit: 32,
++            });
++        }
++        let mut budget = 512; // envelope, catalogue hash, separators and empty lists
++        for technique in &techniques {
++            budget += self
++                .contexts
++                .get(technique)
++                .map_or(technique.len() + 3, |(_, bytes)| bytes + 1);
++            if budget > MAX_CONTEXT_BYTES {
++                return Err(AttackCatalogueError::Limit {
++                    resource: "alert context bytes",
++                    limit: MAX_CONTEXT_BYTES,
++                });
++            }
++        }
++        let mut known = Vec::new();
++        let mut unknown = Vec::new();
++        for technique in techniques {
++            match self.contexts.get(&technique) {
++                Some((context, _)) => known.push(context.clone()),
++                None => unknown.push(technique),
++            }
++        }
++        Ok(
++            json!({"schema":"rsigma.attack-context/1","basis":"rule_technique_tags","catalogue_id":self.id,
++                  "techniques":known,"unresolved_techniques":unknown}),
++        )
++    }
++}
++
++/// Optional enrichment using a shared immutable prepared catalogue.
++pub struct AttackDetectionEnricher {
++    pub(crate) id: String,
++    pub(crate) kind: EnricherKind,
++    pub(crate) inject_field: String,
++    pub(crate) timeout: Duration,
++    pub(crate) on_error: OnError,
++    pub(crate) scope: Scope,
++    pub(crate) catalogue: Arc<AttackCatalogue>,
++}
++#[async_trait]
++impl Enricher for AttackDetectionEnricher {
++    fn id(&self) -> &str {
++        &self.id
++    }
++    fn kind(&self) -> EnricherKind {
++        self.kind
++    }
++    fn inject_field(&self) -> &str {
++        &self.inject_field
++    }
++    fn timeout(&self) -> Duration {
++        self.timeout
++    }
++    fn on_error(&self) -> OnError {
++        self.on_error
++    }
++    fn scope(&self) -> &Scope {
++        &self.scope
++    }
++    async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
++        let value = self
++            .catalogue
++            .resolve(&result.header.tags)
++            .map_err(|source| EnrichError {
++                enricher_id: self.id.clone(),
++                kind: EnrichErrorKind::AttackCatalogue(Arc::new(source)),
++            })?;
++        inject_enrichment(result, &self.inject_field, value);
++        Ok(())
++    }
++}
+diff --git a/crates/rsigma-runtime/src/enrichment/config.rs b/crates/rsigma-runtime/src/enrichment/config.rs
+index 7c6f3d2d3b8fb875f844e365fcf2e0ee91a6c7e7..c2a7567523d93651d4c30c429fb01ae0f6adaba9 100644
+--- a/crates/rsigma-runtime/src/enrichment/config.rs
++++ b/crates/rsigma-runtime/src/enrichment/config.rs
+@@ -278,6 +278,9 @@ pub struct ScopeConfig {
+ /// Errors produced while loading or validating an enrichers config.
+ #[derive(Debug)]
+ pub enum EnrichersConfigError {
++    /// A prepared ATT&CK catalogue could not be built.
++    #[cfg(feature = "stix-enrich")]
++    AttackCatalogue(super::attack::AttackCatalogueError),
+     /// File could not be read.
+     Io(std::io::Error, std::path::PathBuf),
+     /// YAML failed to deserialize.
+@@ -317,6 +320,10 @@ pub enum EnrichersConfigError {
+ impl std::fmt::Display for EnrichersConfigError {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
++            #[cfg(feature = "stix-enrich")]
++            EnrichersConfigError::AttackCatalogue(error) => {
++                write!(f, "cannot prepare ATT&CK catalogue: {error}")
++            }
+             EnrichersConfigError::Io(e, p) => {
+                 write!(f, "failed to read enrichers config '{}': {e}", p.display())
+             }
+@@ -328,7 +335,7 @@ impl std::fmt::Display for EnrichersConfigError {
+                 f,
+                 "enricher '{enricher_id}': unknown type '{type_name}' (built-ins: template, lookup, http, command{STIX_BUILTIN}{MMDB_BUILTIN}{DNS_BUILTIN}; bespoke types must register_builtin() before daemon start)",
+                 STIX_BUILTIN = if cfg!(feature = "stix-enrich") {
+-                    ", stix"
++                    ", stix, attack_detection"
+                 } else {
+                     ""
+                 },
+@@ -376,7 +383,18 @@ impl std::fmt::Display for EnrichersConfigError {
+     }
+ }
+ 
+-impl std::error::Error for EnrichersConfigError {}
++impl std::error::Error for EnrichersConfigError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            #[cfg(feature = "stix-enrich")]
++            Self::AttackCatalogue(error) => Some(error),
++            Self::Io(error, _) => Some(error),
++            Self::Yaml(error) => Some(error),
++            Self::Template(error) => Some(error),
++            _ => None,
++        }
++    }
++}
+ 
+ /// Read and deserialize an enrichers config file.
+ pub fn load_enrichers_file(path: &Path) -> Result<EnrichersFile, EnrichersConfigError> {
+@@ -421,6 +439,8 @@ pub fn build_enrichers_full(
+             message,
+         })?;
+     let mut ctx = BuildContext {
++        #[cfg(feature = "stix-enrich")]
++        attack_catalogue: None,
+         http_client,
+         resources: &resources,
+         metrics: metrics.clone(),
+@@ -440,6 +460,8 @@ pub fn build_enrichers_full(
+ /// State shared by every [`build_one`] call in one
+ /// [`build_enrichers_full`] invocation.
+ struct BuildContext<'a> {
++    #[cfg(feature = "stix-enrich")]
++    attack_catalogue: Option<std::sync::Arc<super::attack::AttackCatalogue>>,
+     http_client: HttpEnricherClient,
+     resources: &'a EnricherResources,
+     metrics: std::sync::Arc<dyn MetricsHook>,
+@@ -587,6 +609,34 @@ fn build_one(
+             )))
+         }
+         #[cfg(feature = "stix-enrich")]
++        "attack_detection" => {
++            let catalogue = match &ctx.attack_catalogue {
++                Some(catalogue) => catalogue.clone(),
++                None => {
++                    let store = ctx.resources.stix_store.as_ref().ok_or_else(||
++                        EnrichersConfigError::MissingField {
++                            enricher_id: cfg.id.clone(), type_name: cfg.type_name.clone(),
++                            field: "<stix_store: pass --stix-store with a retained ATT&CK reference>",
++                        })?;
++                    let catalogue = std::sync::Arc::new(
++                        super::attack::AttackCatalogue::from_store(store.as_ref())
++                            .map_err(EnrichersConfigError::AttackCatalogue)?,
++                    );
++                    ctx.attack_catalogue = Some(catalogue.clone());
++                    catalogue
++                }
++            };
++            Ok(Box::new(super::attack::AttackDetectionEnricher {
++                id: cfg.id,
++                kind,
++                inject_field: cfg.inject_field,
++                timeout,
++                on_error,
++                scope,
++                catalogue,
++            }))
++        }
++        #[cfg(feature = "stix-enrich")]
+         "stix" => {
+             let store =
+                 ctx.resources
+@@ -628,7 +678,7 @@ fn build_one(
+             )))
+         }
+         #[cfg(not(feature = "stix-enrich"))]
+-        "stix" => Err(EnrichersConfigError::BespokeFactory {
++        "stix" | "attack_detection" => Err(EnrichersConfigError::BespokeFactory {
+             enricher_id: cfg.id.clone(),
+             message: "stix enricher requires the stix-enrich feature".into(),
+         }),
+diff --git a/crates/rsigma-runtime/src/enrichment/mod.rs b/crates/rsigma-runtime/src/enrichment/mod.rs
+index 4d88fdf6cb38fdc1a5d19ad433124f7e0db09438..a4b78e641d78448440ca891241e6d6998a0a9bc1 100644
+--- a/crates/rsigma-runtime/src/enrichment/mod.rs
++++ b/crates/rsigma-runtime/src/enrichment/mod.rs
+@@ -47,6 +47,8 @@ use tokio::sync::Semaphore;
+ 
+ use crate::metrics::{MetricsHook, NoopMetrics};
+ 
++#[cfg(feature = "stix-enrich")]
++pub mod attack;
+ mod command;
+ pub mod config;
+ #[cfg(feature = "dns-enrich")]
+@@ -151,11 +153,22 @@ impl std::fmt::Display for EnrichError {
+     }
+ }
+ 
+-impl std::error::Error for EnrichError {}
++impl std::error::Error for EnrichError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        #[cfg(feature = "stix-enrich")]
++        if let EnrichErrorKind::AttackCatalogue(error) = &self.kind {
++            return Some(error.as_ref());
++        }
++        None
++    }
++}
+ 
+ /// Categorized enrichment failure.
+ #[derive(Debug, Clone)]
+ pub enum EnrichErrorKind {
++    /// Prepared ATT&CK resolution failed with its typed cause retained.
++    #[cfg(feature = "stix-enrich")]
++    AttackCatalogue(Arc<attack::AttackCatalogueError>),
+     /// The per-enricher timeout elapsed before [`Enricher::enrich`] returned.
+     Timeout,
+     /// External fetch failed (HTTP non-2xx, connection refused, command exit
+@@ -174,6 +187,8 @@ pub enum EnrichErrorKind {
+ impl std::fmt::Display for EnrichErrorKind {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
++            #[cfg(feature = "stix-enrich")]
++            EnrichErrorKind::AttackCatalogue(error) => write!(f, "ATT&CK context failed: {error}"),
+             EnrichErrorKind::Timeout => write!(f, "timeout"),
+             EnrichErrorKind::Fetch(m) => write!(f, "fetch failed: {m}"),
+             EnrichErrorKind::Parse(m) => write!(f, "parse failed: {m}"),
 diff --git a/crates/rsigma-runtime/src/enrichment/stix.rs b/crates/rsigma-runtime/src/enrichment/stix.rs
 index 2f2d47becd0186e3bd3268ccbcd186de0014f95d..09c04c8087a27441892c007733aaf690c11a5b89 100644
 --- a/crates/rsigma-runtime/src/enrichment/stix.rs
@@ -45116,6 +46470,380 @@ index 23b819a91111252dbe647fe1e7f19300275b6e5f..8ae65fc68e49d6f5e56e7c9f3b3ee31a
          engine.load_rules().unwrap();
          let proc = Arc::new(LogProcessor::new(engine, Arc::new(NoopMetrics)));
  
+diff --git a/crates/rsigma-runtime/tests/attack_detection.rs b/crates/rsigma-runtime/tests/attack_detection.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd882c775211d3aac9763c9a7f8e309414d6b042
+--- /dev/null
++++ b/crates/rsigma-runtime/tests/attack_detection.rs
+@@ -0,0 +1,368 @@
++#![cfg(feature = "stix-enrich")]
++
++use rsigma_runtime::enrichment::attack::{AttackCatalogue, AttackCatalogueError};
++use serde_json::{Value, json};
++
++fn id(kind: &str, n: u32) -> String {
++    format!("{kind}--00000000-0000-4000-8000-{n:012x}")
++}
++fn object(kind: &str, n: u32, external: &str) -> Value {
++    json!({"type":kind,"id":id(kind,n),"name":external,"modified":"2026-01-01T00:00:00.000Z","created":"2026-01-01T00:00:00.000Z","spec_version":"2.1",
++           "external_references":[{"source_name":"mitre-attack","external_id":external}]})
++}
++fn fixture() -> Vec<Value> {
++    let t = object("attack-pattern", 1, "T1059.001");
++    let mut s = object("x-mitre-detection-strategy", 2, "DET0455");
++    s["x_mitre_analytic_refs"] = json!([id("x-mitre-analytic", 3)]);
++    let mut a = object("x-mitre-analytic", 3, "AN1252");
++    a["description"] = json!("Independent analytic guidance");
++    a["x_mitre_platforms"] = json!(["Windows"]);
++    a["x_mitre_log_source_references"] = json!([{"x_mitre_data_component_ref":id("x-mitre-data-component",4),"name":"PowerShell","channel":"4104"}]);
++    a["x_mitre_mutable_elements"] =
++        json!([{"field":"Threshold","description":"Tune against benign activity"}]);
++    let mut d = object("x-mitre-data-component", 4, "DC0001");
++    d["description"] = json!("Script execution");
++    let r = json!({"type":"relationship","id":id("relationship",5),"modified":"2026-01-01T00:00:00.000Z","created":"2026-01-01T00:00:00.000Z","spec_version":"2.1",
++                   "relationship_type":"detects","source_ref":s["id"],"target_ref":t["id"]});
++    vec![t, s, a, d, r, object("attack-pattern", 6, "T1059")]
++}
++fn tags(values: &[&str]) -> Vec<String> {
++    values.iter().map(|s| (*s).to_owned()).collect()
++}
++
++#[test]
++fn compact_exact_graph_and_separate_details() -> Result<(), AttackCatalogueError> {
++    let catalogue = AttackCatalogue::from_objects(fixture())?;
++    let context = catalogue.resolve(&tags(&["attack.execution", "attack.t1059.001"]))?;
++    assert_eq!(context["basis"], "rule_technique_tags");
++    assert_eq!(context["catalogue_id"], catalogue.id());
++    assert_eq!(context["techniques"][0]["external_id"], "T1059.001");
++    let strategy = &context["techniques"][0]["strategies"][0];
++    assert_eq!(strategy["id"], id("x-mitre-detection-strategy", 2));
++    assert_eq!(strategy["external_id"], "DET0455");
++    assert_eq!(strategy["analytics"][0]["external_id"], "AN1252");
++    assert!(strategy["analytics"][0].get("description").is_none());
++    assert!(
++        catalogue
++            .document()
++            .to_string()
++            .contains("Tune against benign activity")
++    );
++    assert!(context.to_string().len() < 2048);
++    Ok(())
++}
++
++#[test]
++fn multiple_tags_deduplicate_and_separate_parent_unknown_and_known_empty()
++-> Result<(), AttackCatalogueError> {
++    let c = AttackCatalogue::from_objects(fixture())?;
++    let result = c.resolve(&tags(&[
++        "attack.t1059.001",
++        "attack.t1059",
++        "attack.t1059.001",
++        "attack.t9999",
++        "attack.t1059.001.extra",
++    ]))?;
++    assert_eq!(result["techniques"].as_array().map(Vec::len), Some(2));
++    assert_eq!(result["techniques"][0]["external_id"], "T1059");
++    assert_eq!(result["techniques"][0]["strategies"], json!([]));
++    assert_eq!(result["unresolved_techniques"], json!(["T9999"]));
++    assert_eq!(
++        c.resolve(&tags(&["attack.execution"]))?["techniques"],
++        json!([])
++    );
++    Ok(())
++}
++
++#[test]
++fn rejects_wrong_direction_missing_wrong_kind_and_ambiguous_identity() {
++    let mut reversed = fixture();
++    reversed[4]["source_ref"] = reversed[0]["id"].clone();
++    reversed[4]["target_ref"] = reversed[1]["id"].clone();
++    assert!(AttackCatalogue::from_objects(reversed).is_err());
++    let mut missing = fixture();
++    missing.remove(2);
++    assert!(AttackCatalogue::from_objects(missing).is_err());
++    let mut wrong = fixture();
++    wrong[1]["x_mitre_analytic_refs"] = json!([wrong[3]["id"]]);
++    assert!(AttackCatalogue::from_objects(wrong).is_err());
++    let mut ambiguous = fixture();
++    ambiguous.push(object("attack-pattern", 7, "T1059.001"));
++    assert!(matches!(
++        AttackCatalogue::from_objects(ambiguous),
++        Err(AttackCatalogueError::AmbiguousExternalId { .. })
++    ));
++}
++
++#[test]
++fn inactive_strategy_is_excluded_but_required_inactive_analytic_refuses()
++-> Result<(), AttackCatalogueError> {
++    let mut objects = fixture();
++    objects[1]["revoked"] = json!(true);
++    let c = AttackCatalogue::from_objects(objects)?;
++    assert_eq!(
++        c.resolve(&tags(&["attack.t1059.001"]))?["techniques"][0]["strategies"],
++        json!([])
++    );
++    let mut objects = fixture();
++    objects[2]["x_mitre_deprecated"] = json!(true);
++    assert!(AttackCatalogue::from_objects(objects).is_err());
++    Ok(())
++}
++
++#[test]
++fn catalogue_identity_is_order_independent_and_binds_detail_changes()
++-> Result<(), AttackCatalogueError> {
++    let original = AttackCatalogue::from_objects(fixture())?;
++    let mut reordered = fixture();
++    reordered.reverse();
++    assert_eq!(
++        original.id(),
++        AttackCatalogue::from_objects(reordered)?.id()
++    );
++    let mut changed = fixture();
++    changed[2]["description"] = json!("Changed guidance");
++    assert_ne!(original.id(), AttackCatalogue::from_objects(changed)?.id());
++    assert_eq!(
++        original.resolve(&tags(&["attack.t1059.001"]))?["catalogue_id"],
++        original.id()
++    );
++    Ok(())
++}
++
++#[test]
++fn bounds_are_refusals_not_silent_truncation() -> Result<(), AttackCatalogueError> {
++    let c = AttackCatalogue::from_objects(fixture())?;
++    let many: Vec<String> = (1000..1033).map(|n| format!("attack.t{n}")).collect();
++    assert!(matches!(
++        c.resolve(&many),
++        Err(AttackCatalogueError::Limit { .. })
++    ));
++    assert!(matches!(
++        c.resolve(&vec!["attack.execution".to_owned(); 129]),
++        Err(AttackCatalogueError::Limit { .. })
++    ));
++    assert!(matches!(
++        AttackCatalogue::from_objects(vec![json!({}); 32769]),
++        Err(AttackCatalogueError::Limit { .. })
++    ));
++    Ok(())
++}
++
++#[derive(Debug, thiserror::Error)]
++enum FixtureError {
++    #[error(transparent)]
++    Catalogue(#[from] AttackCatalogueError),
++    #[error(transparent)]
++    Parse(#[from] rstix::ParseError),
++    #[error(transparent)]
++    Store(#[from] rstix::store::StoreError),
++    #[error(transparent)]
++    Config(#[from] rsigma_runtime::enrichment::config::EnrichersConfigError),
++    #[error(transparent)]
++    Yaml(#[from] yaml_serde::Error),
++}
++use rstix::core::StixId;
++use rstix::model::{Bundle, ParseOptions, stix_object::StixObject};
++use rstix::store::{ImportReport, MemoryStore, QueryResult, StixQuery, StixStore, StoreError};
++use std::sync::{
++    Arc,
++    atomic::{AtomicBool, AtomicUsize, Ordering},
++};
++
++#[derive(Default)]
++struct CountedStore {
++    inner: MemoryStore,
++    queries: AtomicUsize,
++    fail: AtomicBool,
++}
++impl StixStore for CountedStore {
++    fn upsert(&self, o: &StixObject) -> Result<(), StoreError> {
++        self.inner.upsert(o)
++    }
++    fn get(&self, id: &StixId) -> Result<Option<StixObject>, StoreError> {
++        self.inner.get(id)
++    }
++    fn get_all_versions(&self, id: &StixId) -> Result<Vec<StixObject>, StoreError> {
++        self.inner.get_all_versions(id)
++    }
++    fn query(&self, q: &StixQuery) -> Result<QueryResult, StoreError> {
++        self.queries.fetch_add(1, Ordering::SeqCst);
++        if self.fail.load(Ordering::SeqCst) {
++            return Err(StoreError::LockPoisoned);
++        }
++        self.inner.query(q)
++    }
++    fn import_bundle(&self, b: &Bundle) -> Result<ImportReport, StoreError> {
++        self.inner.import_bundle(b)
++    }
++    fn import_objects(&self, o: &[StixObject]) -> Result<ImportReport, StoreError> {
++        self.inner.import_objects(o)
++    }
++    fn delete(&self, id: &StixId) -> Result<bool, StoreError> {
++        self.inner.delete(id)
++    }
++    fn export_bundle(&self, id: StixId) -> Result<Bundle, StoreError> {
++        self.inner.export_bundle(id)
++    }
++}
++fn seeded_store() -> Result<Arc<CountedStore>, FixtureError> {
++    let mut objects = fixture();
++    for object in &mut objects {
++        object["created"] = json!("2026-01-01T00:00:00.000Z");
++        object["spec_version"] = json!("2.1");
++    }
++    let bundle = Bundle::parse_with_options(
++        &json!({"type":"bundle","id":id("bundle",10),"objects":objects}).to_string(),
++        &ParseOptions::default().allow_custom(true),
++    )?;
++    let store = Arc::new(CountedStore::default());
++    store.import_bundle(&bundle)?;
++    Ok(store)
++}
++fn config() -> Result<rsigma_runtime::enrichment::config::EnrichersFile, yaml_serde::Error> {
++    yaml_serde::from_str(
++        "enrichers:\n  - id: first\n    type: attack_detection\n    kind: detection\n    inject_field: attack\n  - id: second\n    type: attack_detection\n    kind: detection\n    inject_field: attack_copy\n",
++    )
++}
++fn event() -> rsigma_eval::EvaluationResult {
++    rsigma_eval::EvaluationResult {
++        header: rsigma_eval::RuleHeader {
++            rule_title: "prepared reference".into(),
++            rule_id: Some("rule-one".into()),
++            level: None,
++            tags: tags(&["attack.t1059.001"]),
++            custom_attributes: Arc::new(Default::default()),
++            enrichments: None,
++        },
++        body: rsigma_eval::ResultBody::Detection(rsigma_eval::DetectionBody {
++            matched_selections: vec!["selection".into()],
++            matched_fields: vec![],
++            event: Some(json!({"event_id":"original-event"})),
++        }),
++    }
++}
++#[tokio::test]
++async fn one_shared_preparation_no_alert_queries_and_failed_rebuild_retains_old_pipeline()
++-> Result<(), FixtureError> {
++    use rsigma_runtime::enrichment::config::{EnricherResources, build_enrichers_full};
++    let store = seeded_store()?;
++    let resources = || EnricherResources {
++        source_cache: None,
++        stix_store: Some(store.clone()),
++    };
++    let pipeline = build_enrichers_full(
++        config()?,
++        resources(),
++        Arc::new(rsigma_runtime::metrics::NoopMetrics),
++    )?;
++    assert_eq!(store.queries.load(Ordering::SeqCst), 1);
++    let mut first = vec![event()];
++    pipeline.run(&mut first).await;
++    let expected = first[0].header.enrichments.clone();
++    assert!(expected.is_some());
++    store.fail.store(true, Ordering::SeqCst);
++    let failed = build_enrichers_full(
++        config()?,
++        resources(),
++        Arc::new(rsigma_runtime::metrics::NoopMetrics),
++    );
++    assert!(failed.is_err());
++    let mut later = vec![event(); 64];
++    pipeline.run(&mut later).await;
++    assert_eq!(later.len(), 64);
++    assert!(
++        later
++            .iter()
++            .all(|event| event.header.enrichments == expected)
++    );
++    assert_eq!(store.queries.load(Ordering::SeqCst), 2);
++    Ok(())
++}
++#[test]
++fn store_cause_is_retained() {
++    use std::error::Error;
++    let store = CountedStore::default();
++    store.fail.store(true, Ordering::SeqCst);
++    let result = AttackCatalogue::from_store(&store);
++    assert!(matches!(
++        &result,
++        Err(AttackCatalogueError::Store(StoreError::LockPoisoned))
++    ));
++    if let Err(error) = result {
++        assert!(error.source().is_some_and(|cause| cause.is::<StoreError>()));
++    }
++}
++#[test]
++fn strategy_expansion_is_refused_before_large_reference_cloning() {
++    let mut objects = fixture();
++    let analytic = objects[2].clone();
++    let mut refs = Vec::new();
++    // Four thousand references exceed 256 KiB even with compact identity fields.
++    for n in 100..4100 {
++        let mut copy = analytic.clone();
++        copy["id"] = json!(id("x-mitre-analytic", n));
++        copy["external_references"][0]["external_id"] = json!(format!("AN{:04}", n + 3000));
++        refs.push(copy["id"].clone());
++        objects.push(copy);
++    }
++    objects[1]["x_mitre_analytic_refs"] = json!(refs);
++    let result = AttackCatalogue::from_objects(objects);
++    assert!(
++        matches!(&result, Err(AttackCatalogueError::Limit { .. })),
++        "expected expansion refusal, observed error {:?}",
++        result.as_ref().err()
++    );
++}
++#[test]
++fn malformed_properties_and_duplicate_stix_ids_refuse() {
++    for (index, field, value) in [
++        (1, "x_mitre_analytic_refs", json!("not-an-array")),
++        (2, "x_mitre_log_source_references", json!([{"name":"log"}])),
++        (1, "revoked", json!("false")),
++        (2, "modified", json!("yesterday")),
++    ] {
++        let mut objects = fixture();
++        objects[index][field] = value;
++        assert!(AttackCatalogue::from_objects(objects).is_err(), "{field}");
++    }
++    let mut objects = fixture();
++    objects.push(objects[0].clone());
++    assert!(matches!(
++        AttackCatalogue::from_objects(objects),
++        Err(AttackCatalogueError::DuplicateId { .. })
++    ));
++}
++
++#[test]
++fn absent_optional_telemetry_is_preserved_as_absent_not_invented()
++-> Result<(), AttackCatalogueError> {
++    let mut objects = fixture();
++    if let Some(analytic) = objects[2].as_object_mut() {
++        analytic.remove("x_mitre_log_source_references");
++        analytic.remove("x_mitre_mutable_elements");
++    }
++    let c = AttackCatalogue::from_objects(objects)?;
++    let details = c.document()["objects"]
++        .as_array()
++        .into_iter()
++        .flatten()
++        .find(|o| o["type"] == "x-mitre-analytic");
++    assert!(details.is_some());
++    assert!(details.is_some_and(|o| o.get("x_mitre_log_source_references").is_none()));
++    assert_eq!(
++        c.resolve(&tags(&["attack.t1059.001"]))?["techniques"][0]["strategies"][0]["analytics"][0]
++            ["external_id"],
++        "AN1252"
++    );
++    Ok(())
++}
++
++#[test]
++fn declared_log_source_requires_its_channel() {
++    let mut objects = fixture();
++    if let Some(source) = objects[2]["x_mitre_log_source_references"][0].as_object_mut() {
++        source.remove("channel");
++    }
++    assert!(AttackCatalogue::from_objects(objects).is_err());
++}
 diff --git a/crates/rsigma-runtime/tests/selective_reload.rs b/crates/rsigma-runtime/tests/selective_reload.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..e9c28785584b3ded28dd0a01d56cdacff0dadfe4
@@ -46135,11 +47863,207 @@ index 0000000000000000000000000000000000000000..40aba7004512e1856f44e59c487fd302
 +    }
 +    Ok(())
 +}
+diff --git a/crates/rstix/src/model/bundle.rs b/crates/rstix/src/model/bundle.rs
+index 2e0a4a1ca9f92c11b98047caf902f5c8ede5d71b..275f9a5954e14558eac0e3fbcf9701da81c661a4 100644
+--- a/crates/rstix/src/model/bundle.rs
++++ b/crates/rstix/src/model/bundle.rs
+@@ -223,6 +223,41 @@ impl Bundle {
+         }
+     }
+ 
++    /// Select source objects with their side properties and parsing policies.
++    /// Duplicate requested IDs are retained once, in first-requested order.
++    ///
++    /// # Errors
++    /// Returns [`ModelError::BundleReferenceMissing`] for an unknown ID rather
++    /// than silently omitting a requested object. References are not revalidated.
++    pub fn select_objects(
++        &self,
++        id: StixId,
++        object_ids: impl IntoIterator<Item = StixId>,
++    ) -> Result<Self, ModelError> {
++        let mut objects = Vec::new();
++        let mut properties = HashMap::new();
++        let mut seen = HashSet::new();
++        for object_id in object_ids {
++            if !seen.insert(object_id.clone()) {
++                continue;
++            }
++            let object =
++                self.get(&object_id)
++                    .ok_or_else(|| ModelError::BundleReferenceMissing {
++                        ref_id: object_id.as_str().to_owned(),
++                    })?;
++            objects.push(object.clone());
++            if let Some(extra) = self.extra_properties(&object_id) {
++                properties.insert(object_id.as_str().to_owned(), extra.clone());
++            }
++        }
++        let mut selected = Self::from_objects(id, objects);
++        selected.extra_properties = properties;
++        selected.allow_custom = self.allow_custom;
++        selected.exempt_predefined_tlp_marking_refs = self.exempt_predefined_tlp_marking_refs;
++        Ok(selected)
++    }
++
+     fn custom_object_in_bundle(&self, id: &StixId) -> bool {
+         self.get(id)
+             .is_some_and(|object| matches!(object, StixObject::Custom(_)))
+diff --git a/crates/rstix/src/store/error.rs b/crates/rstix/src/store/error.rs
+index b12f1349201e499b0c069197dbe2c5f449c57bf8..eab98d05b1c9ad6c371207d4efcadd07d221805a 100644
+--- a/crates/rstix/src/store/error.rs
++++ b/crates/rstix/src/store/error.rs
+@@ -7,6 +7,12 @@ use std::path::Path;
+ #[non_exhaustive]
+ #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+ pub enum StoreError {
++    /// A custom object's raw payload cannot hold its retained properties.
++    #[error("custom STIX object {object_id} must have an object payload")]
++    InvalidCustomObject {
++        /// Identifier of the malformed object.
++        object_id: String,
++    },
+     /// Internal lock poisoned.
+     #[error("store lock poisoned")]
+     LockPoisoned,
+diff --git a/crates/rstix/src/store/fs.rs b/crates/rstix/src/store/fs.rs
+index 822ca453abfeaad687dd25e2801374ce94761ba8..b2c67a5df50bec2f5bfb936bfc8bc7b6b8eefbe6 100644
+--- a/crates/rstix/src/store/fs.rs
++++ b/crates/rstix/src/store/fs.rs
+@@ -105,8 +105,9 @@ impl FsStore {
+             let envelope: StoredEnvelope =
+                 serde_json::from_str(&contents).map_err(|err| StoreError::Json(err.to_string()))?;
+             for value in envelope.versions {
+-                let (object, _extra) = deserialize_stix_object_from_value(value, parse_options)
++                let (mut object, extra) = deserialize_stix_object_from_value(value, parse_options)
+                     .map_err(|err| StoreError::Json(err.to_string()))?;
++                super::retain_custom_properties(&mut object, &extra)?;
+                 memory.upsert(&object)?;
+             }
+         }
+diff --git a/crates/rstix/src/store/memory.rs b/crates/rstix/src/store/memory.rs
+index 88607807d0b067657d808c91e0a556bcf950db29..9cb5e699a682078294de7c6715b9e168ca18bfcb 100644
+--- a/crates/rstix/src/store/memory.rs
++++ b/crates/rstix/src/store/memory.rs
+@@ -1,5 +1,6 @@
+ //! In-memory STIX object store.
+ 
++use std::borrow::Cow;
+ use std::collections::{HashMap, HashSet};
+ use std::sync::RwLock;
+ 
+@@ -303,25 +304,21 @@ impl StixStore for MemoryStore {
+             .iter()
+             .map(|object| object.id().clone())
+             .collect();
+-        let mut report = self.import_objects(bundle.objects())?;
++        let objects = bundle.objects().iter().map(|object| {
++            let Some(properties) = bundle.extra_properties(object.id()) else {
++                return Ok(Cow::Borrowed(object));
++            };
++            let mut retained = object.clone();
++            super::retain_custom_properties(&mut retained, properties)?;
++            Ok(Cow::Owned(retained))
++        });
++        let mut report = import_iter(self, objects)?;
+         report.unresolved_references = audit_unresolved_refs(self, &source_ids)?;
+         Ok(report)
+     }
+ 
+     fn import_objects(&self, objects: &[StixObject]) -> Result<ImportReport, StoreError> {
+-        let mut report = ImportReport::default();
+-        for object in objects {
+-            let existed = self.get(object.id())?.is_some();
+-            match upsert_tracked(self, object)? {
+-                UpsertOutcome::Added => report.objects_added += 1,
+-                UpsertOutcome::Updated => report.objects_updated += 1,
+-                UpsertOutcome::Deduplicated => report.objects_deduplicated += 1,
+-                UpsertOutcome::Unchanged if existed => report.objects_deduplicated += 1,
+-                UpsertOutcome::Unchanged => report.objects_added += 1,
+-            }
+-        }
+-        report.fingerprint_conflicts = collect_fingerprint_conflicts(self)?;
+-        Ok(report)
++        import_iter(self, objects.iter().map(|object| Ok(Cow::Borrowed(object))))
+     }
+ 
+     fn delete(&self, id: &StixId) -> Result<bool, StoreError> {
+@@ -333,6 +330,26 @@ impl StixStore for MemoryStore {
+     }
+ }
+ 
++fn import_iter<'a>(
++    store: &MemoryStore,
++    objects: impl Iterator<Item = Result<Cow<'a, StixObject>, StoreError>>,
++) -> Result<ImportReport, StoreError> {
++    let mut report = ImportReport::default();
++    for object in objects {
++        let object = object?;
++        let existed = store.get(object.id())?.is_some();
++        match upsert_tracked(store, &object)? {
++            UpsertOutcome::Added => report.objects_added += 1,
++            UpsertOutcome::Updated => report.objects_updated += 1,
++            UpsertOutcome::Deduplicated => report.objects_deduplicated += 1,
++            UpsertOutcome::Unchanged if existed => report.objects_deduplicated += 1,
++            UpsertOutcome::Unchanged => report.objects_added += 1,
++        }
++    }
++    report.fingerprint_conflicts = collect_fingerprint_conflicts(store)?;
++    Ok(report)
++}
++
+ enum UpsertOutcome {
+     Added,
+     Updated,
 diff --git a/crates/rstix/src/store/mod.rs b/crates/rstix/src/store/mod.rs
-index 0da6c821ca0dde3a056a3c7d957cd28e4025008a..3bf4ad472d604e05b3c8f1053aceebabd9eeccd6 100644
+index 0da6c821ca0dde3a056a3c7d957cd28e4025008a..5fa9b4116485ba3c428cad1e2e1383cfa33945d8 100644
 --- a/crates/rstix/src/store/mod.rs
 +++ b/crates/rstix/src/store/mod.rs
-@@ -58,6 +58,15 @@ pub struct QueryResult {
+@@ -16,6 +16,43 @@ use crate::model::Bundle;
+ use crate::model::ref_paths::collect_ref_paths;
+ use crate::model::stix_object::StixObject;
+ 
++// Bundle parsing holds top-level x_* properties beside the typed objects.
++// Store values must own these properties so queries and disk roundtrips retain
++// MITRE references, flags and guidance. Hoisted non-x_* extension properties
++// have separate wire semantics and are outside this restoration.
++fn retain_custom_properties(
++    object: &mut StixObject,
++    properties: &std::collections::BTreeMap<String, serde_json::Value>,
++) -> Result<(), StoreError> {
++    use crate::model::meta::MetaObject;
++    let properties = properties
++        .iter()
++        .filter(|(key, _)| key.starts_with("x_"))
++        .map(|(key, value)| (key.clone(), value.clone()));
++    match object {
++        StixObject::Sdo(inner) => inner.common_props_mut().extra.extend(properties),
++        StixObject::Sro(inner) => inner.common_props_mut().extra.extend(properties),
++        StixObject::Sco(inner) => inner.common_props_mut().extra.extend(properties),
++        StixObject::Meta(MetaObject::MarkingDefinition(inner)) => inner.extra.extend(properties),
++        StixObject::Meta(MetaObject::ExtensionDefinition(inner)) => {
++            inner.common.extra.extend(properties)
++        }
++        StixObject::Meta(MetaObject::LanguageContent(inner)) => {
++            inner.common.extra.extend(properties)
++        }
++        StixObject::Custom(inner) => {
++            let map = inner
++                .raw
++                .as_object_mut()
++                .ok_or_else(|| StoreError::InvalidCustomObject {
++                    object_id: inner.id.as_str().to_owned(),
++                })?;
++            map.extend(properties);
++        }
++    }
++    Ok(())
++}
++
+ /// Cross-producer SCO fingerprint collision.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct FingerprintConflict {
+@@ -58,6 +95,15 @@ pub struct QueryResult {
      pub next_cursor: Option<QueryCursor>,
  }
  
@@ -46155,7 +48079,7 @@ index 0da6c821ca0dde3a056a3c7d957cd28e4025008a..3bf4ad472d604e05b3c8f1053aceebab
  /// Typed store query parameters.
  #[derive(Clone, Debug, Default, PartialEq, Eq)]
  pub struct StixQuery {
-@@ -71,6 +80,8 @@ pub struct StixQuery {
+@@ -71,6 +117,8 @@ pub struct StixQuery {
      pub labels_include: Option<Vec<String>>,
      /// Case-insensitive substring match against indexed searchable text.
      pub text_search: Option<String>,
@@ -46164,7 +48088,7 @@ index 0da6c821ca0dde3a056a3c7d957cd28e4025008a..3bf4ad472d604e05b3c8f1053aceebab
      /// Maximum number of results.
      pub max_results: Option<usize>,
      /// Pagination cursor.
-@@ -113,6 +124,19 @@ impl StixQuery {
+@@ -113,6 +161,19 @@ impl StixQuery {
          self
      }
  
@@ -46387,6 +48311,156 @@ index 0000000000000000000000000000000000000000..2169a0a0cd358150ed162452c5395d52
 +        "x-reference--00000005-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 +    );
 +    Ok(())
++}
+diff --git a/crates/rstix/tests/store_properties.rs b/crates/rstix/tests/store_properties.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..58ea51a104df6e35e94a071502fcc9a8740bf5d0
+--- /dev/null
++++ b/crates/rstix/tests/store_properties.rs
+@@ -0,0 +1,144 @@
++//! Store imports and disk reloads retain top-level x_* custom properties.
++#![cfg(all(feature = "store", feature = "serde"))]
++use rstix::model::{Bundle, ParseOptions};
++use rstix::store::{MemoryStore, StixStore};
++use serde_json::{Value, json};
++
++#[derive(Debug, thiserror::Error)]
++enum TestError {
++    #[error(transparent)]
++    Parse(#[from] rstix::ParseError),
++    #[error(transparent)]
++    Model(#[from] rstix::model::ModelError),
++    #[error(transparent)]
++    Store(#[from] rstix::store::StoreError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Io(#[from] std::io::Error),
++    #[error("expected stored SCO")]
++    MissingSco,
++}
++fn fixture() -> Result<Bundle, TestError> {
++    let mut values = vec![
++        json!({"type":"attack-pattern","id":"attack-pattern--00000000-0000-4000-8000-000000000001","name":"fixture", "x_mitre_deprecated":true}),
++        json!({"type":"x-mitre-analytic","id":"x-mitre-analytic--00000000-0000-4000-8000-000000000002","name":"fixture", "x_mitre_platforms":["Windows"], "x_mitre_log_source_references":[{"name":"PowerShell","channel":"4104"}]}),
++        json!({"type":"relationship","id":"relationship--00000000-0000-4000-8000-000000000003","relationship_type":"related-to","source_ref":"attack-pattern--00000000-0000-4000-8000-000000000001","target_ref":"x-mitre-analytic--00000000-0000-4000-8000-000000000002"}),
++        json!({"type":"ipv4-addr","id":"ipv4-addr--00000000-0000-4000-8000-000000000004","value":"192.0.2.1"}),
++        json!({"type":"marking-definition","id":"marking-definition--00000000-0000-4000-8000-000000000005","definition_type":"statement","definition":{"statement":"Synthetic fixture"}}),
++    ];
++    for (index, value) in values.iter_mut().enumerate() {
++        value["spec_version"] = json!("2.1");
++        if value["type"] != "ipv4-addr" {
++            value["created"] = json!("2026-01-01T00:00:00.000Z");
++            if value["type"] != "marking-definition" {
++                value["modified"] = json!("2026-01-01T00:00:00.000Z");
++            }
++        }
++        value["x_fixture"] = json!({"index":index,"nested":[false,null,"exact"]});
++    }
++    Ok(Bundle::parse_with_options(
++        &json!({"type":"bundle","id":"bundle--00000000-0000-4000-8000-000000000010","objects":values}).to_string(),
++        &ParseOptions::default().allow_custom(true),
++    )?)
++}
++fn check_values(store: &dyn StixStore, bundle: &Bundle) -> Result<(), TestError> {
++    for original in bundle.objects() {
++        let stored = store.get(original.id())?;
++        assert!(stored.is_some());
++        let value = serde_json::to_value(stored)?;
++        if let Some(extra) = bundle.extra_properties(original.id()) {
++            for (key, expected) in extra {
++                if key.starts_with("x_") {
++                    assert_eq!(value.get(key), Some(expected), "{} {key}", original.id());
++                }
++            }
++        }
++    }
++    Ok(())
++}
++fn check(store: &dyn StixStore, bundle: &Bundle) -> Result<(), TestError> {
++    check_values(store, bundle)?;
++    let exported: Value = serde_json::to_value(store.export_bundle(bundle.id().clone())?)?;
++    assert_eq!(exported["objects"].as_array().map(Vec::len), Some(5));
++    let parsed = Bundle::parse_with_options(
++        &exported.to_string(),
++        &ParseOptions::default().allow_custom(true),
++    )?;
++    let imported = MemoryStore::new();
++    imported.import_bundle(&parsed)?;
++    check_values(&imported, bundle)
++}
++#[test]
++fn memory_import_preserves_custom_properties() -> Result<(), TestError> {
++    let bundle = fixture()?;
++    let store = MemoryStore::new();
++    store.import_bundle(&bundle)?;
++    check(&store, &bundle)
++}
++#[test]
++fn bundle_selection_preserves_side_properties_and_refuses_unknown_ids() -> Result<(), TestError> {
++    let bundle = fixture()?;
++    let id = bundle.objects()[1].id().clone();
++    let selected = bundle.select_objects(bundle.id().clone(), [id.clone(), id.clone()])?;
++    assert_eq!(selected.objects().len(), 1);
++    assert_eq!(selected.extra_properties(&id), bundle.extra_properties(&id));
++    assert!(matches!(
++        bundle.select_objects(bundle.id().clone(), [bundle.id().clone()]),
++        Err(rstix::model::ModelError::BundleReferenceMissing { .. })
++    ));
++    Ok(())
++}
++#[test]
++fn custom_updates_preserve_sco_identity_and_fingerprint() -> Result<(), TestError> {
++    let bundle = fixture()?;
++    let store = MemoryStore::new();
++    assert_eq!(store.import_bundle(&bundle)?.objects_added, 5);
++    let same = store.import_bundle(&bundle)?;
++    assert_eq!(same.objects_deduplicated, 5);
++    assert_eq!(same.objects_updated, 0);
++    let sco_id = bundle.objects()[3].id();
++    let before = store.get_sco(sco_id)?.ok_or(TestError::MissingSco)?;
++    assert!(before.computed_fingerprint_id.is_some());
++    let mut changed = serde_json::to_value(&bundle)?;
++    changed["objects"][3]["x_fixture"]["index"] = json!(999);
++    let changed = Bundle::parse_with_options(
++        &changed.to_string(),
++        &ParseOptions::default().allow_custom(true),
++    )?;
++    let report = store.import_bundle(&changed)?;
++    assert_eq!(report.objects_updated, 1);
++    assert_eq!(report.objects_deduplicated, 4);
++    let after = store.get_sco(sco_id)?.ok_or(TestError::MissingSco)?;
++    assert_eq!(after.asserted_id, before.asserted_id);
++    assert_eq!(
++        after.computed_fingerprint_id,
++        before.computed_fingerprint_id
++    );
++    check(&store, &changed)
++}
++#[cfg(feature = "store-fs")]
++struct TempRoot(std::path::PathBuf);
++#[cfg(feature = "store-fs")]
++impl Drop for TempRoot {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++#[cfg(feature = "store-fs")]
++#[test]
++fn filesystem_import_reopen_and_reload_preserve_custom_properties() -> Result<(), TestError> {
++    let bundle = fixture()?;
++    let root =
++        TempRoot(std::env::temp_dir().join(format!("rstix-properties-{}", uuid::Uuid::new_v4())));
++    std::fs::create_dir(&root.0)?;
++    let options = ParseOptions::default().allow_custom(true);
++    let store = rstix::store::FsStore::open_with_parse_options(&root.0, options.clone())?;
++    store.import_bundle(&bundle)?;
++    check(&store, &bundle)?;
++    drop(store);
++    let reopened = rstix::store::FsStore::open_with_parse_options(&root.0, options)?;
++    check(&reopened, &bundle)?;
++    reopened.reload_from_disk()?;
++    check(&reopened, &bundle)
 +}
 diff --git a/docs/content/cli/engine/daemon.md b/docs/content/cli/engine/daemon.md
 index e4d9f546041fe0ac7693127901cb3a4722b7bd72..89f93287a155d2c7fd57f43d0905aaea986dc7ed 100644
