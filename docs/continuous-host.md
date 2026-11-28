@@ -151,7 +151,8 @@ installed by the adapter.
 Create the spool with `Controller::create_bound` and the original executor's
 `installation_pin()`. The host binds its custody, deployment and immutable source
 before preparation. For a quiescent change use `Controller::handover` with the
-committed cursor, both installation pins and the successor history. A source-only
+committed cursor, original pin, installed successor and rule-derived history.
+The successor validates its actual next interval before cutover. A source-only
 change can preserve the rule revision. The original LO ledger, deployment, frozen
 source and receipt store remain in custody after cutover.
 
@@ -161,6 +162,11 @@ authorization. For a single unpublished forward interval with no recoverable
 stage, `Controller::replay_forward` admits a separate read against the same
 frozen source under a freshly installed executor. Its single commit retains the
 old work, original preparation or uncertainty, new work and approval identity.
+If a confirmed read lost its rows, the linked proof retains the complete
+original provider receipt and result digest. An unbound legacy spool with one
+prepared row can bind only after authenticating that exact original task in its
+retained custody. A legacy row lacking preparation cannot acquire a source pin
+through that migration.
 Started or uncertain publication stays with the original output. The installation
 owns immutable source retention, policy and scheduler history.
 
