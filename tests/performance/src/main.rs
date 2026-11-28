@@ -214,28 +214,31 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_count_keeps_observed_scalar_guard() -> Result<(), Error> {
-        let input: Request = serde_json::from_value(serde_json::json!({
-            "rules": "title: typed count\nlogsource: {category: test}\ndetection:\n  s: {E|contains: attack}\n  condition: s\n",
-            "scalar_schema": {"E": "String"},
-            "pipelines": ["name: count\ntransformations:\n  - type: set_state\n    key: query_expression_template\n    val: SELECT countIf({query}) AS matches FROM {table}\n"],
-            "options": {}, "format": "default", "warmups": 0, "repeats": 1
-        }))?;
-        let (output, settings) = convert(&input)?;
-        let sql = output
-            .queries
-            .first()
-            .and_then(|q| q.queries.first())
-            .ok_or(Error::Empty)?;
-        assert!(sql.starts_with("SELECT countIf("));
-        assert!(sql.contains("RSigma: scalar source schema changed"));
-        assert!(sql.contains(" AS matches FROM "));
-        assert!(!sql.contains("__rsigma_float"));
-        assert!(
-            settings
-                .iter()
-                .any(|(key, value)| key == "precise_float_parsing" && value == "1")
-        );
+    fn count_pipelines_keep_the_guarded_predicate_and_settings() -> Result<(), Error> {
+        for (pipeline, prefix) in [
+            (include_str!("../detection-count.yml"), "SELECT countIf("),
+            (
+                include_str!("../detection-count-filtered.yml"),
+                "SELECT count() AS matches FROM security_events WHERE (",
+            ),
+        ] {
+            let input = pipeline_request(vec![pipeline.into()])?;
+            let (output, settings) = convert(&input)?;
+            let sql = output
+                .queries
+                .first()
+                .and_then(|q| q.queries.first())
+                .ok_or(Error::Empty)?;
+            assert!(sql.starts_with(prefix));
+            assert!(sql.contains("RSigma: scalar source schema changed"));
+            assert!(sql.contains(" AS matches FROM "));
+            assert!(!sql.contains("__rsigma_float"));
+            assert!(
+                settings
+                    .iter()
+                    .any(|(key, value)| key == "precise_float_parsing" && value == "1")
+            );
+        }
         Ok(())
     }
 

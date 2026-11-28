@@ -448,8 +448,15 @@ For a full scan with one detection and a scalar match count,
 the [count pipeline](../tests/performance/detection-count.yml) renders
 `SELECT countIf({query}) AS matches FROM {table}`. From the repository root,
 pass `-p tests/performance/detection-count.yml` to `rsigma backend convert -t clickhouse`.
-Keep selective index or source-pruning predicates in `WHERE`. Use the ordinary
-event query when the consumer needs matching identities or payloads.
+When a detection predicate can skip Iceberg files or Parquet row groups, use
+the [filtered-count pipeline](../tests/performance/detection-count-filtered.yml)
+to generate `SELECT count() AS matches FROM {table} WHERE ({query})`. For
+example, an integration that supplies the observed integer type can prune a
+clustered range. Check the generated predicate against the target snapshot
+using query-log counters such as `ParquetReadRowGroups`. A generic numeric
+predicate can scan every row group even on a sorted field. Both pipelines
+return one count, including zero.
+Use the ordinary event query for matching identities or payloads.
 
 Placeholders are expanded once, only from the original template. Braces inside
 inserted predicates, identifiers and metadata remain data. Put supported

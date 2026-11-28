@@ -1,0 +1,5 @@
+name: filtered_count
+transformations:
+  - type: set_state
+    key: query_expression_template
+    val: SELECT count() AS matches FROM {table} WHERE ({query})
