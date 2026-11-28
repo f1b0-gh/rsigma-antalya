@@ -23,6 +23,12 @@ pub enum Error {
     Arguments(&'static str),
     #[error("unknown or duplicate argument: {0}")]
     UnknownArgument(String),
+    #[error("cannot read fixture directory {path}: {source}")]
+    FixturesDirectory {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("filter matched no cases")]
     NoCases,
     #[error("output directory already exists: {0}")]

@@ -79,7 +79,15 @@ fn select() -> String {
 
 pub fn load_cases() -> Result<Vec<Case>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
-    let mut paths = std::fs::read_dir(root)?
+    load_cases_from(&root)
+}
+
+pub fn load_cases_from(root: &Path) -> Result<Vec<Case>> {
+    let mut paths = std::fs::read_dir(root)
+        .map_err(|source| Error::FixturesDirectory {
+            path: root.to_path_buf(),
+            source,
+        })?
         .map(|e| e.map(|v| v.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
     paths.retain(|p| p.extension().is_some_and(|x| x == "json"));

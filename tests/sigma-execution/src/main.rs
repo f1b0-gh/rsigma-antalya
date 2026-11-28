@@ -18,6 +18,7 @@ fn main() {
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut live = false;
+    let mut fixtures = None;
     let mut output = None;
     let mut filter = None;
     let mut profile_filter = None;
@@ -29,6 +30,12 @@ fn run() -> Result<()> {
                 output = Some(std::path::PathBuf::from(
                     args.next()
                         .ok_or(Error::Arguments("missing output directory"))?,
+                ))
+            }
+            "--fixtures" if fixtures.is_none() => {
+                fixtures = Some(std::path::PathBuf::from(
+                    args.next()
+                        .ok_or(Error::Arguments("missing fixture directory"))?,
                 ))
             }
             "--filter" if filter.is_none() => {
@@ -51,9 +58,13 @@ fn run() -> Result<()> {
         }
     }
     let out = output.ok_or(Error::Arguments(
-        "use --output NEW_DIRECTORY [--engine] [--filter ID_SUBSTRING] [--profile NAME] [--shard INDEX/COUNT]",
+        "use --output NEW_DIRECTORY [--fixtures DIRECTORY] [--engine] [--filter ID_SUBSTRING] [--profile NAME] [--shard INDEX/COUNT]",
     ))?;
-    let cases = load_cases()?
+    let inputs = match fixtures {
+        Some(path) => fixture::load_cases_from(&path)?,
+        None => load_cases()?,
+    };
+    let cases = inputs
         .into_iter()
         .enumerate()
         .filter(|(ordinal, _)| shard.is_none_or(|s| s.contains(*ordinal)))
