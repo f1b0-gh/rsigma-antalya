@@ -25,6 +25,7 @@ RULE = "49f487da-7466-4025-9ee0-55ac847e418c"
 MANAGER = "00000000-0000-0000-0000-000000000001"
 HUMAN = "00000000-0000-0000-0000-000000000002"
 SCOPE = ["alice", "fixture", "zeek"]
+TOOL_ROLES = ("normalizr", "store", "live", "native")
 
 
 def sha(data):
@@ -71,7 +72,7 @@ class Campaign:
         self.stage = f"{engine} {action} {name}".strip()
         if engine == "native":
             return json.loads(
-                run(self.args.native, action, self.root, *([package_sha256] if package_sha256 else []))
+                run(self.tools["native"], action, self.root, *([package_sha256] if package_sha256 else []))
             )
         activation = self.report["activations"].get(name)
         request = {
@@ -85,7 +86,7 @@ class Campaign:
         response = self.root / "response.json"
         response.unlink(missing_ok=True)
         result = subprocess.run(
-            [self.args.live, "--exact", "lifecycle::governed_lifecycle", "--ignored", "--nocapture"],
+            [self.tools["live"], "--exact", "lifecycle::governed_lifecycle", "--ignored", "--nocapture"],
             check=False,
             capture_output=True,
         )
@@ -111,16 +112,20 @@ class Campaign:
         }
         route_file = save(self.root / "routes.json", routes)
         self.report["route_config"] = routes
+        input_path = (HERE / "conn.json").resolve(strict=True)
+        source_name = f"file:{input_path}"
+        input_sha256 = sha(input_path.read_bytes())
+        self.report["normalization_input"] = {"source": source_name, "input_sha256": input_sha256}
         batch = None
         for site in ("paris", "lyon"):
             self.stage = "normalize and verify " + site
             route = "collector-" + site
             out = artifact_root / site
             run(
-                self.args.normalizr,
+                self.tools["normalizr"],
                 "normalize",
                 "--input",
-                HERE / "conn.json",
+                input_path,
                 "--format",
                 "zeek-conn",
                 "--output",
@@ -133,13 +138,19 @@ class Campaign:
             )
             (receipt_path,) = out.glob("[0-9a-f]" * 64 + "/receipt.json")
             obj = receipt_path.parent
-            run(self.args.normalizr, "verify", "--object", obj)
+            run(self.tools["normalizr"], "verify", "--object", obj)
             receipt = json.loads(receipt_path.read_bytes())
             raw = receipt["evidence"]["raw_receipt_id"]
-            run(self.args.normalizr, "verify-raw", "--output", out, "--raw-id", raw)
+            run(self.tools["normalizr"], "verify-raw", "--output", out, "--raw-id", raw)
+            raw_bytes = (out / ".raw" / raw / "receipt.json").read_bytes()
+            raw_receipt = json.loads(raw_bytes)
             require(
-                receipt["input_sha256"] == sha((HERE / "conn.json").read_bytes())
-                and receipt["schema_id"] == "normalizr.windows-zeek/4"
+                all(r["input_sha256"] == input_sha256 and r["source"] == source_name
+                    for r in (receipt, raw_receipt)),
+                f"{site} normalization input differs from the captured source",
+            )
+            require(
+                receipt["schema_id"] == "normalizr.windows-zeek/4"
                 and (receipt["execution_mode"], receipt["engine"]) == ("audit", "polars")
                 and (receipt["records"], receipt["accepted"]) == (3, 3)
                 and (receipt["site"]["site"], receipt["site"]["route"]) == (site, route),
@@ -222,8 +233,8 @@ class Campaign:
                 "projection": projected["receipt"],
                 "normalized_rows": rows,
                 "occurrences": journal,
-                "raw_receipt": json.loads((out / ".raw" / raw / "receipt.json").read_bytes()),
-                "raw_receipt_sha256": sha((out / ".raw" / raw / "receipt.json").read_bytes()),
+                "raw_receipt": raw_receipt,
+                "raw_receipt_sha256": sha(raw_bytes),
             }
         require(self.sites["paris"] != self.sites["lyon"], "route collision")
         save(self.root / "batch.json", batch)
@@ -303,7 +314,7 @@ class Campaign:
     def store(self, *command, actor=MANAGER, refusal=None, raw=False):
         self.stage = "Lookout " + command[0]
         result = subprocess.run(
-            [self.args.store, *[str(v) for v in command]],
+            [self.tools["store"], *[str(v) for v in command]],
             check=False,
             capture_output=True,
             env=dict(os.environ, LOOKOUT_REGISTRY_ACTOR=actor, TOKIO_WORKER_THREADS="1"),
@@ -629,7 +640,25 @@ class Campaign:
         )
         return draft, path
 
+    def capture_tools(self):
+        self.stage = "capture executables"
+        directory = self.root / "tools"
+        directory.mkdir(mode=0o700)
+        self.tools = {}
+        self.report["binary_sources"] = {}
+        self.report["binaries"] = {}
+        for role in TOOL_ROLES:
+            source = getattr(self.args, role)
+            snapshot = directory / role
+            shutil.copy(source, snapshot)
+            snapshot.chmod(snapshot.stat().st_mode & 0o555)
+            with snapshot.open("rb") as executable:
+                self.report["binaries"][role] = hashlib.file_digest(executable, "sha256").hexdigest()
+            self.report["binary_sources"][role] = str(source)
+            self.tools[role] = snapshot
+
     def run(self):
+        self.capture_tools()
         self.store("migrate")
         run(
             "docker",
@@ -653,11 +682,7 @@ class Campaign:
         binding = self.worker("bindings")
         binding["native"] = self.worker("bindings", engine="native")
         self.report["sql_source"] = binding["source"]
-        binaries = {}
-        for tool in ("normalizr", "live", "store", "native"):
-            with getattr(self.args, tool).open("rb") as executable:
-                binaries[tool] = hashlib.file_digest(executable, "sha256").hexdigest()
-        self.report["binaries"] = binaries
+        binaries = self.report["binaries"]
         compiler = binaries["live"]
         schema = self.report["inputs"]["paris"]["source"]["schema_sha256"]
         save(self.root / "compiler-bytes.json", list(bytes.fromhex(compiler)))
@@ -694,7 +719,7 @@ class Campaign:
         )
         self.commit = run("git", "-C", repo, "rev-parse", "HEAD").decode().strip()
         self.report["rule_commit"] = self.commit
-        self.report["rule_sha256"] = sha((HERE / "udp.yml").read_bytes())
+        self.report["rule_sha256"] = sha(run("git", "-C", repo, "cat-file", "blob", f"{self.commit}:udp.yml"))
         previous = None
         for n, (engine, mode) in enumerate(
             [("native", "observe"), ("sql", "observe"), ("native", "enforce"), ("sql", "enforce")], 1
@@ -912,7 +937,9 @@ def launch(args, stack):
             args.runtime_target,
         )
     child = [sys.executable, Path(__file__).resolve(), "--inside", "--destination", args.destination]
-    for key in ("normalizr", "store", "live", "native", "scratch_root", "evidence"):
+    for key in TOOL_ROLES:
+        child.extend(["--" + key, getattr(args, key).absolute()])
+    for key in ("scratch_root", "evidence"):
         child.extend(["--" + key.replace("_", "-"), getattr(args, key).resolve(strict=key != "evidence")])
     return subprocess.call(
         [
@@ -935,7 +962,7 @@ def main():
     parser.add_argument(
         "--evidence", type=Path, required=True, help="new JSON report outside private scratch"
     )
-    for key in ("normalizr", "store", "live", "native"):
+    for key in TOOL_ROLES:
         parser.add_argument(
             "--" + key, type=Path, help="use an existing executable from the qualified checkout"
         )
