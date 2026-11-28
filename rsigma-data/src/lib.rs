@@ -20,6 +20,8 @@ pub use contract::{Contract, Field, ScalarType, SourceKind};
 pub use qualification::{Issue, Qualification, Report, RuleReport, qualify, qualify_events};
 pub use shape::Shape;
 pub use sql::SqlProjection;
+#[cfg(feature = "original-stream")]
+pub use value::FieldObservation;
 pub use value::{CanonicalEvent, Cell, TypedValue};
 
 #[derive(Debug, thiserror::Error)]

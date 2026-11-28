@@ -73,60 +73,128 @@ fn cells_json(fields: &BTreeMap<String, Cell>) -> Value {
             .collect(),
     )
 }
+#[cfg(feature = "original-stream")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldObservation {
+    Present,
+    Missing,
+    Null,
+    InvalidType,
+}
+
+fn event_json(bytes: &[u8]) -> Result<Value> {
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err(Error::Limit);
+    }
+    parse_raw(serde_json::from_slice(bytes)?, 0)
+}
+
+fn check_event(event: &Value) -> Result<()> {
+    if !event.is_object() {
+        return Err(Error::Event);
+    }
+    let mut budget = 0;
+    measure(event, 0, &mut budget)
+}
+
+fn mapped_value<'a>(event: &'a Value, field: &Field, name: &str) -> Result<Option<&'a Value>> {
+    let mut value = Some(event);
+    for part in &field.path {
+        value = match value {
+            Some(Value::Object(map)) => map.get(part),
+            None | Some(Value::Null) => return Ok(None),
+            _ => {
+                return Err(Error::Value {
+                    field: name.to_owned(),
+                });
+            }
+        };
+    }
+    Ok(value)
+}
+
 impl Contract {
     /// Parse original JSON numbers without first rounding oversized integers or
     /// using a lossy float parser. Prefer this entry point for ingestion bytes.
     pub fn project_json(&self, bytes: &[u8]) -> Result<CanonicalEvent> {
-        if bytes.len() > 4 * 1024 * 1024 {
-            return Err(Error::Limit);
-        }
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        self.project(&parse_raw(raw, 0)?)
+        self.project(&event_json(bytes)?)
     }
 
     /// Project already parsed input. No string/number coercion or array flattening.
     pub fn project(&self, event: &Value) -> Result<CanonicalEvent> {
-        if !event.is_object() {
-            return Err(Error::Event);
-        }
-        let mut budget = 0;
-        measure(event, 0, &mut budget)?;
+        check_event(event)?;
         let mut fields = BTreeMap::new();
-        let mut projected_budget = 0;
-        for (name, f) in self.fields() {
-            let bad = || Error::Value {
-                field: name.clone(),
-            };
-            let mut value = Some(event);
-            for part in &f.path {
-                value = match value {
-                    Some(Value::Object(map)) => map.get(part),
-                    None | Some(Value::Null) => None,
-                    _ => return Err(bad()),
-                };
-            }
-            let cell = if self.nested_storage() {
-                if let Some(v) = value {
-                    measure(v, 0, &mut projected_budget)?;
-                }
-                crate::shape::project_cell(value, f.into(), name, &mut projected_budget)?
-            } else {
-                match value {
-                    None if f.optional => Cell::Missing,
-                    Some(Value::Null) if f.nullable => Cell::Null,
-                    None | Some(Value::Null) => return Err(bad()),
-                    Some(v) => {
-                        measure(v, 0, &mut projected_budget)?;
-                        Cell::Value(typed(v, f).ok_or_else(bad)?)
-                    }
-                }
-            };
-            fields.insert(name.clone(), cell);
+        let mut budget = 0;
+        for (name, field) in self.fields() {
+            let value = mapped_value(event, field, name)?;
+            fields.insert(
+                name.clone(),
+                self.project_field(value, field, name, &mut budget)?,
+            );
         }
         Ok(CanonicalEvent {
             contract_id: self.id(),
             fields,
         })
+    }
+
+    /// Describe each top-level Sigma mapping, including optional or required absent and null
+    /// values. A field with a malformed parent or incompatible nested value is invalid.
+    /// Document, numeric parsing and total projection budget errors apply to the whole report.
+    #[cfg(feature = "original-stream")]
+    pub fn observe_json(&self, bytes: &[u8]) -> Result<BTreeMap<String, FieldObservation>> {
+        let event = event_json(bytes)?;
+        check_event(&event)?;
+        let mut fields = BTreeMap::new();
+        let mut budget = 0;
+        for (name, field) in self.fields() {
+            let observed = match mapped_value(&event, field, name) {
+                Ok(value) => {
+                    let projected = self.project_field(value, field, name, &mut budget);
+                    match (value, projected) {
+                        (None, Ok(_) | Err(Error::Value { .. })) => FieldObservation::Missing,
+                        (Some(Value::Null), Ok(_) | Err(Error::Value { .. })) => {
+                            FieldObservation::Null
+                        }
+                        (_, Ok(_)) => FieldObservation::Present,
+                        (_, Err(Error::Value { .. } | Error::Union { .. })) => {
+                            FieldObservation::InvalidType
+                        }
+                        (_, Err(cause)) => return Err(cause),
+                    }
+                }
+                Err(Error::Value { .. }) => FieldObservation::InvalidType,
+                Err(cause) => return Err(cause),
+            };
+            fields.insert(name.clone(), observed);
+        }
+        Ok(fields)
+    }
+
+    fn project_field(
+        &self,
+        value: Option<&Value>,
+        field: &Field,
+        name: &str,
+        budget: &mut usize,
+    ) -> Result<Cell> {
+        if let Some(value) = value
+            && (self.nested_storage() || !value.is_null())
+        {
+            measure(value, 0, budget)?;
+        }
+        if self.nested_storage() {
+            return crate::shape::project_cell(value, field.into(), name, budget);
+        }
+        let invalid = || Error::Value {
+            field: name.to_owned(),
+        };
+        match value {
+            None if field.optional => Ok(Cell::Missing),
+            Some(Value::Null) if field.nullable => Ok(Cell::Null),
+            None | Some(Value::Null) => Err(invalid()),
+            Some(value) => Ok(Cell::Value(typed(value, field).ok_or_else(invalid)?)),
+        }
     }
     /// Legacy flat-column encoding. Missing/null become SQL NULL for scalar
     /// columns. Qualification must reject operations needing that distinction.
