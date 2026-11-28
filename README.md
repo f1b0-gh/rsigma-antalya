@@ -18,7 +18,7 @@ same events and check both results against the expected matches.
 - **Event fields.** Map Sigma field names to columns and match values inside nested objects and arrays.
 - **Correlations.** Count events or distinct values, compute sums, averages, medians and percentiles, and match events in any order or a specified sequence.
 - **Windows and chains.** Evaluate sliding, tumbling and session windows. Chain correlations when replaying a fixed event history.
-- **Hot and cold execution.** Query MergeTree tables and pinned Iceberg snapshots, deduplicate events where the sources overlap, and return the events that contributed to a correlation.
+- **Hot and cold execution.** Query MergeTree tables and pinned Iceberg snapshots, deduplicate events where the sources overlap, and identify the events that contributed to a correlation.
 
 See the [rule support matrix](docs/rule-support.md) for schema requirements and execution limits.
 
@@ -51,6 +51,8 @@ rsigma backend convert rsigma-data/examples/rule.yml -t clickhouse
 [Benchmark methodology](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
 
 ## How it integrates
+
+In Pipelinr’s reference architecture, RSigma evaluates rules on Antalya before alert delivery.
 
 | Sensor → | Ingestion → | Iceberg → | RSigma on Antalya → | SIEM |
 |---|---|---|---|---|
