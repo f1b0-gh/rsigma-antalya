@@ -37,6 +37,23 @@ def detection_count(rows):
     return value
 
 
+def clickhouse_sql(case, compiled, identities=False):
+    """Use the same SQL for execution, plans and retained-evidence verification."""
+    query, = compiled['queries']
+    direct_count = compiled.get('result_shape') == 'detection_count'
+    if case.kind == 'detection':
+        columns = 'id' if identities else 'count() AS matches'
+    else:
+        columns = f'User, {case.kind} AS value'
+        if case.window == 'tumbling':
+            columns += ', correlation_bucket'
+    suffix = ' ORDER BY id' if identities else (' ORDER BY User' if case.kind != 'detection' else '')
+    settings = dict(compiled.get('settings', []))
+    settings_sql = ' SETTINGS ' + ','.join(k + '=' + v for k, v in settings.items()) if settings else ''
+    select = query if direct_count else f'SELECT {columns} FROM ({query}){suffix}'
+    return f'{select}{settings_sql}'
+
+
 def execute(services, case, route, compiled, identities=False):
     queries = compiled["queries"]
     if len(queries) != 1:
@@ -48,25 +65,7 @@ def execute(services, case, route, compiled, identities=False):
     metric = case.kind
     bucketed = case.kind != "detection" and case.window == "tumbling"
     if route.endswith("_ch"):
-        if case.kind == "detection":
-            columns = "id" if identities else "count() AS matches"
-        else:
-            columns = f"User, {metric} AS value"
-            if bucketed:
-                columns += ", correlation_bucket"
-        suffix = (
-            " ORDER BY id"
-            if identities
-            else (" ORDER BY User" if case.kind != "detection" else "")
-        )
-        settings = dict(compiled.get("settings", []))
-        settings_sql = (
-            " SETTINGS " + ",".join(k + "=" + v for k, v in settings.items())
-            if settings
-            else ""
-        )
-        select = query if direct_count else f"SELECT {columns} FROM ({query}){suffix}"
-        sql = f"{select}{settings_sql} FORMAT JSON"
+        sql = clickhouse_sql(case, compiled, identities) + ' FORMAT JSON'
         started = time.perf_counter_ns()
         body = json.loads(services.ch_query(sql))
         elapsed = time.perf_counter_ns() - started
