@@ -3889,10 +3889,10 @@ index 0000000000000000000000000000000000000000..48fbe9aba5ada04ef5f8d17e00344ee1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4a613b3a67c61cf8e3815a68f66b3fed88e7a059
+index 0000000000000000000000000000000000000000..c7f0e30702952d706876a2ef098926a710c02e70
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1711 @@
+@@ -0,0 +1,1718 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -3930,6 +3930,13 @@ index 0000000000000000000000000000000000000000..4a613b3a67c61cf8e3815a68f66b3fed
 +mod chain_runtime;
 +mod chain_temporal;
 +mod distinct;
++mod shared;
++mod shared_evidence;
++pub use shared::{
++    SharedCorrelationError, SharedCorrelationMember, SharedCorrelationOutput,
++    SharedCorrelationQuery,
++};
++pub use shared_evidence::TumblingMemberPlan;
 +
 +pub(super) fn validate_display_dependency(rule: &CorrelationRule) -> Result<()> {
 +    chain_runtime::Runtime::parse(&rule.custom_attributes).map(|_| ())
@@ -7398,6 +7405,490 @@ index 0000000000000000000000000000000000000000..c75a3df1ad76a58686049e8535f461c3
 +        )))
 +    }
 +}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/shared.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..57bd0173fa9025528ea04e18810a0ca81b593381
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared.rs
+@@ -0,0 +1,251 @@
++//! Explicit experimental batching of aggregate-only fixed-window correlations.
++use super::super::DistinctMode;
++use super::*;
++use crate::backend::Backend;
++
++/// One output identity, independent of the optional Sigma rule ID.
++#[derive(Debug, Clone, Copy)]
++pub struct SharedCorrelationMember<'a> {
++    pub key: &'a str,
++    pub rule: &'a CorrelationRule,
++    pub distinct_mode: DistinctMode,
++}
++
++/// Interpretation of a member's `__rsigma_metric` column.
++#[derive(Debug, Clone, serde::Serialize)]
++pub struct SharedCorrelationOutput {
++    pub key: String,
++    pub metric: &'static str,
++    pub distinct_mode: Option<DistinctMode>,
++}
++
++/// Experimental aggregate output, not a runner finding/evidence batch.
++/// Forward every setting and retain the member mapping and warnings.
++#[derive(Debug, Clone, serde::Serialize)]
++pub struct SharedCorrelationQuery {
++    pub sql: String,
++    pub settings: Vec<(String, String)>,
++    pub members: Vec<SharedCorrelationOutput>,
++    pub warnings: Vec<String>,
++}
++
++#[derive(Debug, thiserror::Error)]
++#[non_exhaustive]
++pub enum SharedCorrelationError {
++    #[error("shared correlation requires 2–16 members and SQL at most 1 MiB")]
++    Limit,
++    #[error("shared correlation keys must be unique, nonempty and at most 256 bytes")]
++    Identity,
++    #[error("shared correlation members differ in source, window, groups or distinct field")]
++    Incompatible,
++    #[error("unsupported shared correlation profile: {0}")]
++    Unsupported(&'static str),
++    #[error("shared correlation conversion failed")]
++    Conversion(#[from] ConvertError),
++}
++
++impl ClickHouseBackend {
++    /// Compile one explicitly selected batch of aggregate-only correlations.
++    ///
++    /// Experimental: one detection (referenced by the same ID or name), native
++    /// String groups, fixed tumbling window/cutoff, event_count and qualified
++    /// single native integer/Bool value_count only. The caller must qualify the
++    /// physical schema, source authority and snapshot before executing. No
++    /// pipeline is applied; pass already transformed rules and a fresh backend.
++    /// Does not enable automatic collection or runner batching.
++    ///
++    /// Rows contain `correlation_bucket`, the group fields, `__rsigma_rule_key`
++    /// and `__rsigma_metric`. Each member's threshold is applied independently.
++    /// A failed query invalidates the whole batch; it is never partial success.
++    ///
++    /// # Errors
++    /// Refuses incompatible/unqualified profiles, evidence/replay controls,
++    /// previously transported settings, size/identity violations, and retains
++    /// the typed cause of ordinary conversion failures.
++    pub fn compile_shared_tumbling(
++        &self,
++        detection: &SigmaRule,
++        members: &[SharedCorrelationMember<'_>],
++    ) -> std::result::Result<SharedCorrelationQuery, SharedCorrelationError> {
++        if !(2..=16).contains(&members.len()) {
++            return Err(SharedCorrelationError::Limit);
++        }
++        let first = members.first().ok_or(SharedCorrelationError::Limit)?.rule;
++        let mut keys = HashSet::new();
++        for member in members {
++            if member.key.trim().is_empty() || member.key.len() > 256 || !keys.insert(member.key) {
++                return Err(SharedCorrelationError::Identity);
++            }
++        }
++        self.validate_options()?;
++        if self.has_json_storage()
++            || self.json_string_field.is_some()
++            || self.tagged_json.is_some()
++            || self.timestamp_clock.is_some()
++            || self.correlation_evidence_limit.is_some()
++            || self.correlation_event_field.is_some()
++            || self.as_of_unix_micros.is_none()
++            || !self.emit_required_settings
++            || !detection.custom_attributes.is_empty()
++        {
++            return Err(SharedCorrelationError::Unsupported(
++                "native aggregate-only source, fixed cutoff and untransferred settings required",
++            ));
++        }
++        let [reference] = first.rules.as_slice() else {
++            return Err(SharedCorrelationError::Unsupported(
++                "exactly one detection reference required",
++            ));
++        };
++        if detection.name.as_ref() != Some(reference) && detection.id.as_ref() != Some(reference) {
++            return Err(SharedCorrelationError::Incompatible);
++        }
++        let mut representative = first;
++        let mut value_fields = None;
++        for member in members {
++            let rule = member.rule;
++            if rule.rules != first.rules
++                || rule.group_by != first.group_by
++                || rule.timespan.seconds != first.timespan.seconds
++            {
++                return Err(SharedCorrelationError::Incompatible);
++            }
++            if self.resolve_window_mode(rule)? != WindowMode::Tumbling
++                || rule.gap.is_some()
++                || !rule.aliases.is_empty()
++                || !rule.custom_attributes.is_empty()
++                || rule.metric_fields.is_some()
++                || !matches!(
++                    rule.correlation_type,
++                    CorrelationType::EventCount | CorrelationType::ValueCount
++                )
++            {
++                return Err(SharedCorrelationError::Unsupported(
++                    "plain tumbling count/value_count members required",
++                ));
++            }
++            for group in &rule.group_by {
++                if self.scalar_schema.get(group).map(String::as_str) != Some("String")
++                    || self.array_fields.contains(group)
++                    || self.optional_fields.contains(group)
++                    || self.state_fields.contains_key(group)
++                {
++                    return Err(SharedCorrelationError::Unsupported(
++                        "qualified native String groups required",
++                    ));
++                }
++            }
++            if rule.correlation_type == CorrelationType::ValueCount {
++                if self.native_distinct_value(rule)?.is_none() {
++                    return Err(SharedCorrelationError::Unsupported(
++                        "qualified non-null native integer distinct field required",
++                    ));
++                }
++                let fields = self.value_fields(rule)?;
++                if value_fields.is_some_and(|previous| previous != fields) {
++                    return Err(SharedCorrelationError::Incompatible);
++                }
++                value_fields = Some(fields);
++                representative = rule;
++            }
++        }
++        let mut backend = self.clone();
++        let settings = backend.take_correlation_query_settings()?;
++        let mut state = PipelineState::default();
++        let source = backend
++            .convert_correlation_source(detection, &state)?
++            .ok_or(SharedCorrelationError::Unsupported(
++                "detection SELECT required",
++            ))?;
++        if source.len() > 1024 * 1024 {
++            return Err(SharedCorrelationError::Limit);
++        }
++        state.state.insert(
++            "_rule_queries".into(),
++            serde_json::json!({reference: source}),
++        );
++        let mut warnings = Vec::new();
++        let mut outputs = Vec::new();
++        let mut aggregates = Vec::new();
++        let mut entries = Vec::new();
++        // Reuse all ordinary rule validation, including group labels, durations,
++        // native type guards and threshold parsing, before emitting a batch.
++        for (index, member) in members.iter().enumerate() {
++            backend.distinct_mode = member.distinct_mode;
++            backend.convert_correlation(member.rule, "default", &state, &mut warnings)?;
++            let (aggregate, metric) = backend.aggregate(member.rule)?;
++            let alias = format!("__rsigma_aggregate_{index}");
++            aggregates.push(format!("{aggregate} AS {alias}"));
++            entries.push(format!(
++                "({}, {alias}, ({}))",
++                str_literal(member.key),
++                threshold(&member.rule.condition, &alias)?
++            ));
++            outputs.push(SharedCorrelationOutput {
++                key: member.key.into(),
++                metric,
++                distinct_mode: (member.rule.correlation_type == CorrelationType::ValueCount)
++                    .then_some(member.distinct_mode),
++            });
++        }
++        let micros = first
++            .timespan
++            .seconds
++            .checked_mul(1_000_000)
++            .ok_or(CorrelationError::DurationOverflow {
++                seconds: first.timespan.seconds,
++            })
++            .map_err(ConvertError::from)?;
++        let window_micros = i64::try_from(micros).map_err(|source| {
++            ConvertError::from(CorrelationError::DurationRange {
++                seconds: first.timespan.seconds,
++                source,
++            })
++        })?;
++        let ctx = Ctx {
++            chained: false,
++            session_history_start: None,
++            contributions: String::new(),
++            ts: "__rsigma_timestamp".into(),
++            window_secs: first.timespan.seconds,
++            window_micros,
++            as_of: backend.evaluation_time_expr(),
++            group_exprs: first
++                .group_by
++                .iter()
++                .enumerate()
++                .map(|(i, _)| format!("__rsigma_group_{i}"))
++                .collect(),
++            group_names: first
++                .group_by
++                .iter()
++                .map(|name| quote_ident(name))
++                .collect::<Result<_>>()?,
++        };
++        let native = backend.native_distinct_value(representative)?;
++        let source = backend.combined_events(representative, &state, native.as_deref())?;
++        let bucket = ctx.bucket();
++        let groups = if ctx.group_exprs.is_empty() {
++            String::new()
++        } else {
++            format!(", {}", ctx.group_exprs.join(", "))
++        };
++        let sql = format!(
++            "{source}SELECT correlation_bucket, {}__rsigma_member.1 AS __rsigma_rule_key, __rsigma_member.2 AS __rsigma_metric FROM \
++             (SELECT {bucket} AS correlation_bucket{groups}, {} FROM combined_events GROUP BY {bucket}{groups} HAVING count() > 0) \
++             ARRAY JOIN arrayFilter(x -> x.3, [{}]) AS __rsigma_member",
++            ctx.group_select(),
++            aggregates.join(", "),
++            entries.join(", ")
++        );
++        if sql.len() > 1024 * 1024 {
++            return Err(SharedCorrelationError::Limit);
++        }
++        Ok(SharedCorrelationQuery {
++            sql,
++            settings,
++            members: outputs,
++            warnings,
++        })
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/shared_evidence.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared_evidence.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a4e22d77f7096f77adb36e6b480c6c44dadcf179
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared_evidence.rs
+@@ -0,0 +1,221 @@
++//! Structured plans for sharing the ordinary bounded-evidence tumbling path.
++use super::*;
++use crate::backend::Backend;
++use std::sync::Arc;
++
++/// A validated member of a possible shared scan. Constructed by the backend;
++/// callers cannot inject fragments or change the ordinary distinct key domain.
++#[derive(Debug)]
++pub struct TumblingMemberPlan {
++    base_source: Arc<str>,
++    source: Arc<str>,
++    bucket: String,
++    groups: String,
++    selected_groups: String,
++    contributions: String,
++    aggregate: String,
++    condition: CorrelationCondition,
++    has_value: bool,
++}
++impl TumblingMemberPlan {
++    /// Compatibility is pairwise: compare every member, including distinct
++    /// fields, rather than comparing distinct members only against a count.
++    pub fn compatible(&self, other: &Self) -> bool {
++        self.base_source == other.base_source
++            && self.bucket == other.bucket
++            && self.groups == other.groups
++            && self.selected_groups == other.selected_groups
++            && self.contributions == other.contributions
++            && (!self.has_value || !other.has_value || self.source == other.source)
++    }
++    /// Retained fragment bytes, charged separately from the ordinary query.
++    pub fn retained_bytes(&self) -> usize {
++        let condition = match &self.condition {
++            CorrelationCondition::Threshold { predicates, .. } => {
++                predicates.capacity() * std::mem::size_of::<(ConditionOperator, u64)>()
++            }
++            CorrelationCondition::Extended(_) => 0, // Never constructed by this planner.
++        };
++        self.base_source.len()
++            + if Arc::ptr_eq(&self.base_source, &self.source) {
++                0
++            } else {
++                self.source.len()
++            }
++            + self.bucket.capacity()
++            + self.groups.capacity()
++            + self.selected_groups.capacity()
++            + self.contributions.capacity()
++            + self.aggregate.capacity()
++            + condition
++    }
++    /// Render 2–16 compatible members in the supplied ordinal order. The result
++    /// includes complete contributions and UInt64 metric columns for the runner.
++    pub fn render(members: &[&Self]) -> std::result::Result<String, SharedCorrelationError> {
++        if !(2..=16).contains(&members.len()) {
++            return Err(SharedCorrelationError::Limit);
++        }
++        let first = members.first().ok_or(SharedCorrelationError::Limit)?;
++        for (index, member) in members.iter().enumerate() {
++            if members[..index]
++                .iter()
++                .any(|prior| !member.compatible(prior))
++            {
++                return Err(SharedCorrelationError::Incompatible);
++            }
++        }
++        let source = members
++            .iter()
++            .find(|m| m.has_value)
++            .copied()
++            .unwrap_or(first);
++        let mut aggregates = Vec::new();
++        let mut entries = Vec::new();
++        let mut thresholds = Vec::new();
++        for (ordinal, member) in members.iter().enumerate() {
++            let alias = format!("__rsigma_aggregate_{ordinal}");
++            aggregates.push(format!("{} AS {alias}", member.aggregate));
++            let having = threshold(&member.condition, &alias)?;
++            entries.push(format!("(toUInt16({ordinal}), {alias}, ({having}))"));
++            thresholds.push(format!("({having})"));
++        }
++        // HAVING precedes contribution projection just as in individual queries:
++        // a rejected oversized group must not become an evidence failure.
++        let sql = format!(
++            "{}SELECT correlation_bucket, {}__rsigma_member.1 AS __rsigma_batch_rule, __rsigma_member.2 AS event_count, __rsigma_member.2 AS value_count, __rsigma_contributions FROM \
++             (SELECT {} AS correlation_bucket{}, {}{} FROM combined_events GROUP BY {}{} HAVING count() > 0 AND ({})) \
++             ARRAY JOIN arrayFilter(x -> x.3, [{}]) AS __rsigma_member",
++            source.source,
++            first.selected_groups,
++            first.bucket,
++            first.groups,
++            aggregates.join(", "),
++            first.contributions,
++            first.bucket,
++            first.groups,
++            thresholds.join(" OR "),
++            entries.join(", ")
++        );
++        if sql.len() > 1024 * 1024 {
++            return Err(SharedCorrelationError::Limit);
++        }
++        Ok(sql)
++    }
++}
++impl ClickHouseBackend {
++    /// Capture the ordinary SQL normalization and complete evidence contract.
++    /// Unsupported shapes return `None` for individual execution. Conversion
++    /// failures retain their typed cause. Pass already expanded/transformed rules.
++    pub fn plan_shared_tumbling_member(
++        &self,
++        detection: &SigmaRule,
++        rule: &CorrelationRule,
++    ) -> Result<Option<TumblingMemberPlan>> {
++        if self.has_json_storage()
++            || self.json_string_field.is_some()
++            || self.tagged_json.is_some()
++            || self.timestamp_clock.is_some()
++            || self.correlation_evidence_limit.is_none()
++            || self.correlation_event_field.is_some()
++            || self.as_of_unix_micros.is_none()
++            || !detection.custom_attributes.is_empty()
++            || !rule.custom_attributes.is_empty()
++            || !rule.aliases.is_empty()
++            || rule.gap.is_some()
++            || rule.metric_fields.is_some()
++            || !matches!(
++                rule.correlation_type,
++                CorrelationType::EventCount | CorrelationType::ValueCount
++            )
++            || self.resolve_window_mode(rule)? != WindowMode::Tumbling
++        {
++            return Ok(None);
++        }
++        let [reference] = rule.rules.as_slice() else {
++            return Ok(None);
++        };
++        if detection.name.as_ref() != Some(reference) && detection.id.as_ref() != Some(reference) {
++            return Ok(None);
++        }
++        if self.value_fields(rule)?.len() > 1 {
++            return Ok(None);
++        }
++        let mut backend = self.clone();
++        // Already transported settings remain on the runner draft. A fresh
++        // backend is also accepted; neither case embeds SETTINGS in the SQL.
++        backend.take_correlation_query_settings()?;
++        let mut state = PipelineState::default();
++        let Some(query) = backend.convert_correlation_source(detection, &state)? else {
++            return Ok(None);
++        };
++        state.state.insert(
++            "_rule_queries".into(),
++            serde_json::json!({reference: query}),
++        );
++        backend.convert_correlation(rule, "default", &state, &mut Vec::new())?;
++        let micros = rule.timespan.seconds.checked_mul(1_000_000).ok_or(
++            CorrelationError::DurationOverflow {
++                seconds: rule.timespan.seconds,
++            },
++        )?;
++        let window_micros =
++            i64::try_from(micros).map_err(|source| CorrelationError::DurationRange {
++                seconds: rule.timespan.seconds,
++                source,
++            })?;
++        let ctx = Ctx {
++            chained: false,
++            session_history_start: None,
++            ts: "__rsigma_timestamp".into(),
++            window_secs: rule.timespan.seconds,
++            window_micros,
++            as_of: backend.evaluation_time_expr(),
++            group_exprs: rule
++                .group_by
++                .iter()
++                .enumerate()
++                .map(|(i, _)| format!("__rsigma_group_{i}"))
++                .collect(),
++            group_names: rule
++                .group_by
++                .iter()
++                .map(|g| quote_ident(g))
++                .collect::<Result<_>>()?,
++            contributions: contribution_select(backend.correlation_evidence_limit),
++        };
++        let mut base = rule.clone();
++        base.correlation_type = CorrelationType::EventCount;
++        let base_source: Arc<str> = backend.combined_events(&base, &state, None)?.into();
++        let has_value = rule.correlation_type == CorrelationType::ValueCount;
++        let source = if has_value {
++            let native = backend.native_distinct_value(rule)?;
++            Arc::from(backend.combined_events(rule, &state, native.as_deref())?)
++        } else {
++            Arc::clone(&base_source)
++        };
++        let groups = if ctx.group_exprs.is_empty() {
++            String::new()
++        } else {
++            format!(", {}", ctx.group_exprs.join(", "))
++        };
++        let CorrelationCondition::Threshold { predicates, .. } = &rule.condition else {
++            return Ok(None);
++        };
++        let condition = CorrelationCondition::Threshold {
++            predicates: predicates.clone(),
++            field: None,
++            percentile: None,
++        };
++        Ok(Some(TumblingMemberPlan {
++            base_source,
++            source,
++            bucket: ctx.bucket(),
++            groups,
++            selected_groups: ctx.group_select(),
++            contributions: ctx.contributions,
++            aggregate: backend.aggregate(rule)?.0,
++            condition,
++            has_value,
++        }))
++    }
++}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs b/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..b9e99523e23960c094c90f97833f3498dd918083
@@ -9251,10 +9742,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..22a0385b7d7301dea0531502789eb1709fb13610
+index 0000000000000000000000000000000000000000..304ac5e0d90a50d8cb773f092e7bff061912e6ed
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2477 @@
+@@ -0,0 +1,2481 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -9296,6 +9787,10 @@ index 0000000000000000000000000000000000000000..22a0385b7d7301dea0531502789eb170
 +mod correlation;
 +mod field_ref;
 +pub use correlation::{CorrelationDisplayMode, CorrelationDisplayPolicy, CorrelationError};
++pub use correlation::{
++    SharedCorrelationError, SharedCorrelationMember, SharedCorrelationOutput,
++    SharedCorrelationQuery, TumblingMemberPlan,
++};
 +mod re2;
 +mod wildcard;
 +pub use re2::RegexTranslationError;

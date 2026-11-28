@@ -69,8 +69,50 @@ member `MatchRun` contexts cannot be used for single-rule intake or decoding.
 The verified result retains its batch kind; the legacy `alerts::decode_verified`
 API also refuses it, even if a caller supplies the physical batch ID as a rule ID.
 The batch descriptor and batch completion use version 1 in their own schemas.
-This API does not add batching to Detectr's existing consumer automatically and
-does not batch correlations; those keep their individual execution route.
+The explicit detection constructor still refuses correlations. The catalogue
+planner below uses the same batch execution protocol for eligible correlations.
+Neither API changes Detectr's existing consumer automatically.
+
+## Automatically plan correlation scans
+
+Call `batch::prepare_catalog(&[(&deployment, interval), ...], &source)` for a
+catalogue scan, or `plan_scans(drafts)` for existing unapproved drafts. The result
+contains `PreparedScan::Individual` or `PreparedScan::Shared`; the latter uses
+`PreparedRuleBatch` / `ApprovedRuleBatch` (aliases of the existing batch types).
+This is automatic eligibility selection, without an optimization switch.
+Single-deployment preparation remains available and produces an individual query.
+
+A shared group contains 2–16 tumbling `event_count` / single-field `value_count`
+correlations over the same flat detection, fixed source manifest/snapshot, tenant,
+scan window, groups, settings and parameters. Deployment members share a tenant
+and stream. Count thresholds may differ; distinct members must normalize the same
+field, and each retains its exact or `approx` policy and ordinary key encoding.
+Source canonicalization runs before the common detection, preserving duplicate
+checks. Each emitted member retains its own identity and complete contribution
+list, with the ordinary 4,096-contribution source-scan bound.
+
+JSON/carrier profiles, aliases, logical clocks, custom runtime controls, chains,
+sliding/session windows, event output, original payload output and exact
+confirmation requests stay individual. Incompatible distinct fields cannot join
+through an intervening count member. SQL size limits also trigger individual
+planning. Duplicate rule IDs are an error. Catalogue preparation is bounded to
+1,024 drafts and 16 MiB of retained SQL/planning fragments; source preparation's
+existing smaller caller limits still apply. Optional plans are dropped when they
+would exceed those preparation limits.
+
+Authorize the resulting physical requests, then use `Runner::admit` and
+`MatchRun` for individuals or `Runner::admit_batch` and `BatchMatchRun` for shared
+requests. Retain each member's descriptor/accuracy policy alongside the shared
+intent. The existing output budgets above apply to the whole shared request:
+combined results can exceed them even when individual results would fit. There
+is no automatic redispatch after failure and no partial member completion. The
+host owns retry authorization, durable evidence and downstream acceptance.
+
+Use `Deployment::prepare_batch_exact_confirmation(&approved_batch, &source,
+interval)` to confirm one approximate member. It replays the full original source
+in exact mode, checks the member revision, source identity and interval, and links
+`confirmation_of` to the shared request fingerprint. Authorize the new individual
+request with a separate logical invocation; confirmation drafts are not batched.
 
 ## Complete, decode and publish
 

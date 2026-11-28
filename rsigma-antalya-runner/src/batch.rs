@@ -1,4 +1,11 @@
-//! Explicit, bounded sharing of one canonical source scan across flat detections.
+//! Bounded sharing of canonical source scans before host authorization.
+mod correlation;
+pub(crate) use correlation::CorrelationPlan;
+pub use correlation::{PreparedScan, plan_scans, prepare_catalog};
+
+/// Shared detection or fixed-window correlation request.
+pub type PreparedRuleBatch = PreparedDetectionBatch;
+pub type ApprovedRuleBatch = ApprovedDetectionBatch;
 use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 
 use antalya_rs::{AuthorizationContext, Endpoint, Parameter};
@@ -27,19 +34,23 @@ impl Default for BatchLimits {
 
 #[derive(Debug, thiserror::Error)]
 pub enum BatchError {
-    #[error("detection batch exceeds its preparation limits")]
+    #[error("rule batch exceeds its preparation limits")]
     Limit,
-    #[error("detection batch contains a duplicate rule identity")]
+    #[error("rule batch contains a duplicate rule identity")]
     DuplicateRule,
-    #[error("detection batch members have incompatible execution contexts")]
+    #[error("rule batch members have incompatible execution contexts")]
     Incompatible,
-    #[error("query is outside the shared flat detection profile")]
+    #[error("query is outside the supported shared scan profile")]
     Unsupported,
-    #[error("detection batch allocation failed")]
+    #[error("rule batch allocation failed")]
     Allocation(#[source] std::collections::TryReserveError),
-    #[error("detection batch identity encoding failed")]
+    #[error("rule batch identity encoding failed")]
     Encoding(#[from] std::fmt::Error),
-    #[error("detection batch preparation failed")]
+    #[error("correlation batch rendering failed")]
+    Correlation(#[from] rsigma_convert::backends::clickhouse::SharedCorrelationError),
+    #[error("catalogue deployment preparation failed")]
+    Deployment(#[from] deployment::DeploymentError),
+    #[error("rule batch preparation failed")]
     Preparation(#[from] crate::Error),
 }
 
@@ -72,11 +83,15 @@ impl DetectionPlan {
 
 /// Rule provenance retained independently of the shared physical request.
 pub struct DetectionMember {
+    pub(crate) distinct_mode: DistinctMode,
     pub(crate) rule_id: String,
     pub(crate) profile: HitProfile,
     pub(crate) deployment: Option<Arc<deployment::Binding>>,
 }
 impl DetectionMember {
+    pub fn distinct_mode(&self) -> DistinctMode {
+        self.distinct_mode
+    }
     pub fn rule_id(&self) -> &str {
         &self.rule_id
     }
@@ -205,6 +220,9 @@ impl PreparedDetectionBatch {
             append(&mut sql, "), 0))", limit)?;
         }
         append(&mut sql, "]) AS __rsigma_batch_hit", limit)?;
+        Self::assemble(drafts, sql)
+    }
+    fn assemble(mut drafts: Vec<PreparedSelect>, sql: String) -> Result<Self, BatchError> {
         crate::statement::validate(&sql)?;
         let mut members = Vec::new();
         members
@@ -212,6 +230,7 @@ impl PreparedDetectionBatch {
             .map_err(BatchError::Allocation)?;
         for draft in &mut drafts {
             members.push(DetectionMember {
+                distinct_mode: draft.distinct_mode,
                 rule_id: std::mem::take(&mut draft.rule_id),
                 profile: draft.profile.take().ok_or(BatchError::Unsupported)?,
                 deployment: draft.deployment.take(),
@@ -220,6 +239,8 @@ impl PreparedDetectionBatch {
         #[derive(Serialize)]
         struct Identity<'a> {
             rule: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            distinct_mode: Option<DistinctMode>,
             profile: &'a HitProfile,
             deployment: Option<(&'a str, &'a str, &'a str)>,
         }
@@ -228,6 +249,7 @@ impl PreparedDetectionBatch {
         for member in &members {
             let encoded = serde_json::to_vec(&Identity {
                 rule: &member.rule_id,
+                distinct_mode: (!member.distinct_mode.is_exact()).then_some(member.distinct_mode),
                 profile: &member.profile,
                 deployment: member
                     .deployment
@@ -251,6 +273,7 @@ impl PreparedDetectionBatch {
         inner.rule_id = identity;
         inner.query_id = uuid::Uuid::new_v4().to_string();
         inner.detection_plan = None;
+        inner.correlation_plan = None;
         Ok(Self {
             inner,
             members: members.into(),

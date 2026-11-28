@@ -438,6 +438,49 @@ impl Deployment {
                 .ok_or(DeploymentError::Rule)?,
         )
     }
+    /// Replay this approximate batch member in exact mode over the entire
+    /// original source/window. The confirmation links to the actual shared
+    /// fingerprint and keeps this member's rule/revision. Fresh authorization
+    /// and a separate logical invocation remain the host's responsibility.
+    pub fn prepare_batch_exact_confirmation(
+        &self,
+        estimated: &crate::batch::ApprovedRuleBatch,
+        source: &SourceManifest,
+        interval: ScheduledInterval,
+    ) -> Result<PreparedSelect, DeploymentError> {
+        let member = estimated
+            .members
+            .iter()
+            .find(|member| member.rule_id == self.rule_id())
+            .ok_or(DeploymentError::ConfirmationContext)?;
+        let binding = member
+            .deployment
+            .as_ref()
+            .ok_or(DeploymentError::ConfirmationContext)?;
+        let physical = &estimated.inner;
+        if self.distinct_mode != DistinctMode::Hll
+            || member.distinct_mode != DistinctMode::Hll
+            || binding.revision != self.revision()
+            || binding.tenant != self.tenant()
+            || binding.stream != self.stream()
+            || physical
+                .source
+                .as_ref()
+                .is_none_or(|s| s.window != interval.window())
+        {
+            return Err(DeploymentError::ConfirmationContext);
+        }
+        let mut draft = self.prepare_mode(source, interval, DistinctMode::Exact, None)?;
+        if draft.source_id() != physical.source_id()
+            || draft.evaluation_time_micros != physical.evaluation_time_micros()
+        {
+            return Err(DeploymentError::ConfirmationContext);
+        }
+        draft.confirmation_of = Some(*estimated.fingerprint());
+        draft.correlation_plan = None;
+        Ok(draft)
+    }
+
     /// Prepare full exact replay of an estimated request against its retained source.
     /// The host must keep that source immutable and use fresh authorization and
     /// a separate logical invocation. This does not recheck only positive matches.

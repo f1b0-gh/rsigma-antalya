@@ -29,6 +29,11 @@ impl BatchMatchRun {
         }
         for member in &self.members {
             alerts::validate_schema(schema, &member.profile)?;
+            if let Some(metric) = member.metric {
+                validate_metric(schema, metric)?;
+                Contributions::validate_schema(schema)?;
+            }
+            super::super::display::validate(schema, member.display.mode)?;
         }
         let mut counts = Vec::new();
         counts.try_reserve_exact(self.members.len())?;
@@ -101,13 +106,21 @@ impl<'a> BatchOccurrenceCursor<'a> {
             count.rows = count.rows.checked_add(1).ok_or(OutputError::Limit)?;
             if let Some(hit) = alerts::decode_row(batch, row, &run.profile, &run.scope)? {
                 let id = run.occurrence_id(&hit.identity)?;
+                let aggregate = run
+                    .metric
+                    .map(|metric| read_aggregate(batch, row, metric))
+                    .transpose()?;
+                let contributions = run
+                    .metric
+                    .map(|_| Contributions::read(batch, row))
+                    .transpose()?;
                 count.matches = count.matches.checked_add(1).ok_or(OutputError::Limit)?;
                 return Ok(Some(OccurrenceDraft {
                     run,
                     hit,
                     id,
-                    aggregate: None,
-                    contributions: None,
+                    aggregate,
+                    contributions,
                     display: None,
                 }));
             }
