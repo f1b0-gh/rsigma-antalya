@@ -25,11 +25,14 @@ The archive contains the full commit in its PAX header.
 [Commit-specific archive](https://api.github.com/repos/SigmaHQ/sigma/tarball/ddf1d4f87fd283513ac1dbf7e178c8a4064047df)
 
 The run requires Python 3.11+, PyYAML, Docker, and a local copy of the pinned
-Antalya image. Use a new output directory on a filesystem with at least
-4 GiB free. Each engine invocation uses an isolated Memory table, one query
+Antalya image. Use a new output directory on a filesystem with space for the
+private inputs and evidence plus a 4 GiB reserve. Each engine invocation uses an isolated Memory table, one query
 thread, two CPUs, a 1 GiB container limit and no network. Generated SQL,
 validation and qualification diagnostics, exact findings and input identities
-go into the output directory. [Pinned upstream build](../../docs/upstream.md)
+go into the output directory. The harness copies both executables, the archive,
+manifest, contract, events and oracle into a private directory before use.
+The report binds each input role to the digest of its consumed copy and
+records the original path separately. The private copies are removed on exit. [Pinned upstream build](../../docs/upstream.md)
 
 ```sh
 docker pull altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf

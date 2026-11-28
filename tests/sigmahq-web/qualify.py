@@ -70,8 +70,8 @@ def validate(cli, paths, output):
         raise ValueError('expected the upstream legacy aggregation parser refusal')
 
 
-def project(data, records):
-    physical = lines(call([data, 'native', CONTRACT, HERE / 'events.jsonl']))
+def project(data, contract, events, records):
+    physical = lines(call([data, 'native', contract, events]))
     rows = []
     for payload, (occurrence, (wire, row)) in zip(physical, records.items(), strict=True):
         logical = json.loads(payload['payload'])
@@ -101,7 +101,7 @@ def check_native(cli, selected, rows, config, output, expected):
     return Counter(row[1] for row in found)
 
 
-def schema_and_gate(data, rules, selected, scratch, output):
+def schema_and_gate(data, contract, rules, selected, scratch, output):
     schema = clickhouse(TABLE + 'SELECT version() AS version FORMAT JSONEachRow;\n'
                         'DESCRIBE TABLE events FORMAT JSONEachRow;', scratch)
     version = schema.pop(0)['version']
@@ -110,7 +110,7 @@ def schema_and_gate(data, rules, selected, scratch, output):
         raise ValueError(f'unexpected live columns {columns}')
     columns_file = scratch / 'columns.json'
     save(columns_file, columns)
-    prefix = [data, 'qualify', CONTRACT, selected, columns_file]
+    prefix = [data, 'qualify', contract, selected, columns_file]
     admitted = json.loads(call(prefix))
     wanted = Counter(r['id'] for r in rules)
     if (admitted['issues'] or Counter(r['rule'] for r in admitted['rules']) != wanted
@@ -172,28 +172,48 @@ def check_sql(queries, rows, scratch, output, expected):
     return Counter(row[1] for row in found)
 
 
+def snapshot_inputs(sources, directory):
+    snapshots = {}
+    for role, source in sources.items():
+        executable = role in ('rsigma', 'rsigma-data')
+        if executable and not os.access(source, os.X_OK):
+            raise PermissionError(f'{role} is not executable: {source}')
+        snapshot = directory / role
+        with source.open('rb') as original, snapshot.open('xb') as destination:
+            size = os.fstat(original.fileno()).st_size
+            if shutil.disk_usage(directory).free < RESERVE + size:
+                raise ValueError(f'insufficient space to snapshot {role} and retain 4 GiB')
+            shutil.copyfileobj(original, destination)
+        snapshot.chmod(0o500 if executable else 0o400)
+        snapshots[role] = snapshot
+    return snapshots
+
+
 def run(args):
     output = args.output.resolve()
     output.mkdir(mode=0o700, exist_ok=False, parents=True)
-    cli, data = args.rsigma.resolve(strict=True), args.data.resolve(strict=True)
-    archive = args.archive.resolve(strict=True)
-    inventory = corpus.read_json(HERE / 'manifest.json')
-    rules = inventory['rules'][:-1]
+    sources = {'rsigma': args.rsigma, 'rsigma-data': args.data, 'sigmahq-archive': args.archive,
+               'manifest.json': HERE / 'manifest.json', 'contract.json': CONTRACT,
+               'events.jsonl': HERE / 'events.jsonl', 'oracle.jsonl': HERE / 'oracle.jsonl'}
     with tempfile.TemporaryDirectory(dir=output) as temp:
         scratch = Path(temp)
-        if shutil.disk_usage(scratch).free < RESERVE:
-            raise ValueError('less than 4 GiB free space')
-        paths = corpus.stage(archive, inventory, scratch)
+        inputs = snapshot_inputs(sources, scratch)
+        digests = {role: corpus.file_digest(path) for role, path in inputs.items()}
+        cli, data = inputs['rsigma'], inputs['rsigma-data']
+        contract = inputs['contract.json']
+        inventory = corpus.read_json(inputs['manifest.json'])
+        rules = inventory['rules'][:-1]
+        paths = corpus.stage(inputs['sigmahq-archive'], inventory, scratch)
         selected = paths['selected']
         config = scratch / 'config.yml'
         config.write_text('{}\n')
         validate(cli, paths, output)
-        records = corpus.requests(HERE / 'events.jsonl', HERE / 'oracle.jsonl', inventory['rules'])
+        records = corpus.requests(inputs['events.jsonl'], inputs['oracle.jsonl'], inventory['rules'])
         expected = [(occurrence, key, ref['input_sha256'], ref['logical_sha256'])
                     for occurrence, (_, ref) in records.items() for key in ref['expected']]
-        rows = project(data, records)
+        rows = project(data, contract, inputs['events.jsonl'], records)
         native = check_native(cli, selected, rows, config, output, expected)
-        version, contract_id = schema_and_gate(data, rules, selected, scratch, output)
+        version, contract_id = schema_and_gate(data, contract, rules, selected, scratch, output)
         queries = convert(cli, selected, output, [r['id'] for r in rules])
         sql = check_sql(queries, rows, scratch, output, expected)
     per_rule = []
@@ -206,10 +226,9 @@ def run(args):
     per_rule.append({'id': inventory['rules'][-1]['id'], 'selection': 'upstream_unsupported',
                      'validation': 'parse_refused:legacy_count_by', 'native': 'not_admitted',
                      'json_text': 'not_admitted', 'mismatched_json_column': 'not_admitted'})
-    save(output / 'report.json', {'commit': corpus.COMMIT, 'archive_sha256': corpus.ARCHIVE,
-                                 'inputs_sha256': {f.name: corpus.file_digest(f) for f in
-                                                   [cli, data, HERE / 'manifest.json', CONTRACT,
-                                                    HERE / 'events.jsonl', HERE / 'oracle.jsonl']},
+    save(output / 'report.json', {'commit': corpus.COMMIT, 'archive_sha256': digests['sigmahq-archive'],
+                                 'inputs_sha256': digests,
+                                 'input_paths': {role: str(path.absolute()) for role, path in sources.items()},
                                  'image': IMAGE, 'engine_version': version, 'contract_id': contract_id,
                                  'occurrences': len(records), 'findings_per_admitted_profile': len(expected),
                                  'zero_finding_occurrences': sum(not r['expected'] for _, r in records.values()),
