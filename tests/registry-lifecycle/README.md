@@ -57,7 +57,8 @@ python3 tests/registry-lifecycle/run.py --destination elasticsearch --evidence l
 For repeated runs, `--normalizr PATH --store PATH --native PATH --live PATH`
 can select prebuilt executables. To reuse an owned Cargo target when building
 the native and SQL fixtures, supply `--runtime-target PATH`. `--scratch-root PATH` selects a private directory under
-trusted ancestors. With the defaults, temporary service and build roots are
+trusted ancestors on a filesystem that permits executing the private tool copies.
+With the defaults, temporary service and build roots are
 cleaned at command exit.
 
 Both destinations use the same PostgreSQL governance steps. Only the selected
