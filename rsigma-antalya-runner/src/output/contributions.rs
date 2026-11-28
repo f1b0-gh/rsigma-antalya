@@ -255,17 +255,29 @@ impl<'a> ContributionManifest<'a> {
             used: 0,
             limited: false,
         };
-        let result = serde_json::to_writer(&mut writer, self);
+        // Coalesce serde's small writes before hashing and staging. Draining
+        // into_inner does not flush the caller. Disarm a failed buffer so Drop
+        // cannot retry writes after the first error.
+        let mut buffered = io::BufWriter::with_capacity(8192, &mut writer);
+        let result = match serde_json::to_writer(&mut buffered, self) {
+            Ok(()) => buffered.into_inner().map(|_| ()).map_err(|error| {
+                let (cause, buffered) = error.into_parts();
+                let _ = buffered.into_parts();
+                OutputError::Write(cause)
+            }),
+            Err(error) => {
+                let _ = buffered.into_parts();
+                Err(if error.is_io() {
+                    OutputError::Write(error.into())
+                } else {
+                    OutputError::Encoding(error)
+                })
+            }
+        };
         if writer.limited {
             return Err(OutputError::Limit);
         }
-        result.map_err(|error| {
-            if error.is_io() {
-                OutputError::Write(error.into())
-            } else {
-                OutputError::Encoding(error)
-            }
-        })?;
+        result?;
         Ok(ContributionDigest {
             digest: writer.hash.finalize().into(),
             bytes: writer.used as u64,

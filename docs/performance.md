@@ -2,34 +2,52 @@
 
 ## Automatic correlation scans with complete evidence
 
-The runner catalogue planner shares compatible count, exact-distinct and approx
-correlations automatically. Two fresh Antalya 26.6.8.20004 sessions compared three
-individual requests with one shared request over one million canonical events,
-on hot MergeTree and Iceberg catalogue (four Parquet files). Every warmup and
-measured execution verified all 2,931 occurrences, metrics and complete
-contribution manifests against individual execution and the generated inputs.
-The selected events have at most two distinct values per group; this does not
-qualify estimator accuracy at high cardinality.
+The catalogue planner automatically shares compatible count, exact-distinct and
+approx correlations. The release runner is qualified on one million canonical
+events, three rules and all **2,931 occurrences with complete evidence**, using
+Antalya 26.6.8.20004, four Iceberg files, local S3 and a hot MergeTree control.
+Two fresh 4 GiB/two-CPU sessions reverse baseline/current order; every execution
+passes the independent input oracle and byte-identical semantic digest comparison.
+The baseline already shares scans. These measurements isolate the new bounded
+exact canonical state and evidence-write coalescing, at the same 256 MiB spill
+threshold and unchanged 512 MiB/two-thread/30-second query limits.
 
-Median complete-runner times, sessions A / B, were **36.95 / 40.08 → 19.34 /
-25.72 s on Iceberg catalogue** (1.91× / 1.56×) and **42.22 / 47.61 → 18.31 /
-21.07 s on hot** (2.31× / 2.26×). Data-query CPU fell from 28.93 / 28.57 to
-10.01 / 10.31 s on Iceberg, and from 27.69 / 31.33 to 9.95 / 10.64 s on hot.
-Each three-rule evaluation read 1 million rows instead of 3 million; Iceberg read
-4 Parquet row groups instead of 12. This removes repeated scans, not files within
-one scan. Peak memory per data query stayed approximately unchanged.
+Median seconds, sessions B / C:
 
-These are diagnostic timings from an unoptimized Cargo test build, including
-preparation, source/catalogue admission, Arrow, remote completion, occurrence and
-evidence decoding/encoding, and per-result input-oracle checks. Final cross-run
-sorting/equality, setup, durable publication and downstream delivery are excluded.
-Each route has two warmups and three alternating measured samples per session on
-a shared, unpinned host. The bearer fixture uses two CPUs and 1 GiB service memory;
-queries retain the runner's two-thread, 512 MiB, 30 s limits and normal cache
-defaults. External aggregation spills occurred. This is neither a production
-latency promise nor a replacement for the README's 4 GiB aggregate-only comparison.
-See the [reproduction procedure](../experimental/sql-performance/README.md#runner-correlations-with-complete-evidence)
-and [eligibility/output limits](runner-consumer.md#automatically-plan-correlation-scans).
+| Route | Data SELECT, before → current | Complete runner, before → current |
+|---|---:|---:|
+| Iceberg catalogue | 5.67 / 6.56 → **3.02 / 3.39** | 13.42 / 14.70 → **11.06 / 11.68** |
+| Hot MergeTree | 5.62 / 5.44 → **3.15 / 3.07** | 13.12 / 13.78 → **11.30 / 13.34** |
+
+Iceberg data-query CPU falls **47–49%**, from 8.13 / 9.12 to 4.32 / 4.67 s.
+Both versions still read one million rows, four row groups and 2.53 MB from S3.
+Compressed aggregation spill falls from about 34.2 to 20.3 MB; uncompressed spill
+grows from 72.1 to 87.6 MB. Peak tracked query memory is about 318 MB on Iceberg,
+but the hot path's peak increases from about 279–282 to 313 MB. This is a CPU
+optimization with bounded exact states, not a universal memory reduction.
+
+Current Iceberg dispatch through response completion, including server execution,
+takes 3.01 / 3.37 s, followed by **7.68 / 7.67 s
+waiting for identity-bound terminal proof**. The default fixture publishes query
+logs every 7.5 s. In one same-fixture diagnostic, a restart with a one-second
+publication interval reduces the proof wait to 0.48 s and complete Iceberg time
+to **4.49 s**, with identical results/evidence; hot completes in 4.41 s. This
+changes server logging frequency and is not a runner default or a repeated
+production qualification. A supported remedy for the publication delay remains an
+[Antalya question](../antalya-question.md#8-response-completion-versus-query-log-publication).
+
+Each route has two warmups and three measured runs per session. The host is shared
+and unpinned; phase timings, especially hot encoding and tail samples, vary with
+contention. The complete clock includes planning, admission, Arrow, terminal
+proof, decoding, encoding and cleanup. Independent input-oracle checks and final
+cross-run equality, setup, durable publication and downstream delivery are outside
+it. Phase medians cannot be added to reconstruct a median total. The fixture has
+at most two selected distinct values per group, so it does not qualify approximate
+accuracy at high cardinality or establish a new Elasticsearch ranking.
+
+See [reproduction](../experimental/sql-performance/README.md#runner-correlations-with-complete-evidence),
+[canonical/spill boundaries](../iceberg-optim.md#full-runner-costs-and-bounded-aggregation)
+and [catalogue eligibility](runner-consumer.md#automatically-plan-correlation-scans).
 
 ## Matched hot, Iceberg and Elasticsearch
 

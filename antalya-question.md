@@ -1,4 +1,4 @@
-# Questions for Antalya: Iceberg read planning
+# Questions for Antalya: Iceberg reads and aggregation
 
 We use Antalya `26.6.8.20004`, source
 [`bc7f520bc366fac69d3ff7323fecc35197a9b2c6`](https://github.com/Altinity/ClickHouse/tree/bc7f520bc366fac69d3ff7323fecc35197a9b2c6),
@@ -143,6 +143,65 @@ on the pinned build; overlapping IO timers are not a wall-time decomposition.
 - Which counters distinguish page-index reads, page exclusions and Bloom-filter
   exclusions from ordinary row-group min/max pruning on this build?
 
+## 6. Exact single-value state after external aggregation
+
+**Observed:** the following returns `100000` on the pinned image, although each
+group contains exactly one non-null tuple. Changing only
+`max_bytes_before_external_group_by` to `0` returns the expected `0`.
+
+```sql
+SELECT countIf(isNull(v))
+FROM (
+    SELECT singleValueOrNull(
+        tuple(toNullable(toString(number)), toNullable(toInt64(number)))
+    ) AS v
+    FROM numbers(100000)
+    GROUP BY number
+)
+SETTINGS max_threads = 2, max_memory_usage = 536870912,
+    group_by_two_level_threshold = 1000, max_block_size = 8192,
+    max_bytes_before_external_group_by = 1048576,
+    max_bytes_ratio_before_external_group_by = 0;
+```
+
+Is this an aggregate-state serialization/merge defect, and is there a supported
+fix or version? We do not use this function for canonical identity validation:
+the result would incorrectly reject valid events after a spill.
+
+## 7. Spill threshold versus the per-query memory ceiling
+
+**Observed:** on the owned 4 GiB / two-CPU server, a million-event runner scan
+with `max_memory_usage=536870912` and the engine's default external-aggregation
+ratio (`0.5`, absolute threshold `0`) fails in `AggregatingTransform` at
+512.33 MiB. Its failed-query counters contain no external-aggregation activity.
+
+Does the relative threshold account for the query ceiling on this build, or only
+available server memory? Which absolute threshold and merge headroom do you
+recommend for a 512 MiB query budget, including concurrent queries?
+
+## 8. Response completion versus query-log publication
+
+**Observed:** the release/full-Arrow runner at 4 GiB/two CPUs spends about 3.0 s
+from dispatch through Iceberg response completion (including server execution),
+followed by 7.7 s obtaining its identity-bound
+terminal proof. Hot MergeTree has the same roughly 7.6 s proof wait. The fixture's
+`query_log.flush_interval_milliseconds` is 7500. The client's targeted
+`SYSTEM FLUSH LOGS query_log` succeeds before repeated empty terminal polls;
+small standalone HTTP SELECT/targeted-flush controls make `QueryFinish` visible
+in all three trials. This is not a general syntax or permission failure.
+
+Could response EOF precede enqueueing `QueryFinish`, so a single immediate flush
+misses the record? Which supported publication or bounded re-flush policy avoids
+waiting a full interval while preserving both `QueryStart` and `QueryFinish`,
+query ID, nonce and principal checks? Does that policy differ for Arrow streaming?
+The client also exposes `ObserveFirst` (observe once, then flush if needed),
+but it has not been qualified here as a remedy for this timing-sensitive case.
+A same-fixture restart with a one-second log interval reduces the median Iceberg
+proof wait to 0.48 s (complete runner: 4.49 s), with identical results/evidence.
+This is a deployment diagnostic with increased log-publication frequency, not a
+production setting change. The exact cause remains unproven; terminal proof is
+still required.
+
 ## Reproduction and scope
 
 See [the optimization inventory](iceberg-optim.md) and the owned laboratory in
@@ -152,7 +211,7 @@ complete rows plus physical counters. `run_iceberg_p0.py` covers the layout,
 catalogue and manifest diagnostics; use its documented arguments and pinned
 service images. Reports are stored under ignored `local/`.
 
-These are small access-path diagnostics. They establish neither a production
+These access-path and aggregation diagnostics establish neither a production
 latency SLO nor a new Elasticsearch comparison. Before recommending an upgrade
 or setting change, we need the matching version, required settings, full-output
 and refusal checks, and object-store/catalogue request counters.

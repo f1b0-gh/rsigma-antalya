@@ -197,7 +197,9 @@ The runner now provides an explicit bounded flat-detection batch API with
 source/snapshot/tenant/window and settings compatibility, immutable membership,
 one physical authorization and rule-specific Arrow output. See the
 [consumer contract](docs/runner-consumer.md#share-a-scan-across-detections).
-Correlations remain individual queries. Native Iceberg qualification compares
+The catalog planner also shares compatible fixed-window count and distinct-count
+correlations, including their complete contributions; other correlation profiles
+remain individual queries. Native Iceberg qualification compares
 individual and shared occurrence identities on two pinned snapshots; repeated
 actual generated SQL checks preserve complete payloads and contradictory-duplicate
 refusals with JIT off/on. The timing figures above remain the two-rule prototype's
@@ -209,8 +211,9 @@ contract establishes equivalent integrity before rule filtering.
 
 The runner keeps **16 rules per scan by default**, with an explicit supported
 ceiling of **64**. This is a grouping limit, not a limit on the rule catalog.
-Larger groups need compatible contexts and adequate host output budgets; the API
-does not automatically regroup correlations or silently raise execution limits.
+Larger groups need compatible contexts and adequate host output budgets. The
+figures below qualify flat detections; compatible correlations have a separate
+shared planner. Neither path silently raises execution limits.
 
 Two fresh sessions execute the same **64-rule catalog**, changing only the group
 size. The source contains 65,536 events in four contiguous PyArrow 20 files,
@@ -846,6 +849,77 @@ Elasticsearch are outside these clocks. The native nested ECSpect writer remains
 separately qualified; this combined profile uses flat PyArrow statistics/layout.
 This is not a new Elasticsearch comparison or end-to-end pipeline throughput
 claim. See the [reproduction command](experimental/sql-performance/README.md#combined-optimizations-and-concurrent-rule-execution).
+
+## Window and layout qualification
+
+Two fresh 4 GiB/two-CPU sessions check the current runner-generated detection
+query on 262,144 events,
+four source files and complete payload output: a 512-event selective window
+(eight matches), a 65,536-event window (1,024 matches), and an empty window.
+Statistics are inspected before querying; counters determine actual elimination.
+With PyArrow 20 and complete zero-null metrics, clustering the same events by the
+scan timestamp allows three files to be excluded and reduces the selective read
+from four row groups / 13.10 MB to one row group / 3.29 MB. An empty window
+excludes all four files and reads about 2.2 KB of metadata. Selective median
+latency falls from 136.79 / 175.89 ms to 92.23 / 116.20 ms. The broad window does
+not show a consistent latency gain, despite fewer bytes: 353.41 / 400.49 ms
+interleaved versus 343.85 / 432.96 ms clustered.
+
+The raw ClickHouse-writer control has timestamp bounds but lacks explicit
+zero-null counts: it excludes no files, prunes 31 of 32 row groups and still reads
+6.76 MB for the selective window. Its empty window reads about 4.20 MB despite
+reading no row groups. This control must not be confused with an already qualified
+producer supplying the complete statistics contract.
+
+The day-partition route rewrites the data into seven smaller files and reads
+about 0.28 MB for the selective window. Its observed exclusions are reported as
+min/max pruning, with a zero partition-pruning counter. This measures a combined
+rewrite/layout change, not an isolated partition switch. For selective windows, target timestamp clustering and
+require complete file metrics; choose partition/file sizes for
+the actual window distribution. No global partition or reader-knob default is
+promoted from these local-S3 diagnostics. Setup, file rewriting and durable
+publication are outside query timings; all returned payload rows are verified.
+
+## Full runner costs and bounded aggregation
+
+Prepared source queries use a single `groupUniqArray(2)` state to select an exact
+canonical row and reject a second value for the same event identity, when all
+canonical fields are flat discrete scalars. All canonical fields participate,
+including fields unused by the rules. Tenant and scan bounds are unchanged;
+rule predicates cannot hide conflicting or empty identities. Float/NaN, arrays,
+documents and projected schemas retain `any` plus `uniqExact` validation.
+
+External aggregation starts at 256 MiB under the unchanged 512 MiB query cap;
+a lower engine-relative threshold still applies. This explicit query policy
+overrides lower absolute profile defaults: a 128 MiB default becomes 256 MiB,
+while a server MAX constraint of 128 MiB refuses the request. These behaviours
+are checked on the pinned engine. The separate spill diagnostic observed peaks
+of 203.4 MiB at 128 MiB versus 330.8 MiB at 256 MiB; deployments with stricter
+profiles must account for this compatibility requirement. The runner does not
+silently discover or relax server constraints. This leaves headroom for merge
+and output but is not a process-RSS or arbitrary-workload guarantee. The owned
+4 GiB/two-CPU fixture qualifies one and two simultaneous queries. Larger source
+windows, wider canonical rows and production concurrency need separate capacity
+checks. The engine-relative default alone exceeded the query cap before spilling.
+
+Evidence encoding coalesces serde writes in an 8 KiB buffer before SHA-256 and
+staging. Complete canonical bytes, digest, the 64 MiB output limit, typed I/O
+errors and partial-output discard remain unchanged. It neither flushes the
+caller's writer nor retries a failed write during destruction. A reversed-order
+release microbenchmark repeats the byte/digest checks: a 32-contribution manifest
+falls from 32.39 to 8.59 µs (73.5% less time); 4,096 contributions fall from 3.62
+to 1.11 ms. Full-runner encoding includes additional envelope work and host
+contention; these isolated savings must not be applied to the whole query.
+
+On the million-event full-runner qualification, the Iceberg data SELECT falls
+from 5.67 / 6.56 to 3.02 / 3.39 s across two sessions, with 47–49% less data-query
+CPU and identical complete results. The main remaining wall-time cost is terminal
+proof publication, not Parquet decoding. See the [phase measurements and logging
+diagnostic](docs/performance.md#automatic-correlation-scans-with-complete-evidence).
+
+The tempting `singleValueOrNull` alternative is excluded: on the pinned engine,
+forced external aggregation changes valid single-value groups into NULL results.
+See [the engine reproduction](antalya-question.md#6-exact-single-value-state-after-external-aggregation).
 
 ## Reproduction entry points
 

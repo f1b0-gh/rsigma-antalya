@@ -33,6 +33,15 @@ for limits, authorization and the dedicated LO intent.
 For an opt-in explicit-metadata Iceberg route that retains fresh catalogue and
 physical-source checks, see [read bindings](../docs/iceberg-read-pin.md).
 
+Prepared source queries retain a 512 MiB memory cap and spill aggregation at
+256 MiB, leaving headroom for merging and output; a lower engine-relative spill
+threshold still applies. The explicit value overrides a lower absolute profile
+default; a server MAX constraint below 256 MiB refuses these prepared scans.
+Deployments must allow this query policy and budget its measured memory use.
+Flat discrete scalar schemas use a bounded exact
+canonical-value set for duplicate validation. Float, array, document and projected
+schemas keep the general exact path. See [qualification and limits](../iceberg-optim.md#full-runner-costs-and-bounded-aggregation).
+
 ## Setup
 
 First run `python3 scripts/upstream.py prepare` from the repository root.

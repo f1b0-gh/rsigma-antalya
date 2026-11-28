@@ -10,6 +10,8 @@ use std::{
     io::Write,
     process::{Command, Stdio},
 };
+#[path = "rule_support_engine/canonical.rs"]
+mod canonical;
 #[path = "rule_support_engine/chains.rs"]
 mod chains;
 #[path = "rule_support_engine/ecspect.rs"]

@@ -962,8 +962,39 @@ impl SourceManifest {
         // The integrity guard is inside the selected tuple's array index, so
         // predicates cannot choose an arbitrary conflicting duplicate first.
         let tuple = format!("tuple({})", names.join(", "));
+        // Two distinct canonical values suffice to reject a conflicting identity.
+        // One bounded exact set also supplies the accepted row. Restrict this to
+        // qualified discrete canonical scalars;
+        // floating/NaN, arrays and document/projection equality retain the
+        // general path. The tuple keeps NULL distinct from every scalar value.
+        let discrete = backend.json_string_field.is_none()
+            && backend.tagged_json.is_none()
+            && backend.timestamp_clock.is_none()
+            && self.sources.iter().all(|source| {
+                source.projection.is_none()
+                    && source.logical.values().all(|ty| {
+                        !ty.array
+                            && matches!(
+                                ty.scalar,
+                                Scalar::Text
+                                    | Scalar::Bool
+                                    | Scalar::Int
+                                    | Scalar::UInt
+                                    | Scalar::Time
+                            )
+                    })
+            });
+        let (values, conflict) = if discrete {
+            let state = format!("groupUniqArray(2)({tuple})");
+            (state.clone(), format!("length({state}) != 1"))
+        } else {
+            (
+                format!("[any({tuple})]"),
+                format!("uniqExact({tuple}) != 1"),
+            )
+        };
         Ok(format!(
-            "WITH __rsigma_raw AS ({}), __rsigma_input AS (SELECT {fields} FROM (SELECT arrayElement([any({tuple})], toUInt64(1) + throwIf(uniqExact({tuple}) != 1 OR empty({}), 'RSigma: conflicting or empty event identity')) AS __rsigma_row FROM __rsigma_raw GROUP BY {})) SELECT * FROM (",
+            "WITH __rsigma_raw AS ({}), __rsigma_input AS (SELECT {fields} FROM (SELECT arrayElement({values}, toUInt64(1) + throwIf({conflict} OR empty({}), 'RSigma: conflicting or empty event identity')) AS __rsigma_row FROM __rsigma_raw GROUP BY {})) SELECT * FROM (",
             raw,
             quote_ident(&self.event_id)?,
             quote_ident(&self.event_id)?
@@ -1154,6 +1185,13 @@ pub(crate) fn prepare_scan_backend_with_output(
         ("max_bytes_to_read".into(), "268435456".into()),
         ("read_overflow_mode".into(), "throw".into()),
         ("max_memory_usage".into(), "536870912".into()),
+        // Bound aggregation against this query's budget. An engine-relative
+        // spill threshold alone can exceed it on a larger server. Reserve the
+        // other half for merge/output work; a lower engine ratio still applies.
+        (
+            "max_bytes_before_external_group_by".into(),
+            "268435456".into(),
+        ),
         ("max_execution_time".into(), "30".into()),
         ("timeout_overflow_mode".into(), "throw".into()),
         ("max_result_rows".into(), "100000".into()),
