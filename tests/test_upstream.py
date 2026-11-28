@@ -3,7 +3,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -45,9 +47,9 @@ class UpstreamTests(unittest.TestCase):
     def save(self):
         self.lock.write_text(json.dumps(self.data))
 
-    def prepare(self, ok=True):
-        result = subprocess.run(['python3', str(SCRIPT), 'prepare', '--lock', str(self.lock),
-                                 '--destination', str(self.destination)], capture_output=True, text=True)
+    def prepare(self, ok=True, env=None):
+        result = subprocess.run([sys.executable, str(SCRIPT), 'prepare', '--lock', str(self.lock),
+                                 '--destination', str(self.destination)], capture_output=True, text=True, env=env)
         if ok:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         else:
@@ -57,8 +59,22 @@ class UpstreamTests(unittest.TestCase):
     def test_prepare_replays_patch_and_is_idempotent(self):
         self.prepare()
         self.assertEqual((self.destination / 'value').read_text(), 'ours\n')
-        self.assertTrue((self.destination / '.jj').is_dir())
+        self.assertEqual((self.destination / '.jj').is_dir(), shutil.which('jj') is not None)
         self.prepare()
+
+    def test_git_only_install_verifies_pin_and_preserves_existing_work(self):
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'git').symlink_to(shutil.which('git'))
+        git_only = dict(os.environ, PATH=str(bin_dir))
+        self.prepare(env=git_only)
+        self.assertFalse((self.destination / '.jj').exists())
+        tree = subprocess.check_output(['git', '-C', self.destination, 'rev-parse', 'HEAD^{tree}'], text=True)
+        self.assertEqual(tree.strip(), self.data['tree'])
+        self.prepare(env=git_only)
+        (self.destination / 'value').write_text('local edit\n')
+        self.prepare(ok=False, env=git_only)
+        self.assertEqual((self.destination / 'value').read_text(), 'local edit\n')
 
     def test_dirty_checkout_is_preserved(self):
         self.prepare()
@@ -102,6 +118,7 @@ class UpstreamTests(unittest.TestCase):
         self.prepare(ok=False)
         self.assertEqual((self.destination / 'value').read_text(), 'ours\n')
 
+    @unittest.skipUnless(shutil.which('jj'), 'patch export requires Jujutsu')
     def test_export_round_trip_includes_new_files(self):
         self.prepare()
         (self.destination / 'value').write_text('improved\n')
@@ -128,6 +145,7 @@ class UpstreamTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual((output / 'work').read_text(), 'keep')
 
+    @unittest.skipUnless(shutil.which('jj'), 'patch export requires Jujutsu')
     def test_export_rejects_unsnapshotted_large_file(self):
         self.prepare()
         (self.destination / 'large').write_bytes(b'x' * (3 * 1024 * 1024))
@@ -139,6 +157,7 @@ class UpstreamTests(unittest.TestCase):
         self.assertFalse(output.exists())
         self.assertEqual((self.destination / 'large').stat().st_size, 3 * 1024 * 1024)
 
+    @unittest.skipUnless(shutil.which('jj'), 'patch export requires Jujutsu')
     def test_export_rejects_base_absent_from_declared_upstream(self):
         self.prepare()
         local_base = subprocess.check_output(['git', '-C', str(self.destination),

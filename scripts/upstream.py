@@ -49,8 +49,8 @@ def prepare(args):
     if dest.is_symlink():
         raise ValueError('destination must not be a symlink')
     if dest.exists():
-        if not (dest / '.git').is_dir() or not (dest / '.jj').is_dir():
-            raise ValueError('existing destination is not a prepared Git/Jujutsu checkout')
+        if not (dest / '.git').is_dir():
+            raise ValueError('existing destination is not a Git checkout')
         if git(dest, 'status', '--porcelain', '--untracked-files=all'):
             raise ValueError('checkout has local work; preserve it and prepare a new destination')
         if git(dest, 'rev-parse', 'HEAD^{tree}') != lock['tree']:
@@ -74,7 +74,8 @@ def prepare(args):
             raise ValueError('patched source tree does not match the lock')
         git(staging, '-c', 'user.name=RSigma integration', '-c', 'user.email=rsigma@example.invalid',
             'commit', '--allow-empty', '-qm', 'Apply maintained RSigma integration patches')
-        run('jj', 'git', 'init', '--colocate', str(staging))
+        if shutil.which('jj'):
+            run('jj', 'git', 'init', '--colocate', str(staging))
         # Recheck destination: never replace a directory created during preparation.
         if dest.exists() or dest.is_symlink():
             raise ValueError('destination appeared during preparation')
@@ -93,6 +94,8 @@ def export(args):
     if not re.fullmatch(r'[0-9a-f]{40}', args.revision):
         raise ValueError('revision must be a full upstream commit ID')
     checkout = args.checkout.resolve()
+    if not (checkout / '.jj').is_dir():
+        raise ValueError('patch export requires a Jujutsu workspace; run jj git init --colocate in the checkout')
     # Jujutsu snapshots tracked and new nonignored source files before export.
     run('jj', 'status', cwd=checkout)
     if run('jj', 'log', '--no-graph', '-r', 'conflicts() & ::@', '-T', 'commit_id', cwd=checkout):

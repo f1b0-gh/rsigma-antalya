@@ -1,8 +1,8 @@
 # Repository guidance
 
-- Keep the pinned upstream checkout under ignored `local/`. Export upstream
-  changes into the tracked patch and lock file using the
-  [upstream workflow](docs/upstream.md).
+- Keep the pinned upstream checkout under ignored `local/`. Use
+  `python3 scripts/upstream.py export --checkout PATH --revision SHA --output DIR`
+  to export changes to a new directory. Review and adopt the patch and lock file together.
 - For ClickHouse/Antalya SQL design, review or performance work, use the shared
   ClickHouse skill and its relevant references.
 - Preserve crate portability and dependency boundaries. The runner is maintained
