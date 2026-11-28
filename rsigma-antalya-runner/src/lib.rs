@@ -16,7 +16,9 @@ pub mod data;
 pub mod deployment;
 pub mod execution;
 pub mod output;
+#[cfg(feature = "lo")]
 pub use output::lo;
+pub mod registry;
 pub mod scheduler;
 pub mod source;
 mod statement;
@@ -32,6 +34,8 @@ use std::{
 
 #[derive(thiserror::Error)]
 pub enum Error {
+    #[error("registry admission failed")]
+    Registry(#[from] registry::RegistryError),
     #[error("Sigma filter validation failed")]
     Filter(#[from] rsigma_data::FilterError),
     #[error("unsupported execution profile")]
@@ -119,6 +123,7 @@ impl From<antalya_rs::Error> for Error {
 pub use rsigma_convert::backends::clickhouse::DistinctMode;
 
 pub struct PreparedSelect {
+    registry: Option<Arc<registry::RegistryBinding>>,
     detection_plan: Option<batch::DetectionPlan>,
     correlation_plan: Option<batch::CorrelationPlan>,
     distinct_mode: DistinctMode,
@@ -138,6 +143,7 @@ pub struct PreparedSelect {
 
 /// Immutable approved SELECT, with the rule identity retained for its result.
 pub struct ApprovedSelect {
+    registry: Option<Arc<registry::RegistryBinding>>,
     distinct_mode: DistinctMode,
     confirmation_of: Option<[u8; 32]>,
     original_event_column: Option<String>,
@@ -152,6 +158,14 @@ pub struct ApprovedSelect {
 }
 
 impl ApprovedSelect {
+    pub fn registry_binding(&self) -> Option<&registry::RegistryBinding> {
+        self.registry.as_deref()
+    }
+    pub fn validate_registry(&self) -> Result<(), registry::RegistryError> {
+        self.registry
+            .as_ref()
+            .map_or(Ok(()), |binding| binding.validate_now())
+    }
     /// Actual output accuracy, including estimated dependencies.
     pub fn distinct_mode(&self) -> DistinctMode {
         self.distinct_mode
@@ -198,6 +212,14 @@ impl fmt::Debug for PreparedSelect {
 }
 
 impl PreparedSelect {
+    pub fn registry_binding(&self) -> Option<&registry::RegistryBinding> {
+        self.registry.as_deref()
+    }
+    pub fn validate_registry(&self) -> Result<(), registry::RegistryError> {
+        self.registry
+            .as_ref()
+            .map_or(Ok(()), |binding| binding.validate_now())
+    }
     /// Actual output accuracy, including estimated dependencies.
     pub fn distinct_mode(&self) -> DistinctMode {
         self.distinct_mode
@@ -241,6 +263,7 @@ impl PreparedSelect {
         endpoint: Endpoint,
         authorization: AuthorizationContext,
     ) -> Result<ApprovedSelect, Error> {
+        self.validate_registry()?;
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         fn field(hash: &mut Sha256, value: &[u8]) -> Result<(), Error> {
@@ -312,6 +335,10 @@ impl PreparedSelect {
             hash.update(b"exact-confirmation-v1");
             hash.update(original);
         }
+        if let Some(binding) = &self.registry {
+            hash.update(b"registry-v2");
+            field(&mut hash, &serde_json::to_vec(binding.as_ref())?)?;
+        }
         let fingerprint = hash.finalize().into();
         let mut query = Query::new(self.sql, self.query_id)?;
         if let Some(database) = self.database {
@@ -327,6 +354,7 @@ impl PreparedSelect {
             query = query.parameter(&name, value)?;
         }
         Ok(ApprovedSelect {
+            registry: self.registry,
             distinct_mode: self.distinct_mode,
             confirmation_of: self.confirmation_of,
             original_event_column: self.original_event_column,
@@ -577,6 +605,7 @@ pub fn prepare_with_output(
             None
         };
         prepared.push(PreparedSelect {
+            registry: None,
             detection_plan: None,
             correlation_plan,
             distinct_mode,

@@ -354,3 +354,38 @@ execute, not that estimated thresholds equal the exact evaluator. All other
 conversion warnings still block qualification. Set the backend's `distinct_mode`
 to `exact` for strict cardinality comparisons; see the
 [cardinality policy](../docs/optimizations.md#distinct-cardinality-policy).
+
+## Governed site packages
+
+`registry::PreparedPackage::decode` dispatches strict v1 and v2 wire formats.
+V1 history retains its original deployment selectors and enforcement semantics.
+V2 bodies require `owner`, `ticket`, `reason`, explicit `observe` or `enforce`,
+finite `valid_from`/`valid_until`, the pinned Git commit and exact detection IDs.
+They have no exception-level environment or pipeline. Deployment `Scope` and
+expected compiler/processing/catalogue digests remain mandatory.
+
+The v2 Sigma Filter uses an outer `not` around the approved candidate. A positive
+exact `site.id|cased` selection must structurally guard every OR branch. Site IDs
+follow `[a-z0-9][a-z0-9_-]{0,63}`. Wildcards, null, empty, case-insensitive or
+negative-only site constraints cannot establish a guard. A conjunction needs a
+guarded term; every disjunction needs guarded branches. Selector expressions and
+nested array scopes may express behavior beneath an explicit site conjunct but
+cannot independently prove site applicability. This is a bounded authoring policy,
+not a replacement Sigma event evaluator.
+
+`collection()` returns effective rules after shared Git filters and enforced
+operational filters have been expanded together once. `original_collection()`
+contains shared Git filters only. Each `observations()` entry retains the exception
+ID, revision and target IDs with a detection-only collection intersecting that
+same positive candidate. Observation is measured **before all operational enforced
+exceptions**; overlapping observation revisions each count their own matching
+inputs. These collections do not change correlation grouping or simulate final
+correlation alerts.
+
+The host maps logical `site.id` to Normalizr's trusted
+`ecspect.target.ingestion_site.id`, includes that mapping in its expected processing
+identity, and preserves it through projection/replay. Missing, null, empty,
+unknown and differently cased site values never grant a candidate match.
+`bytes()`, `package_id()`, `scope()`, `context()` and `generation()` retain audit
+identity. `check_valid_at(now)` checks the inclusive issue time and exclusive first
+lease/start/end boundary; reusing a prepared collection never renews the lease.

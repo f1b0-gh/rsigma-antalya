@@ -107,7 +107,11 @@ impl BatchMatchRun {
     /// Serialize the shared source manifest once, with every member's provenance.
     pub fn descriptor(&self) -> BatchRunDescriptor<'_> {
         BatchRunDescriptor {
-            version: 1,
+            version: if self.members.iter().any(|m| m.registry_binding().is_some()) {
+                2
+            } else {
+                1
+            },
             logical_run: &self.logical_run,
             tenant: &self.source.tenant,
             dataset: &self.dataset,
@@ -146,6 +150,8 @@ impl Serialize for MemberDescriptors<'_> {
             deployment_revision: &'a str,
             rule_bundle_digest: &'a [u8; 32],
             contracts: Option<ContractBinding>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            registry: Option<&'a crate::registry::RegistryBinding>,
         }
         let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
         for member in self.0 {
@@ -155,6 +161,7 @@ impl Serialize for MemberDescriptors<'_> {
                 deployment_revision: member.scope.revision(),
                 rule_bundle_digest: &member.rule_bundle_digest,
                 contracts: member.contracts,
+                registry: member.registry_binding(),
             })?;
         }
         sequence.end()

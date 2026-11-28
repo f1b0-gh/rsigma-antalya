@@ -15,6 +15,7 @@ mod contributions;
 pub use batch::{BatchMatchRun, BatchMemberRun, BatchRunDescriptor};
 mod display;
 pub use display::{CorrelationDisplay, DisplayReference};
+#[cfg(feature = "lo")]
 pub mod lo;
 mod stream;
 pub use contributions::{ContributionDigest, ContributionManifest};
@@ -88,6 +89,7 @@ impl OccurrenceId {
 /// hashed from the retained YAML bundle; the compiler/deployment revision remains
 /// separate. The logical run ID must come from LO's retained invocation.
 pub struct MatchRun {
+    registry: Option<Arc<crate::registry::RegistryBinding>>,
     batch_member: bool,
     distinct_mode: crate::DistinctMode,
     confirmation_of: Option<[u8; 32]>,
@@ -106,6 +108,9 @@ pub struct MatchRun {
     principal: String,
 }
 impl MatchRun {
+    pub fn registry_binding(&self) -> Option<&crate::registry::RegistryBinding> {
+        self.registry.as_deref()
+    }
     pub fn new(
         deployment: &Deployment,
         approved: &ApprovedSelect,
@@ -156,6 +161,7 @@ impl MatchRun {
             .ok_or(OutputError::Context)?;
         label(dataset)?;
         Ok(Self {
+            registry: approved.registry.clone(),
             batch_member,
             distinct_mode: approved.distinct_mode(),
             confirmation_of: approved.confirmation_of().copied(),
@@ -192,7 +198,10 @@ impl MatchRun {
     /// LO must retain the referenced source manifest before accepting matches.
     pub fn descriptor(&self) -> RunDescriptor<'_> {
         RunDescriptor {
-            version: if self.distinct_mode.is_exact() && self.confirmation_of.is_none() {
+            registry: self.registry_binding(),
+            version: if self.registry.is_some() {
+                3
+            } else if self.distinct_mode.is_exact() && self.confirmation_of.is_none() {
                 1
             } else {
                 2
@@ -250,6 +259,10 @@ impl MatchRun {
     /// Actual output still needs verified completion and scoped retained evidence.
     pub fn occurrence_id(&self, identity: &HitIdentity) -> Result<OccurrenceId, OutputError> {
         let mut hash = self.namespace(b"rsigma-match-occurrence-v1")?;
+        if let Some(binding) = &self.registry {
+            frame(&mut hash, b"registry-output-context-v2")?;
+            frame(&mut hash, &serde_json::to_vec(&binding.output_identity())?)?;
+        }
         hash.update(self.rule_bundle_digest);
         match identity {
             HitIdentity::Detection { event_id } => {
@@ -338,6 +351,8 @@ impl MatchRun {
 /// Serialize once per logical run; individual occurrences refer to its identity.
 #[derive(Serialize)]
 pub struct RunDescriptor<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registry: Option<&'a crate::registry::RegistryBinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     distinct_mode: Option<crate::DistinctMode>,
     #[serde(skip_serializing_if = "Option::is_none")]

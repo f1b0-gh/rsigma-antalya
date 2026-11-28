@@ -1,18 +1,22 @@
-# Building a scoped Sigma rule package
+# Building a governed Sigma rule package
 
-A registry package contains the exact UTF-8 rule files selected from one Git
-commit, a tenant's approved exception snapshot, and the runner's deployment
-scope and context. The builder runs on a trusted host with Python 3 and Git on
-a POSIX filesystem. The retained package bytes can be loaded after the Git
-checkout is gone.
+A package retains exact UTF-8 rule files from one Git commit, an approved
+PostgreSQL exception snapshot, deployment scope and compilation context. Rules
+and their tests remain in Git; Lookout PostgreSQL remains the operational source
+of truth for exception bodies and decisions. JSON exports are immutable build
+inputs, not a second editable exception inventory.
 
 ## Build from a local repository
 
-Export the tenant snapshot from Lookout. Supply the expected scope and the
-runner's context in separate JSON files. The scope contains `tenant`,
-`environment`, and `pipeline`. The context contains the lowercase SHA-256
-identities `compiler`, `processing`, and `catalogue`. Use the identity
-derived from the runner's actual inputs for each field.
+Export a v2 snapshot with Lookout's `Store::site_registry_snapshot`. Provisioning,
+proposal, qualification and human approval are described in the companion
+`lookout/crates/lookout-store/README.md`. Legacy `registry_snapshot` and the
+`registry-admin snapshot` console command retain v1 semantics.
+
+Supply `scope.json` with `tenant`, `environment` and `pipeline`, and `context.json`
+with lowercase SHA-256 `compiler`, `processing` and `catalogue` identities derived
+from the host's actual inputs. Processing identity must bind the physical mapping
+of logical `site.id` to Normalizr's trusted `ecspect.target.ingestion_site.id`.
 
 ```sh
 python3 scripts/registry.py \
@@ -26,60 +30,101 @@ python3 scripts/registry.py \
 sha256sum package.json
 ```
 
-Supply the full lowercase Git commit ID and explicit paths relative to the Git
-root. The builder reads regular Git blobs and preserves the exact UTF-8 text,
-including line endings. It works entirely from the local object store and
-refuses symlinks, submodules and existing output paths. The same commit, file selection,
-scope, context and snapshot produce the same JSON bytes, regardless of the
-order in which file paths are supplied.
+Use a full lowercase Git commit ID and explicit relative paths. The builder reads
+regular local Git blobs, preserving UTF-8 text and line endings. It refuses
+symlinks, submodules and existing output paths. Identical inputs produce identical
+bytes regardless of supplied path order. The package version equals its snapshot
+version. The package ID is SHA-256 of the entire output, including its final
+newline. Retain those exact bytes for transport and audit.
 
-The SHA-256 of the entire JSON file, including its final newline, is the
-package ID. Keep the original bytes when storing or transporting packages. The
-digest checks integrity when compared with the expected package ID. The trusted
-build and storage path establishes the provenance of those bytes.
+## V2 wire and authoring policy
 
-## Package and exception validation
+Package and snapshot both use version 2. The snapshot fields are `version`,
+`tenant`, `generation`, `issued_at`, `valid_until` and `exceptions`. Each exception
+contains exactly:
 
-The package and snapshot use version 1. Package JSON is limited to 2 MiB,
-with up to 128 selected files, 128 exception revisions and 256 KiB of YAML
-across the inputs. The effective combined YAML has the same 256 KiB limit. The decoder also
-bounds expanded scalars and nodes before materializing YAML values.
-It checks the package's scope and context against the trusted
-execution configuration. It refuses parser diagnostics, ambiguous rule
-identities, malformed filters and unsafe paths. Every detection and correlation
-needs a unique explicit rule ID.
+```text
+id, revision, tenant, rule_commit, rule_ids, filter_yaml,
+valid_from, valid_until, reason, owner, ticket, mode
+```
 
-The snapshot contains `tenant`, `generation`, `issued_at`, `valid_until`,
-and `exceptions` in addition to its version. Each revision contains `id`,
-`revision`, `tenant`, nullable `environment` and `pipeline`, `rule_commit`,
-`rule_ids`, `filter_yaml`, `valid_from`, `valid_until`, and `reason`.
-Use an explicit JSON `null` for each scope dimension an exception leaves open.
-The snapshot omits revoked revisions.
+`mode` is `observe` or `enforce`. Owner and ticket must be nonblank. Owner is
+separate from the author and approver. Validity is an explicit finite interval
+with nonnegative start strictly before its end; duration policy belongs to the
+approval authority. There are no exception-level environment/pipeline selectors.
+Deployment scope still governs execution authority and provenance.
 
-An applicable exception pins the package's complete Git commit and names exact
-detection IDs in both `rule_ids` and the filter's `rules`. An exception
-contains one Sigma Filter with a negated condition. The following filter
-excludes inputs matching the approved administration predicate.
+Both metadata and YAML name the same nonempty exact detection IDs. Correlation
+IDs, wildcard targets, unresolved targets and incompatible logsources are refused.
+Every detection and correlation in the package needs a unique explicit ID.
+An active exception pins the complete selected Git commit, preventing silent
+target drift on rule updates.
+
+The filter contains one outer negation around the positive candidate:
 
 ```yaml
-title: Approved administration window
+title: Approved Paris administration window
 logsource:
   category: authentication
 filter:
   rules:
     - 103e1bde-3aa8-4b69-aed8-3f69e6314ce3
-  approved:
+  approved_site:
+    site.id|cased: paris
+  approved_behavior:
     User: admin
-  condition: not approved
+  condition: not (approved_site and approved_behavior)
 ```
 
-The filter keeps inputs that fail the approved predicate. An excluded input can
-also cease to contribute to correlations that consume the targeted detection.
-Regular Git-managed shared filters use the existing Sigma semantics.
+Site IDs follow `[a-z0-9][a-z0-9_-]{0,63}` and use exact case-sensitive matching.
+Every candidate OR branch must imply a positive exact site guard. The bounded
+structural validator accepts a conjunction with a guarded term and requires every
+disjunction branch to be guarded. Wildcard, empty, null, case-insensitive or
+negative-only site constraints do not establish a guard. Selectors and nested
+array scopes can express behavior beneath an explicit site conjunction but cannot
+independently prove applicability. Unsupported proofs are refused, not guessed.
+Behavior remains a Sigma expression and uses the existing parser and expander.
 
-The package selects matching revisions at the snapshot's issue time. Snapshot
-times are Unix seconds and the lease runs for at most 300 seconds. The package
-expires at the earliest of the snapshot's lease end, the start of a future
-matching exception, and the end of an active matching exception. Re-export the
-snapshot and rebuild at that boundary. The runner uses this interval to admit
-new queries. An already running query can finish after the boundary.
+## Prepared collections and observation
+
+`PreparedPackage::decode` validates expected scope, context, time and Sigma content.
+`collection()` returns the effective AST with shared Git filters and active
+`enforce` filters expanded together exactly once. `original_collection()` retains
+the shared Git-filtered detections without operational exclusions.
+
+Each `observations()` entry contains an exception ID, revision, mode, exact target
+IDs and a detection-only AST intersecting the positive candidate. These candidates
+are measured after shared Git filters and **before every operational enforced
+exception**. Overlapping observation revisions each retain their own counts.
+Observation does not suppress inputs, mutate correlations or claim final-alert
+counterfactual results. Native and SQL hosts compile these same collections.
+`yaml()` includes original Git files and active enforced filters only; it is not
+an observation or governed-admission API.
+
+Package JSON is bounded to 2 MiB, 128 files, 128 revisions and 256 KiB combined
+input YAML. YAML scalars/nodes and filter expansion have additional budgets;
+materialized observation collections share a 16 MiB serialization budget. Parser
+diagnostics, unknown JSON fields and unknown modes are refused.
+
+## Lease, host admission and retained history
+
+Snapshots use Unix seconds and a lease of at most 300 seconds. Selection occurs
+at snapshot issuance. The resulting interval ends at the earliest lease end,
+future exception start or active exception end, including observe revisions.
+`check_valid_at(now)` requires the inclusive start and exclusive end. The decoder
+is pure and does not monitor a clock after returning.
+
+Governed runner and Detectr adapters retain package digest, generation, scope,
+context and validity with the prepared ASTs. Their explicit registry APIs apply
+admission checks; ordinary YAML APIs do not acquire governance automatically.
+The host owns refresh and historical replay authorization. A failed refresh never
+extends the old lease, and an expired retained package remains audit evidence
+without becoming authorized for ordinary new work. See
+[registry responsibilities](../sigma-registry.md) and
+[governed SQL admission](runner-consumer.md#governed-site-exceptions).
+
+V1 transport remains readable with its original nullable deployment selectors and
+enforcement semantics. V1 consumers refuse v2, and snapshots cannot silently mix
+shapes. Lookout refuses a v2 snapshot while an applicable active v1 approval
+remains: replace it with an independently qualified site revision or revoke it
+explicitly. Never null legacy selectors or rewrite historical bodies in place.

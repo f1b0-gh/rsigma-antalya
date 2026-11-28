@@ -186,6 +186,7 @@ impl PreparedDetectionBatch {
                 || draft.profile != first.profile
                 || fragment.source(&draft.sql)? != prefix
                 || !same_deployment_scope
+                || draft.registry != first.registry
             {
                 return Err(BatchError::Incompatible);
             }

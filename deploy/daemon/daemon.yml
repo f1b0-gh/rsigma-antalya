@@ -1,0 +1,6 @@
+daemon:
+  input:
+    source: http
+    http_max_body_bytes: 8388608
+    buffer_size: 1024
+    batch_size: 64

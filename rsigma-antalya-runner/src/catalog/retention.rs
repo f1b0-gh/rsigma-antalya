@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::TryReserveError, fmt, io};
 use uuid::Uuid;
+#[cfg(feature = "lo")]
 pub mod dispatch;
+#[cfg(feature = "lo")]
 pub(crate) mod lo;
 
 /// Bound host reads to this size plus one sentinel byte before restoration.

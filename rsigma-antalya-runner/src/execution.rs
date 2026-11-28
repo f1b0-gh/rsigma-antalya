@@ -15,6 +15,8 @@ use std::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
+    #[error("registry admission failed")]
+    Registry(#[from] crate::registry::RegistryError),
     #[error("execution capacity exhausted")]
     Capacity,
     #[error("attempt does not exist")]
@@ -232,6 +234,7 @@ enum ResultKind {
 }
 
 struct Attempt {
+    registry: Option<Arc<crate::registry::RegistryBinding>>,
     kind: ResultKind,
     id: AttemptId,
     fingerprint: [u8; 32],
@@ -253,6 +256,23 @@ struct Attempt {
     slot: Slot,
 }
 impl Attempt {
+    fn registry_deadline(&mut self) -> Result<Option<u64>, RunError> {
+        let result = self
+            .registry
+            .as_ref()
+            .map(|b| {
+                b.validate_now()?;
+                b.deadline()
+            })
+            .transpose();
+        if result.is_err() {
+            self.ready = None;
+            self.prepared = None;
+            self.request = None;
+            self.state = RunState::Rejected;
+        }
+        Ok(result?)
+    }
     fn discard_data(&mut self) {
         self.batches.clear();
         self.charge = Charge::new(Arc::clone(&self.charge.budget));
@@ -263,6 +283,12 @@ impl Attempt {
         client: &AntalyaClient,
         catalogs: Option<&crate::catalog::Catalogs>,
     ) -> Result<(), RunError> {
+        if matches!(
+            self.state,
+            RunState::Ready | RunState::Opening | RunState::Prepared
+        ) {
+            self.registry_deadline()?;
+        }
         if self.state == RunState::Opening {
             self.state = RunState::Rejected;
             return Err(RunError::InterruptedAdmission);
@@ -333,6 +359,7 @@ impl Attempt {
         if self.state != RunState::Prepared {
             return Err(RunError::NotPrepared);
         }
+        self.registry_deadline()?;
         let prepared = self.prepared.take().ok_or(RunError::NotPrepared)?;
         // No SELECT has been admitted. A dropped preparation future consumes
         // the one-shot prepared object, so this state cannot be blindly retried.
@@ -358,6 +385,10 @@ impl Attempt {
         if self.state != RunState::TransportReady {
             return Err(RunError::NotPrepared);
         }
+        let before = match (before, self.registry_deadline()?) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let ready = self.ready.take().ok_or(RunError::NotPrepared)?;
         let admitted = match before {
             Some(before) => ready.admit_arrow_before(before),
@@ -587,6 +618,7 @@ impl OwnedAttempt {
     pub fn state(&self) -> Result<RunState, RunError> {
         Ok(self.attempt()?.state)
     }
+    #[cfg(feature = "lo")]
     pub(crate) fn matches_binding(
         &self,
         fingerprint: &[u8; 32],
@@ -756,11 +788,13 @@ impl Runner {
         approved: ApprovedSelect,
         kind: ResultKind,
     ) -> Result<AttemptId, RunError> {
+        approved.validate_registry()?;
         let slot = Slot::acquire(Arc::clone(&self.slots))?;
         let id = AttemptId(uuid::Uuid::parse_str(approved.query_id())?);
         let receipt_id = approved.receipt_id().to_owned();
         let principal = approved.request.expected_principal().to_owned();
         self.attempts.push(Attempt {
+            registry: approved.registry,
             kind,
             fingerprint: approved.fingerprint,
             recovery_receipt: None,

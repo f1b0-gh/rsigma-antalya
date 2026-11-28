@@ -9,7 +9,11 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fmt, marker::PhantomData};
 
+mod site;
 mod yaml_budget;
+pub use site::{
+    ExceptionMode, PreparedObservation, RawPackageV2, SiteExceptionRevision, SnapshotV2,
+};
 
 /// Maximum size of the exact retained JSON bytes.
 pub const MAX_PACKAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -98,6 +102,11 @@ pub struct RawPackage {
 /// A package qualified for a particular scope, context and validity interval.
 #[derive(Debug)]
 pub struct PreparedPackage {
+    version: u32,
+    bytes: Vec<u8>,
+    collection: SigmaCollection,
+    original_collection: SigmaCollection,
+    observations: Vec<PreparedObservation>,
     package_id: String,
     scope: Scope,
     context: Context,
@@ -135,6 +144,10 @@ pub enum RegistryError {
     StaleCommit { id: String },
     #[error("exception {id} must contain one exclusion filter for its exact detection IDs")]
     ExceptionFilter { id: String },
+    #[error(
+        "exception {id} must positively guard every candidate branch with exact site.id|cased IDs"
+    )]
+    SiteGuard { id: String },
     #[error("exception {id} contains invalid YAML")]
     ExceptionYaml {
         id: String,
@@ -186,6 +199,16 @@ impl PreparedPackage {
         if bytes.len() > MAX_PACKAGE_BYTES {
             return Err(RegistryError::Limit);
         }
+        #[derive(Deserialize)]
+        struct Version {
+            version: u32,
+        }
+        let Object(header) = serde_json::from_slice::<Object<Version>>(bytes)?;
+        match header.version {
+            2 => return site::decode(bytes, expected_scope, expected_context, now),
+            1 => {}
+            _ => return Err(RegistryError::Version),
+        }
         let Object(raw) = serde_json::from_slice::<Object<RawPackage>>(bytes)?;
         raw.validate(expected_scope, expected_context)?;
         let (active, valid_until) = raw.active_exceptions()?;
@@ -199,8 +222,18 @@ impl PreparedPackage {
             return Err(RegistryError::Diagnostics(collection.diagnostics));
         }
         let rule_ids = validate_rules(&collection, &active)?;
-        expand_filters(&collection)?;
+        let mut original = collection.clone();
+        original
+            .filters
+            .truncate(collection.filters.len() - active.len());
+        let original_collection = expand_filters(&original)?;
+        let collection = expand_filters(&collection)?;
         Ok(Self {
+            version: 1,
+            bytes: bytes.to_vec(),
+            collection,
+            original_collection,
+            observations: Vec::new(),
             package_id: package_digest(bytes),
             scope: raw.scope,
             context: raw.context,
@@ -210,6 +243,40 @@ impl PreparedPackage {
             yaml,
             rule_ids,
         })
+    }
+
+    /// Wire version retained without an implicit legacy migration.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Exact retained transport bytes, including operational governance.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Effective detection and correlation collection, filters expanded once.
+    pub fn collection(&self) -> &SigmaCollection {
+        &self.collection
+    }
+
+    /// Original detections with shared Git filters, before operational exceptions.
+    pub fn original_collection(&self) -> &SigmaCollection {
+        &self.original_collection
+    }
+
+    /// Observe candidates measured before operational enforced exceptions.
+    pub fn observations(&self) -> &[PreparedObservation] {
+        &self.observations
+    }
+
+    /// Check wall-clock admission; the exclusive deadline never extends by reuse.
+    pub fn check_valid_at(&self, now: i64) -> Result<(), RegistryError> {
+        if now < self.valid_from || now >= self.valid_until {
+            Err(RegistryError::Validity)
+        } else {
+            Ok(())
+        }
     }
 
     /// Identity of the exact input JSON bytes.
