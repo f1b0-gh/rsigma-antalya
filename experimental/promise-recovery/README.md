@@ -309,3 +309,20 @@ state assertions pass. An unexpected worker or service failure fails or marks
 the run incomplete, preserves observations from already-finished scenarios,
 and does not mark the interrupted scenario complete. Graceful service exits
 remain checked even when all preceding worker assertions passed.
+
+## SlateDB writer cleanup witness
+
+The standalone probe opens an in-memory SlateDB 0.18.1 database with a WAL
+writer whose flush succeeds and whose close returns `WalError::Fenced`. It
+requests the same final WAL flush as the Promise workflow adapter. The
+dependency lock pins the same LO object-store revision.
+
+```sh
+cargo run --locked --manifest-path experimental/promise-recovery/slatedb-close/Cargo.toml
+```
+
+The expected output includes one writer close, one logged fenced cleanup
+failure and `close=Ok(())`. A change to this boundary fails the probe.
+It performs no workflow writes and starts no external services. Use the S3
+campaign above to qualify workflow effects, recovery and the five-second
+process-exit gate.
