@@ -1,7 +1,8 @@
 # Test completeness
 
 The matrix follows the 15 requirements in `tests.txt` and the subsequent
-qualification requests. Reproduction links describe the current commands.
+qualification requests. Reproduction links identify current fixtures and
+historical replays that require retained artifacts.
 The original 101-event, four-million-event and attack inputs and their oracles
 are unavailable. The deterministic replacements have their own input and output
 contracts.
@@ -49,7 +50,7 @@ evidence is missing or the measurement failed admission.
 | T01 | 101 events, 21 matches, 17 nulls, empty values and dotted paths | **Historical synthetic.** Typed, native JSON and hybrid models retained 101 rows, the same 21 matching identities, 17 null files and one empty outcome. **Executed.** A current scalar-count smoke reproduced those counts; the representative seven-row fixture also checked exact types, state sidecars and dotted text aliases. | [Synthetic functional fixture](deployment-qualification.md#synthetic-recreation-of-historical-scenarios) · [Representative storage](deployment-qualification.md#representative-numeric-and-nested-storage) |
 | T02 | 50M rows, bytes per event, pruning, shadow index and 50-iteration latency | **Historical synthetic.** The nine-field string model passed 50M rows per layout with the expected aggregates. The reports retained storage and plans. **Executed.** The signed-clock, numeric and nested fixture completed seven rows, a 1M probe and 50M rows per layout. It checked every template's values and ordinal coverage, with actual read counters and plans from 383 unmerged level-zero parts per layout. **Unqualified.** The original shadow-index and 50-iteration latency comparison remains open. Storage and pruning observations apply to their declared layouts and payloads. | [Historical amplification](deployment-qualification.md#synthetic-recreation-of-historical-scenarios) · [Representative storage](deployment-qualification.md#representative-numeric-and-nested-storage) · [Index experiments](optimizations.md#what-the-measurements-establish) |
 | T03 | 4M events, 300 rules, naïve/category/prefilter bundles and MVs | **Historical synthetic.** The 303 templates amplified to 4M rows passed all 300 per-rule counts across the full, 263-rule streaming and 37-rule scheduled bundles (55,458,751 total matches). The separate finite corpus exercised occurrence identities, replay and both single-bundle and per-rule MV paths. **Unqualified.** Scaled aggregate counts leave per-occurrence output and a matched comparison of the original strategies, ingest rates and resources open. | [4M generator and qualifier](deployment-qualification.md#synthetic-recreation-of-historical-scenarios) · [Corpus engine tests](../scripts/clickhouse-corpus/README.md#tests) |
-| T04 | 85 real SigmaHQ rules, attack/noise/control detections, correlations and chain | **Historical synthetic.** The 24-rule recreation returned 77 attack and 12 noise detections, zero legitimate detections and two correlation groups independently in finite evaluation and the daemon. **Executed.** The pinned 85 Webserver rules plus one supplemental rule produced 96 findings on each native/SQL route across 109 labeled occurrences. **Expected refusals.** One legacy aggregation and an incompatible SQL payload type. Historical rule identities and the original bucket-to-alert latency remain unverified. | [Attack recreation](deployment-qualification.md#synthetic-recreation-of-historical-scenarios) · [Pinned Webserver fixture](../tests/sigmahq-web/README.md#run) · [Scenar demo](#extended-requirements) |
+| T04 | 85 real SigmaHQ rules, attack/noise/control detections, correlations and chain | **Historical synthetic.** The 24-rule recreation returned 77 attack and 12 noise detections, zero legitimate detections and two correlation groups independently in finite evaluation and the daemon. **Executed.** The pinned 85 Webserver rules plus one supplemental rule produced 96 findings on each native/SQL route across 109 labeled occurrences. **Expected refusals.** One legacy aggregation and an incompatible SQL payload type. Historical rule identities and the original bucket-to-alert latency remain unverified. | [Attack recreation](deployment-qualification.md#synthetic-recreation-of-historical-scenarios) · [Pinned Webserver fixture](../tests/sigmahq-web/README.md#run) · [Scenar replay](#historical-scenar-replay) |
 | T05 | Configurable bounded HTTP body, exact limit and precedence | **Historical.** Ten feature-enabled admission cases passed. The limit applies to event ingestion, defaults to 2 MiB and honors the CLI override. Exact-limit acceptance and limit-plus-one rejection, zero rejection, no partial enqueue, and separate control-plane and OTLP limits are covered by the maintained suites. | [HTTP contract](daemon-operations.md#bounded-http-ingestion) · [Daemon test selectors](daemon-operations.md#reproduce-the-operational-checks) |
 | T06 | Supervision, reload, rejected input and durable restart | **Historical.** Tests covered health/readiness/status/metrics, retention of working rules after an invalid reload, DLQ, and five local SQLite kill/restart cases including changed-source refusal. Packaged tests separately observed evaluation and a checkpoint before hard restart. Deployed storage, power loss and cluster supervision are unqualified. | [Daemon operations](daemon-operations.md#supervision-reload-and-state) · [SQLite crash profile](../experimental/promise-recovery/README.md#run) · [Local packaging](deployment-qualification.md) |
 | T07 | Analyst dispositions and usable tuning filters | **Historical.** Three capture and 11 tuning tests passed, including true-positive protection and generated filters. Production analyst workflow quality remains unqualified. | [Analyst capture and tuning](daemon-operations.md#optional-transports-and-enrichment) · [Daemon test selectors](daemon-operations.md#reproduce-the-operational-checks) |
@@ -59,7 +60,7 @@ evidence is missing or the measurement failed admission.
 | T11 | NATS, OTLP and TLS in a feature-enabled daemon | **Historical.** Eight NATS, 11 OTLP and 11 TLS cases ran with no service skip. Linux packaging separately passed NATS, OTLP/HTTP JSON and mTLS with expected peer/client refusal. A missing Docker service can cause the NATS test to return early. Core NATS transport evidence leaves durable broker recovery open. | [Feature build and suites](daemon-operations.md#optional-transports-and-enrichment) · [Packaged tests](deployment-qualification.md) |
 | T12 | Correlations, cardinality, compatible scans, regex, Unicode and prefilter safety | **Historical.** The finite corpus and 45 scalar-reference engine profiles passed. **Executed.** The Docker keyword/field-state guard was explicitly run. The matrix and catalogue planner qualify declared window, schema and output profiles. Exact cardinality and HLL have separate contracts; a small-set match gives no general HLL error bound. Unsupported regex and prefilter domains remain explicit, and the full engine matrix and original workload were outside this closure run. | [Execution matrix](../tests/sigma-execution/README.md) · [Corpus prefilter](../scripts/clickhouse-corpus/README.md#prefilter-limits) · [Rule support](rule-support.md) · [Distinct policy](optimizations.md#distinct-cardinality-policy) · [Compatible scans](runner-consumer.md#automatically-plan-correlation-scans) |
 | T13 | Prepare-once scheduling, late inputs, restart, state and occurrence completeness | **Executed.** Across 42 comparisons, the pinned Normalizr/daemon/Antalya fixtures retained six periodic gaps and one expired late occurrence in literal mode. Frozen-source recovery evaluated the complete fixture inventory in default mode. The actual LO adapter qualified persistent scheduling state, cold recovery, explicit same-source reread, quiescent handover with rule-derived history, and exact retained contributor manifests. **Expected refusals.** Changed source or custody, expired dispatch, unverifiable legacy state and excess proof size. Arbitrary arrival-order parity, general incremental SQL state, external retention and distributed ownership remain unqualified. | [Literal and recovery modes](../tests/pipeline-comparison/README.md#explicit-execution-profile-and-window-boundaries) · [Occurrence receipts](completeness.md#fixture-proof-limits) · [LO commands](#host-and-source-commands) · [Known issues](known-issues.md) |
-| T14 | Durable downstream publication and retries, including Detectr | **Historical.** Destination fault tests ran on real PostgreSQL and Elasticsearch, including lost write acknowledgements. **Executed.** The governed V1 fixture qualified both services with compiler-specific approvals, immutable readback and exactly one original SELECT across reopen. The RustFS/Promise fixture checked conditional writes, task resolution and five-second process exit, with expected refusals for conflicting or missing artifacts. The separate Iceberg witness verified publication and Detectr snapshot identity across restart. Production custody, distributed operation and destination latency remain unqualified. | [Destination contract](continuous-host.md#select-a-destination) · [Governed lifecycle](../tests/registry-lifecycle/README.md) · [S3 campaign](../experimental/promise-recovery/README.md#run) · [Iceberg command](#host-and-source-commands) |
+| T14 | Durable downstream publication and retries, including Detectr | **Historical.** Destination fault tests ran on real PostgreSQL and Elasticsearch, including lost write acknowledgements. **Executed.** The governed V1 fixture qualified both services with compiler-specific approvals, immutable readback and exactly one original SELECT across reopen. The RustFS/Promise fixture checked conditional writes, task resolution and five-second process exit, with expected refusals for conflicting or missing artifacts. In the Iceberg witness, Detectr generated the publication plan. After restart, Pipelinr reproduced the same held-snapshot SQL work and refused a snapshot change for that occurrence. PyIceberg and Antalya independently read the exact held and latest rows. Production custody, distributed operation and destination latency remain unqualified. | [Destination contract](continuous-host.md#select-a-destination) · [Governed lifecycle](../tests/registry-lifecycle/README.md) · [S3 campaign](../experimental/promise-recovery/README.md#run) · [Iceberg command](#host-and-source-commands) |
 | T15 | Warm/cold optimization acceptance and NULL equality boundary | **Historical.** Scoped numeric, text-index and complete-evidence measurements retain their individual storage and output profiles. **Executed.** The representative fixture checked explicit state semantics and the raw native JSON common absent/null result. Qualified typed scalar references can compare null/null under the declared presence semantics. Plain `prepare_scan` without a data contract keeps legacy SQL NULL comparison. Current warm/cold performance acceptance remains open. | [Optimization scope](optimizations.md#what-the-measurements-establish) · [Field-reference semantics](clickhouse.md#modifier-mapping) · [Performance acceptance](#performance-acceptance) |
 
 ## Extended requirements
@@ -68,7 +69,7 @@ evidence is missing or the measurement failed admission.
 |---|---|---|
 | ATT&CK Detection Strategies | **Historical.** Local import validated 26,699 objects with zero rejects or unresolved references. The prepared catalogue run compared 706 exact technique associations and alerts and 2,585 detailed objects. The daemon attaches compact references; explicitly declared Analytic mappings carry their own provenance. Live reference refresh and a paired enabled-route cost decision remain unqualified. | [Prepared catalogue and alert context](attack-detection-strategies.md) |
 | Governed site exceptions | **Executed.** Normalizr derives the site from an admitted route; native and SQL consumers retain distinct occurrences, compiler-specific V1 observation/enforcement approvals and original publication identities through failed refresh, lease expiry, linked replay and revocation. A failed refresh grants no new authority. **Expected refusals.** Unapproved context, spoofed site, invalid/stale generation, expired admission and changed immutable source. Continuous refresh remains an installation responsibility. | [Registry and Git provenance](../sigma-registry.md) · [Governed execution](runner-consumer.md#governed-site-exceptions) · [V1 service fixture](../tests/registry-lifecycle/README.md#run-locally) |
-| Scenar → Debinarizr → Normalizr → Detectr | **Historical.** A retained public Scenar pair replayed through the finite Pipelinr test with modeled Tasks ownership. Each EVTX file held 75 records, of which three were evaluated and 72 were explicitly unsupported. The independent predicate expected zero and one match, and cold reopening retained the same results after input copies were removed. **Expected refusal.** Scenar verified the frozen bundle and refused fresh promotion with different generator sources. Fresh generation and a deployed workflow remain unqualified. | [Scenar selector](#host-and-source-commands) · [Execution boundaries](execution-contract.md#bucket-to-bucket-stage-boundaries) |
+| Scenar → Debinarizr → Normalizr → Detectr | **Historical.** A retained public Scenar pair replayed through the finite Pipelinr test with modeled Tasks ownership. Each EVTX file held 75 records, of which three were evaluated and 72 were explicitly unsupported. The independent predicate expected zero and one match, and cold reopening retained the same results after input copies were removed. Scenar verified 178 files in the frozen bundle. **Expected refusal.** Promotion under different generator sources was refused. A current-source rebuild, fresh generation and a deployed workflow remain unqualified. | [Scenar replay](#historical-scenar-replay) · [Execution boundaries](execution-contract.md#bucket-to-bucket-stage-boundaries) |
 | Promise shutdown and cleanup errors | **Executed.** Original and corrected Promise executables each passed the bounded RustFS effect/replay campaign and five-second exit gate. Detailed workflow and GNAP close results were exercised separately. **Expected provider witness.** SlateDB 0.18.1 logged a fenced writer cleanup and returned public close success. Arbitrary provider latency and errors omitted by the provider API remain open boundaries. | [Known issues and reproductions](known-issues.md) |
 | Performance nonregression | **Unqualified.** HTTP and SQL remain open after normal host admission refused before any samples. Functional harness and SQL controls passed. The SQL procedure retains scoped paired direct-converter observations; the 5% decision is specific to HTTP. | [Performance acceptance](#performance-acceptance) |
 | Cleanup and evidence retention | The fixture owns its disposable state and services. Preserve input/lock/executable hashes, result receipts, refusals and replay material under ignored `local/` before removing only owned resources. An interrupted run can require explicit cleanup using its retained service inventory. | [Deployment cleanup](deployment-qualification.md) · [SQL service cleanup](../tests/performance/README.md#run) · [Failure and incomplete receipts](../experimental/promise-recovery/README.md#structured-failures-and-incomplete-runs) |
@@ -109,24 +110,38 @@ default CLI and Detectr's `publication-plan` binary built with feature
 `altinityinfra/clickhouse-server@sha256:0989fbcd21552463cff9ef8d7a44bd2213a2c8e1879816f856a744a14b28e77a`.
 Both readers verified all original IDs, profiles and nanosecond timestamps in
 the held nine-row snapshot after 18 rows became visible in the latest snapshot.
-A changed snapshot for the same occurrence refused. Keep the corresponding
-catalogue, engine and source proof with the result.
+Pipelinr regenerated the original SQL-work document and refused a changed
+snapshot for the same occurrence. Keep the corresponding catalogue, engine and
+source proof with the result.
 [Iceberg read binding](iceberg-read-pin.md)
 
-To rerun the Scenar demo, use a Pipelinr source that contains the maintained
-`scenar::frozen_scenar_pair_preserves_native_predicate_through_tasks` selector.
-Set `PIPELINR_SCENAR_PAIR` to the frozen public EVTX directory and
-`PIPELINR_SCENAR_OUTPUT` to a fresh output directory before running the selector.
+## Historical Scenar replay
+
+From a Pipelinr checkout on Linux, set `SCENAR_EVIDENCE` to the directory
+holding the retained `task-workflow` executable and `public-evtx.tar.gz`.
+The executable's source revision is unknown. A build from the current source and
+fresh generation remain unqualified. Verify the public bundle separately with
+its Scenar manifest and supply only public observations to the test.
 
 ```sh
-cargo test --locked --features decoding --test task_workflow \
-  scenar::frozen_scenar_pair_preserves_native_predicate_through_tasks \
-  -- --ignored --exact --nocapture
+(
+  set -eu
+  scenar_evidence=$(realpath "${SCENAR_EVIDENCE:?Set SCENAR_EVIDENCE}")
+  (
+    cd "$scenar_evidence"
+    sha256sum --check <<'SHA256'
+1cef734da26960be4e898cd3032ec7ed392a6c2b5de727f2508bb993796686a4  task-workflow
+c9dd269337de2dbc3e978df18ac130f3513e58b53c2b55948b8840c24b3a73af  public-evtx.tar.gz
+SHA256
+  )
+  replay_dir=$(mktemp -d)
+  tar -xzf "$scenar_evidence/public-evtx.tar.gz" -C "$replay_dir"
+  printf 'Replay directory %s\n' "$replay_dir"
+  TMPDIR="$replay_dir" PIPELINR_SCENAR_PAIR="$replay_dir/public-evtx" \
+    PIPELINR_SCENAR_OUTPUT="$replay_dir/results" "$scenar_evidence/task-workflow" \
+    --ignored --exact scenar::frozen_scenar_pair_preserves_native_predicate_through_tasks --nocapture
+)
 ```
-
-The retained demo used a prebuilt test artifact with a recorded digest and
-unknown source revision. Verify the public bundle separately with its Scenar
-manifest. Supply only the public observations to the test.
 
 ## Performance acceptance
 
@@ -140,13 +155,26 @@ wall decisions. Run the driver and then its analyzer. The prior unpaired
 Strategies cost observation carries no before/current decision.
 [HTTP commands](../tests/http-performance/README.md#run-and-analyze) · [5% decision](../tests/http-performance/README.md#admission-and-decisions)
 
-The SQL harness can independently run paired numeric and wrapped/scalar-count
-observations with identical inputs and exact output checks. The nine finite
-eight-row controls and 33 HTTP/SQL harness contract tests passed as functional
-checks. The SQL qualification still requires an admitted host, adequate samples
-and SQL-specific confidence/interference criteria for a 5% decision. Direct
-converter query statistics omit full-runner work, MV ingestion and durable
-lifecycle clocks. Full-runner, source acquisition, recovery and destination
+The maintained SQL README describes the generic paired numeric interface.
+Its `--no-direct-count` flag selects wrapped counts. For this qualification's
+exact replay, set `SQL_REPLAY` to the retained `reproduce.sh` in the performance
+evidence and run it from the reviewed RSigma checkout. Use `paired-sql` for the
+numeric comparison or `scalar-sql` for the paired wrapped/scalar-count
+comparison. Give each invocation a distinct new output path. Each mode runs
+its own three-second host probe before starting SQL services. The modes use the
+same logical inputs across their arms and check exact control IDs and sample
+counts.
+
+```sh
+bash "$SQL_REPLAY" "$PWD" "$PAIRED_SQL_OUTPUT" paired-sql
+bash "$SQL_REPLAY" "$PWD" "$SCALAR_SQL_OUTPUT" scalar-sql
+```
+
+The nine finite eight-row controls and 33 HTTP/SQL harness contract tests passed
+as functional checks. The SQL qualification still requires an admitted host,
+adequate samples and SQL-specific confidence and interference criteria for a 5%
+decision. Direct converter query statistics omit full-runner work, MV
+ingestion and durable lifecycle clocks. Full-runner, source acquisition, recovery and destination
 publication require their own measurements. Historical 4M/50M shared-host wall
 times and finite functional passes provide no production sizing result.
-[SQL workloads and clocks](../tests/performance/README.md#paired-numeric-measurements) · [Full-runner fixture](../experimental/sql-performance/README.md#runner-correlations-with-complete-evidence)
+[Generic paired SQL interface](../tests/performance/README.md#paired-numeric-measurements) · [Full-runner fixture](../experimental/sql-performance/README.md#runner-correlations-with-complete-evidence)
