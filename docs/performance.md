@@ -57,9 +57,9 @@ backend **1.1.1**, Elasticsearch backend **2.1.1**, and PyArrow **20.0.0**.
 The [reproduction procedure](../experimental/sql-performance/README.md#matched-hot-iceberg-and-elasticsearch-comparison)
 uses a current release build of the converter and pinned service images.
 
-The [README comparison table](../README.md#performance-comparison) is the single
-reference for query timings across all six routes. This page documents the
-measurement contract and separate optimization diagnostics.
+The [README comparison table](../README.md#performance-comparison) reports direct
+snapshot reads for RSigma Iceberg. The same benchmark also measured the cost of
+[resolving the snapshot through the REST catalogue](#iceberg-catalogue-overhead) on each query.
 
 All **238 measured executions and 68 warmups** match the independent oracle.
 Eight-event controls first verify complete source rows, detection identities and
@@ -102,17 +102,6 @@ workload has two warmups and seven rotating samples per admitted route.
 Query/request/condition and filesystem caches are disabled; warm metadata and OS
 caches are allowed. This is not a cold-cache or remote-cloud benchmark.
 
-Both Iceberg routes specify the same snapshot. **Iceberg** binds its metadata
-JSON explicitly; **Iceberg catalog** resolves it through the REST catalogue
-using DataLakeCatalog. Every timed Iceberg query reads **4 files and 4 Parquet
-row groups**. The Iceberg route has **8 S3 read requests (4 GETs + 4 HEADs) and no engine REST
-table-metadata lookup**; Iceberg catalog has
-**10 S3 read requests (5 GETs + 5 HEADs) and one lookup**. These are per-query counts verified in
-both sessions. All files and row groups are read: this fixture does not measure
-selective time pruning. Iceberg's reported `read_rows` is 500,000 after filtering,
-while hot reports 1,000,000; that counter difference does not establish file or
-row-group pruning.
-
 The query clock includes engine metadata work and HTTP/JSON decoding. It excludes
 conversion, ingestion, consolidation, host source/schema checks, the runner's
 read-pin authority protocol, Arrow admission/completion, triage and SIEM delivery.
@@ -121,6 +110,27 @@ payloads, correlation evidence, per-trigger/session/chained rules or an Antalya
 swarm. Source checks and explicit binding are performed during preparation; the
 separate [read-pin contract](iceberg-read-pin.md) remains required for execution
 through the runner.
+
+### Iceberg catalogue overhead
+
+Both routes read the same snapshot. Routine rule runs and replay use the direct
+binding to its metadata JSON. The REST catalogue column measures a query by
+logical table name through `DataLakeCatalog`, including Antalya's per-query
+lookup. Values are median milliseconds for sessions A / B.
+[Read path use cases and runner checks](iceberg-read-pin.md#choosing-a-read-path)
+
+| Workload | Direct snapshot read | REST catalogue | Added latency |
+|---|---:|---:|---:|
+| Substring detection | 54.76 / 67.71 | 91.70 / 81.31 | +36.94 / +13.60 |
+| Event count | 114.43 / 92.19 | 173.78 / 126.28 | +59.35 / +34.09 |
+| Distinct, exact | 109.36 / 79.58 | 135.83 / 106.30 | +26.47 / +26.72 |
+| Distinct, approx | 118.71 / 128.04 | 156.41 / 143.88 | +37.70 / +15.84 |
+
+Every query read all four files and all four Parquet row groups. Direct reads
+issued four S3 GETs and four HEADs. The catalogue route added one REST lookup,
+one S3 GET and one S3 HEAD per query in both sessions. The latency difference
+includes all of that work. Iceberg reports 500,000 rows after filtering on the
+detection query, while hot reports 1,000,000 rows.
 
 ### Preparation, storage and interpretation
 

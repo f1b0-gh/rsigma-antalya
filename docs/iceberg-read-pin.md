@@ -1,10 +1,22 @@
 # Explicit Iceberg read bindings
 
-`catalog::read_pin::ReadPin` prepares an immutable `IcebergS3` table against an
-explicit metadata JSON object. It avoids DataLakeCatalog's repeated REST lookups
-inside schema and data queries. It is opt-in: the ordinary catalogue route remains
-available. SQL is prepared against the read table before approval; execution never
-rewrites approved SQL.
+## Choosing a read path
+
+- **Direct snapshot read (`IcebergS3`).** Use this for routine Sigma detections
+  and correlations, retries, and historical replay. The host explicitly configures
+  a `catalog::read_pin::ReadPin` for a retained snapshot. Antalya then uses its
+  fixed metadata JSON location for schema and data queries.
+- **REST catalogue read (`DataLakeCatalog`).** Use this for an ad hoc query by
+  logical table name (such as `logs.events`), or when the host has no direct
+  binding and wants Antalya to resolve that name on each query. A runner
+  execution on this route still specifies its selected snapshot.
+
+The catalogue also serves both workflows. For a new acquisition the host can
+look up the current snapshot and persist that choice. On every runner attempt,
+including direct reads, the runner checks the table and retained snapshot
+against the trusted REST route with current credentials. Retries and replays
+restore the recorded selection. SQL is prepared against the chosen table before
+approval. [Direct and REST catalogue timings](performance.md#iceberg-catalogue-overhead)
 
 Keep each binding until all its users finish. Use the generated schema-inference
 DDL: `CREATE TABLE ... AS` copies column declarations and is not an equivalent
