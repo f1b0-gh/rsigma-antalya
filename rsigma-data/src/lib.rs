@@ -6,6 +6,7 @@ mod filters;
 pub use filters::{FilterError, expand_filters};
 mod nested;
 mod qualification;
+pub mod registry;
 mod requirements;
 mod shape;
 mod sql;
