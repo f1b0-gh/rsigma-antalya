@@ -117,3 +117,60 @@ latency, concurrent throughput, production sizing, ingestion performance, or a
 general speedup. Interpret per-case timings alongside result admission and
 resource conditions. ES|QL fixed buckets are not sliding-window equivalence;
 see the backend's [known limitations](https://github.com/SigmaHQ/pySigma-backend-elasticsearch#known-limitations).
+
+## SQL nonregression decision
+
+`qualify.py` compares two frozen `conversions.json` files on the same hot Antalya
+table. Select the affected cases explicitly. It checks the ordinary queries'
+eight-row identities before timing; when present, `count_query` supplies the timed
+detection count. Correlations retain their complete group results. Every warmup
+and measured query must match the independent oracle.
+
+```sh
+local/performance-venv/bin/python tests/performance/qualify.py \
+  --baseline local/before/conversions.json \
+  --candidate local/current/conversions.json \
+  --cases numeric --output local/sql-nonregression
+local/performance-venv/bin/python tests/performance/sql_analysis.py \
+  --report local/sql-nonregression/report.json \
+  --output local/sql-nonregression/reanalysis.json
+```
+
+The default is one million rows, two fresh service sessions, two warmups per
+query, four before/before control blocks and eight before/current comparison
+blocks per session. Blocks alternate ABBA and BAAB order. Each arm executes 100
+queries; `--queries-per-arm` changes that fixed count for both variants. Each
+arm must accumulate at least one second of request/JSON-decoding wall time.
+The oracle checks and telemetry collection are outside that latency clock.
+Observation intervals must follow the recorded order without overlap and may
+exceed their accumulated query clocks by at most 10%.
+
+The analyzer uses geometric paired ratios and deterministic 4,000-draw bootstrap
+intervals, resampling blocks both with and without session grouping. A control
+ratio must lie within 2% of one, with both 95% intervals and session ratios inside
+5%. The comparison's upper interval bounds and each session ratio must be at
+most 1.05. A failed or inconclusive comparison exits 2. These are per-case
+decisions for the declared fixture, not production tail-latency estimates.
+
+Linux cgroup v2 counters for the owned containers must be visible from the host.
+The preflight requires every observed CPU at most 20% busy and CPU pressure at
+most 10%. During each arm, the analyzer subtracts owned service and client CPU
+from host activity. Remaining activity must be at most 5% of one core, I/O wait
+and steal at most 1% each, and CPU pressure at most 10%. Throttling or memory
+limit events invalidate the arm. Raw counters, individual timings, exact query
+and input identities, plans and service configuration remain in the report.
+Each query retains a canonical result digest. Reanalysis requires the matching
+collector sources and dependency lock and verifies the frozen conversion inputs.
+The harness never retries admission or drops contaminated samples.
+
+Use `--diagnostic --rows 8 --sessions 1 --control-blocks 1
+--comparison-blocks 1 --queries-per-arm 1` for a small functional check. It can
+run on a busy host but always remains unqualified. A normal preflight refusal
+starts no services. An interrupted service session retains its resource names
+in `session-N/services.json` after readiness; this inventory is not available
+for an interruption during startup. Remove only identified owned resources.
+
+This decision covers generated-query request latency. It excludes conversion,
+ingestion, full-runner orchestration, MV execution, recovery and alert publication.
+Existing seven-sample reports lack the controls and telemetry needed for this
+decision and cannot be promoted by reanalysis.

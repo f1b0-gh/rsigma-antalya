@@ -72,7 +72,7 @@ evidence is missing or the measurement failed admission.
 | Governed site exceptions | **Executed.** Normalizr derives the site from an admitted route; native and SQL consumers retain distinct occurrences, compiler-specific V1 observation/enforcement approvals and original publication identities through failed refresh, lease expiry, linked replay and revocation. A failed refresh grants no new authority. **Expected refusals.** Unapproved context, spoofed site, invalid/stale generation, expired admission and changed immutable source. Continuous refresh remains an installation responsibility. | [Registry and Git provenance](../sigma-registry.md) · [Governed execution](runner-consumer.md#governed-site-exceptions) · [V1 service fixture](../tests/registry-lifecycle/README.md#run-locally) |
 | Scenar → Debinarizr → Normalizr → Detectr | **Historical.** A retained public Scenar pair replayed through the finite Pipelinr test with modeled Tasks ownership. Each EVTX file held 75 records, of which three were evaluated and 72 were explicitly unsupported. The independent predicate expected zero and one match, and cold reopening retained the same results after input copies were removed. Scenar verified 178 files in the frozen bundle. **Expected refusal.** Promotion under different generator sources was refused. A current-source rebuild, fresh generation and a deployed workflow remain unqualified. | [Scenar replay](#historical-scenar-replay) · [Execution boundaries](execution-contract.md#bucket-to-bucket-stage-boundaries) |
 | Promise shutdown and cleanup errors | **Executed.** Original and corrected Promise executables each passed the bounded RustFS effect/replay campaign and five-second exit gate. Detailed workflow and GNAP close results were exercised separately. **Expected provider witness.** SlateDB 0.18.1 logged a fenced writer cleanup and returned public close success. Arbitrary provider latency and errors omitted by the provider API remain open boundaries. | [Known issues and reproductions](known-issues.md) |
-| Performance nonregression | **Unqualified.** HTTP and SQL remain open after normal host admission refused before any samples. Functional harness and SQL controls passed. The SQL procedure retains scoped paired direct-converter observations; the 5% decision is specific to HTTP. | [Performance acceptance](#performance-acceptance) |
+| Performance nonregression | **Unqualified.** HTTP and SQL remain open after normal host admission refused before any samples. Functional harness and SQL controls passed. SQL has a separate paired decision protocol with before/before controls, repeated sessions and interference checks; admitted measurements remain required. | [Performance acceptance](#performance-acceptance) |
 | Cleanup and evidence retention | The fixture owns its disposable state and services. Preserve input/lock/executable hashes, result receipts, refusals and replay material under ignored `local/` before removing only owned resources. An interrupted run can require explicit cleanup using its retained service inventory. | [Deployment cleanup](deployment-qualification.md) · [SQL service cleanup](../tests/performance/README.md#run) · [Failure and incomplete receipts](../experimental/promise-recovery/README.md#structured-failures-and-incomplete-runs) |
 
 ## Host and source commands
@@ -172,9 +172,10 @@ bash "$SQL_REPLAY" "$PWD" "$SCALAR_SQL_OUTPUT" scalar-sql
 ```
 
 The nine finite eight-row controls and 33 HTTP/SQL harness contract tests passed
-as functional checks. The SQL qualification still requires an admitted host,
-adequate samples and SQL-specific confidence and interference criteria for a 5%
-decision. Direct converter query statistics omit full-runner work, MV
+as functional checks. The [SQL nonregression command](../tests/performance/README.md#sql-nonregression-decision)
+checks paired confidence intervals, before/before controls and raw host/service
+interference counters against a 5% margin. Qualification still requires an admitted
+host and adequate samples. Direct converter query statistics omit full-runner work, MV
 ingestion and durable lifecycle clocks. Full-runner, source acquisition, recovery and destination
 publication require their own measurements. Historical 4M/50M shared-host wall
 times and finite functional passes provide no production sizing result.
