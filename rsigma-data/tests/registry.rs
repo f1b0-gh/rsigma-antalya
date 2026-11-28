@@ -1,8 +1,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 use rsigma_data::registry::{
-    Context, ExceptionRevision, MAX_PACKAGE_BYTES, PreparedPackage, RawPackage, RegistryError,
-    RuleFile, Scope, Snapshot, package_digest,
+    Context, ExceptionMode, ExceptionRevision, MAX_PACKAGE_BYTES, PreparedPackage, RawPackage,
+    RegistryError, RuleFile, Scope, Snapshot, package_digest,
 };
 
 const RULE_ID: &str = "b4467492-8bdc-420f-a680-875f8eb47db2";
@@ -30,7 +30,7 @@ fn rule(id: &str, title: &str) -> String {
 
 fn exception(targets: &str, condition: &str) -> String {
     format!(
-        "title: Approved administrator\nlogsource: {{category: test}}\nfilter: {{rules: {targets}, sel: {{User: admin}}, condition: {condition}}}\n"
+        "title: Approved administrator\nlogsource: {{category: test}}\nfilter: {{rules: {targets}, sel: {{User: admin, 'site.id|cased': paris}}, condition: {condition}}}\n"
     )
 }
 
@@ -68,8 +68,9 @@ fn fixture() -> RawPackage {
                 id: "approved-admin".into(),
                 revision: 1,
                 tenant: "tenant-1".into(),
-                environment: None,
-                pipeline: Some("auth".into()),
+                owner: "operations".into(),
+                ticket: "OPS-42".into(),
+                mode: ExceptionMode::Enforce,
                 rule_commit: COMMIT.into(),
                 rule_ids: vec![RULE_ID.into()],
                 filter_yaml: exception(&format!("[{RULE_ID}]"), "not sel"),
@@ -141,22 +142,13 @@ fn future_start_caps_lease_and_requires_new_snapshot() -> TestResult {
 }
 
 #[test]
-fn expired_out_of_scope_or_omitted_exceptions_do_not_modify_rules() -> TestResult {
+fn expired_or_omitted_exceptions_do_not_modify_rules() -> TestResult {
     let mut raw = fixture();
-    let original = raw.snapshot.exceptions[0].clone();
-    for expired in [true, false] {
-        let revision = &mut raw.snapshot.exceptions[0];
-        if expired {
-            revision.valid_until = 100;
-        } else {
-            *revision = original.clone();
-            revision.environment = Some("prod".into());
-        }
-        revision.rule_commit = OTHER_COMMIT.into();
-        let prepared = decode(&raw, 100)?;
-        assert_eq!(prepared.valid_until(), 300);
-        assert!(!prepared.yaml().contains("User: admin"));
-    }
+    raw.snapshot.exceptions[0].valid_until = 100;
+    raw.snapshot.exceptions[0].rule_commit = OTHER_COMMIT.into();
+    let prepared = decode(&raw, 100)?;
+    assert_eq!(prepared.valid_until(), 300);
+    assert!(!prepared.yaml().contains("User: admin"));
     raw.snapshot.exceptions.clear();
     raw.snapshot.generation += 1;
     assert!(!decode(&raw, 100)?.yaml().contains("User: admin"));
@@ -293,12 +285,12 @@ fn diagnostics_filter_namespaces_and_runtime_options_refuse_package() {
 }
 
 #[test]
-fn strict_wire_requires_nullable_keys_and_rejects_revocation_fields() -> TestResult {
+fn strict_wire_requires_governance_keys_and_rejects_revocation_fields() -> TestResult {
     let raw = fixture();
     let bytes = serde_json::to_string(&raw)?;
     for changed in [
-        bytes.replace("\"environment\":null,", ""),
-        bytes.replace("\"pipeline\":\"auth\",\"rule_commit\"", "\"rule_commit\""),
+        bytes.replace("\"owner\":\"operations\",", ""),
+        bytes.replace("\"ticket\":\"OPS-42\",", ""),
         bytes.replace("\"revision\":1", "\"revision\":1,\"revoked\":true"),
         bytes.replace("\"revision\":1", "\"revision\":1,\"revision\":2"),
     ] {
@@ -462,35 +454,11 @@ fn bounded_aliases_and_literal_alias_characters_preserve_sigma_semantics() -> Te
     Ok(())
 }
 
-#[test]
-fn site_v2_observe_and_enforce_use_guarded_sigma_collections() -> TestResult {
-    let raw = fixture();
-    let mut wire = serde_json::to_value(&raw)?;
-    wire["version"] = 2.into();
-    wire["snapshot"]["version"] = 2.into();
-    let revision = &mut wire["snapshot"]["exceptions"][0];
-    if let Some(object) = revision.as_object_mut() {
-        object.remove("environment");
-        object.remove("pipeline");
-    }
-    revision["owner"] = "operations".into();
-    revision["ticket"] = "OPS-42".into();
-    revision["mode"] = "observe".into();
-    revision["filter_yaml"] = format!("title: Site maintenance\nlogsource: {{category: test}}\nfilter:\n  rules: [{RULE_ID}]\n  site: {{'site.id|cased': paris}}\n  behavior: {{User: admin}}\n  condition: not (site and behavior)\n").into();
-    let decoded =
-        PreparedPackage::decode(&serde_json::to_vec(&wire)?, &raw.scope, &raw.context, 100);
-    assert!(
-        decoded.is_ok(),
-        "v2 site package should decode: {decoded:?}"
-    );
-    Ok(())
+fn site_fixture() -> Result<rsigma_data::registry::RawPackage, serde_json::Error> {
+    serde_json::from_str(include_str!("../../tests/registry/fixtures/site-v1.json"))
 }
 
-fn site_fixture() -> Result<rsigma_data::registry::RawPackageV2, serde_json::Error> {
-    serde_json::from_str(include_str!("../../tests/registry/fixtures/site-v2.json"))
-}
-
-fn site_decode(raw: &rsigma_data::registry::RawPackageV2) -> TestResult<PreparedPackage> {
+fn site_decode(raw: &rsigma_data::registry::RawPackage) -> TestResult<PreparedPackage> {
     Ok(PreparedPackage::decode(
         &serde_json::to_vec(raw)?,
         &raw.scope,
@@ -510,7 +478,7 @@ fn site_observation_is_before_enforcement_and_uses_sigma_native_semantics() -> T
     enforced.mode = ExceptionMode::Enforce;
     raw.snapshot.exceptions.push(enforced);
     let prepared = site_decode(&raw)?;
-    assert_eq!(prepared.version(), 2);
+    assert_eq!(prepared.version(), 1);
     assert_eq!(prepared.observations().len(), 1);
     assert!(prepared.collection().filters.is_empty());
     assert!(prepared.original_collection().filters.is_empty());
@@ -610,5 +578,40 @@ fn observation_candidates_retain_shared_git_filter_semantics() -> TestResult {
     let event = serde_json::json!({"Event":"login","User":"admin","site":{"id":"paris"}});
     assert!(observe.evaluate(&JsonEvent::borrow(&event)).is_empty());
     assert!(prepared.observations()[0].collection.filters.is_empty());
+    Ok(())
+}
+
+#[test]
+fn current_site_protocol_is_v1_and_refuses_previous_formats() -> TestResult {
+    let raw = site_fixture()?;
+    let mut wire = serde_json::to_value(&raw)?;
+    wire["version"] = 1.into();
+    wire["snapshot"]["version"] = 1.into();
+    let decode_wire = |wire: &serde_json::Value| -> TestResult<PreparedPackage> {
+        Ok(PreparedPackage::decode(
+            &serde_json::to_vec(wire)?,
+            &raw.scope,
+            &raw.context,
+            100,
+        )?)
+    };
+    let prepared = decode_wire(&wire)?;
+    assert_eq!(prepared.version(), 1);
+    assert_eq!(prepared.observations().len(), 1);
+    for (outer, inner) in [(2, 2), (1, 2), (2, 1), (0, 1)] {
+        let mut invalid = wire.clone();
+        invalid["version"] = outer.into();
+        invalid["snapshot"]["version"] = inner.into();
+        assert!(decode_wire(&invalid).is_err());
+    }
+    let revision = &mut wire["snapshot"]["exceptions"][0];
+    if let Some(fields) = revision.as_object_mut() {
+        fields.remove("owner");
+        fields.remove("ticket");
+        fields.remove("mode");
+        fields.insert("environment".into(), serde_json::Value::Null);
+        fields.insert("pipeline".into(), serde_json::Value::Null);
+    }
+    assert!(decode_wire(&wire).is_err());
     Ok(())
 }

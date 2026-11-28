@@ -47,7 +47,7 @@ fn package(at: i64) -> Result<PreparedPackage, TestError> {
         catalogue: "c".repeat(64),
     };
     let bytes = serde_json::to_vec(
-        &serde_json::json!({"version":2,"commit":"d".repeat(40),"scope":scope,"context":context,"rules":[{"path":"rule.yml","content":RULE}],"snapshot":{"version":2,"tenant":"tenant","generation":1,"issued_at":at,"valid_until":at+100,"exceptions":[]}}),
+        &serde_json::json!({"version":1,"commit":"d".repeat(40),"scope":scope,"context":context,"rules":[{"path":"rule.yml","content":RULE}],"snapshot":{"version":1,"tenant":"tenant","generation":1,"issued_at":at,"valid_until":at+100,"exceptions":[]}}),
     )?;
     Ok(PreparedPackage::decode(&bytes, &scope, &context, at)?)
 }

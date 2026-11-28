@@ -299,7 +299,7 @@ functional tests. Large result sets can exceed the runner's default 8 MiB attemp
 budget even when SQL is faster. This campaign neither raises that budget nor
 establishes end-to-end Rust/Arrow throughput or an Elasticsearch comparison.
 
-## P0 producer, layout and metadata qualification
+## Producer, layout and metadata qualification
 
 `run_producer_statistics.py` imports four files exported by the corrected
 [ECSpect writer](../../patches/ecspect/README.md) without rewriting them. It
@@ -333,7 +333,7 @@ any exclusions against full file metrics. The [C++ predicate](../iceberg-manifes
 is not installed in the engine, so reference exclusions are not measured avoided
 reads. Partition evolution, delete application, production ingestion throughput
 and multi-tenant authorization remain outside this fixture's qualification.
-See [current findings](../../iceberg-optim.md#p0-disposition) for admitted scope.
+See [current findings](../../iceberg-optim.md#maintained-paths-and-experiments) for admitted scope.
 
 ### Producer clustering and explicit metadata reads
 

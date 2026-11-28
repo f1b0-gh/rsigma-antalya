@@ -11,9 +11,7 @@ use std::{collections::BTreeSet, fmt, marker::PhantomData};
 
 mod site;
 mod yaml_budget;
-pub use site::{
-    ExceptionMode, PreparedObservation, RawPackageV2, SiteExceptionRevision, SnapshotV2,
-};
+pub use site::{ExceptionMode, PreparedObservation};
 
 /// Maximum size of the exact retained JSON bytes.
 pub const MAX_PACKAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -50,16 +48,15 @@ pub struct ExceptionRevision {
     pub id: String,
     pub revision: i64,
     pub tenant: String,
-    #[serde(deserialize_with = "required_nullable")]
-    pub environment: Option<String>,
-    #[serde(deserialize_with = "required_nullable")]
-    pub pipeline: Option<String>,
     pub rule_commit: String,
     pub rule_ids: Vec<String>,
     pub filter_yaml: String,
     pub valid_from: i64,
     pub valid_until: i64,
     pub reason: String,
+    pub owner: String,
+    pub ticket: String,
+    pub mode: ExceptionMode,
 }
 
 /// The approved revisions visible to a tenant during a bounded lease.
@@ -199,53 +196,10 @@ impl PreparedPackage {
         if bytes.len() > MAX_PACKAGE_BYTES {
             return Err(RegistryError::Limit);
         }
-        #[derive(Deserialize)]
-        struct Version {
-            version: u32,
-        }
-        let Object(header) = serde_json::from_slice::<Object<Version>>(bytes)?;
-        match header.version {
-            2 => return site::decode(bytes, expected_scope, expected_context, now),
-            1 => {}
-            _ => return Err(RegistryError::Version),
-        }
-        let Object(raw) = serde_json::from_slice::<Object<RawPackage>>(bytes)?;
-        raw.validate(expected_scope, expected_context)?;
-        let (active, valid_until) = raw.active_exceptions()?;
-        let valid_from = raw.snapshot.issued_at;
-        if now < valid_from || now >= valid_until {
-            return Err(RegistryError::Validity);
-        }
-        let yaml = combine_yaml(&raw.rules, &active)?;
-        let collection = parse_sigma_yaml(&yaml)?;
-        if !collection.diagnostics.is_empty() {
-            return Err(RegistryError::Diagnostics(collection.diagnostics));
-        }
-        let rule_ids = validate_rules(&collection, &active)?;
-        let mut original = collection.clone();
-        original
-            .filters
-            .truncate(collection.filters.len() - active.len());
-        let original_collection = expand_filters(&original)?;
-        let collection = expand_filters(&collection)?;
-        Ok(Self {
-            version: 1,
-            bytes: bytes.to_vec(),
-            collection,
-            original_collection,
-            observations: Vec::new(),
-            package_id: package_digest(bytes),
-            scope: raw.scope,
-            context: raw.context,
-            generation: raw.snapshot.generation,
-            valid_from,
-            valid_until,
-            yaml,
-            rule_ids,
-        })
+        site::decode(bytes, expected_scope, expected_context, now)
     }
 
-    /// Wire version retained without an implicit legacy migration.
+    /// Validated registry wire version.
     pub fn version(&self) -> u32 {
         self.version
     }
@@ -402,7 +356,7 @@ impl RawPackage {
         let mut valid_until = snapshot.valid_until;
         let mut active = Vec::new();
         for revision in &snapshot.exceptions {
-            if !revision.matches(&self.scope) || revision.valid_until <= snapshot.issued_at {
+            if revision.valid_until <= snapshot.issued_at {
                 continue;
             }
             if snapshot.issued_at < revision.valid_from {
@@ -425,8 +379,8 @@ impl ExceptionRevision {
     fn has_valid_metadata(&self, scope: &Scope) -> bool {
         identifier(&self.id)
             && self.tenant == scope.tenant
-            && self.environment.as_deref().is_none_or(identifier)
-            && self.pipeline.as_deref().is_none_or(identifier)
+            && identifier(&self.owner)
+            && printable(&self.ticket, MAX_PATH_BYTES)
             && self.revision > 0
             && git_commit(&self.rule_commit)
             && self.valid_from >= 0
@@ -438,16 +392,6 @@ impl ExceptionRevision {
             && self.rule_ids.len() <= MAX_ITEMS
             && self.rule_ids.iter().all(|id| stable_id(id))
             && self.rule_ids.iter().collect::<BTreeSet<_>>().len() == self.rule_ids.len()
-    }
-
-    fn matches(&self, scope: &Scope) -> bool {
-        self.environment
-            .as_ref()
-            .is_none_or(|value| value == &scope.environment)
-            && self
-                .pipeline
-                .as_ref()
-                .is_none_or(|value| value == &scope.pipeline)
     }
 
     fn invalid_filter(&self) -> RegistryError {
@@ -686,12 +630,6 @@ fn validate_exception(
         return Err(revision.invalid_filter());
     }
     Ok(())
-}
-
-fn required_nullable<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    Option::deserialize(deserializer)
 }
 
 // A Serde struct normally accepts a positional sequence. Registry records are

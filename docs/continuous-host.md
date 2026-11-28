@@ -82,7 +82,7 @@ moving pending work to a different destination is refused.
 
 ## Registry admission and qualification limits
 
-The host selects exact approved v2 registry package bytes and supplies a trusted
+The host selects exact approved V1 registry package bytes and supplies a trusted
 scope and compilation context. `Deployment::compile_registry` validates the
 package and fixed physical Normalizr site mapping; its result is the existing
 `SqlConfig.deployment`. Use `compile_registry_observation` for an explicitly

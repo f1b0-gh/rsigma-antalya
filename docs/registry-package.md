@@ -8,10 +8,9 @@ inputs, not a second editable exception inventory.
 
 ## Build from a local repository
 
-Export a v2 snapshot with Lookout's `Store::site_registry_snapshot`. Provisioning,
+Export a snapshot with Lookout's `Store::site_registry_snapshot`. Provisioning,
 proposal, qualification and human approval are described in the companion
-`lookout/crates/lookout-store/README.md`. Legacy `registry_snapshot` and the
-`registry-admin snapshot` console command retain v1 semantics.
+`lookout/crates/lookout-store/README.md`.
 
 Supply `scope.json` with `tenant`, `environment` and `pipeline`, and `context.json`
 with lowercase SHA-256 `compiler`, `processing` and `catalogue` identities derived
@@ -37,9 +36,9 @@ bytes regardless of supplied path order. The package version equals its snapshot
 version. The package ID is SHA-256 of the entire output, including its final
 newline. Retain those exact bytes for transport and audit.
 
-## V2 wire and authoring policy
+## Wire format and authoring policy
 
-Package and snapshot both use version 2. The snapshot fields are `version`,
+Package and snapshot both use `version: 1`. The snapshot fields are `version`,
 `tenant`, `generation`, `issued_at`, `valid_until` and `exceptions`. Each exception
 contains exactly:
 
@@ -122,9 +121,3 @@ extends the old lease, and an expired retained package remains audit evidence
 without becoming authorized for ordinary new work. See
 [registry responsibilities](../sigma-registry.md) and
 [governed SQL admission](runner-consumer.md#governed-site-exceptions).
-
-V1 transport remains readable with its original nullable deployment selectors and
-enforcement semantics. V1 consumers refuse v2, and snapshots cannot silently mix
-shapes. Lookout refuses a v2 snapshot while an applicable active v1 approval
-remains: replace it with an independently qualified site revision or revoke it
-explicitly. Never null legacy selectors or rewrite historical bodies in place.

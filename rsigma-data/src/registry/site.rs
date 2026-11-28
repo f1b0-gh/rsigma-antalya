@@ -1,4 +1,4 @@
-//! Version two site governance. Legacy revisions remain a distinct wire format.
+//! Site-guarded exception preparation for the registry protocol.
 use super::*;
 use rsigma_parser::{Detection, Modifier, SigmaValue};
 
@@ -8,51 +8,6 @@ use rsigma_parser::{Detection, Modifier, SigmaValue};
 pub enum ExceptionMode {
     Observe,
     Enforce,
-}
-
-/// Canonical v2 body; deployment scope is deliberately absent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SiteExceptionRevision {
-    pub id: String,
-    pub revision: i64,
-    pub tenant: String,
-    pub rule_commit: String,
-    pub rule_ids: Vec<String>,
-    pub filter_yaml: String,
-    pub valid_from: i64,
-    pub valid_until: i64,
-    pub reason: String,
-    pub owner: String,
-    pub ticket: String,
-    pub mode: ExceptionMode,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SnapshotV2 {
-    pub version: u32,
-    pub tenant: String,
-    pub generation: i64,
-    pub issued_at: i64,
-    pub valid_until: i64,
-    #[serde(deserialize_with = "object_list")]
-    pub exceptions: Vec<SiteExceptionRevision>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RawPackageV2 {
-    pub version: u32,
-    pub commit: String,
-    #[serde(deserialize_with = "object")]
-    pub scope: Scope,
-    #[serde(deserialize_with = "object")]
-    pub context: Context,
-    #[serde(deserialize_with = "object_list")]
-    pub rules: Vec<RuleFile>,
-    #[serde(deserialize_with = "object")]
-    pub snapshot: SnapshotV2,
 }
 
 /// Target detections intersected with one positive candidate, after shared Git
@@ -66,62 +21,15 @@ pub struct PreparedObservation {
     pub collection: SigmaCollection,
 }
 
-impl SiteExceptionRevision {
-    // Reuse v1 bounds and identity checks without changing retained wire bodies.
-    fn validation_record(&self) -> ExceptionRevision {
-        ExceptionRevision {
-            id: self.id.clone(),
-            revision: self.revision,
-            tenant: self.tenant.clone(),
-            environment: None,
-            pipeline: None,
-            rule_commit: self.rule_commit.clone(),
-            rule_ids: self.rule_ids.clone(),
-            filter_yaml: self.filter_yaml.clone(),
-            valid_from: self.valid_from,
-            valid_until: self.valid_until,
-            reason: self.reason.clone(),
-        }
-    }
-}
-
 pub(super) fn decode(
     bytes: &[u8],
     scope: &Scope,
     context: &Context,
     now: i64,
 ) -> Result<PreparedPackage, RegistryError> {
-    let Object(raw) = serde_json::from_slice::<Object<RawPackageV2>>(bytes)?;
-    if raw.version != 2 || raw.snapshot.version != 2 {
-        return Err(RegistryError::Version);
-    }
-    for revision in &raw.snapshot.exceptions {
-        if !identifier(&revision.owner) || !printable(&revision.ticket, MAX_PATH_BYTES) {
-            return Err(RegistryError::Exception);
-        }
-    }
-    let validated = RawPackage {
-        version: 1,
-        commit: raw.commit.clone(),
-        scope: raw.scope.clone(),
-        context: raw.context.clone(),
-        rules: raw.rules.clone(),
-        snapshot: Snapshot {
-            version: 1,
-            tenant: raw.snapshot.tenant.clone(),
-            generation: raw.snapshot.generation,
-            issued_at: raw.snapshot.issued_at,
-            valid_until: raw.snapshot.valid_until,
-            exceptions: raw
-                .snapshot
-                .exceptions
-                .iter()
-                .map(SiteExceptionRevision::validation_record)
-                .collect(),
-        },
-    };
-    validated.validate(scope, context)?;
-    let (active, valid_until) = validated.active_exceptions()?;
+    let Object(raw) = serde_json::from_slice::<Object<RawPackage>>(bytes)?;
+    raw.validate(scope, context)?;
+    let (active, valid_until) = raw.active_exceptions()?;
     let valid_from = raw.snapshot.issued_at;
     if now < valid_from || now >= valid_until {
         return Err(RegistryError::Validity);
@@ -144,12 +52,6 @@ pub(super) fn decode(
     let mut observations = Vec::new();
     let mut budget = crate::qualification::InputBudget(16 * 1024 * 1024);
     for (revision, filter) in active.iter().zip(parsed.filters.iter().skip(shared_count)) {
-        let source = raw
-            .snapshot
-            .exceptions
-            .iter()
-            .find(|r| r.id == revision.id)
-            .ok_or(RegistryError::Exception)?;
         let [ConditionExpr::Not(candidate)] = filter.detection.conditions.as_slice() else {
             return Err(revision.invalid_filter());
         };
@@ -159,7 +61,7 @@ pub(super) fn decode(
                 id: revision.id.clone(),
             });
         }
-        match source.mode {
+        match revision.mode {
             ExceptionMode::Enforce => {
                 effective.filters.push(filter.clone());
                 enforced.push(*revision);
@@ -183,15 +85,16 @@ pub(super) fn decode(
                     id: revision.id.clone(),
                     revision: revision.revision,
                     rule_ids: revision.rule_ids.clone(),
-                    mode: source.mode,
+                    mode: revision.mode,
                     collection,
                 });
             }
         }
     }
     let collection = expand_filters(&effective)?;
+    let yaml = combine_yaml(&raw.rules, &enforced)?;
     Ok(PreparedPackage {
-        version: 2,
+        version: 1,
         bytes: bytes.to_vec(),
         package_id: package_digest(bytes),
         scope: raw.scope,
@@ -199,7 +102,7 @@ pub(super) fn decode(
         generation: raw.snapshot.generation,
         valid_from,
         valid_until,
-        yaml: combine_yaml(&raw.rules, &enforced)?,
+        yaml,
         rule_ids,
         collection,
         original_collection,

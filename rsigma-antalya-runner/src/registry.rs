@@ -1,4 +1,4 @@
-//! Governed v2 package admission. The host owns refresh and replacement; every
+//! Governed V1 package admission. The host owns refresh and replacement; every
 //! query carries an exclusive wall-clock lease through actual transport admission.
 use crate::{
     PreparedSelect,
@@ -13,7 +13,7 @@ use std::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
-    #[error("governed execution requires a v2 registry package")]
+    #[error("governed execution requires a V1 registry package")]
     Version,
     #[error("registry package is outside its admission lease")]
     Expired,
@@ -78,7 +78,7 @@ pub struct RegistryBinding {
 }
 impl RegistryBinding {
     pub fn from_package(package: &PreparedPackage) -> Result<Self, RegistryError> {
-        if package.version() != 2 {
+        if package.version() != 1 {
             return Err(RegistryError::Version);
         }
         Ok(Self {

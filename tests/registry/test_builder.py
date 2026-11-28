@@ -87,8 +87,8 @@ class BuilderTests(unittest.TestCase):
             ],
         })
 
-    def test_v2_governance_preserves_version_and_rejects_legacy_selectors(self):
-        self.snapshot["version"] = 2
+    def test_v1_governance_preserves_version_and_rejects_legacy_selectors(self):
+        self.snapshot["version"] = 1
         self.snapshot["exceptions"] = [{
             "id": "site-exception", "revision": 1, "tenant": "a",
             "rule_commit": self.commit, "rule_ids": ["rule"], "filter_yaml": "filter",
@@ -99,24 +99,31 @@ class BuilderTests(unittest.TestCase):
         path, result = self.build("a.yml")
         self.assertEqual(result.returncode, 0, result.stderr)
         package = json.loads(path.read_bytes())
-        self.assertEqual(package["version"], 2)
+        self.assertEqual(package["version"], 1)
         self.assertEqual(package["snapshot"], self.snapshot)
         self.snapshot["exceptions"][0]["environment"] = None
         self.write_json("snapshot", self.snapshot)
         self.assert_refused(b"exception fields", "a.yml", output="refused.json")
 
-    def test_shared_v2_fixture_and_governance_refusals(self):
+    def test_shared_v1_fixture_and_governance_refusals(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location("registry_builder", BUILDER)
         builder = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(builder)
-        package = json.loads((Path(__file__).parent / "fixtures" / "site-v2.json").read_bytes())
+        package = json.loads((Path(__file__).parent / "fixtures" / "site-v1.json").read_bytes())
         builder.validate_metadata(package["scope"], package["context"], package["snapshot"])
         for key, value in [("owner", ""), ("ticket", ""), ("mode", "log_only"), ("mode", None)]:
             invalid = json.loads(json.dumps(package))
             invalid["snapshot"]["exceptions"][0][key] = value
             with self.subTest(key=key, value=value), self.assertRaises(builder.BuildError):
                 builder.validate_metadata(invalid["scope"], invalid["context"], invalid["snapshot"])
+
+    def test_refuses_other_protocol_versions_even_without_exceptions(self):
+        for version in (0, 2, True, "1"):
+            with self.subTest(version=version):
+                self.snapshot["version"] = version
+                self.write_json("snapshot", self.snapshot)
+                self.assert_refused(b"snapshot version", "a.yml")
 
     def test_replacements_and_git_environment_cannot_change_commit_provenance(self):
         (self.repo / "a.yml").write_text("title: Replacement\n", encoding="utf-8")

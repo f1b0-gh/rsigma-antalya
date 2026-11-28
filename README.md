@@ -41,6 +41,9 @@ rsigma backend convert rsigma-data/examples/rule.yml -t clickhouse
 
 ## Performance comparison
 
+Median query latency in milliseconds for one million events, in two independent
+sessions (A / B). Unsupported workloads are marked explicitly.
+
 | Workload | Rsigma hot (clickhouse) | Rsigma cold (iceberg) | pySigma hot | pySigma ES\|QL | pySigma Lucene |
 |---|---:|---:|---:|---:|---:|
 | Substring detection | 29.27 / 30.81 | 54.76 / 67.71 | 57.57 / 56.90 | 41.78 / 57.17 | 14.57 / 19.92 |
@@ -60,6 +63,7 @@ In Pipelinr’s reference architecture, RSigma evaluates rules on Antalya before
 
 Detectr can triage findings before delivery. Sensors can also send simple alerts
 directly to the SIEM while continuing to forward raw events to ingestion.
-[Host integration](docs/continuous-host.md)
+See [host integration](docs/continuous-host.md) and the
+[documentation index](docs/README.md).
 
 [Apache 2.0 license](LICENSE)
