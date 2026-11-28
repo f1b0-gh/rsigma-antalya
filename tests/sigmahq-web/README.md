@@ -26,8 +26,9 @@ The archive contains the full commit in its PAX header.
 
 The run requires Python 3.11+, PyYAML, Docker, and a local copy of the pinned
 Antalya image. Use a new output directory on a filesystem with space for the
-private inputs and evidence plus a 4 GiB reserve. Each engine invocation uses an isolated Memory table, one query
-thread, two CPUs, a 1 GiB container limit and no network. Generated SQL,
+private inputs and evidence plus a 4 GiB reserve. The output filesystem must
+permit execution of the private binary copies. Each engine invocation uses an
+isolated Memory table, one query thread, two CPUs, a 1 GiB container limit and no network. Generated SQL,
 validation and qualification diagnostics, exact findings and input identities
 go into the output directory. The harness copies both executables, the archive,
 manifest, contract, events and oracle into a private directory before use.
