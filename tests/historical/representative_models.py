@@ -173,6 +173,15 @@ def verify(results, rows, finite, directory, inputs):
 
     for model in MODELS:
         prefix = model + '/'
+        inserted = data(prefix + 'inserted')
+        check(
+            len(inserted) == 1
+            and inserted[0]['parts'] > 0
+            and inserted[0]['rows'] == rows
+            and inserted[0]['max_merge_level'] == 0
+            and inserted[0]['merging'] == 0,
+            f'{model}: incomplete insert or background merge: {inserted}',
+        )
         if finite:
             schema = {r['name']: r['type'] for r in data(prefix + 'schema')}
             types = expected['physical_types']
@@ -239,7 +248,11 @@ def verify(results, rows, finite, directory, inputs):
     exact_multiset([r['model'] for r in stored], MODELS)
     check(
         all(
-            r['rows'] == rows and min(r['parts'], r['compressed_bytes'], r['disk_bytes']) > 0 for r in stored
+            r['rows'] == rows
+            and r['max_merge_level'] == 0
+            and r['parts'] == data(r['model'] + '/inserted')[0]['parts']
+            and min(r['parts'], r['compressed_bytes'], r['disk_bytes']) > 0
+            for r in stored
         ),
         'Incomplete physical storage',
     )
@@ -278,6 +291,7 @@ def profile(args, root, inputs, paths, matrix, rows, finite, estimate):
         'rows': rows,
         'image': args.image,
         'performance_qualified': False,
+        'merge_policy': 'SYSTEM STOP MERGES on each representative table before insertion',
         'budget': args.disk_budget,
         'reserve': RESERVE,
         'timeout_seconds': args.timeout,

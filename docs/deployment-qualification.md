@@ -199,7 +199,12 @@ With `--rows 7` the run ends after the finite checks. Larger runs repeat
 templates with unique IDs inside the engine. For requests above one million,
 the actual million-row probe determines the largest population fitting twice
 the measured active disk bytes, the owned disk budget and current free space
-above a 4 GiB reserve. The harness samples storage during each owned run and
+above a 4 GiB reserve. Before inserting into each representative table, the
+harness stops background merges for that table to bound concurrent memory use.
+It checks the active part count, zero active merges and level-zero parts after
+each insert, and verifies that all those parts survive through the final size
+measurement. Sizes and plans refer to this explicitly unmerged layout.
+The harness samples storage during each owned run and
 removes its container, anonymous volumes and database directory. Each template
 must retain its complete projected values, state codes and every canonical
 ordinal exactly once. Generated integer and array count queries must agree

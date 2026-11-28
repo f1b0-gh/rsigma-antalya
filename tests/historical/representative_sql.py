@@ -94,11 +94,22 @@ def declarations(rows, finite, fixture):
             projection.append('b.body' if model == 'json' else 'b.cold')
         sql += [
             f'CREATE TABLE {model} ({", ".join(definitions)}) ENGINE=MergeTree ORDER BY (ts,event_id);',
+            f'SYSTEM STOP MERGES {model};',
             (
                 f'INSERT INTO {model} SELECT {", ".join(projection)} FROM numbers({rows}) n '
                 'INNER JOIN stage b ON modulo(n.number,7)=b.ordinal;'
             ),
         ]
+        # Accumulating background merges compete with later inserts for the
+        # local process memory limit. Qualify a fixed, unmerged part population.
+        sql.append(
+            receipt(
+                model + '/inserted',
+                f'SELECT count() AS parts, sum(rows) AS rows, max(level) AS max_merge_level, '
+                f"(SELECT count() FROM system.merges WHERE database=currentDatabase() AND table='{model}') AS merging "
+                f"FROM system.parts WHERE active AND database=currentDatabase() AND table='{model}'",
+            )
+        )
         values = [name if name in cols else f'{native(name)} AS {name}' for name in FIELDS]
         sql.append(
             f'CREATE VIEW values_{model} AS SELECT event_id, ts, {STATES}, {", ".join(values)} FROM {model};'
@@ -276,7 +287,7 @@ def queries(inputs, paths, rows, finite, matrix, names):
     sql.append(
         receipt(
             'storage',
-            'SELECT table AS model, count() AS parts, sum(rows) AS rows, '
+            'SELECT table AS model, count() AS parts, sum(rows) AS rows, max(level) AS max_merge_level, '
             'sum(data_compressed_bytes) AS compressed_bytes, sum(bytes_on_disk) AS disk_bytes '
             "FROM system.parts WHERE active AND table IN ('typed','json','hybrid') GROUP BY table",
         )
