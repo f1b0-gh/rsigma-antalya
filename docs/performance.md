@@ -83,8 +83,18 @@ backend **1.1.1**, Elasticsearch backend **2.1.1**, and PyArrow **20.0.0**.
 The [reproduction procedure](../experimental/sql-performance/README.md#matched-hot-iceberg-and-elasticsearch-comparison)
 uses a current release build of the converter and pinned service images.
 
-Each pair in the [README comparison table](../README.md#performance-comparison)
-gives the median query time in milliseconds for session A followed by session B.
+The [README comparison table](../README.md#performance-comparison) shows the range
+of session medians for each route. To compare routes within the same session, use
+the pairs below. The first value is the median for session A and the second is
+the median for session B, both in milliseconds.
+
+| Workload | RSigma hot (ClickHouse) | RSigma cold (Iceberg) | pySigma hot | pySigma ES\|QL | pySigma Lucene |
+|---|---:|---:|---:|---:|---:|
+| Substring detection | 29.27 / 30.81 | 54.76 / 67.71 | 57.57 / 56.90 | 41.78 / 57.17 | 14.57 / 19.92 |
+| Event count | 95.33 / 95.21 | 114.43 / 92.19 | unsupported | 139.89 / 110.34 | unsupported |
+| Distinct, exact | 100.59 / 79.10 | 109.36 / 79.58 | unsupported | unsupported | unsupported |
+| Distinct, approx | 114.64 / 96.13 | 118.71 / 128.04 | unsupported | 182.38 / 150.25 | unsupported |
+
 The cold Iceberg column uses direct snapshot reads. The same benchmark also measured the cost of
 [resolving the snapshot through the REST catalogue](#iceberg-catalogue-overhead) on each query.
 
