@@ -68,7 +68,9 @@ permit. Single-rule `RunIntent` remains version 1 and rejects batch arguments;
 member `MatchRun` contexts cannot be used for single-rule intake or decoding.
 The verified result retains its batch kind; the legacy `alerts::decode_verified`
 API also refuses it, even if a caller supplies the physical batch ID as a rule ID.
-The batch descriptor and batch completion use version 1 in their own schemas.
+The batch descriptor uses version 2 for governed members, retaining each member's
+full registry binding; ordinary batch descriptors and batch completion use version
+1 in their own schemas.
 The explicit detection constructor still refuses correlations. The catalogue
 planner below uses the same batch execution protocol for eligible correlations.
 Neither API changes Detectr's existing consumer automatically.
@@ -170,3 +172,59 @@ sources with version-1 manifests. Iceberg and stateful SQL correlations are runn
 capabilities outside that consumer profile. These RSigma runner tests do not
 establish Detectr/S3 end-to-end recovery or distributed worker fencing; qualify
 the consumer and its retained host artifacts separately.
+
+## Governed site exceptions
+
+`registry::RegistryDeployment` consumes a validated `rsigma_data::registry::PreparedPackage`
+version 2. The decoder must receive the host's expected scope and compiler,
+processing and catalogue identities. `prepare_scan` returns enforced queries and
+separate positive observation queries. Both use the prepared Sigma collections;
+observations count targeted detection inputs after shared Git filters and before
+all operational enforced exclusions. They do not estimate final correlation alerts.
+
+Scheduled callers use `Deployment::compile_registry` or
+`Deployment::compile_registry_observation` with the existing schedule and executor.
+An observation deployment selects an explicit exception revision and detection
+rule. Configure its output stream as observations. It does not modify the normal
+rules or correlation grouping. `MatchRun` descriptors retain the exact package,
+generation, scope, context, lease and optional observation revision.
+The package scope names the owning pipeline. Its individual scheduled detection
+and observation streams have separate deployment identities; a stream name need
+not equal the pipeline name.
+
+Registry leases are wall-clock admission bounds, separate from event timestamps.
+Preparation, authorization, runner admission and actual transport start check the
+lease. The transport uses the earlier of the host's deadline and registry expiry.
+Governed dispatch also requires a reviewed Antalya JWT receiver profile whose
+refusal bound (expiry plus lag/precision) is no later than that deadline. Use
+`Runner::prepare_with_receiver` or an appropriately reviewed client configuration;
+a credential that outlives the lease is refused, not downgraded.
+A request admitted before expiry may finish and retain its original evidence;
+expiry does not retroactively turn an executed request into a zero-match result.
+Queued work cannot start at or after expiry. A failed refresh does not extend a
+lease, clear filters or switch to the ordinary YAML path. The host installs a
+complete new deployment revision through its existing controller.
+
+Governed bundles use version 5 and retain exact original package JSON bytes.
+`restore_registry` requires externally supplied scope/context and a validation
+timestamp within the original lease. Cold read/reconciliation may use a trusted
+retained admission timestamp; this does not authorize new work. Preparation and
+actual dispatch independently check the current clock. The ordinary `restore`
+path refuses governed bundles. Legacy explicit YAML APIs
+remain available for callers that do not request registry governance. They are
+not registry activation APIs.
+
+The SQL processing qualification is `registry::processing_digest(source)`.
+It binds the declared field types, literal mappings, identity/clock fields and
+clock fallback. Snapshot IDs and windows are independently pinned by query
+provenance and do not change this digest. The governed SQL path requires literal
+`site.id` mapping to `ecspect.target.ingestion_site.id`; arbitrary projections and
+alternate site aliases are refused. Nullable values remain ordinary nonmatches
+for an exception. Exact source schemas that lack this declared column are refused
+at qualification, rather than being guessed or silently remapped.
+
+Per-occurrence payloads retain stable scope/context and observation identity.
+The full package/generation/lease is retained in each run descriptor and receipt.
+Lease renewal therefore does not change an otherwise identical occurrence ID or
+immutable payload. Observations have a distinct occurrence namespace from normal
+detections.

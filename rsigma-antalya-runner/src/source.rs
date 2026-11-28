@@ -25,10 +25,14 @@ pub mod ecspect;
 pub mod hot;
 mod mapping;
 mod metadata;
+mod registry;
 mod restore;
+mod selection;
 
 #[derive(thiserror::Error)]
 pub enum SourceError {
+    #[error("registry site requires an exact physical Normalizr ingestion-site mapping")]
+    RegistrySite,
     #[error("restored source clock differs from the effective rule clock")]
     ClockMismatch,
     #[error("the original ECSpect projection must be bound before preparing a scan")]
@@ -414,6 +418,8 @@ pub struct SourceManifest {
     swarm: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) lease: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row_selection: Option<selection::RowSelection>,
     #[serde(skip)]
     restored_clock: Option<CorrelationClock>,
     #[serde(skip)]
@@ -456,6 +462,12 @@ impl SourceManifest {
         window: ScanWindow,
         clock: Option<&CorrelationClock>,
     ) -> Result<SourceBinding, SourceError> {
+        if self.row_selection.is_some() {
+            self.selection_features()?;
+            if window.session_history.is_some() {
+                return Err(SourceError::Manifest);
+            }
+        }
         let source = self;
         #[derive(Serialize)]
         struct Manifest<'a> {
@@ -466,7 +478,9 @@ impl SourceManifest {
             clock: Option<&'a CorrelationClock>,
         }
         let manifest = serde_json::to_value(Manifest {
-            version: if clock.is_some() {
+            version: if source.row_selection.is_some() {
+                9
+            } else if clock.is_some() {
                 8
             } else if source
                 .sources
@@ -595,6 +609,7 @@ impl SourceManifest {
             event_id,
             timestamp,
             sources,
+            row_selection: None,
             swarm: None,
             lease: None,
             restored_clock: None,
@@ -908,7 +923,7 @@ impl SourceManifest {
                     quote_ident(&self.timestamp)?
                 )
             };
-            branches.push(format!("SELECT {} FROM {relation} WHERE toString({}) = {{rsigma_tenant:String}}{time_filter}",projected.join(", "),quote_ident(&self.tenant_field)?));
+            branches.push(format!("SELECT {} FROM {relation} WHERE toString({}) = {{rsigma_tenant:String}}{time_filter}{}",projected.join(", "),quote_ident(&self.tenant_field)?, self.selection_predicate()?));
         }
         // Normalize physical carriers per source, then decode their shared
         // contract once. Deduplication must still compare canonical documents,

@@ -31,6 +31,8 @@ struct Manifest<'a> {
     swarm: Option<&'a str>,
     #[serde(default)]
     lease: Option<&'a str>,
+    #[serde(default)]
+    row_selection: Option<super::selection::RowSelection>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +68,48 @@ impl SourceManifest {
     /// counts are checked before deserializing; strings are borrowed until their
     /// limits are checked. No SQL or current catalog snapshot is read here.
     pub fn restore(value: &Value) -> Result<(Self, ScanWindow), SourceError> {
+        if let Some(selection) = value.get("source").and_then(|s| s.get("row_selection")) {
+            let mut scopes = Vec::new();
+            match (selection.get("equals"), selection.get("any_of")) {
+                (Some(scope), None) => scopes.push(scope),
+                (None, Some(list)) => {
+                    let list = list.as_array().ok_or(SourceError::Manifest)?;
+                    if list.len() < 2 || list.len() > 8 {
+                        return Err(SourceError::Limit);
+                    }
+                    scopes.extend(list.iter());
+                }
+                _ => return Err(SourceError::Manifest),
+            }
+            let reference = selection
+                .get("reference")
+                .and_then(Value::as_str)
+                .ok_or(SourceError::Manifest)?;
+            if reference.len() != 64
+                || !reference
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(SourceError::Manifest);
+            }
+            for scope in scopes {
+                let equals = scope.as_object().ok_or(SourceError::Manifest)?;
+                if equals.is_empty() || equals.len() > 8 {
+                    return Err(SourceError::Limit);
+                }
+                for (name, value) in equals {
+                    identifier(name)?;
+                    let value = value.as_str().ok_or(SourceError::Manifest)?;
+                    if value.len() > 1024 {
+                        return Err(SourceError::Limit);
+                    }
+                    if value.is_empty() || value.chars().any(char::is_control) {
+                        return Err(SourceError::Identity);
+                    }
+                }
+            }
+        }
+
         let sources = value
             .get("source")
             .and_then(|s| s.get("sources"))
@@ -115,7 +159,9 @@ impl SourceManifest {
             }
         }
         let saved = Saved::deserialize(value)?;
-        if (saved.version == 8) != saved.clock.is_some() {
+        if (saved.version == 9) != saved.source.row_selection.is_some()
+            || (saved.version != 9 && (saved.version == 8) != saved.clock.is_some())
+        {
             return Err(SourceError::Manifest);
         }
         if let Some(clock) = &saved.clock {
@@ -135,7 +181,11 @@ impl SourceManifest {
         if saved.version != 8 && native != (saved.version == 7) {
             return Err(SourceError::Manifest);
         }
-        if saved.version == 8 {
+        if saved.version == 9 {
+            if mapped || projected || saved.window.session_history.is_some() {
+                return Err(SourceError::Manifest);
+            }
+        } else if saved.version == 8 {
             // The clock policy is retained independently of carrier/projection shape.
         } else if saved.version == 7 {
             // Native projections carry an explicit format marker and reattach
@@ -159,7 +209,7 @@ impl SourceManifest {
             .and_then(Value::as_object)
             .is_some_and(|source| source.contains_key("lease"));
         match (saved.version, saved.source.swarm, saved.source.lease) {
-            (1, None, None) if !has_swarm && !has_lease => {}
+            (1 | 9, None, None) if !has_swarm && !has_lease => {}
             (2, Some(cluster), None) if !has_lease => swarm_name(cluster)?,
             (3, swarm, Some(_))
             | (4, swarm, _)
@@ -275,6 +325,13 @@ impl SourceManifest {
             source = source.with_swarm(cluster.to_owned())?;
         }
         source.lease = m.lease.map(str::to_owned);
+        if let Some(selection) = m.row_selection {
+            source = if selection.any_of.is_empty() {
+                source.with_row_selection(selection.reference, selection.equals)?
+            } else {
+                source.with_row_selections(selection.reference, selection.any_of)?
+            };
+        }
         if let Some(clock) = saved.clock {
             source = source.with_timestamp_fallback(clock.fallback().clone())?;
             source.restored_clock = Some(clock);

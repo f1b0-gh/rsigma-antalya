@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::fmt::{self, Write};
 use uuid::Uuid;
 
+#[cfg(feature = "lo")]
 pub mod lo;
 mod wire;
 /// Bound host reads to this size plus one sentinel byte before restoration.

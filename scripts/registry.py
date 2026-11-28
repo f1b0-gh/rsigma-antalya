@@ -27,6 +27,8 @@ EXCEPTION_FIELDS = (
     "rule_ids", "filter_yaml", "valid_from", "valid_until", "reason",
 )
 
+SITE_EXCEPTION_FIELDS = tuple(key for key in EXCEPTION_FIELDS if key not in ("environment", "pipeline")) + ("owner", "ticket", "mode")
+
 
 class BuildError(Exception):
     """The inputs could not produce a registry package."""
@@ -92,7 +94,7 @@ def validate_metadata(scope, context, snapshot):
         raise BuildError("context requires lowercase SHA-256 digests")
     fields(snapshot, SNAPSHOT_FIELDS, "snapshot")
     if (
-        not integer(snapshot["version"]) or snapshot["version"] != 1
+        not integer(snapshot["version"]) or snapshot["version"] not in (1, 2)
         or snapshot["tenant"] != scope["tenant"]
         or not all(integer(snapshot[key]) for key in ("generation", "issued_at", "valid_until"))
         or not 0 < snapshot["valid_until"] - snapshot["issued_at"] <= 300
@@ -104,12 +106,18 @@ def validate_metadata(scope, context, snapshot):
     ids = set()
     remaining = MAX_YAML_BYTES
     for revision in exceptions:
-        fields(revision, EXCEPTION_FIELDS, "exception")
+        fields(revision, EXCEPTION_FIELDS if snapshot["version"] == 1 else SITE_EXCEPTION_FIELDS, "exception")
+        if snapshot["version"] == 2 and (
+            not printable(revision["owner"]) or not printable(revision["ticket"], 1024)
+            or revision["mode"] not in ("observe", "enforce")
+        ):
+            raise BuildError("invalid site exception governance")
         if (
             not printable(revision["id"]) or revision["id"] in ids
             or revision["tenant"] != scope["tenant"] or not integer(revision["revision"], 1)
-            or any(revision[key] is not None and not printable(revision[key])
-                   for key in ("environment", "pipeline"))
+            or (snapshot["version"] == 1 and any(
+                revision[key] is not None and not printable(revision[key])
+                for key in ("environment", "pipeline")))
             or not valid_commit(revision["rule_commit"])
             or not integer(revision["valid_from"]) or not integer(revision["valid_until"])
             or revision["valid_from"] >= revision["valid_until"]
@@ -247,7 +255,7 @@ def build(args):
         remaining -= size
         rules.append({"path": path, "content": content})
     output = package_bytes({
-        "version": 1, "commit": args.commit, "scope": scope, "context": context,
+        "version": snapshot["version"], "commit": args.commit, "scope": scope, "context": context,
         "rules": rules, "snapshot": snapshot,
     })
     # A sibling temporary file makes publication exclusive and atomic.

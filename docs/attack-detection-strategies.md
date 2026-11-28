@@ -8,8 +8,9 @@ fetch a remote reference, or interpret an Analytic description as executable cod
 
 This is technique-derived context. It does not assert that an Analytic matched,
 that a Sigma rule implements all its logic, or that the required telemetry is
-available. Author-declared Analytic implementations, rule packages and pipeline
-exceptions remain separate registry work described in [sigma-registry.md](../sigma-registry.md).
+available. Author-declared Analytic implementation claims are not supplied by this
+enricher. Rule packages and operational exceptions have a separate
+[registry contract](../sigma-registry.md); technique tags do not grant exceptions.
 
 ## Configure and retain the catalogue
 

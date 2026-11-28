@@ -11,6 +11,8 @@ acceptance. The adapter has no private durable scheduler, journal or PostgreSQL
 backend. Its LO/GNAP bindings preserve task and authorization ownership.
 See the [consumer contract](../docs/runner-consumer.md) for prepared recovery
 receipts, complete decoding, zero-match completion and partial job failures.
+Governed v2 packages, observation streams and exclusive wall-clock admission are
+described in [site exceptions](../docs/runner-consumer.md#governed-site-exceptions).
 
 For flat or column-mapped sources, scan windows compare native timestamps with
 typed microsecond bounds so Iceberg/Parquet statistics can eliminate unrelated
@@ -45,26 +47,26 @@ schemas keep the general exact path. See [qualification and limits](../iceberg-o
 ## Setup
 
 First run `python3 scripts/upstream.py prepare` from the repository root.
-The core crates then come from `../local/upstream/rsigma/crates`. The pinned Antalya and LO dependency sources
-come from [`dependencies/`](dependencies/README.md); registry versions are pinned
-by `Cargo.lock`. Use the root `rust-toolchain.toml` toolchain.
+The core crates then come from `../local/upstream/rsigma/crates`. The pinned Antalya sources come from [`dependencies/`](dependencies/README.md).
+LO/Promise and GNAP use exact Git revisions; registry versions are pinned by
+`Cargo.lock`. Use the root `rust-toolchain.toml` toolchain.
 
 From the repository root, with no existing `rsigma-dependencies`, `antalya-rs` or
-`lo-boundaries` sibling directories:
+other dependency sibling directories:
 
 ```sh
 python3 rsigma-antalya-runner/scripts/source_bundle.py restore \
   --release rsigma-antalya-runner/dependencies --destination ../rsigma-dependencies
 python3 - <<'PY'
 from pathlib import Path
-for name in ('antalya-rs', 'lo-boundaries'):
+for name in ('antalya-rs',):
     destination = Path('..') / name
     if destination.exists() or destination.is_symlink():
         raise SystemExit(f'Destination already exists: {destination}')
-for name in ('antalya-rs', 'lo-boundaries'):
+for name in ('antalya-rs',):
     (Path('../rsigma-dependencies') / name).rename(Path('..') / name)
 PY
-cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml --all-targets
+cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml --features lo-test --all-targets
 ```
 
 The restore tool checks archive membership and file hashes before exposing a fresh
@@ -78,7 +80,7 @@ From the repository root:
 
 ```sh
 cargo clippy --locked --manifest-path rsigma-antalya-runner/Cargo.toml \
-  --all-targets --no-deps -- -D warnings
+  --features lo-test --all-targets --no-deps -- -D warnings
 cargo fmt --manifest-path rsigma-antalya-runner/Cargo.toml \
   --package rsigma-antalya-runner --check
 python3 rsigma-antalya-runner/scripts/check_adapter_boundary.py
@@ -91,7 +93,7 @@ directory:
 
 ```sh
 python3 ../../antalya-rs/scripts/fixture.py \
-  cargo test --locked --test live_antalya -- --ignored --test-threads=1
+  cargo test --locked --features lo-test --test live_antalya -- --ignored --test-threads=1
 python3 ../../antalya-rs/scripts/fixture.py \
   python3 scripts/iceberg_fixture.py \
   cargo test --locked --test detection_batch_live -- --ignored --nocapture
@@ -107,7 +109,10 @@ python3 ../../antalya-rs/scripts/fixture.py \
 
 Run each `projected_iceberg` test separately using its name as the filter (list
 names with `cargo test --test projected_iceberg -- --list`). Run `hot_copy` and
-`snapshot_plan` as separate fixture invocations with the same environment flags.
+`snapshot_plan` as separate fixture invocations with the same environment flags
+and `--features lo-test`. The `output`, `execution`, `hot_copy`, `snapshot_plan`
+and `live_antalya` suites require that feature; production LO support remains
+enabled by default. Core SQL tests can use `--no-default-features`.
 The bearer fixture has a 20-minute child deadline and retains normal query-log
 flush timing; combining every live suite can exceed that deadline. `--nocapture`
 retains diagnostics if the fixture terminates a test.

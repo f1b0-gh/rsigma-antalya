@@ -41,8 +41,8 @@ The [HTTP qualification harness](tests/http-performance/README.md) checks exact
 outputs and paired performance, with explicit rejection of contaminated measurements.
 The optional [ATT&CK context enricher](docs/attack-detection-strategies.md) attaches
 prepared Detection Strategy and Analytic references with separately retained details.
-The [Sigma registry proposal](sigma-registry.md) describes Git-managed rule
-packages, ATT&CK Detection Strategies and pipeline-specific exceptions.
+The [exception registry](sigma-registry.md) combines Git-managed rules with
+PostgreSQL-managed Sigma exceptions and documents the current integration limits.
 
 ## Performance comparison
 
@@ -60,3 +60,8 @@ files on local S3.
 “—” means an unsupported output contract. See [methodology and limits](docs/performance.md).
 
 Apache 2.0 — [LICENSE](LICENSE). Regular code updates; no packaged releases.
+
+The [continuous host contract](docs/continuous-host.md) describes governed LO Tasks
+execution and selectable PostgreSQL/Elasticsearch delivery. The
+[local qualification harness](docs/deployment-qualification.md) retains the
+deterministic synthetic scenarios and explicit daemon/delivery boundaries.

@@ -11,7 +11,9 @@ description = "Bounded completion-verified Antalya adapter for LO-owned detectio
 [workspace]
 
 [features]
-default = ["tls"]
+default = ["tls", "lo"]
+lo = ["dep:lo-tasks", "dep:lo-gnap-client"]
+lo-test = ["lo", "dep:lo-gnap-core", "dep:lo-appkey", "dep:lo-kernel"]
 tls = ["antalya-rs/tls", "reqwest/rustls"]
 
 [dependencies]
@@ -27,26 +29,25 @@ serde_json = { version = "=1.0.154", features = ["raw_value"] }
 arrow-array = "=59.3.3"
 arrow-schema = "=59.3.3"
 reqwest = { version = "=0.13.5", default-features = false }
-url = "=2.5.8"
-lo-tasks = { path = "../../lo-boundaries/crates/lo-tasks", default-features = false, features = ["adaptive-tasks"] }
+url = "=2.5.9"
+lo-tasks = { git = "https://github.com/f1b0-gh/promise.git", rev = "c2a3eb77f3d98c4ba726ead98df1bd14ab3e8395", default-features = false, features = ["adaptive-tasks"], optional = true }
 # Existing LO signed HTTPS transport, now consumed at snapshot dispatch.
-lo-gnap-client = { path = "../../lo-boundaries/crates/lo-gnap/client" }
+lo-gnap-client = { git = "https://github.com/f1b0-gh/gnap.git", rev = "e242577ffff8e11fc3b60e9b34518ae8c0a28959", optional = true }
+
+lo-gnap-core = { git = "https://github.com/f1b0-gh/gnap.git", rev = "e242577ffff8e11fc3b60e9b34518ae8c0a28959", optional = true }
+lo-appkey = { git = "https://github.com/f1b0-gh/lo.git", rev = "311f085e122cdc758fa74010bd89c87f38cd739c", optional = true }
+lo-kernel = { git = "https://github.com/f1b0-gh/lo.git", rev = "311f085e122cdc758fa74010bd89c87f38cd739c", optional = true }
 
 # Preserve LO's reviewed dependency overrides in this standalone workspace.
 [patch.crates-io]
-object_store = { path = "../../lo-boundaries/vendor/object_store-0.14.2" }
-pingora-proxy = { path = "../../lo-boundaries/vendor/pingora-proxy-0.9.0" }
-rustls = { path = "../../lo-boundaries/vendor/rustls" }
-slh-dsa = { path = "../../lo-boundaries/vendor/slh-dsa" }
+object_store = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "0a4fb090d9420ab3db8d9fe0ac2d01647b9230f4" }
+pingora-proxy = { git = "https://github.com/f1b0-gh/lo.git", rev = "311f085e122cdc758fa74010bd89c87f38cd739c" }
+rustls = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "0a4fb090d9420ab3db8d9fe0ac2d01647b9230f4" }
+slh-dsa = { git = "https://github.com/f1b0-gh/lo.git", rev = "311f085e122cdc758fa74010bd89c87f38cd739c" }
 
 [dev-dependencies]
 # Differential oracle only; production execution remains SQL.
 rsigma-eval = { path = "../local/upstream/rsigma/crates/rsigma-eval" }
-# Reuse already-resolved LO packages to qualify the existing signed request API.
-# These test dependencies reuse existing package versions and feature selections.
-lo-gnap-core = { path = "../../lo-boundaries/crates/lo-gnap/core" }
-lo-appkey = { path = "../../lo-boundaries/crates/lo-appkey" }
-lo-kernel = { path = "../../lo-boundaries/crates/lo-kernel" }
 # Real TLS fixture; identical already-resolved versions/features to LO's client.
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
@@ -64,3 +65,23 @@ incremental = false
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+[[test]]
+name = "output"
+required-features = ["lo-test"]
+
+[[test]]
+name = "hot_copy"
+required-features = ["lo-test"]
+
+[[test]]
+name = "snapshot_plan"
+required-features = ["lo-test"]
+
+[[test]]
+name = "live_antalya"
+required-features = ["lo-test"]
+
+[[test]]
+name = "execution"
+required-features = ["lo-test"]

@@ -14,6 +14,8 @@ const OTHER_COMMIT: &str = "8762456abed928848e7c5622b9c556526495fd32";
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
+    Eval(#[from] rsigma_eval::error::EvalError),
+    #[error(transparent)]
     Registry(#[from] RegistryError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
@@ -457,5 +459,156 @@ fn bounded_aliases_and_literal_alias_characters_preserve_sigma_semantics() -> Te
     let prepared = decode(&raw, 100)?;
     assert!(prepared.yaml().contains(&raw.rules[0].content));
     assert_eq!(prepared.rule_ids(), &[RULE_ID, OTHER_ID]);
+    Ok(())
+}
+
+#[test]
+fn site_v2_observe_and_enforce_use_guarded_sigma_collections() -> TestResult {
+    let raw = fixture();
+    let mut wire = serde_json::to_value(&raw)?;
+    wire["version"] = 2.into();
+    wire["snapshot"]["version"] = 2.into();
+    let revision = &mut wire["snapshot"]["exceptions"][0];
+    if let Some(object) = revision.as_object_mut() {
+        object.remove("environment");
+        object.remove("pipeline");
+    }
+    revision["owner"] = "operations".into();
+    revision["ticket"] = "OPS-42".into();
+    revision["mode"] = "observe".into();
+    revision["filter_yaml"] = format!("title: Site maintenance\nlogsource: {{category: test}}\nfilter:\n  rules: [{RULE_ID}]\n  site: {{'site.id|cased': paris}}\n  behavior: {{User: admin}}\n  condition: not (site and behavior)\n").into();
+    let decoded =
+        PreparedPackage::decode(&serde_json::to_vec(&wire)?, &raw.scope, &raw.context, 100);
+    assert!(
+        decoded.is_ok(),
+        "v2 site package should decode: {decoded:?}"
+    );
+    Ok(())
+}
+
+fn site_fixture() -> Result<rsigma_data::registry::RawPackageV2, serde_json::Error> {
+    serde_json::from_str(include_str!("../../tests/registry/fixtures/site-v2.json"))
+}
+
+fn site_decode(raw: &rsigma_data::registry::RawPackageV2) -> TestResult<PreparedPackage> {
+    Ok(PreparedPackage::decode(
+        &serde_json::to_vec(raw)?,
+        &raw.scope,
+        &raw.context,
+        100,
+    )?)
+}
+
+#[test]
+fn site_observation_is_before_enforcement_and_uses_sigma_native_semantics() -> TestResult {
+    use rsigma_data::registry::ExceptionMode;
+    use rsigma_eval::{Engine, event::JsonEvent};
+    use serde_json::json;
+    let mut raw = site_fixture()?;
+    let mut enforced = raw.snapshot.exceptions[0].clone();
+    enforced.id = "enforced-paris".into();
+    enforced.mode = ExceptionMode::Enforce;
+    raw.snapshot.exceptions.push(enforced);
+    let prepared = site_decode(&raw)?;
+    assert_eq!(prepared.version(), 2);
+    assert_eq!(prepared.observations().len(), 1);
+    assert!(prepared.collection().filters.is_empty());
+    assert!(prepared.original_collection().filters.is_empty());
+    assert!(prepared.check_valid_at(180).is_err());
+    let mut effective = Engine::new();
+    effective.add_collection(prepared.collection())?;
+    let mut original = Engine::new();
+    original.add_collection(prepared.original_collection())?;
+    let mut observe = Engine::new();
+    observe.add_collection(&prepared.observations()[0].collection)?;
+    for (site, excluded) in [
+        (json!("paris"), true),
+        (json!("lyon"), false),
+        (json!("PARIS"), false),
+        (json!(""), false),
+        (json!(null), false),
+    ] {
+        let event = json!({"Event":"login", "User":"admin", "site":{"id":site}});
+        assert_eq!(original.evaluate(&JsonEvent::borrow(&event)).len(), 1);
+        assert_eq!(
+            effective.evaluate(&JsonEvent::borrow(&event)).len(),
+            usize::from(!excluded)
+        );
+        assert_eq!(
+            observe.evaluate(&JsonEvent::borrow(&event)).len(),
+            usize::from(excluded)
+        );
+    }
+    for event in [
+        json!({"Event":"login","User":"admin"}),
+        json!({"Event":"login","User":"guest","site":{"id":"paris"}}),
+    ] {
+        assert_eq!(effective.evaluate(&JsonEvent::borrow(&event)).len(), 1);
+        assert!(observe.evaluate(&JsonEvent::borrow(&event)).is_empty());
+    }
+    let unrelated = json!({"Event":"other","User":"admin","site":{"id":"paris"}});
+    assert!(observe.evaluate(&JsonEvent::borrow(&unrelated)).is_empty());
+    assert_eq!(prepared.observations()[0].id, "maintenance-paris");
+    assert_eq!(prepared.observations()[0].revision, 1);
+    assert!(
+        prepared.observations()[0]
+            .collection
+            .correlations
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn every_or_branch_requires_a_positive_exact_site_guard() -> TestResult {
+    let original = site_fixture()?;
+    for condition in [
+        "not (site or behavior)",
+        "not (not site and behavior)",
+        "not (site and behavior or behavior)",
+    ] {
+        let mut raw = original.clone();
+        raw.snapshot.exceptions[0].filter_yaml = raw.snapshot.exceptions[0]
+            .filter_yaml
+            .replace("not (site and behavior)", condition);
+        assert!(matches!(
+            site_decode(&raw),
+            Err(TestError::Registry(RegistryError::SiteGuard { .. }))
+        ));
+    }
+    for value in [
+        "'*'",
+        "null",
+        "''",
+        "Paris",
+        "[paris, null]",
+        "[paris, '*']",
+    ] {
+        let mut raw = original.clone();
+        raw.snapshot.exceptions[0].filter_yaml = raw.snapshot.exceptions[0]
+            .filter_yaml
+            .replace("paris}", &format!("{value}}}"));
+        assert!(site_decode(&raw).is_err(), "unguarded value {value}");
+    }
+    let mut raw = original;
+    raw.snapshot.exceptions[0].filter_yaml = raw.snapshot.exceptions[0].filter_yaml.replace(
+        "not (site and behavior)",
+        "not ((site and behavior) or (site and not behavior))",
+    );
+    assert!(site_decode(&raw).is_ok());
+    Ok(())
+}
+
+#[test]
+fn observation_candidates_retain_shared_git_filter_semantics() -> TestResult {
+    use rsigma_eval::{Engine, event::JsonEvent};
+    let mut raw = site_fixture()?;
+    raw.rules[0].content.push_str(&format!("---\ntitle: Shared exclusion\nlogsource: {{category: test}}\nfilter: {{rules: [{RULE_ID}], excluded: {{User: admin}}, condition: not excluded}}\n"));
+    let prepared = site_decode(&raw)?;
+    let mut observe = Engine::new();
+    observe.add_collection(&prepared.observations()[0].collection)?;
+    let event = serde_json::json!({"Event":"login","User":"admin","site":{"id":"paris"}});
+    assert!(observe.evaluate(&JsonEvent::borrow(&event)).is_empty());
+    assert!(prepared.observations()[0].collection.filters.is_empty());
     Ok(())
 }

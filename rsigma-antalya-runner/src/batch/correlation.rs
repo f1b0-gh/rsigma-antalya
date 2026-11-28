@@ -121,6 +121,7 @@ fn compatible(a: &PreparedSelect, b: &PreparedSelect) -> bool {
     };
     eligible(b)
         && same_deployment
+        && a.registry == b.registry
         && sa.id == sb.id
         && sa.manifest == sb.manifest
         && sa.window == sb.window
