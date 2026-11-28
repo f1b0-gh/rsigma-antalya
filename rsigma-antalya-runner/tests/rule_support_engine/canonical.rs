@@ -3,6 +3,14 @@ use super::*;
 const DETECTION: &str = "title: canonical\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {category: test}\ndetection: {s: {E|cased: attack}, condition: s}\n";
 
 fn prepared(value_type: &str, mixed: bool) -> Result<(PreparedSelect, ScanWindow), TestError> {
+    prepared_detection(value_type, mixed, DETECTION)
+}
+
+fn prepared_detection(
+    value_type: &str,
+    mixed: bool,
+    detection: &str,
+) -> Result<(PreparedSelect, ScanWindow), TestError> {
     let mut sources = Vec::new();
     for name in if mixed {
         vec!["events", "overlap"]
@@ -35,7 +43,7 @@ fn prepared(value_type: &str, mixed: bool) -> Result<(PreparedSelect, ScanWindow
     )?;
     let window = ScanWindow::new(-1_000_000, 1_000_000, 0)?;
     let query = prepare_scan(
-        &rsigma_parser::parse_sigma_yaml(DETECTION)?,
+        &rsigma_parser::parse_sigma_yaml(detection)?,
         &source,
         window,
     )?
@@ -54,6 +62,41 @@ fn select(query: &PreparedSelect, window: ScanWindow, jit: u8) -> Result<String,
         settings(query)?,
         bound(query, window)
     ))
+}
+
+#[test]
+#[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
+fn id_only_read_validates_other_fields_even_in_filtered_groups() -> Result<(), TestError> {
+    let rule = DETECTION.replace("E|cased: attack", "id|cased: hit");
+    let (query, window) = prepared_detection("Nullable(Int64)", true, &rule)?;
+    let read = format!("SELECT id FROM ({});", bound(&query, window));
+    let rows =
+        "INSERT INTO fixture.events VALUES ('hit',0,'a','x','u',NULL),('miss',0,'a','x','u',NULL);";
+    for jit in [0, 1] {
+        let setup = format!(
+            "{}{rows}{}SET compile_expressions={jit},min_count_to_compile_expression=0;",
+            setup("Nullable(Int64)"),
+            settings(&query)?
+        );
+        assert_eq!(
+            execute(&format!(
+                "{setup}INSERT INTO fixture.overlap SELECT * FROM fixture.events;{read}{read}"
+            ))?,
+            "hit\nhit\n"
+        );
+        for invalid in ["('miss',0,'a','x','u',0)", "('',0,'a','x','u',NULL)"] {
+            let error = execute(&format!(
+                "{setup}INSERT INTO fixture.overlap VALUES {invalid};{read}"
+            ))
+            .err()
+            .ok_or(TestError::Missing("identity refusal on ID-only selection"))?;
+            assert!(
+                matches!(error, TestError::Engine { ref stderr, .. } if stderr.contains("conflicting or empty event identity")),
+                "{error}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]

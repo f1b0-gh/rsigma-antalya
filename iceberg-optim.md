@@ -122,6 +122,8 @@ samples. Every detection count and complete correlation tuple passes its oracle;
 full detection IDs and native timestamp controls are checked separately. These
 are query HTTP/JSON medians on local S3 with the same 4 GiB/two-CPU engine,
 two-thread/1 GiB query cap and disabled filesystem cache as the matched comparison.
+This layout campaign counted the generated detection rows. Reproduce its query
+shape with `run_iceberg_tuning.py --no-direct-count`.
 
 | Workload | Baseline, ms A / B | `time256k`, ms A / B |
 |---|---:|---:|
@@ -300,12 +302,19 @@ publication are outside query timings; all returned payload rows are verified.
 
 ## Full runner costs and bounded aggregation
 
-Prepared source queries use a single `groupUniqArray(2)` state to select an exact
-canonical row and reject a second value for the same event identity, when all
-canonical fields are flat discrete scalars. All canonical fields participate,
-including fields unused by the rules. Tenant and scan bounds are unchanged;
-rule predicates cannot hide conflicting or empty identities. Float/NaN, arrays,
-documents and projected schemas retain `any` plus `uniqExact` validation.
+For flat discrete scalar fields, the prepared query groups by event ID and stores
+up to two distinct tuples of the remaining canonical fields in `groupUniqArray(2)`.
+One tuple supplies the accepted row. A second tuple signals conflicting copies,
+including differences in fields the rules never read. The query reconstructs
+the row with its grouping key and checks for conflicts and empty IDs before
+exposing any field, including the ID alone. Float/NaN, arrays, documents and
+projected schemas use `any` plus `uniqExact` validation.
+
+On the million-event, three-rule fixture, storing the ID only in the grouping key
+reduced compressed aggregation spill by 23–24% across the hot and direct Iceberg
+session medians. Both implementations read one million rows and returned the same
+2,931 findings and 93,750 contributions. Hot peak memory rose slightly in both
+sessions. The read path and spill threshold stayed the same.
 
 External aggregation starts at 256 MiB under the unchanged 512 MiB query cap;
 a lower engine-relative threshold still applies. This explicit query policy

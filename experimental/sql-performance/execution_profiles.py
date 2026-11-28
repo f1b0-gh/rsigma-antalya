@@ -1,12 +1,16 @@
 """Engine and transport controls, reported separately from compiler improvements."""
-from common import CASES_BY_NAME, convert, count_query, expected
+from common import CASES_BY_NAME, convert, expected
 from harness import Query
 from catalogue import Experiment
 from physical import sparse, pair
 
 
 def experiments(binary,size):
-    case=CASES_BY_NAME['numeric'];compiled=convert(case,'rsigma_ch',binary,0,1);base=count_query(compiled);oracle=[[expected(case,size)]]
+    case = CASES_BY_NAME['numeric']
+    compiled = convert(case, 'rsigma_ch', binary, 0, 1, direct_count=True)
+    sql, = compiled['queries']
+    base = Query(sql, dict(compiled['settings']))
+    oracle = [[expected(case, size)]]
     result=[]
     result.append(Experiment(34,'One versus two query threads within the same two-CPU service quota',
         {'before':Query(base.sql,dict(base.settings,max_threads='1')),'after':Query(base.sql,dict(base.settings,max_threads='2'))},oracle,{},[],case))

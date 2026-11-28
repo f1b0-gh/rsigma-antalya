@@ -8,6 +8,7 @@ import requests
 import common
 from common import CASES_BY_NAME
 from cases import event
+from conversion import detection_count_pipeline
 from harness import Client
 from iceberg_access import timestamp_metrics
 from iceberg_combined import verify_metrics
@@ -75,15 +76,20 @@ def compilation_request(case, database, table, mode):
             'format': 'default', 'warmups': 0, 'repeats': 1}
 
 
-def compile_rsigma(binary, case, database, table, mode):
+def compile_rsigma(binary, case, database, table, mode, *, direct_count=False):
     request = compilation_request(case, database, table, mode)
+    if direct_count:
+        request["pipelines"] = [detection_count_pipeline(case, "rsigma_ch")]
     result = subprocess.run([str(binary.resolve())], input=json.dumps(request), text=True,
                             capture_output=True, check=True, timeout=60)
     response = json.loads(result.stdout)
     queries = [sql for group in response['queries'] for sql in group['sql']]
     if not response['optimized'] or len(queries) != 1:
         raise ValueError('Expected one release-built RSigma query')
+    if direct_count and any(group['warnings'] for group in response['queries']):
+        raise ValueError('Unexpected warning in generated detection count')
     return {'queries': queries, 'settings': response['settings'], 'request': request,
+            'result_shape': 'detection_count' if direct_count else 'rows',
             'warnings': [warning for group in response['queries'] for warning in group['warnings']]}
 
 

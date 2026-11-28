@@ -45,10 +45,10 @@ Query latency on one million events. Each range shows the lower and higher of tw
 
 | Workload | Rsigma hot (clickhouse) | Rsigma cold (iceberg) | pySigma hot | pySigma ES\|QL | pySigma Lucene |
 |---|---:|---:|---:|---:|---:|
-| Substring detection | 29.27–30.81 | 54.76–67.71 | 56.90–57.57 | 41.78–57.17 | 14.57–19.92 |
-| Event count | 95.21–95.33 | 92.19–114.43 | unsupported | 110.34–139.89 | unsupported |
-| Distinct, exact | 79.10–100.59 | 79.58–109.36 | unsupported | unsupported | unsupported |
-| Distinct, approx | 96.13–114.64 | 118.71–128.04 | unsupported | 150.25–182.38 | unsupported |
+| Substring detection (count) | 38.20–40.02 | 60.33–65.26 | 60.16–66.24 | 52.78–61.36 | 18.87–18.89 |
+| Event count | 123.12–126.76 | 110.46–131.94 | unsupported | 182.34–213.33 | unsupported |
+| Distinct, exact | 104.19–117.02 | 124.05–125.27 | unsupported | unsupported | unsupported |
+| Distinct, approx | 111.66–114.13 | 124.33–124.42 | unsupported | 186.05–187.82 | unsupported |
 
 [Benchmark methodology](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
 

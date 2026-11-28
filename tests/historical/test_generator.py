@@ -95,6 +95,25 @@ class ScaleTests(unittest.TestCase):
                 'null_files': sum(event['linux.file'] is None for event, _ in population),
                 'empty_outcomes': sum(event['event.outcome'] == '' for event, _ in population)})
 
+    def test_model_scale_requests_a_single_count_from_each_cli_conversion(self):
+        from scale_models import sql_for
+        from unittest.mock import patch
+        pipeline = Path(__file__).resolve().parents[1] / 'performance/detection-count.yml'
+        def convert(argv, **kwargs):
+            self.assertEqual(Path(argv[argv.index('-p') + 1]), pipeline)
+            table = argv[argv.index('-O') + 1].removeprefix('table=')
+            return f'SELECT countIf(predicate) AS matches FROM {table};'
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            (fixture/'sudo.ndjson').write_text(json.dumps(sudo_event(0)[0]))
+            with patch('scale_models.subprocess.check_output', side_effect=convert) as calls:
+                sql = sql_for(Path('cli'), fixture, 101)
+            self.assertEqual(calls.call_count, 3)
+            for model in ('typed', 'json', 'hybrid'):
+                self.assertIn(
+                    f"SELECT '{model}' AS model, matches FROM "
+                    f"(SELECT countIf(predicate) AS matches FROM security_{model})", sql)
+
     def test_scale_bounds_refuse_before_creating_output(self):
         from scale_models import run
         with tempfile.TemporaryDirectory() as temporary:

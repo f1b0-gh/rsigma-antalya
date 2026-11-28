@@ -968,15 +968,7 @@ impl SourceManifest {
         } else {
             raw
         };
-        let fields = names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| format!("tupleElement(__rsigma_row, {}) AS {name}", i + 1))
-            .collect::<Vec<_>>()
-            .join(", ");
-        // The integrity guard is inside the selected tuple's array index, so
-        // predicates cannot choose an arbitrary conflicting duplicate first.
-        let tuple = format!("tuple({})", names.join(", "));
+        let id = quote_ident(&self.event_id)?;
         // Two distinct canonical values suffice to reject a conflicting identity.
         // One bounded exact set also supplies the accepted row. Restrict this to
         // qualified discrete canonical scalars;
@@ -999,20 +991,40 @@ impl SourceManifest {
                             )
                     })
             });
-        let (values, conflict) = if discrete {
-            let state = format!("groupUniqArray(2)({tuple})");
-            (state.clone(), format!("length({state}) != 1"))
+        let (values, conflict, key_position) = if discrete {
+            // GROUP BY already retains the exact canonical ID. Keep the guard
+            // on the reconstructed row so an ID-only projection checks it too.
+            let position = names
+                .iter()
+                .position(|name| name == &id)
+                .ok_or(SourceError::Schema)?;
+            names.remove(position);
+            let state = format!("groupUniqArray(2)(tuple({}))", names.join(", "));
+            (
+                format!("[tupleConcat(tuple({id}), arrayElement({state}, 1))]"),
+                format!("length({state}) != 1"),
+                Some(position),
+            )
         } else {
+            let tuple = format!("tuple({})", names.join(", "));
             (
                 format!("[any({tuple})]"),
                 format!("uniqExact({tuple}) != 1"),
+                None,
             )
         };
+        let first = if key_position.is_some() { 2 } else { 1 };
+        let mut fields = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| format!("tupleElement(__rsigma_row, {}) AS {name}", i + first))
+            .collect::<Vec<_>>();
+        if let Some(position) = key_position {
+            fields.insert(position, format!("tupleElement(__rsigma_row, 1) AS {id}"));
+        }
+        let fields = fields.join(", ");
         Ok(format!(
-            "WITH __rsigma_raw AS ({}), __rsigma_input AS (SELECT {fields} FROM (SELECT arrayElement({values}, toUInt64(1) + throwIf({conflict} OR empty({}), 'RSigma: conflicting or empty event identity')) AS __rsigma_row FROM __rsigma_raw GROUP BY {})) SELECT * FROM (",
-            raw,
-            quote_ident(&self.event_id)?,
-            quote_ident(&self.event_id)?
+            "WITH __rsigma_raw AS ({raw}), __rsigma_input AS (SELECT {fields} FROM (SELECT arrayElement({values}, toUInt64(1) + throwIf({conflict} OR empty({id}), 'RSigma: conflicting or empty event identity')) AS __rsigma_row FROM __rsigma_raw GROUP BY {id})) SELECT * FROM ("
         ))
     }
 }

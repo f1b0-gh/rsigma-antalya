@@ -1,6 +1,7 @@
 """Convert unchanged Sigma text through independently pinned implementations."""
 
 import json
+from pathlib import Path
 import subprocess
 import time
 from sigma.collection import SigmaCollection
@@ -69,9 +70,17 @@ def python_conversion(route, rules):
     return result
 
 
+def detection_count_pipeline(case, route):
+    if route != "rsigma_ch" or case.kind != "detection":
+        raise ValueError("Direct count requires an RSigma detection")
+    return Path(__file__).with_name("detection-count.yml").read_text()
+
+
 def convert(
-    case, route, binary, warmups=3, repeats=25, numeric_schema=None, scalar_schema=None
+    case, route, binary, warmups=3, repeats=25, numeric_schema=None, scalar_schema=None,
+    *, direct_count=False,
 ):
+    pipeline = detection_count_pipeline(case, route) if direct_count else None
     if route == "rsigma_ch":
         request = dict(
             rules=case.rule(),
@@ -87,6 +96,8 @@ def convert(
             warmups=warmups,
             repeats=repeats,
         )
+        if pipeline is not None:
+            request["pipelines"] = [pipeline]
         if numeric_schema is not None:
             request["numeric_schema"] = numeric_schema
         if scalar_schema is not None:
@@ -105,7 +116,10 @@ def convert(
             raise ValueError("Rust benchmark must be built with --release")
         warnings = [w for q in response["queries"] for w in q["warnings"]]
         queries = [s for q in response["queries"] for s in q["sql"]]
+        if direct_count and len(queries) != 1:
+            raise ValueError("Direct count requires one generated query")
         return dict(
+            result_shape="detection_count" if direct_count else "rows",
             queries=queries,
             samples_ns=response["samples_ns"],
             warnings=warnings,

@@ -38,6 +38,21 @@ class TuningTests(unittest.TestCase):
         with self.assertRaises(SemanticMismatch):
             selective_pages(client, sources, 1, 1)
 
+    def test_layout_count_profile_preserves_row_gates_and_correlations(self):
+        from unittest.mock import patch
+        from run_iceberg_tuning import compiled_queries
+        def compile_query(binary, case, database, table, mode, *, direct_count=False):
+            self.assertEqual((database, table), ('default', 'bound'))
+            if direct_count:
+                self.assertEqual(case.kind, 'detection')
+            return {'queries': ['count' if direct_count else 'rows']}
+        with patch('run_iceberg_tuning.compile_rsigma', side_effect=compile_query):
+            for direct in (True, False):
+                queries = compiled_queries('binary', {'binding':'bound'}, direct_count=direct)
+                for name, query in queries.items():
+                    self.assertEqual(query['queries'], ['rows'])
+                    self.assertEqual('count_query' in query, direct and name == 'contains')
+
     def test_plans_use_executed_wrapper_and_selected_settings(self):
         from unittest.mock import Mock
         from run_iceberg_tuning import measured_plans

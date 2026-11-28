@@ -40,6 +40,7 @@ def source_hashes(root, directory):
         for name in [
             "Cargo.toml",
             "Cargo.lock",
+            "detection-count.yml",
             "requirements.in",
             "requirements.txt",
             "README.md",
@@ -60,6 +61,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--warmups", type=int, default=2)
     parser.add_argument("--conversion-repeats", type=int, default=25)
+    parser.add_argument("--direct-count", action=argparse.BooleanOptionalAction, default=True,
+                        help="Generate scalar RSigma detection counts (excluding the paired numeric baseline)")
     parser.add_argument("--paired-baseline", type=Path, help="Prior conversions.json; pair numeric SQL on the same data/service")
     args = parser.parse_args()
     baseline = json.loads(args.paired_baseline.read_text())["numeric"]["rsigma_ch"] if args.paired_baseline else None
@@ -93,6 +96,7 @@ def main():
         "scope": "Synthetic complete fixed event-time bucket; ASCII caseless keyword mapping; indexed Elasticsearch versus MergeTree ordered by occurrence ID; warmed OS/page caches; result/query caches disabled; no production sizing claim",
         "arguments": dict(
             sizes=sizes,
+            direct_count=args.direct_count,
             repeats=args.repeats,
             warmups=args.warmups,
             conversion_repeats=args.conversion_repeats,
@@ -114,6 +118,11 @@ def main():
                 records[case.name][route] = dict(
                     status="converted", **item, conversion=summary(item["samples_ns"])
                 )
+                if args.direct_count and route == "rsigma_ch" and case.kind == "detection":
+                    count_query = convert(case, route, args.rust, 0, 1, direct_count=True)
+                    if count_query["warnings"]:
+                        raise ValueError("Detection count warnings: " + str(count_query["warnings"]))
+                    records[case.name][route]["count_query"] = count_query
             except Exception as e:
                 records[case.name][route] = dict(
                     status="conversion_error", causes=error_record(e)
@@ -145,13 +154,17 @@ def main():
                                 else expected(case, len(BASE))
                             )
                             admit(actual, oracle)
-                            eligible.add((case.name, route))
                             result = {
                                 "status": "equivalent",
                                 "actual": actual,
                                 "expected": oracle,
                                 "timing": timing,
                             }
+                            if "count_query" in item:
+                                count, _ = execute(services, case, route, item["count_query"])
+                                admit(count, len(case.ids))
+                                result["direct_count"] = count
+                            eligible.add((case.name, route))
                         except Exception as e:
                             result = {
                                 "status": "semantic_mismatch"
@@ -159,8 +172,8 @@ def main():
                                 else "engine_error",
                                 "causes": error_record(e),
                             }
-                    if result["status"] == "semantic_mismatch":
-                        result.update(actual=actual, expected=oracle)
+                            if isinstance(e, SemanticMismatch):
+                                result.update(actual=e.actual, expected=e.expected)
                     report["qualification"][case.name][route] = result
                 print(
                     "qualified",
@@ -225,6 +238,7 @@ def main():
                             continue
                         try:
                             item = records[case.name][route]
+                            item = item.get("count_query", item)
                             for _ in range(args.warmups):
                                 admit(execute(services, case, route, item)[0], oracle)
                             samples = []

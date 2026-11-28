@@ -62,9 +62,15 @@ READER_PROFILES = {
 }
 
 
-def compiled_queries(binary, source):
-    return {name: compile_rsigma(binary, CASES_BY_NAME[case], 'default', source['binding'], mode)
-            for name, (case, mode) in WORKLOADS.items()}
+def compiled_queries(binary, source, *, direct_count=True):
+    queries = {}
+    for name, (case_name, mode) in WORKLOADS.items():
+        case = CASES_BY_NAME[case_name]
+        query = compile_rsigma(binary, case, 'default', source['binding'], mode)
+        if direct_count and case.kind == 'detection':
+            query['count_query'] = compile_rsigma(binary, case, 'default', source['binding'], mode, direct_count=True)
+        queries[name] = query
+    return queries
 
 
 @lru_cache(maxsize=16)
@@ -75,7 +81,8 @@ def output_oracle(workload, size):
 def timing(services, workload, compiled, source, options, identities=False):
     services.query_settings = dict(options, iceberg_snapshot_id=str(source['snapshot']))
     case = CASES_BY_NAME[WORKLOADS[workload][0]]
-    actual, sample = execute(services, case, 'rsigma_ch', compiled, identities)
+    query = compiled if identities else compiled.get('count_query', compiled)
+    actual, sample = execute(services, case, 'rsigma_ch', query, identities)
     sample.update(query_id=services.last_query_id, snapshot=source['snapshot'],
                   settings=services.query_settings, sql=services.last_sql)
     return actual, sample
@@ -212,6 +219,7 @@ def run(args):
               'dependency_hashes': snapshot_dependencies(args.output),
               'packages': {name: importlib.metadata.version(name) for name in ('pysigma', 'pyarrow')},
               'binary_sha256': hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+              'direct_count': args.direct_count,
               'frozen_finalist': args.finalist, 'frozen_reader_settings': selected, 'sessions': []}
     try:
         for index in range(args.sessions):
@@ -230,7 +238,7 @@ def run(args):
                     for name in args.layouts:
                         print(index, 'preparing', name, args.rows, flush=True)
                         source = prepare_layout(ice, client, out/name, args.rows, LAYOUTS[name])
-                        queries = compiled_queries(args.binary, source)
+                        queries = compiled_queries(args.binary, source, direct_count=args.direct_count)
                         record['sources'][name], record['queries'][name] = source, queries
                         if variants:
                             admit(source['schema'], next(iter(variants.values()))[0]['schema'])
@@ -337,6 +345,8 @@ if __name__ == '__main__':
     parser.add_argument('--selective', action='store_true', help='Qualify page/offset controls with selective ID equality')
     parser.add_argument('--bloom', action='store_true', help='Separate native-writer Bloom presence/absence and reader controls')
     parser.add_argument('--finalist', choices=tuple(LAYOUTS))
+    parser.add_argument('--direct-count', action=argparse.BooleanOptionalAction, default=True,
+                        help='Generate scalar RSigma detection counts (use --no-direct-count for the wrapped-row baseline)')
     parser.add_argument('--reader-setting', action='append', default=[], metavar='NAME=VALUE')
     args = parser.parse_args()
     if args.reader_setting and not args.finalist:

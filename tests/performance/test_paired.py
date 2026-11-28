@@ -94,16 +94,20 @@ class ScaledFailureReport(unittest.TestCase):
             service.measuring = True
             return {'two_buckets': {r:{'status':'equivalent'} for r in ROUTES}}
         def execute(s, case, route, compiled, identities=False):
+            expects_count = route == 'rsigma_ch' and case.kind == 'detection' and not identities
+            self.assertEqual(compiled['result_shape'], 'detection_count' if expects_count else 'rows')
             if identities:
                 return list(case.ids), {'wall_ns':1}
             value = expected(case,8)
             if s.measuring and case.name == 'numeric' and route == 'rsigma_ch':
                 value += 1
             return value, {'wall_ns':1}
-        compiled = {'queries':['SELECT * FROM events'],'warnings':[],'samples_ns':[1],'settings':[]}
+        def convert(*args, direct_count=False):
+            return {'queries':['query'], 'warnings':[], 'samples_ns':[1], 'settings':[],
+                    'result_shape':'detection_count' if direct_count else 'rows'}
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory); binary=root/'driver'; binary.write_bytes(b'fixture')
-            with patch('sys.argv',['run.py','--output',str(root/'out'),'--rust',str(binary),'--sizes','8','--warmups','0','--repeats','1']), patch('run.Services',return_value=service), patch('run.convert',return_value=compiled), patch('run.ingest',return_value={'rows':8}), patch('run.qualify_windows',side_effect=windows), patch('run.execute',side_effect=execute):
+            with patch('sys.argv',['run.py','--output',str(root/'out'),'--rust',str(binary),'--sizes','8','--warmups','0','--repeats','1']), patch('run.Services',return_value=service), patch('run.convert',side_effect=convert), patch('run.ingest',return_value={'rows':8}), patch('run.qualify_windows',side_effect=windows), patch('run.execute',side_effect=execute):
                 with self.assertRaises(RuntimeError):
                     run.main()
             report=json.loads((root/'out/report.json').read_text())
