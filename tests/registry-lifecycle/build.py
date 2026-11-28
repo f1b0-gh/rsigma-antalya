@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -15,11 +16,16 @@ def private_parent(path):
     return path
 
 
-def executable(source, parent, name, arguments, stack):
+def executable(source, parent, name, arguments, stack, retained_target=None):
     # Each graph is disposable independently. The binary survives until the
     # campaign exits, allowing the next graph to reuse free disk.
     output = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="registry-lifecycle-", dir=parent)))
-    with tempfile.TemporaryDirectory(dir=output) as target:
+    build_target = (
+        nullcontext(private_parent(retained_target.resolve()))
+        if retained_target
+        else tempfile.TemporaryDirectory(dir=output)
+    )
+    with build_target as target:
         env = dict(
             os.environ,
             CARGO_TARGET_DIR=target,

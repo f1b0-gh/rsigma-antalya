@@ -14,9 +14,19 @@ identities and grants human approval authority to the reviewer. Each candidate
 is compiled and evaluated against the literal rule/event oracle before the
 qualifier records the candidate package digest. The script exercises the
 reviewer's approval command under that principal. This models an authorized
-human decision in the disposable installation.
+human decision in the disposable installation. After the Store records a desired
+generation, the host fetches its retained bytes and verifies their digest. The
+native target admits the exact package. The SQL target compiles its deployment,
+prepares a source-bound interval and installs the LO adapter without issuing the
+original SELECT. Only then does the host acknowledge the desired generation.
+The SQL worker reopens that installed deployment for subsequent execution.
+The first delivery phase creates its controller spool. Alert publication and
+confirmation of the interval happen during subsequent work.
+The campaign also presents desired SQL bytes to the native target and requires
+its context refusal to preserve the previous acknowledgement.
 
-The native and SQL field-access contexts have different digests. Each mode and
+The native executable and SQL live executable each supply their own compiler
+digest. Their field-access contexts also have separate digests. Each mode and
 engine gets its own qualified revision of the same exception and retains the
 exact local-Git package under its actual context. Ordinary observe execution
 returns four UDP occurrences, its Paris candidate returns two, and enforcement
@@ -30,8 +40,8 @@ and prepare the pinned RSigma upstream. The native test graph also follows
 Detectr’s Enrichr and JSON parser path dependencies. Preserve those source
 inputs when reproducing an executable digest.
 
-The command builds the Normalizr CLI, Lookout Store's `registry-admin` example
-and Pipelinr's live test executable sequentially with one Cargo job and debug
+The command builds the Normalizr CLI, Lookout Store's `registry-admin` example,
+RSigma's standalone native fixture and Pipelinr's SQL live test sequentially with one Cargo job and debug
 information disabled. Each build uses a fresh owned target directory. Only its
 executable survives until the campaign finishes. Supply Python 3.11+, local Git,
 Docker and the digest-pinned container images named in the Antalya and Pipelinr
@@ -42,8 +52,9 @@ JSON evidence path in an existing directory.
 python3 tests/registry-lifecycle/run.py --destination elasticsearch --evidence local/lifecycle-es.json
 ```
 
-For repeated runs, `--normalizr PATH --store PATH --live PATH` can select
-prebuilt executables. `--scratch-root PATH` selects a private directory under
+For repeated runs, `--normalizr PATH --store PATH --native PATH --live PATH`
+can select prebuilt executables. To reuse an owned Cargo target when building
+the native and SQL fixtures, supply `--runtime-target PATH`. `--scratch-root PATH` selects a private directory under
 trusted ancestors. With the defaults, temporary service and build roots are
 cleaned at command exit.
 
@@ -64,8 +75,8 @@ identities, projection receipts, task/query IDs, completion digests, payloads an
 destination readback. Every SQL alert links its detection event identity to the
 complete five-field source row read back from Antalya. The immutable detection
 payload carries occurrence, rule and registry identity. Raw and full normalized
-records remain available as separate evidence. Refusal probes cover unapproved and invalid replacements,
-stale context, removed exclusions, stale generation and expiry. The last
+records remain available as separate evidence. Refusal probes cover unapproved and invalid
+replacements, stale context, removed exclusions, stale generation and expiry. The last
 acknowledged lease ends at its original deadline after an invalid refresh. The
 expired host refuses preparation, execution and renewal with zero query starts.
 The fixture signs disposable LO authority locally and removes its private

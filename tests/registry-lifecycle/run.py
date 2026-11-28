@@ -54,6 +54,7 @@ class Campaign:
         self.args = args
         self.root = Path(os.environ["CONTINUOUS_TEST_ROOT"])
         self.report = {"destination": args.destination, "inputs": {}, "revisions": [], "refusals": []}
+        self.report["activations"] = {}
         self.report["images"] = json.loads(os.environ["CONTINUOUS_FIXTURE_IMAGES"])
         self.report["antalya_version"] = os.environ["ANTALYA_TEST_VERSION"]
         if args.destination == "elasticsearch":
@@ -68,10 +69,15 @@ class Campaign:
 
     def worker(self, action, name="", engine="sql", observation=None, package_sha256=None):
         self.stage = f"{engine} {action} {name}".strip()
+        if engine == "native":
+            return json.loads(
+                run(self.args.native, action, self.root, *([package_sha256] if package_sha256 else []))
+            )
+        activation = self.report["activations"].get(name)
         request = {
             "action": action,
             "name": name,
-            "engine": engine,
+            "installed": activation is not None,
             "observation": observation,
             "package_sha256": package_sha256,
         }
@@ -86,7 +92,16 @@ class Campaign:
         if result.returncode:
             sys.stderr.buffer.write(result.stdout + result.stderr)
             result.check_returncode()
-        return json.loads(response.read_bytes())
+        result = json.loads(response.read_bytes())
+        if activation and action in ("evaluate", "expire", "recover"):
+            require(
+                all(
+                    result[k] == activation["target_receipt"][k]
+                    for k in ("package_sha256", "generation", "deployment", "source_sha256")
+                ),
+                "execution differs from the installed SQL activation",
+            )
+        return result
 
     def normalize(self, artifact_root):
         routes = {
@@ -195,7 +210,7 @@ class Campaign:
                 },
             )
             (self.root / "input.sha256").write_text(sha(document.read_bytes()))
-            projected = self.worker("project")
+            projected = self.worker("project", engine="native")
             if batch is None:
                 batch = projected["batch"]
             else:
@@ -339,6 +354,55 @@ class Campaign:
             "udp.yml",
         )
         return p
+
+    def install(self, label, engine, path, *, probe_mismatch=False):
+        previous = self.store("status", *SCOPE)["acknowledged"]
+        desired = self.store("desire", label + "-desire", self.desired, path)
+        self.desired += 1
+        pin = sha(path.read_bytes())
+        require(
+            desired["generation"] == self.desired and desired["package"]["package_id"] == pin,
+            "wrong desired deployment or package",
+        )
+        retained = self.store("retained", *SCOPE, pin, raw=True)
+        require(retained == path.read_bytes(), "retained bytes differ from the builder")
+        path = self.root / (label + "-retained.json")
+        path.write_bytes(retained)
+        (self.root / "current.json").write_bytes(retained)
+        if probe_mismatch:
+            refused = self.worker("refuse-context", engine="native", package_sha256=pin)
+            pending = self.store("status", *SCOPE)
+            require(
+                refused == {"package_sha256": pin, "target": "native", "refusal": "RegistryContext"}
+                and pending["desired"] == desired
+                and pending["acknowledged"] == previous
+                and previous is not None,
+                "failed target activation changed the acknowledgement",
+            )
+            self.report["mismatched_target"] = {"refusal": refused, "prior_ack": previous, "pending": pending}
+        receipt = self.worker("activate", label, engine, package_sha256=pin)
+        metadata = desired["package"]
+        require(
+            receipt["target"] == engine
+            and receipt["package_sha256"] == pin
+            and receipt["generation"] == metadata["registry_generation"] == self.generation
+            and receipt["lease"] == metadata["valid_until"],
+            "target activation and exact desired bytes",
+        )
+        pending = self.store("status", *SCOPE)
+        require(
+            pending["acknowledged"] == previous and pending["desired"] == desired, "premature acknowledgement"
+        )
+        ack = self.store("ack", *SCOPE, label + "-ack", self.desired, pin)
+        require(ack == desired, "acknowledgement differs from activated generation")
+        self.report["activations"][label] = {
+            "desired": desired,
+            "target_receipt": receipt,
+            "compiler_sha256": self.contexts[engine]["compiler"],
+            "before_ack": pending,
+            "ack": ack,
+        }
+        return path, ack
 
     def evaluate(self, name, path, mode, engine, revision, deliver=False):
         pin = sha(path.read_bytes())
@@ -501,18 +565,8 @@ class Campaign:
         approved = self.snapshot()
         require(approved["exceptions"] == [draft], "human approval differs")
         path = self.package(label + "-approved", approved, engine)
-        desired = self.store("desire", label + "-desire", self.desired, path)
-        self.desired += 1
-        pin = sha(path.read_bytes())
-        require(
-            desired["generation"] == self.desired and desired["package"]["package_id"] == pin,
-            "wrong desired",
-        )
-        ack = self.store("ack", *SCOPE, label + "-ack", self.desired, pin)
-        retained = self.store("retained", *SCOPE, pin, raw=True)
-        require(ack == desired and retained == path.read_bytes(), "retention")
-        path = self.root / (label + "-retained.json")
-        path.write_bytes(retained)
+        path, ack = self.install(label + "-run", engine, path, probe_mismatch=(revision == 2))
+        retained = path.read_bytes()
         bad = json.loads(retained)
         bad["context"]["catalogue"] = "0" * 64
         self.store(
@@ -544,7 +598,7 @@ class Campaign:
         )
         status = self.store("status", *SCOPE)
         require(
-            status["acknowledged"] == status["desired"] == desired,
+            status["acknowledged"] == status["desired"] == ack,
             "failed refresh changed authority or lease",
         )
         result = self.evaluate(
@@ -597,9 +651,10 @@ class Campaign:
         with tempfile.TemporaryDirectory(prefix="registry-lifecycle-", dir=parent) as artifacts:
             self.normalize(Path(artifacts))
         binding = self.worker("bindings")
+        binding["native"] = self.worker("bindings", engine="native")
         self.report["sql_source"] = binding["source"]
         binaries = {}
-        for tool in ("normalizr", "live", "store"):
+        for tool in ("normalizr", "live", "store", "native"):
             with getattr(self.args, tool).open("rb") as executable:
                 binaries[tool] = hashlib.file_digest(executable, "sha256").hexdigest()
         self.report["binaries"] = binaries
@@ -609,7 +664,7 @@ class Campaign:
         save(self.root / "scope.json", dict(zip(("tenant", "environment", "pipeline"), SCOPE)))
         for engine in ("native", "sql"):
             self.contexts[engine] = {
-                "compiler": compiler,
+                "compiler": binaries["native"] if engine == "native" else compiler,
                 "processing": binding[engine],
                 "catalogue": schema,
             }
@@ -660,14 +715,7 @@ class Campaign:
         for engine in ("native", "sql"):
             label = "revoked-" + engine
             path = self.package(label, revoked, engine)
-            desired = self.store("desire", label + "-desire", self.desired, path)
-            self.desired += 1
-            pin = sha(path.read_bytes())
-            ack = self.store("ack", *SCOPE, label + "-ack", self.desired, pin)
-            require(
-                ack == desired and self.store("retained", *SCOPE, pin, raw=True) == path.read_bytes(),
-                "revoked package retention",
-            )
+            path, ack = self.install(label + "-run", engine, path)
             restored[engine] = {
                 "ack": ack,
                 "exact_package_utf8": path.read_text(),
@@ -680,12 +728,9 @@ class Campaign:
     def failed_replacement(self, current):
         snapshot = self.snapshot(25)
         package = self.package("last-finite-lease", snapshot, "sql")
-        desired = self.store("desire", "finite-lease", self.desired, package)
-        self.desired += 1
-        pin = sha(package.read_bytes())
-        ack = self.store("ack", *SCOPE, "finite-ack", self.desired, pin)
-        retained = self.store("retained", *SCOPE, pin, raw=True)
-        require(ack == desired and retained == package.read_bytes(), "finite retained lease")
+        package, ack = self.install("original-lease", "sql", package)
+        retained = package.read_bytes()
+        pin = sha(retained)
         malformed = dict(
             current,
             revision=current["revision"] + 1,
@@ -818,10 +863,26 @@ def launch(args, stack):
             ["build", "-p", "lookout-store", "--example", "registry-admin"],
             stack,
         )
+    if args.native is None:
+        args.native = executable(
+            HERE / "native",
+            args.scratch_root,
+            "registry-lifecycle-native",
+            ["build", "--bin", "registry-lifecycle-native"],
+            stack,
+            args.runtime_target,
+        )
     if args.live is None:
-        args.live = executable(LIVE, args.scratch_root, "live", ["test", "--test", "live", "--no-run"], stack)
+        args.live = executable(
+            LIVE,
+            args.scratch_root,
+            "live",
+            ["test", "--test", "live", "--no-run"],
+            stack,
+            args.runtime_target,
+        )
     child = [sys.executable, Path(__file__).resolve(), "--inside", "--destination", args.destination]
-    for key in ("normalizr", "store", "live", "scratch_root", "evidence"):
+    for key in ("normalizr", "store", "live", "native", "scratch_root", "evidence"):
         child.extend(["--" + key.replace("_", "-"), getattr(args, key).resolve(strict=key != "evidence")])
     return subprocess.call(
         [
@@ -844,10 +905,13 @@ def main():
     parser.add_argument(
         "--evidence", type=Path, required=True, help="new JSON report outside private scratch"
     )
-    for key in ("normalizr", "store", "live"):
+    for key in ("normalizr", "store", "live", "native"):
         parser.add_argument(
             "--" + key, type=Path, help="use an existing executable from the qualified checkout"
         )
+    parser.add_argument(
+        "--runtime-target", type=Path, help="owned retained Cargo target for the native and LO fixture graphs"
+    )
     parser.add_argument("--scratch-root", type=Path, help="existing private nonsymlink directory")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
