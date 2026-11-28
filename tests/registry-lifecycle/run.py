@@ -323,7 +323,7 @@ class Campaign:
         return json.loads(result.stdout)
 
     def snapshot(self, seconds=180):
-        snapshot = self.store("site-snapshot", *SCOPE, seconds)
+        snapshot = self.store("snapshot", *SCOPE, seconds)
         require(snapshot["generation"] == self.generation, "store generation")
         return snapshot
 
@@ -523,7 +523,7 @@ class Campaign:
             "mode": mode,
         }
         draft_path = save(self.root / "draft.json", draft)
-        self.change("site-propose", label + "-propose", self.generation, draft_path)
+        self.change("propose", label + "-propose", self.generation, draft_path)
         snapshot = self.snapshot()
         require(
             snapshot["exceptions"] == ([previous] if previous else []), "draft changed current approved set"
@@ -555,7 +555,7 @@ class Campaign:
             },
         }
         self.change(
-            "site-qualify",
+            "qualify-proposal",
             label + "-qualify",
             self.generation,
             save(self.root / "qualification.json", qualification),
@@ -737,7 +737,7 @@ class Campaign:
             filter_yaml=current["filter_yaml"].replace("site.id|cased", "Transport|cased"),
         )
         self.change(
-            "site-propose", "bad-guard", self.generation, save(self.root / "replacement.json", malformed)
+            "propose", "bad-guard", self.generation, save(self.root / "replacement.json", malformed)
         )
         active = self.snapshot()
         require(active["exceptions"] == [current], "invalid replacement changed exclusion")

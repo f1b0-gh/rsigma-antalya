@@ -8,7 +8,7 @@ a sealed Antalya MergeTree selection. All raw records contain the payload alias
 `site.id=paris`. Both Lyon matches must retain the Lyon route attribution.
 Identical UDP records at ordinals 0 and 1 must yield distinct occurrences. Ordinal 2 is a TCP control.
 
-The PostgreSQL registry uses Lookout Store's native v2 proposal, qualification,
+The PostgreSQL registry uses Lookout Store's version 1 proposal, qualification,
 decision, snapshot and deployment APIs. The fixture provisions two actor
 identities and grants human approval authority to the reviewer. Each candidate
 is compiled and evaluated against the literal rule/event oracle before the
