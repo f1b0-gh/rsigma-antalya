@@ -45,30 +45,44 @@ lateness/history policy and durable per-occurrence reconciliation. See
 
 ## LO-PROMISE-SHUTDOWN-001: graceful shutdown deadline
 
-**Component:** the explicitly supplied `lo-promise-server` binary.
+**Component:** the explicitly supplied `lo-promise-server` and its workflow storage adapter.
 
-A final memtable flush can exceed the fixture's five-second shutdown deadline
-while waiting for L0 capacity. The corrected LO SlateDB adapter uses a final WAL
-flush; this repository does not replace the supplied binary. Other provider I/O
-or cleanup may still exceed the deadline.
+A final memtable flush can wait for L0 capacity. The corrected LO SlateDB
+adapter selects a final WAL flush. Its full-L0 recovery test verifies retained
+and updated values and a deletion after reopen. Other provider work can still
+exceed the server's shared five-second shutdown budget.
 
-Reproduce with `experimental/promise-recovery/s3_compare.py` and retain the binary
-hash, server/worker logs, report and completion receipts. Keep the exit check and
-deadline enabled. Completed S3 effects remain accounted for when shutdown fails,
-but the campaign is not globally complete.
+Run the [RustFS recovery campaign](../experimental/promise-recovery/README.md)
+with explicit Promise and RSigma executables. Retain the executable hashes,
+report, server and worker logs, and completion receipts. Keep the five-second
+process-exit check enabled. Account for each completed S3 effect and resolved
+task even if shutdown prevents the campaign from completing.
 
 ## LO-CLOSE-ERROR-001: remaining cleanup error reporting limits
 
-**Component:** LO cleanup outside the detailed workflow-service close path.
+**Component:** Promise workflow and authorization storage, including provider cleanup.
 
-The detailed path retains admission, backend and reply-channel causes. Remaining
-limits are compatibility close methods, custom backends using the default close,
-optional GNAP-authorizer errors reduced to unavailable, actor cleanup that drops
-its close result, and SlateDB cleanup failures logged without being returned.
+`Service::close_detailed` retains workflow backend, admission and reply-channel
+causes. Dropping the last sender drains the queue and attempts the same detailed
+close. A host that takes `Service::take_cleanup_observer` receives an unclaimed
+native result if the explicit caller disappears or every sender drops.
+Unclaimed failures also emit a diagnostic. The optional GNAP authorizer exposes
+the replay store's native close error through `GnapAuthorizer::close_detailed`.
+Legacy close methods and custom adapters using the default retain their
+compatibility error types.
 
-The S3 fixture disables authentication and requests explicit shutdown; it does not
-qualify those other paths. Successful service shutdown therefore does not prove
-complete retention of cleanup causes.
+A returned workflow close error still permits the optional authorizer to close
+within the shared deadline. The launcher retains the shutdown trigger, observed
+phase results and the phase pending at timeout. A lost actor reply or an
+unfinished phase leaves the corresponding completion uncertain. The S3
+campaign uses explicit workflow shutdown with authentication disabled.
+Promise's configured replay-store and actor-close tests exercise the other
+paths separately.
+
+SlateDB 0.18.1 can log a WAL writer cleanup failure while its public close
+returns success. The [standalone provider witness](../experimental/promise-recovery/README.md#slatedb-writer-cleanup-witness)
+injects `WalError::Fenced` during writer cleanup and observes both results.
+The Promise adapter can retain only the errors its provider returns.
 
 ## Qualification and accounting
 
