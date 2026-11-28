@@ -19,6 +19,12 @@ correlation lookbacks remain part of the source contract. Derived ECSpect
 projections and explicit logical rule clocks retain their existing validation
 paths. See [Iceberg measurements and limits](../docs/performance.md#iceberg-source-window-pruning).
 
+`batch::prepare_catalog` automatically shares compatible fixed-window
+`event_count` / `value_count` scans, including complete evidence and each member's
+exact or approximate distinct policy. Unsupported shapes stay individual. Use
+`plan_scans` when drafts are already prepared; authorization follows planning.
+See the [catalogue contract](../docs/runner-consumer.md#automatically-plan-correlation-scans).
+
 Compatible flat detections can explicitly share one scan with
 `PreparedDetectionBatch`, retaining separate rule identities and whole-batch
 completion. See the [batch consumer contract](../docs/runner-consumer.md#share-a-scan-across-detections)

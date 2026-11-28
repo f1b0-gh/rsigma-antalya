@@ -1270,6 +1270,9 @@ pub(crate) fn prepare_scan_backend_with_output(
         if correlation.is_none() {
             draft.detection_plan = crate::batch::DetectionPlan::capture(prefix, &draft.sql);
         }
+        if let Some(plan) = &mut draft.correlation_plan {
+            plan.capture(prefix.len(), draft.sql.len())?;
+        }
         sql.push_str(prefix);
         sql.push_str(&draft.sql);
         sql.push_str(suffix);
@@ -1312,6 +1315,15 @@ pub(crate) fn prepare_scan_backend_with_output(
         });
         if let Some(profile) = &draft.profile {
             profile.validate()?;
+        }
+    }
+    let retained = prepared
+        .iter()
+        .filter_map(|d| d.correlation_plan.as_ref())
+        .try_fold(total, |n, p| n.checked_add(p.member.retained_bytes()));
+    if retained.is_none_or(|n| n > limits.max_total_sql_bytes) {
+        for draft in &mut prepared {
+            draft.correlation_plan = None;
         }
     }
     Ok(prepared)

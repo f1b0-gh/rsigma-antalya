@@ -69,6 +69,45 @@ struct Contribution<'a> {
     timestamp: i64,
 }
 impl<'a> Contributions<'a> {
+    pub(super) fn validate_schema(schema: &arrow_schema::Schema) -> Result<(), OutputError> {
+        use arrow_schema::DataType;
+        let mut matching = schema
+            .fields()
+            .iter()
+            .filter(|f| f.name() == "__rsigma_contributions");
+        let field = matching.next().ok_or(OutputError::Evidence)?;
+        if matching.next().is_some() {
+            return Err(OutputError::Evidence);
+        }
+        let DataType::List(item) = field.data_type() else {
+            return Err(OutputError::Evidence);
+        };
+        let DataType::Struct(fields) = item.data_type() else {
+            return Err(OutputError::Evidence);
+        };
+        if fields.len() != 3 {
+            return Err(OutputError::Evidence);
+        }
+        for (index, (field, name)) in fields
+            .iter()
+            .zip(["detection", "event_id", "timestamp"])
+            .enumerate()
+        {
+            let correct_type = if index == 2 {
+                field.data_type() == &DataType::Int64
+            } else {
+                matches!(
+                    field.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
+                )
+            };
+            if field.name() != name || !correct_type {
+                return Err(OutputError::Evidence);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn read(batch: &'a RecordBatch, row: usize) -> Result<Self, OutputError> {
         let schema = batch.schema();
         let mut fields = schema

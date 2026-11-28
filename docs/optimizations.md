@@ -109,18 +109,20 @@ not qualified by these hot measurements.
 
 ## Deployment choices and experimental boundaries
 
-Physical ordering, PREWHERE, projections, stored normalization, shared scans and
+Physical ordering, PREWHERE, projections, stored normalization and
 incremental buckets have isolated profiles in the
 [experimental laboratory](../experimental/sql-performance/README.md). They are
 not automatic converter optimizations. General incremental state still needs
 replay, expiration and late-event semantics; the append-count prototype double
 counts replayed occurrences. The converter does not install layouts or indexes.
 
-An explicit [shared fixed-window planner](../experimental/sql-performance/README.md#shared-fixed-window-correlation-scans)
-can combine compatible aggregate-only count/exact-distinct/approximate-distinct
-correlations into one scan. It preserves per-member thresholds and identities;
-evidence, replay and automatic runner batching remain outside its experimental
-profile. Default individual correlation queries are unchanged.
+The runner's [catalogue planner](runner-consumer.md#automatically-plan-correlation-scans)
+automatically shares compatible fixed-window count/exact-distinct/approximate-distinct
+scans, preserving canonical input checks, per-member thresholds, identities and
+complete contribution evidence. Other profiles keep individual execution. The
+[full-runner qualification](performance.md#automatic-correlation-scans-with-complete-evidence)
+measures the maintained path on hot and Iceberg catalogue sources. The separate
+aggregate-only converter bridge remains a laboratory tool.
 
 The measured low-memory allocator policy is also a deployment diagnostic, not an
 allocator override shipped by this project. Increasing the service envelope

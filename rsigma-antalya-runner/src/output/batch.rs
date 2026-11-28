@@ -52,7 +52,7 @@ impl BatchMatchRun {
                 .find(|c| c.deployment.rule_id() == member.rule_id)
                 .ok_or(OutputError::Context)?;
             let binding = member.deployment.as_ref().ok_or(OutputError::Context)?;
-            let run = MatchRun::from_binding(
+            let mut run = MatchRun::from_binding(
                 context.deployment,
                 physical,
                 context.logical_run,
@@ -61,9 +61,18 @@ impl BatchMatchRun {
                 &member.profile,
                 true,
             )?;
-            if run.metric.is_some() {
+            if let Some(metric) = run.metric
+                && (!matches!(
+                    metric,
+                    rsigma_parser::CorrelationType::EventCount
+                        | rsigma_parser::CorrelationType::ValueCount
+                ) || run.output != crate::CorrelationOutput::WindowAggregates
+                    || run.display.mode
+                        != rsigma_convert::backends::clickhouse::CorrelationDisplayMode::None)
+            {
                 return Err(OutputError::Context);
             }
+            run.distinct_mode = member.distinct_mode;
             members.push(run);
         }
         let dataset = copy(&members.first().ok_or(OutputError::Context)?.dataset)?;

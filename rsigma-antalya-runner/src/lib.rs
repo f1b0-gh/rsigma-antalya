@@ -120,6 +120,7 @@ pub use rsigma_convert::backends::clickhouse::DistinctMode;
 
 pub struct PreparedSelect {
     detection_plan: Option<batch::DetectionPlan>,
+    correlation_plan: Option<batch::CorrelationPlan>,
     distinct_mode: DistinctMode,
     confirmation_of: Option<[u8; 32]>,
     original_event_column: Option<String>,
@@ -550,8 +551,34 @@ pub fn prepare_with_output(
             Resource::TotalSqlBytes,
         )?;
         statement::validate(&sql)?;
+        let correlation_plan = if output_mode == CorrelationOutput::WindowAggregates {
+            if let Some(rule) = collection
+                .correlations
+                .iter()
+                .find(|r| r.id.as_deref() == Some(&rule_id))
+            {
+                if let [reference] = rule.rules.as_slice() {
+                    if let Some(detection) = collection.rules.iter().find(|d| {
+                        d.id.as_ref() == Some(reference) || d.name.as_ref() == Some(reference)
+                    }) {
+                        backend
+                            .plan_shared_tumbling_member(detection, rule)?
+                            .map(batch::CorrelationPlan::new)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         prepared.push(PreparedSelect {
             detection_plan: None,
+            correlation_plan,
             distinct_mode,
             confirmation_of: None,
             original_event_column: backend.correlation_event_field.clone(),
@@ -566,6 +593,18 @@ pub fn prepare_with_output(
             settings: Arc::clone(&settings),
             database: backend.database.clone(),
         });
+    }
+    // Optional sharing metadata shares the preparation byte ceiling with SQL.
+    let retained = prepared
+        .iter()
+        .filter_map(|d| d.correlation_plan.as_ref())
+        .try_fold(total_sql_bytes, |n, p| {
+            n.checked_add(p.member.retained_bytes())
+        });
+    if retained.is_none_or(|n| n > limits.max_total_sql_bytes) {
+        for draft in &mut prepared {
+            draft.correlation_plan = None;
+        }
     }
     Ok(prepared)
 }

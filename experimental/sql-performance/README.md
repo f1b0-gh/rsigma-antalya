@@ -560,3 +560,40 @@ HTTP, decoding and member dispatch. Reports retain plans, query counters, snapsh
 controls, binary/source hashes and host pressure; owned services are cleaned.
 These results do not measure finding payloads, triage or delivery, and establish
 no new Elasticsearch comparison.
+
+
+### Runner correlations with complete evidence
+
+The ignored `complete_runner_shared_scan_benchmark` test compares individual
+execution with automatic catalogue planning on one million canonical events in
+four Parquet files. One event in 32 matches; groups retain at most 32 complete
+contributions. Every iteration verifies all member identities, metrics and
+contribution manifests against both the individual result and the generated
+input oracle, on Iceberg and hot MergeTree.
+
+Build the test first and set `CORRELATION_TEST` to the executable path printed by
+Cargo (adjust for `CARGO_TARGET_DIR`). From the repository root:
+
+```sh
+cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml \
+  --test correlation_batch_live --no-run
+RSIGMA_CORRELATION_BENCH_ROWS=1000000 \
+python3 ../antalya-rs/scripts/fixture.py \
+  python3 rsigma-antalya-runner/scripts/iceberg_fixture.py \
+  python3 experimental/sql-performance/capture_runner_correlations.py \
+  --binary "$CORRELATION_TEST" --output local/runner-correlations-a
+```
+
+Repeat in a fresh output directory. The clock includes draft preparation,
+source/catalogue admission, Arrow transfer, remote completion verification,
+occurrence decoding and complete evidence encoding/validation. It excludes
+fixture/deployment creation, final cross-run sorting/equality, durable publication
+and downstream delivery. Per-result input-oracle checks run inside the clock;
+the Cargo test profile is unoptimized, so these are diagnostic timings. SQL is
+executed with its actual Arrow projection and without a benchmark-only sort.
+Two warmups precede three alternating measured samples per route, repeated on
+fresh services. Reports retain actual SQL,
+source/build hashes, query counters and host load. The pinned bearer fixture
+uses two CPUs and a 1 GiB container, with the runner's existing query/output
+budgets; its envelope differs from the SQL-only laboratory above. No new
+Elasticsearch ranking is implied. Owned fixture services are removed on exit.

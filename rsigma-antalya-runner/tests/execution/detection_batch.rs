@@ -1,4 +1,6 @@
 use super::*;
+#[path = "detection_batch/correlation.rs"]
+mod correlation;
 #[path = "detection_batch/dispatch.rs"]
 mod dispatch;
 use arrow_array::{StringArray, TimestampMicrosecondArray, UInt16Array};
@@ -86,6 +88,19 @@ fn fixture_for_ids(
     release: &str,
     ids: &[&str],
 ) -> TestResult<(ApprovedDetectionBatch, Vec<Deployment>)> {
+    fixture_with_output(
+        endpoint,
+        release,
+        ids,
+        rsigma_antalya_runner::CorrelationOutput::WindowAggregates,
+    )
+}
+fn fixture_with_output(
+    endpoint: &Endpoint,
+    release: &str,
+    ids: &[&str],
+    output: rsigma_antalya_runner::CorrelationOutput,
+) -> TestResult<(ApprovedDetectionBatch, Vec<Deployment>)> {
     let manifest = SourceManifest::new(
         "events".into(),
         "a".into(),
@@ -108,7 +123,7 @@ fn fixture_for_ids(
         let yaml = format!(
             "title: batch\nid: {id}\nlogsource: {{category: test}}\ndetection: {{s: {{E: {value}}}, condition: s}}\n"
         );
-        let deployment = Deployment::compile(
+        let deployment = Deployment::compile_with_output(
             DeploymentConfig {
                 tenant: "a".into(),
                 stream: "events".into(),
@@ -122,6 +137,7 @@ fn fixture_for_ids(
                 session_history: None,
             },
             &yaml,
+            output,
         )?;
         let interval = deployment
             .schedule()
@@ -533,4 +549,26 @@ async fn explicit_64_members_keep_ordinals_and_bounded_lo_intent() -> TestResult
     drop(result);
     assert_eq!(runner.buffered_bytes(), 0);
     server.finish().await
+}
+
+#[test]
+fn flat_detection_events_output_remains_batchable() -> TestResult {
+    let endpoint = Endpoint::parse("http://localhost:8123")?;
+    let (approved, deployments) = fixture_with_output(
+        &endpoint,
+        "v1",
+        &IDS,
+        rsigma_antalya_runner::CorrelationOutput::Events,
+    )?;
+    let contexts = deployments
+        .iter()
+        .zip(["run-a", "run-b", "run-c"])
+        .map(|(deployment, logical_run)| BatchMemberRun {
+            deployment,
+            logical_run,
+            contracts: None,
+        })
+        .collect::<Vec<_>>();
+    BatchMatchRun::new(&approved, "batch-run", &contexts)?;
+    Ok(())
 }

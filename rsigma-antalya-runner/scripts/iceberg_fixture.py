@@ -166,6 +166,22 @@ INSERT INTO rsigma_ice_fixture.cold_input VALUES
         query("INSERT INTO FUNCTION s3('http://rustfs:9000/warehouse/staging/append.parquet','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT '00000000-0000-0000-0000-000000000004' AS event_id,toDateTime64('2026-11-10 12:00:00.700000',6,'UTC') AS ts,'dmz' AS host_group,'a' AS E,toInt64(4) AS n,CAST([], 'Array(String)') AS arr UNION ALL SELECT toString(event_id),ts,toString(host_group),E,n,arr FROM rsigma_ice_fixture.hot WHERE n=2")
         ice('s3://warehouse/staging/append.parquet')
         current = observe('namespaces/logs/tables/events_cold')
+        benchmark = None
+        if 'RSIGMA_CORRELATION_BENCH_ROWS' in os.environ:
+            rows = int(os.environ['RSIGMA_CORRELATION_BENCH_ROWS'])
+            if not 1024 <= rows <= 1_000_000:
+                raise ValueError('Correlation benchmark rows must be 1024..1000000')
+            query("CREATE TABLE rsigma_ice_fixture.correlation_bench_hot(event_id String, ts DateTime64(6,'UTC'), tenant String, E String, User String, Value Int64) ENGINE=MergeTree ORDER BY event_id")
+            query(f"INSERT INTO rsigma_ice_fixture.correlation_bench_hot SELECT leftPad(toString(number),8,'0'),fromUnixTimestamp64Micro(toInt64(100000000+number%8*1000000)),'a',if(number%32=0,'attack','other'),concat('g',leftPad(toString(intDiv(number,1024)),6,'0')),toInt64(intDiv(number,32)%2) FROM numbers({rows})")
+            query("OPTIMIZE TABLE rsigma_ice_fixture.correlation_bench_hot FINAL")
+            paths = []
+            for part in range(4):
+                target = f'warehouse/staging/correlation-bench-{part}.parquet'
+                lower, upper = rows*part//4, rows*(part+1)//4
+                query(f"INSERT INTO FUNCTION s3('http://rustfs:9000/{target}','rsigmaprobe','rsigmaprobe-secret','Parquet') SELECT * FROM rsigma_ice_fixture.correlation_bench_hot WHERE event_id >= '{lower:08}' AND event_id < '{upper:08}' SETTINGS output_format_parquet_row_group_size=262144")
+                paths.append('s3://' + target)
+            ice(*paths,create=True,table='logs.correlation_bench')
+            benchmark = {'rows': rows, 'current': observe('namespaces/logs/tables/correlation_bench'), 'hot_uuid': query("SELECT toString(uuid) FROM system.tables WHERE database='rsigma_ice_fixture' AND name='correlation_bench_hot'")}
         native = native_fixture(query, ice, observe) if any(os.environ.get(name) == '1' for name in ('RSIGMA_ICEBERG_NATIVE', 'RSIGMA_ICEBERG_MAPPING')) else None
         ecspect_native = None
         if os.environ.get('RSIGMA_ICEBERG_ECSPECT_NATIVE') == '1':
@@ -357,7 +373,7 @@ GRANT SELECT ON system.tables TO team_dmz;
 GRANT SELECT ON system.query_log TO team_dmz;
 GRANT KILL QUERY,SYSTEM FLUSH LOGS ON *.* TO team_dmz;""")
         metadata = work / 'snapshots.json'
-        metadata.write_text(json.dumps({'initial': initial, 'current': current, 'ecspect': ecspect, 'native': native, 'ecspect_states': ecspect_states, 'ecspect_arrays': ecspect_arrays, 'ecspect_nested': ecspect_nested, 'ecspect_tuples': ecspect_tuples, 'ecspect_sequences': ecspect_sequences, 'ecspect_cardinality': ecspect_cardinality, 'ecspect_variants': ecspect_variants, 'ecspect_trees': ecspect_trees, 'ecspect_maps': ecspect_maps, 'ecspect_native': ecspect_native}))
+        metadata.write_text(json.dumps({'benchmark': benchmark, 'initial': initial, 'current': current, 'ecspect': ecspect, 'native': native, 'ecspect_states': ecspect_states, 'ecspect_arrays': ecspect_arrays, 'ecspect_nested': ecspect_nested, 'ecspect_tuples': ecspect_tuples, 'ecspect_sequences': ecspect_sequences, 'ecspect_cardinality': ecspect_cardinality, 'ecspect_variants': ecspect_variants, 'ecspect_trees': ecspect_trees, 'ecspect_maps': ecspect_maps, 'ecspect_native': ecspect_native}))
         (work / 'native-metadata.tsv').write_text(query("DESCRIBE TABLE rsigma_ice.`logs.events_cold`; SELECT count() FROM rsigma_ice.`logs.events_cold`; SELECT database,name,toString(uuid),engine FROM system.tables WHERE database='rsigma_ice'; SELECT name,type FROM system.columns WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_history; SELECT * FROM system.iceberg_history WHERE database='rsigma_ice'; DESCRIBE TABLE system.iceberg_files;"))
         print(f'Iceberg append fixture ready; artifacts: {work}', flush=True)
         return subprocess.run(sys.argv[1:], env=dict(os.environ, RSIGMA_ICEBERG_METADATA=str(metadata),
