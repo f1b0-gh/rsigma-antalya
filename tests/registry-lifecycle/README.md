@@ -25,7 +25,9 @@ confirmation of the interval happen during subsequent work.
 The campaign also presents desired SQL bytes to the native target and requires
 its context refusal to preserve the previous acknowledgement.
 
-The native executable and SQL live executable each supply their own compiler
+Before Store migration the campaign takes private copies of the four executables.
+It records the source path and SHA-256 of the copy for each role, and runs each
+tool from its copy. Native and SQL approvals bind the corresponding compiler
 digest. Their field-access contexts also have separate digests. Each mode and
 engine gets its own qualified revision of the same exception and retains the
 exact local-Git package under its actual context. Ordinary observe execution
@@ -72,8 +74,11 @@ original SELECT start and finish over all three phases.
 
 The report includes exact package text, approval/generation, source and compiler
 identities, projection receipts, task/query IDs, completion digests, payloads and
-destination readback. Every SQL alert links its detection event identity to the
-complete five-field source row read back from Antalya. The immutable detection
+destination readback. Both routes must retain the canonical `conn.json` source
+name and the SHA-256 captured before normalization in their raw and normalized
+receipts. The rule digest identifies the committed `udp.yml` blob used for
+admission. Every SQL alert links its detection event identity to the complete
+five-field source row read back from Antalya. The immutable detection
 payload carries occurrence, rule and registry identity. Raw and full normalized
 records remain available as separate evidence. Refusal probes cover unapproved and invalid
 replacements, stale context, removed exclusions, stale generation and expiry. The last

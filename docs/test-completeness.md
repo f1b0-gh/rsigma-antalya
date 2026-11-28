@@ -38,9 +38,10 @@ evidence is missing or the measurement failed admission.
   the published Promise `0c5889b21b3822b4eb76bf7104ec4a0097f2578c`
   and GNAP `8d78ffd28a7472ae1bb5c58d90610e31a4deee24` in the relevant
   locked graphs. Each approval binds its actual compiler and field-access
-  context. The latest native compiler was qualified with PostgreSQL. The
-  Elasticsearch result belongs to its earlier native compiler pair; standalone
-  SQL results carry through verified identical executable and build inputs.
+  context. PostgreSQL and Elasticsearch each qualified native
+  `3922dc608706e1c5e8eaa5e19490d085874431877a02f20d33c26aab647dda00`
+  and SQL `31cd96fec4e771278b509cca1b4efab970f5eaca9b18aa0c3b0acef89e8edaf3`.
+  Standalone SQL results retain their verified executable and build inputs.
   [V1 lifecycle fixture](../tests/registry-lifecycle/README.md) · [Host contract](continuous-host.md#registry-admission-and-qualification-limits)
 
 ## Original requirements
@@ -95,11 +96,11 @@ python3 crates/pipelinr-continuous-lo/scripts/qualify.py \
 For governed destination readback, run `python3 tests/registry-lifecycle/run.py`
 once per `--destination postgresql` and `--destination elasticsearch`, with
 distinct `--evidence` paths. Use actual Store V1, Normalizr, native and SQL
-inputs from the selected context. The latest integrated PostgreSQL run used
-PG 17.12 and Antalya 26.6.8.20004 and read two original and four successor alerts.
-The earlier Elasticsearch run compared the same output pattern using its own
-native compiler approval. The S3 fixture uses explicit standalone Promise and
-RSigma executables and leaves authentication disabled for that campaign.
+inputs from the selected context. Both destination runs used PostgreSQL 17.12
+for governance and Antalya 26.6.8.20004 for the source. Each destination
+returned two original alerts and four additional successor alerts under its
+own approvals for the same compiler pair. The S3 fixture uses explicit standalone
+Promise and RSigma executables and leaves authentication disabled for that campaign.
 [Governed run](../tests/registry-lifecycle/README.md#run-locally) · [Recovery run](../experimental/promise-recovery/README.md#run)
 
 In Pipelinr, run `python3 tests/iceberg_recovery.py --pipelinr PATH --publication-plan PATH --antalya-image IMAGE`
