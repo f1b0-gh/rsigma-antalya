@@ -568,32 +568,60 @@ The ignored `complete_runner_shared_scan_benchmark` test compares individual
 execution with automatic catalogue planning on one million canonical events in
 four Parquet files. One event in 32 matches; groups retain at most 32 complete
 contributions. Every iteration verifies all member identities, metrics and
-contribution manifests against both the individual result and the generated
-input oracle, on Iceberg and hot MergeTree.
+contribution manifests against the generated input oracle, on Iceberg and hot
+MergeTree; the default two-variant mode also compares the individual result.
 
 Build the test first and set `CORRELATION_TEST` to the executable path printed by
 Cargo (adjust for `CARGO_TARGET_DIR`). From the repository root:
 
 ```sh
-cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml \
+cargo test --locked --release --manifest-path rsigma-antalya-runner/Cargo.toml \
   --test correlation_batch_live --no-run
 RSIGMA_CORRELATION_BENCH_ROWS=1000000 \
 python3 ../antalya-rs/scripts/fixture.py \
+  python3 experimental/sql-performance/runner_fixture_4g.py \
   python3 rsigma-antalya-runner/scripts/iceberg_fixture.py \
   python3 experimental/sql-performance/capture_runner_correlations.py \
-  --binary "$CORRELATION_TEST" --output local/runner-correlations-a
+  --build-profile release --binary "$CORRELATION_TEST" \
+  --output local/runner-correlations-a
 ```
 
 Repeat in a fresh output directory. The clock includes draft preparation,
 source/catalogue admission, Arrow transfer, remote completion verification,
-occurrence decoding and complete evidence encoding/validation. It excludes
-fixture/deployment creation, final cross-run sorting/equality, durable publication
-and downstream delivery. Per-result input-oracle checks run inside the clock;
-the Cargo test profile is unoptimized, so these are diagnostic timings. SQL is
+occurrence decoding and complete evidence encoding/validation. Separate phase
+timers distinguish response transfer from identity-bound terminal proof, as well
+as the other costs. Reports record the actual query-log publication interval and
+control-query timestamps; response EOF alone never counts as completion.
+Independent input-oracle checks have their own timer
+outside the run clock, alongside final cross-run sorting/equality. The clock also
+excludes fixture/deployment creation, durable publication and downstream delivery.
+Build provenance checks that the binary actually disables debug assertions. SQL is
 executed with its actual Arrow projection and without a benchmark-only sort.
 Two warmups precede three alternating measured samples per route, repeated on
 fresh services. Reports retain actual SQL,
-source/build hashes, query counters and host load. The pinned bearer fixture
-uses two CPUs and a 1 GiB container, with the runner's existing query/output
-budgets; its envelope differs from the SQL-only laboratory above. No new
-Elasticsearch ranking is implied. Owned fixture services are removed on exit.
+capture-time workspace hashes, binary hashes/build flags, query counters and host
+load. Workspace hashes do not prove which sources produced a supplied binary;
+retain an immutable build-time source/binary manifest for before/after comparisons. The owned wrapper restarts the
+pinned bearer fixture at **4 GiB / two CPUs** with the normal server memory policy;
+query and output budgets remain unchanged (512 MiB per query), with an absolute
+256 MiB external-aggregation threshold. For a pre-budget baseline, apply the same
+threshold to the owned fixture user for both binaries and record that profile;
+otherwise a failed baseline is a memory refusal, not a latency sample. Set
+`RSIGMA_CORRELATION_BENCH_VARIANTS=shared` to qualify only the shared path against
+the same independent oracle. Keep compilation outside the measurement window.
+These full-runner results are distinct from aggregate-only SQL comparisons and
+imply no new Elasticsearch ranking. Owned fixture services are removed on exit.
+
+Inside the same live fixture, `probe_runner_spills.py --report <runner.json>
+--output <fresh-directory>` tests query-scoped spill thresholds with one and two
+simultaneous queries. It retains the exported SQL and 512 MiB cap, verifies complete
+metrics and contributions, and records memory refusals separately. This diagnostic
+uses HTTP/JSON and does not measure source admission or Arrow completion.
+
+For the query-log visibility diagnostic, change only the owned fixture's
+`query_log.flush_interval_milliseconds` from 7500 to 1000, restart that container,
+and rerun the same release binary against its retained snapshot/hot table. Capture
+both effective intervals and compare complete semantic digests. This preserves
+terminal proof but increases logging frequency; it is not a production default.
+Do not substitute response EOF for remote success or mix these timings with the
+ordinary publication-interval series.

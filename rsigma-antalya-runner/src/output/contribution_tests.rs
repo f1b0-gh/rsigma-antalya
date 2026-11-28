@@ -184,3 +184,123 @@ fn escaped_manifest_refuses_byte_overflow_without_collecting_output() -> Result<
     assert!(matches!(manifest.digest(), Err(OutputError::Limit)));
     Ok(())
 }
+
+#[test]
+fn evidence_encoding_coalesces_writes_without_flushing_or_retrying_failures()
+-> Result<(), TestError> {
+    use std::io::{self, Write};
+    struct Counting {
+        bytes: Vec<u8>,
+        calls: usize,
+        flushes: usize,
+        fail: bool,
+    }
+    impl Write for Counting {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.fail {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+    for events in [32, 4096] {
+        let ids = (0..events)
+            .map(|i| format!("event-{i:08}"))
+            .collect::<Vec<_>>();
+        let rows = ids
+            .iter()
+            .map(|id| ("selected", Some(id.as_str()), -1))
+            .collect::<Vec<_>>();
+        let batch = batch(&rows)?;
+        let manifest = ContributionManifest::new(
+            EvidenceScope {
+                tenant: "t",
+                source: "s",
+                logical_run: "r",
+                occurrence: OccurrenceId([0; 32]),
+            },
+            Contributions::read(&batch, 0)?,
+        );
+        let expected = serde_json::to_vec(&manifest)?;
+        let mut output = Counting {
+            bytes: Vec::new(),
+            calls: 0,
+            flushes: 0,
+            fail: false,
+        };
+        let result = manifest.write(&mut output)?;
+        assert_eq!(output.bytes, expected);
+        assert_eq!(result.digest(), <[u8; 32]>::from(Sha256::digest(&expected)));
+        assert!(
+            output.calls <= expected.len() / 8192 + 2,
+            "{} tiny staging writes for {events} contributions",
+            output.calls
+        );
+        assert_eq!(output.flushes, 0);
+        let mut failed = Counting {
+            bytes: Vec::new(),
+            calls: 0,
+            flushes: 0,
+            fail: true,
+        };
+        assert!(matches!(
+            manifest.write(&mut failed),
+            Err(OutputError::Write(_))
+        ));
+        assert_eq!(
+            failed.calls, 1,
+            "an encoding failure must not trigger another write during drop"
+        );
+        assert_eq!(failed.flushes, 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "release-build evidence encoding diagnostic; prints JSON samples"]
+fn contribution_encoding_benchmark() -> Result<(), TestError> {
+    use std::{hint::black_box, time::Instant};
+    for (events, repeats) in [(1usize, 20000usize), (32, 2000), (4096, 32)] {
+        let ids = (0..events)
+            .map(|i| format!("event-{i:08}"))
+            .collect::<Vec<_>>();
+        let rows = ids
+            .iter()
+            .map(|id| ("selected", Some(id.as_str()), -1))
+            .collect::<Vec<_>>();
+        let batch = batch(&rows)?;
+        let manifest = ContributionManifest::new(
+            EvidenceScope {
+                tenant: "t",
+                source: "s",
+                logical_run: "r",
+                occurrence: OccurrenceId([0; 32]),
+            },
+            Contributions::read(&batch, 0)?,
+        );
+        let expected = serde_json::to_vec(&manifest)?;
+        let expected_hash: [u8; 32] = Sha256::digest(&expected).into();
+        let mut bytes = Vec::with_capacity(expected.len());
+        for iteration in 0..5 {
+            let start = Instant::now();
+            for _ in 0..repeats {
+                bytes.clear();
+                black_box(manifest.write(&mut bytes)?);
+            }
+            let ns = start.elapsed().as_nanos();
+            assert_eq!(bytes, expected);
+            assert_eq!(manifest.digest()?.digest(), expected_hash);
+            eprintln!(
+                "{}",
+                serde_json::json!({"debug_assertions":cfg!(debug_assertions),"events":events,"repeats":repeats,"iteration":iteration,"warmup":iteration<2,"wall_ns":ns,"bytes":expected.len()})
+            );
+        }
+    }
+    Ok(())
+}

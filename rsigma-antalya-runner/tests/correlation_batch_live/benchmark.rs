@@ -2,10 +2,33 @@
 //! completion verification, occurrence decoding and full contribution validation.
 use super::*;
 use rsigma_antalya_runner::{
-    CorrelationOutput, DistinctMode, alerts::HitIdentity, batch::prepare_catalog,
+    CorrelationOutput, DistinctMode,
+    alerts::HitIdentity,
+    batch::prepare_catalog,
+    execution::{AttemptId, RunState},
 };
 use sha2::{Digest, Sha256};
 use std::time::Instant;
+
+#[derive(Default, serde::Serialize)]
+struct Phases {
+    planning_ns: u128,
+    admission_ns: u128,
+    execution_and_completion_ns: u128,
+    response_ns: u128,
+    terminal_proof_ns: u128,
+    decode_ns: u128,
+    evidence_encoding_ns: u128,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize)]
+struct Semantic {
+    id: [u8; 32],
+    aggregate: serde_json::Value,
+    evidence: Vec<u8>,
+    group: u64,
+    is_event_count: bool,
+}
 
 #[tokio::test]
 #[ignore = "requires owned million-event Iceberg benchmark fixture and report path"]
@@ -88,6 +111,13 @@ async fn complete_runner_shared_scan_benchmark() -> Result<(), Error> {
             ))
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    let variants = std::env::var("RSIGMA_CORRELATION_BENCH_VARIANTS").ok();
+    if variants
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "shared" | "both"))
+    {
+        return Err(Error::Fixture);
+    }
     let mut samples = Vec::new();
     let mut plans = serde_json::Map::new();
     for tier in ["iceberg", "hot"] {
@@ -185,32 +215,49 @@ async fn complete_runner_shared_scan_benchmark() -> Result<(), Error> {
                 ["shared", "separate"]
             };
             for variant in order {
+                if variants.as_deref() == Some("shared") && variant != "shared" {
+                    continue;
+                }
                 let start = Instant::now();
                 let mut actual = Vec::new();
+                let mut phases = Phases::default();
                 let mut query_ids = Vec::new();
                 if variant == "separate" {
                     for ((deployment, interval), context) in intervals.iter().zip(&contexts) {
+                        let phase = Instant::now();
                         let draft = deployment.prepare(&manifest, *interval)?;
                         if iteration == 0 {
                             sql.insert(
                                 deployment.rule_id().into(),
-                                serde_json::json!({"sql":draft.sql(),"settings":draft.settings()}),
+                                serde_json::json!({"sql":draft.sql(),"settings":draft.settings(),"parameters":parameter_values(draft.parameters())}),
                             );
                         }
                         let approved = draft.authorize(endpoint.clone(), grant())?;
                         query_ids.push(approved.query_id().to_owned());
                         let run = MatchRun::new(deployment, &approved, context.logical_run, None)?;
                         let id = runner.admit(approved)?;
+                        phases.planning_ns += phase.elapsed().as_nanos();
+                        let phase = Instant::now();
                         let receipt = runner.prepare(id).await?;
-                        runner.complete(id).await?;
+                        phases.admission_ns += phase.elapsed().as_nanos();
+                        complete_phases(&mut runner, id, &mut phases).await?;
+                        let phase = Instant::now();
                         let result = runner.take_verified(id)?;
                         let mut cursor = run.decode(&result, &receipt)?;
-                        while let Some(draft) = cursor.next_draft()? {
-                            actual.push(semantic_large(draft, rows)?);
+                        phases.decode_ns += phase.elapsed().as_nanos();
+                        loop {
+                            let phase = Instant::now();
+                            let next = cursor.next_draft()?;
+                            phases.decode_ns += phase.elapsed().as_nanos();
+                            let Some(draft) = next else { break };
+                            let phase = Instant::now();
+                            actual.push(encode_semantic(draft)?);
+                            phases.evidence_encoding_ns += phase.elapsed().as_nanos();
                         }
                         cursor.completion()?;
                     }
                 } else {
+                    let phase = Instant::now();
                     let mut prepared = prepare_catalog(&intervals, &manifest)?;
                     assert_eq!(prepared.len(), 1);
                     let PreparedScan::Shared(batch) = prepared.pop().ok_or(Error::Fixture)? else {
@@ -219,33 +266,48 @@ async fn complete_runner_shared_scan_benchmark() -> Result<(), Error> {
                     if iteration == 0 {
                         sql.insert(
                             "shared".into(),
-                            serde_json::json!({"sql":batch.sql(),"settings":batch.settings()}),
+                            serde_json::json!({"sql":batch.sql(),"settings":batch.settings(),"parameters":parameter_values(batch.parameters())}),
                         );
                     }
                     let approved = batch.authorize(endpoint.clone(), grant())?;
                     query_ids.push(approved.query_id().to_owned());
                     let run = BatchMatchRun::new(&approved, "bench-batch", &contexts)?;
                     let id = runner.admit_batch(approved)?;
+                    phases.planning_ns += phase.elapsed().as_nanos();
+                    let phase = Instant::now();
                     let receipt = runner.prepare(id).await?;
-                    runner.complete(id).await?;
+                    phases.admission_ns += phase.elapsed().as_nanos();
+                    complete_phases(&mut runner, id, &mut phases).await?;
+                    let phase = Instant::now();
                     let result = runner.take_verified(id)?;
                     let mut cursor = run.decode(&result, &receipt)?;
-                    while let Some(draft) = cursor.next_draft()? {
-                        actual.push(semantic_large(draft, rows)?);
+                    phases.decode_ns += phase.elapsed().as_nanos();
+                    loop {
+                        let phase = Instant::now();
+                        let next = cursor.next_draft()?;
+                        phases.decode_ns += phase.elapsed().as_nanos();
+                        let Some(draft) = next else { break };
+                        let phase = Instant::now();
+                        actual.push(encode_semantic(draft)?);
+                        phases.evidence_encoding_ns += phase.elapsed().as_nanos();
                     }
                     cursor.completion()?;
                 }
                 let wall_ns = start.elapsed().as_nanos();
                 assert_eq!(runner.buffered_bytes(), 0);
-                actual.sort_by_key(|v| v.0);
+                let oracle_start = Instant::now();
+                for result in &actual {
+                    verify_semantic(result, rows)?;
+                }
+                actual.sort_by_key(|v| v.id);
                 assert_eq!(actual.len() as u64, 3 * rows.div_ceil(1024));
-                assert!(actual.windows(2).all(|p| p[0].0 != p[1].0));
+                assert!(actual.windows(2).all(|p| p[0].id != p[1].id));
                 if let Some(reference) = &expected {
                     assert_eq!(&actual, reference);
                 } else {
                     expected = Some(actual);
                 }
-                samples.push(serde_json::json!({"tier":tier,"variant":variant,"iteration":iteration,"warmup":iteration<2,"wall_ns":wall_ns,"query_ids":query_ids}));
+                samples.push(serde_json::json!({"tier":tier,"variant":variant,"iteration":iteration,"warmup":iteration<2,"wall_ns":wall_ns,"phases":phases,"oracle_ns":oracle_start.elapsed().as_nanos(),"query_ids":query_ids}));
                 eprintln!("{tier} {variant} {iteration}: {} ms", wall_ns / 1_000_000);
             }
         }
@@ -254,15 +316,35 @@ async fn complete_runner_shared_scan_benchmark() -> Result<(), Error> {
     }
     serde_json::to_writer_pretty(
         report_file,
-        &serde_json::json!({"complete":true,"rows":rows,"samples":samples,"plans":plans}),
+        &serde_json::json!({"complete":true,"build":{"debug_assertions":cfg!(debug_assertions)},"rows":rows,"samples":samples,"plans":plans}),
     )?;
     Ok(())
 }
 
-fn semantic_large(
-    draft: OccurrenceDraft<'_>,
-    rows: u64,
-) -> Result<([u8; 32], serde_json::Value, Vec<u8>), Error> {
+async fn complete_phases(
+    runner: &mut Runner,
+    id: AttemptId,
+    phases: &mut Phases,
+) -> Result<(), Error> {
+    let execution = Instant::now();
+    runner.ready_transport(id).await?;
+    runner.start(id)?;
+    loop {
+        match runner.poll_response(id).await? {
+            RunState::Running => {}
+            RunState::ResponseComplete => break,
+            _ => return Err(Error::Fixture),
+        }
+    }
+    phases.response_ns += execution.elapsed().as_nanos();
+    let proof = Instant::now();
+    assert_eq!(runner.confirm_completion(id).await?, RunState::Succeeded);
+    phases.terminal_proof_ns += proof.elapsed().as_nanos();
+    phases.execution_and_completion_ns += execution.elapsed().as_nanos();
+    Ok(())
+}
+
+fn encode_semantic(draft: OccurrenceDraft<'_>) -> Result<Semantic, Error> {
     let HitIdentity::Correlation { groups, .. } = draft.identity() else {
         return Err(Error::Fixture);
     };
@@ -271,21 +353,12 @@ fn semantic_large(
         .and_then(|g| g.strip_prefix('g'))
         .ok_or(Error::Fixture)?
         .parse::<u64>()?;
-    if group >= rows.div_ceil(1024) {
-        return Err(Error::Fixture);
-    }
     let id = *draft.id().as_bytes();
-    let mut bytes = Vec::new();
+    let mut evidence = Vec::new();
     let digest = draft
         .contribution_manifest()
         .ok_or(Error::Fixture)?
-        .write(&mut bytes)?;
-    let evidence = serde_json::from_slice::<serde_json::Value>(&bytes)?;
-    let expected=(group*1024..((group+1)*1024).min(rows)).step_by(32).map(|event|serde_json::json!({"detection":"selected","event_id":format!("{event:08}"),"timestamp":100_000_000})).collect::<Vec<_>>();
-    assert_eq!(
-        evidence["events"],
-        serde_json::Value::Array(expected.clone())
-    );
+        .write(&mut evidence)?;
     let reference = EvidenceRef::new(
         draft.evidence_scope(),
         "fixture:bench-evidence",
@@ -296,11 +369,47 @@ fn semantic_large(
         },
     )?;
     let envelope = serde_json::to_value(draft.attach(reference)?)?;
-    let count = if envelope["scope"]["rule_id"] == IDS[0] {
+    Ok(Semantic {
+        id,
+        aggregate: envelope["aggregate"].clone(),
+        evidence,
+        group,
+        is_event_count: envelope["scope"]["rule_id"] == IDS[0],
+    })
+}
+
+fn verify_semantic(result: &Semantic, rows: u64) -> Result<(), Error> {
+    if result.group >= rows.div_ceil(1024) {
+        return Err(Error::Fixture);
+    }
+    let evidence: serde_json::Value = serde_json::from_slice(&result.evidence)?;
+    let expected = (result.group * 1024..((result.group + 1) * 1024).min(rows))
+        .step_by(32).map(|event| serde_json::json!({"detection":"selected", "event_id":format!("{event:08}"), "timestamp":100_000_000}))
+        .collect::<Vec<_>>();
+    let count = if result.is_event_count {
         expected.len()
     } else {
         expected.len().min(2)
     };
-    assert_eq!(envelope["aggregate"]["value"], count);
-    Ok((id, envelope["aggregate"].clone(), bytes))
+    assert_eq!(evidence["events"], serde_json::Value::Array(expected));
+    assert_eq!(result.aggregate["value"], count);
+    Ok(())
+}
+
+fn parameter_values(
+    values: &std::collections::BTreeMap<String, antalya_rs::Parameter>,
+) -> std::collections::BTreeMap<&str, serde_json::Value> {
+    values
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                antalya_rs::Parameter::String(v) => serde_json::json!(v),
+                antalya_rs::Parameter::Int64(v) => serde_json::json!(v),
+                antalya_rs::Parameter::UInt64(v) => serde_json::json!(v),
+                antalya_rs::Parameter::Bool(v) => serde_json::json!(v),
+                antalya_rs::Parameter::Null => serde_json::Value::Null,
+            };
+            (key.as_str(), value)
+        })
+        .collect()
 }

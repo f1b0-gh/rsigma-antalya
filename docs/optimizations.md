@@ -20,6 +20,8 @@ converter. Sigma literals alone do not establish physical column types.
 | Correlation analyzer defaults | Expensive rewrites of nested expression graphs | `optimize_group_by_function_keys=0` and `optimize_and_compare_chain=0` on correlations; explicit supported overrides remain possible. Required semantic settings are still enforced. |
 | Visible timestamp column | Conversion wrappers that prevent key pruning | The identity cast folds for matching non-null microsecond UTC timestamps. Other admitted timestamp precisions/time zones retain conversion. The table's ordering determines whether pruning helps. |
 | Native source-window bounds | Parquet row-group decoding outside the retained window | Flat or mapped native timestamps in runner source scans use typed microsecond constants. Snapshot, tenant, canonical duplicate checks and signed inclusive bounds are retained. Explicit logical clocks and derived ECSpect projections keep their separate validation paths. Actual pruning requires usable statistics and engine support. |
+| Bounded exact source identity | Separate selected-row and unbounded distinct states | Flat discrete canonical scalars use one `groupUniqArray(2)` state. Every canonical field participates before rule filtering; floats/NaN, arrays, documents and projections retain the general exact path. |
+| Query-bounded external aggregation | Memory refusals before the engine-relative spill threshold | Prepared runner scans set a 256 MiB absolute threshold under their 512 MiB query cap. Lower relative thresholds remain effective; merge/output and concurrent process memory still require capacity checks. |
 | Compiled window cutoff | Incorrect saturating arithmetic on the pinned engine's JIT path | Conditional saturation preserves inclusive bounds with expression compilation enabled. This is a correctness prerequisite, not a reason to disable compilation globally. |
 | Direct sliding event counts | Repeated replay-array growth and copying | Prefix counts plus strict ASOF subtraction for direct stateless `event_count`, without evidence/display/retention controls. Input caps, timestamp ties and occurrence identity remain checked. Chained/stateful/evidence outputs retain replay. |
 | Native distinct keys | Integer-to-string conversion and string hashing | Direct single-field `value_count`, sliding or tumbling checkpoint output, observed plain Int/UInt8–64 or Bool. Uses the selected distinct mode; fixed output types and explicit drift refusal protect UNION inputs. Nullable/wrapped, floating, JSON, optional/state-tagged, multi-field, session and per-trigger/chained profiles retain canonical keys. Direct contribution evidence remains available. |
@@ -29,6 +31,9 @@ Detailed contracts, public metadata APIs and option names are in the
 the generated settings on every execution. CLI/MCP conversion without observed
 metadata uses generic SQL; deploying a typed table alone does not activate a
 metadata-dependent specialization.
+
+Complete-evidence encoding also coalesces staging/hash writes in an 8 KiB buffer,
+retaining identical canonical bytes and typed errors. See [full-runner qualification](../iceberg-optim.md#full-runner-costs-and-bounded-aggregation).
 
 ## Distinct cardinality policy
 
