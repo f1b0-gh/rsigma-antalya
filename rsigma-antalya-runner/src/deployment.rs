@@ -1,6 +1,9 @@
 //! Immutable retained rule bundles and content-bound scheduled revisions.
 //! The host retains encoded bundles and supplies the trusted running compiler's
 //! artifact digest. This module does not discover binaries or authorize requests.
+#[cfg(feature = "emergency-hot")]
+pub mod emergency_hot;
+
 use crate::{
     ApprovedSelect, CorrelationOutput, DistinctMode, PreparedSelect,
     scheduler::{Schedule, ScheduleError, ScheduledInterval},

@@ -1,0 +1,14 @@
+title: Emergency Sudoers Path Reference
+id: 1a23b83f-c92e-43a6-89cc-695973b836af
+status: experimental
+description: Find source commands referencing the sudoers path for triage.
+logsource:
+  product: emergency_demo
+detection:
+  selection:
+    action: exec
+    cmd|contains: '/etc/sudoers'
+  condition: selection
+falsepositives:
+  - Legitimate administration and inspection
+level: low

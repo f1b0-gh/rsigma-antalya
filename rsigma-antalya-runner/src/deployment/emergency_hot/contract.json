@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "dataset": "emergency_logs",
+  "logsource": {"product": "emergency_demo"},
+  "json_string_column": "rule_payload",
+  "fields": {
+    "action": {"path": ["action"], "type": "string", "optional": true, "nullable": true},
+    "cmd": {"path": ["cmd"], "type": "string", "optional": true, "nullable": true}
+  }
+}
