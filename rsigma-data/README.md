@@ -69,7 +69,7 @@ Use it at ingestion boundaries. `Contract::project` accepts already parsed value
 it cannot recover precision or original numeric types lost by the caller's parser.
 Both produce canonical cells. `CanonicalEvent::to_sigma_json`
 provides logical fields to the Rust evaluator. `Contract::native_row` produces the
-mapped storage values. In legacy version 1, optional/nullable scalars use Nullable
+mapped storage values. In the version 1 flat profile, optional/nullable scalars use Nullable
 columns and **collapse missing and null into SQL NULL**. The version 2 profiles
 below preserve the distinction explicitly.
 
@@ -115,7 +115,7 @@ A version 2 contract selects exactly one of these profiles:
   array plus their state, so a real empty array remains state 2. Exists/null
   predicates and distinct counts use the state; runtime guards reject invalid
   states and inconsistent state/value pairs. Fields without metadata retain the
-  legacy limitations. Existing rows must be re-ingested from a source that still
+  flat-profile limitations. Existing rows must be re-ingested from a source that still
   knows their state; SQL NULL cannot reconstruct it.
 
 See [nested JSON](examples/nested-contract.json) and
@@ -158,8 +158,9 @@ This accepts `["alpha", null]`; each position is required and has its own type.
 Empty tuples are valid, with at most 64 positions and the same recursive budgets.
 Tuples support signed indices, implicit member paths, quantified scopes and SQL
 ingestion in JSON-text/tagged profiles. They cannot combine `elements` with
-`items`, legacy array flags or optional positions. Flat storage and retained
-sidecar tuple descriptors remain unsupported.
+`items`, array flags or optional positions. Flat storage does not support tuples.
+The runner reconstructs retained positional
+ECSpect tuples; see its [fixture contract](../rsigma-antalya-runner/tests/fixtures/ecspect-tuples/README.md).
 
 Use `type: union` with 2–16 `alternatives` for declared heterogeneous values:
 
@@ -175,7 +176,8 @@ The enclosing union controls absence/null; alternative roots cannot be optional
 or nullable. Nested unions, arrays and tuples share the existing shape limits.
 Each visited alternative node adds 16 bytes to the cumulative projection work
 budget, including unsuccessful probes; only the selected value is projected.
-Flat storage and retained sidecar variant descriptors remain unsupported.
+Flat storage does not support unions. Retained ECSpect variants require the
+runner’s [descriptor checks](../rsigma-antalya-runner/tests/fixtures/ecspect-variants/README.md).
 
 ## Version 3 tagged native JSON
 
@@ -288,8 +290,8 @@ undeclared physical metadata is excluded. Object scopes require version 2
 JSON-text storage or version 3 tagged JSON. Cased scalar field references preserve value types; default
 scalar comparisons use evaluator scalar text. Exact JSON-text array/object comparisons
 preserve nested types and case; object key order is irrelevant. Explicit null equals explicit null; missing
-never matches. Field references follow the evaluator's promotion of UInt64 values
-above Int64::MAX to Float64; canonical storage still preserves their UInt64 bits.
+never matches. UInt64 field references preserve unsigned values above Int64::MAX without
+rounding them through Float64.
 Correlation references use IDs/names; title-keyed field aliases are checked against
 the actual source field. Displayed names are always literal in qualified queries, including names such as
 `length(x)`, `x as y` or `*`; they must resolve to declared fields.
@@ -319,8 +321,9 @@ queries. The result keeps the report alongside the prepared queries; callers
 should retain it with execution evidence. Existing `prepare` APIs are unchanged.
 The host still owns snapshot binding, authorization, retention and execution.
 `data::prepare_qualified_scan` carries the checked backend into immutable hot or
-Iceberg scans. JSON payloads must be required String in every source; flat inputs
-must have identical physical schemas. ECSpect-projected sources require a separate
+Iceberg scans. JSON-text payloads require a String column; tagged payloads accept
+the contract’s JSON or String carrier. Flat inputs must have identical physical
+schemas. ECSpect-projected sources require a separate
 adapter for this gate. Retain the report and contract alongside source evidence.
 
 ```sh
@@ -357,35 +360,16 @@ to `exact` for strict cardinality comparisons; see the
 
 ## Governed site packages
 
-`registry::PreparedPackage::decode` dispatches strict v1 and v2 wire formats.
-V1 history retains its original deployment selectors and enforcement semantics.
-V2 bodies require `owner`, `ticket`, `reason`, explicit `observe` or `enforce`,
-finite `valid_from`/`valid_until`, the pinned Git commit and exact detection IDs.
-They have no exception-level environment or pipeline. Deployment `Scope` and
-expected compiler/processing/catalogue digests remain mandatory.
-
-The v2 Sigma Filter uses an outer `not` around the approved candidate. A positive
-exact `site.id|cased` selection must structurally guard every OR branch. Site IDs
-follow `[a-z0-9][a-z0-9_-]{0,63}`. Wildcards, null, empty, case-insensitive or
-negative-only site constraints cannot establish a guard. A conjunction needs a
-guarded term; every disjunction needs guarded branches. Selector expressions and
-nested array scopes may express behavior beneath an explicit site conjunct but
-cannot independently prove site applicability. This is a bounded authoring policy,
-not a replacement Sigma event evaluator.
-
-`collection()` returns effective rules after shared Git filters and enforced
-operational filters have been expanded together once. `original_collection()`
-contains shared Git filters only. Each `observations()` entry retains the exception
-ID, revision and target IDs with a detection-only collection intersecting that
-same positive candidate. Observation is measured **before all operational enforced
-exceptions**; overlapping observation revisions each count their own matching
-inputs. These collections do not change correlation grouping or simulate final
-correlation alerts.
+`registry::PreparedPackage::decode` validates the V1 package, expected scope,
+compiler/processing/catalogue identities, lease and Sigma content before preparing
+its effective and observation collections. An exception requires exact detection
+IDs, a positive site guard, owner, ticket, reason, finite validity and an explicit
+`observe` or `enforce` mode.
 
 The host maps logical `site.id` to Normalizr's trusted
-`ecspect.target.ingestion_site.id`, includes that mapping in its expected processing
-identity, and preserves it through projection/replay. Missing, null, empty,
-unknown and differently cased site values never grant a candidate match.
-`bytes()`, `package_id()`, `scope()`, `context()` and `generation()` retain audit
-identity. `check_valid_at(now)` checks the inclusive issue time and exclusive first
-lease/start/end boundary; reusing a prepared collection never renews the lease.
+`ecspect.target.ingestion_site.id` and binds that mapping into its processing
+identity. Reusing a prepared collection does not renew its lease.
+
+See the [registry responsibilities](../sigma-registry.md) and the
+[package reference](../docs/registry-package.md) for the wire schema, predicate
+semantics, preparation APIs and admission limits.

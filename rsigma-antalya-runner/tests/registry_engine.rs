@@ -63,7 +63,7 @@ fn package(mode: Option<&str>) -> Result<PreparedPackage, Error> {
         exceptions.push(observation);
     }
     let bytes = serde_json::to_vec(
-        &serde_json::json!({"version":2,"commit":"d".repeat(40),"scope":scope,"context":context,"rules":[{"path":"rules.yml","content":RULES}],"snapshot":{"version":2,"tenant":"tenant","generation":1,"issued_at":now,"valid_until":now+300,"exceptions":exceptions}}),
+        &serde_json::json!({"version":1,"commit":"d".repeat(40),"scope":scope,"context":context,"rules":[{"path":"rules.yml","content":RULES}],"snapshot":{"version":1,"tenant":"tenant","generation":1,"issued_at":now,"valid_until":now+300,"exceptions":exceptions}}),
     )?;
     Ok(PreparedPackage::decode(&bytes, &scope, &context, now)?)
 }

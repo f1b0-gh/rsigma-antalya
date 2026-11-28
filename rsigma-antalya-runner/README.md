@@ -1,6 +1,6 @@
 # RSigma Antalya runner
 
-Version `0.1.0` of the Antalya execution adapter. It supports retained MergeTree
+The Antalya execution adapter supports retained MergeTree
 sources, explicit Iceberg snapshots, hot/cold overlap deduplication, contract-bound
 ECSpect projections and correlation evidence.
 
@@ -11,7 +11,7 @@ acceptance. The adapter has no private durable scheduler, journal or PostgreSQL
 backend. Its LO/GNAP bindings preserve task and authorization ownership.
 See the [consumer contract](../docs/runner-consumer.md) for prepared recovery
 receipts, complete decoding, zero-match completion and partial job failures.
-Governed v2 packages, observation streams and exclusive wall-clock admission are
+Governed V1 packages, observation streams and exclusive wall-clock admission are
 described in [site exceptions](../docs/runner-consumer.md#governed-site-exceptions).
 
 For flat or column-mapped sources, scan windows compare native timestamps with
