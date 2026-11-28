@@ -48,16 +48,18 @@ def verify_raw_evidence(receipt, output, evidence, context):
     try:
         raw = json_response(bounded_bytes(raw_path), context)
         expected_keys = {'version', 'id', 'source', 'input_sha256', 'input_bytes', 'format'}
+        raw_version = 'normalizr.raw/2' if receipt['contract'] == 'normalizr.event/4' else 'normalizr.raw/1'
         if (not isinstance(raw, dict) or set(raw) != expected_keys
-                or raw.get('version') != 'normalizr.raw/1'
+                or raw.get('version') != raw_version
                 or raw.get('id') != evidence['raw_receipt_id']
                 or type(raw.get('input_bytes')) is not int
                 or any(raw.get(key) != receipt[key]
                        for key in ('source', 'input_sha256', 'input_bytes', 'format'))):
             raise IdentityFailure('raw receipt disagrees with normalized source', context=context)
-        identity = hashlib.sha256(canonical_json([
-            raw[key] for key in ('version', 'source', 'input_sha256', 'input_bytes', 'format')
-        ]).encode()).hexdigest()
+        material = [raw[key] for key in ('version', 'source', 'input_sha256', 'input_bytes', 'format')]
+        if raw_version == 'normalizr.raw/2':
+            material.append(None)  # This fixture supplies no trusted ingestion site.
+        identity = hashlib.sha256(canonical_json(material).encode()).hexdigest()
         if identity != raw['id']:
             raise IdentityFailure('raw receipt identity digest mismatch', context=context)
         retained = bounded_bytes(blob)
@@ -72,10 +74,12 @@ def verify_receipt(receipt, source, output, require_all_accepted=True):
     context = FailureContext('normalization_receipt', object_ref=str(source))
     if not isinstance(receipt, dict):
         raise ProtocolFailure('receipt must be an object', context=context)
-    if ((receipt.get('contract'), receipt.get('mapping'), receipt.get('schema_id')) !=
-            ('normalizr.event/3', 'windows-zeek/3', 'normalizr.windows-zeek/3')
+    profile = (receipt.get('contract'), receipt.get('mapping'), receipt.get('schema_id'))
+    historical = ('normalizr.event/3', 'windows-zeek/3', 'normalizr.windows-zeek/3')
+    current = ('normalizr.event/4', 'windows-zeek/4', 'normalizr.windows-zeek/4')
+    if (profile not in (historical, current) or (profile == current and 'evidence' not in receipt)
             or receipt.get('output_format') != 'jsonl' or receipt.get('format') != 'windows_json'):
-        raise UnsupportedFailure('normalization requires the v3 nested JSON contract', context=context)
+        raise UnsupportedFailure('normalization requires a supported nested JSON contract', context=context)
     for key in ('id', 'schema_sha256', 'implementation_sha256'):
         value = receipt.get(key)
         if not isinstance(value, str) or len(value) != 64 or any(c not in '0123456789abcdef' for c in value):

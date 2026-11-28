@@ -69,6 +69,39 @@ def write_outcomes(directory, receipt, records):
 
 
 class CompactArtifactTests(unittest.TestCase):
+    def test_profiles_and_raw_input_ownership_are_versioned_together(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output, receipt, _ = compact_artifacts(root)
+            for field in ('contract', 'mapping', 'schema_id'):
+                wrong = dict(receipt)
+                wrong[field] = wrong[field].replace('/3', '/4')
+                with self.subTest(field=field), self.assertRaises(normalization.PipelineFailure):
+                    normalization.verify_receipt(wrong, source, output, require_all_accepted=False)
+            for field in ('contract', 'mapping', 'schema_id'):
+                receipt[field] = receipt[field].replace('/3', '/4')
+            layout_path = output.parent / 'layout.json'
+            layout = json.loads(layout_path.read_bytes())
+            layout['schema_id'] = receipt['schema_id']
+            layout_path.write_text(json.dumps(layout))
+            receipt['layout_sha256'] = normalization.digest(layout_path)
+            with self.assertRaises(normalization.PipelineFailure):
+                normalization.verify_receipt(receipt, source, output, require_all_accepted=False)
+            prior = root / '.raw' / receipt['evidence']['raw_receipt_id']
+            raw = json.loads((prior / 'receipt.json').read_bytes())
+            raw['version'] = 'normalizr.raw/2'
+            identity = [raw[key] for key in ('version', 'source', 'input_sha256', 'input_bytes', 'format')]
+            raw['id'] = hashlib.sha256(normalization.canonical_json(identity + [None]).encode()).hexdigest()
+            directory = prior.with_name(raw['id'])
+            directory.mkdir()
+            (directory / 'receipt.json').write_text(json.dumps(raw))
+            receipt['evidence']['raw_receipt_id'] = raw['id']
+            normalization.verify_receipt(receipt, source, output, require_all_accepted=False)
+            raw['site'] = 'forged'
+            (directory / 'receipt.json').write_text(json.dumps(raw))
+            with self.assertRaises(normalization.PipelineFailure):
+                normalization.verify_receipt(receipt, source, output, require_all_accepted=False)
+
     def test_compact_references_preserve_duplicates_and_original_ordinals(self):
         with tempfile.TemporaryDirectory() as temporary:
             source, output, receipt, _ = compact_artifacts(Path(temporary))

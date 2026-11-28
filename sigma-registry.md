@@ -77,3 +77,8 @@ See [package construction and APIs](docs/registry-package.md),
 [continuous host responsibilities](docs/continuous-host.md). ATT&CK Detection
 Strategies remain [prepared enrichment](docs/attack-detection-strategies.md),
 separate from approvals and exception targeting.
+
+The [local governed lifecycle qualification](tests/registry-lifecycle/README.md)
+runs trusted-site normalization, native and SQL candidate qualification, human-role
+approval, retained deployment, LO execution and immutable destination recovery
+against owned PostgreSQL, Antalya and optionally Elasticsearch services.

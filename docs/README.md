@@ -16,6 +16,7 @@ comparison. The references below describe the maintained implementation.
 | Define replay and acknowledgement guarantees | [Execution contract](execution-contract.md), [occurrence completeness](completeness.md) |
 | Operate the event daemon | [Daemon operations](daemon-operations.md) |
 | Reproduce deployment and synthetic checks | [Deployment qualification](deployment-qualification.md) |
+| Check qualification scope and remaining gaps | [Test completeness](test-completeness.md) |
 | Bind a retained Iceberg snapshot | [Iceberg read bindings](iceberg-read-pin.md) |
 | Understand measured performance | [Benchmarks](performance.md), [SQL optimizations](optimizations.md), [Iceberg choices](../iceberg-optim.md) |
 | Maintain the pinned upstream patch | [Upstream workflow](upstream.md) |

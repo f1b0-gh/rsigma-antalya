@@ -1,8 +1,9 @@
-# Open execution issues
+# Execution issues and qualification limits
 
-These entries separate reproducible failures from unqualified deployment behavior.
-Finite fixture success does not establish continuous production coverage. Keep
-logs and execution reports under ignored `local/`.
+These entries track supported recovery paths, preserved failure witnesses and
+remaining deployment and provider limits. See the [test completeness matrix](test-completeness.md)
+for the qualification scope and commands. Keep logs and execution reports under
+ignored `local/`.
 
 ## RSIGMA-WINDOW-001: late-event qualification boundary
 
@@ -18,8 +19,11 @@ Reproduce with `tests/pipeline-comparison/window_cases.py`, case
 Both paths must select `(10,11)` without rewriting evidence timestamps.
 `--literal-windows` retains the missing SQL evaluation of time 0. Default mode
 preserves that witness, then verifies read-only recovery over the frozen inventory
-at `0,10,11`. Recovery closes this fixture's evaluation gap; it does not establish
-alert publication or an unbounded stream. See the
+at `0,10,11`. The finite reconstruction accounts for each delivered occurrence
+and its original timestamp, including duplicates. The continuous-host fixture
+also cuts over between two frozen sources of the same rule revision and recovers
+an overlapping threshold after cold reopen. Both receipts retain the exact
+original contributor identities. See the
 [event-time replay contract](execution-contract.md#scheduled-event-time-replay).
 
 ## PIPELINE-COVERAGE-001: gaps between periodic evaluation windows
@@ -38,37 +42,56 @@ retain `all_data_processed=false`.
 
 Default mode retains `initial-coverage.json` and `initial-replay.json`, then
 verifies missing reads against complete immutable source identities, physical
-multiplicities and independent expected outputs. It neither repairs the literal
-schedule nor publishes recovered alerts. Continuous coverage requires the host's
-lateness/history policy and durable per-occurrence reconciliation. See
+multiplicities and independent expected outputs. For continuous publication the
+host binds the original installation before scheduling. After quiescence a
+source-only handover can correct a committed interval with rule-derived history
+and a new frozen snapshot. Immutable destination reconciliation reuses prior
+event payloads and publishes newly admitted occurrences. A correction preserves
+the forward cursor. This finite recovery requires retained immutable source bytes,
+current authorization and an explicit late-arrival policy. See
 [fixture proof limits](completeness.md#fixture-proof-limits).
 
 ## LO-PROMISE-SHUTDOWN-001: graceful shutdown deadline
 
-**Component:** the explicitly supplied `lo-promise-server` binary.
+**Component:** the explicitly supplied `lo-promise-server` and its workflow storage adapter.
 
-A final memtable flush can exceed the fixture's five-second shutdown deadline
-while waiting for L0 capacity. The corrected LO SlateDB adapter uses a final WAL
-flush; this repository does not replace the supplied binary. Other provider I/O
-or cleanup may still exceed the deadline.
+A final memtable flush can wait for L0 capacity. The LO SlateDB adapter
+selects a final WAL flush. Its full-L0 recovery test verifies retained and
+updated values and a deletion after reopen. The local RustFS campaign exercised
+the corrected standalone server and passed the original five-second process-exit
+gate. Other provider work can still exceed the shared shutdown budget.
 
-Reproduce with `experimental/promise-recovery/s3_compare.py` and retain the binary
-hash, server/worker logs, report and completion receipts. Keep the exit check and
-deadline enabled. Completed S3 effects remain accounted for when shutdown fails,
-but the campaign is not globally complete.
+Run the [RustFS recovery campaign](../experimental/promise-recovery/README.md)
+with explicit Promise and RSigma executables. Retain the executable hashes,
+report, server and worker logs, and completion receipts. Keep the five-second
+process-exit check enabled. Account for each completed S3 effect and resolved
+task even if shutdown prevents the campaign from completing.
 
 ## LO-CLOSE-ERROR-001: remaining cleanup error reporting limits
 
-**Component:** LO cleanup outside the detailed workflow-service close path.
+**Component:** Promise workflow and authorization storage, including provider cleanup.
 
-The detailed path retains admission, backend and reply-channel causes. Remaining
-limits are compatibility close methods, custom backends using the default close,
-optional GNAP-authorizer errors reduced to unavailable, actor cleanup that drops
-its close result, and SlateDB cleanup failures logged without being returned.
+`Service::close_detailed` retains workflow backend, admission and reply-channel
+causes. Dropping the last sender drains the queue and attempts the same detailed
+close. A host that takes `Service::take_cleanup_observer` receives an unclaimed
+native result if the explicit caller disappears or every sender drops.
+Unclaimed failures also emit a diagnostic. The optional GNAP authorizer exposes
+the replay store's native close error through `GnapAuthorizer::close_detailed`.
+Legacy close methods and custom adapters using the default retain their
+compatibility error types.
 
-The S3 fixture disables authentication and requests explicit shutdown; it does not
-qualify those other paths. Successful service shutdown therefore does not prove
-complete retention of cleanup causes.
+A returned workflow close error still permits the optional authorizer to close
+within the shared deadline. The launcher retains the shutdown trigger, observed
+phase results and the phase pending at timeout. A lost actor reply or an
+unfinished phase leaves the corresponding completion uncertain. The S3
+campaign uses explicit workflow shutdown with authentication disabled.
+Promise's configured replay-store and actor-close tests exercise the other
+paths separately.
+
+SlateDB 0.18.1 can log a WAL writer cleanup failure while its public close
+returns success. The [standalone provider witness](../experimental/promise-recovery/README.md#slatedb-writer-cleanup-witness)
+injects `WalError::Fenced` during writer cleanup and observes both results.
+The Promise adapter can retain only the errors its provider returns.
 
 ## Qualification and accounting
 

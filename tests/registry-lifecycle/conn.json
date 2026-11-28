@@ -1,0 +1,3 @@
+{"ts":1794312000.0,"site.id":"paris","uid":"DUP","id.orig_h":"192.0.2.1","id.orig_p":10000,"id.resp_h":"192.0.2.2","id.resp_p":53,"proto":"udp","orig_bytes":4,"resp_bytes":8,"conn_state":"SF"}
+{"ts":1794312000.0,"site.id":"paris","uid":"DUP","id.orig_h":"192.0.2.1","id.orig_p":10000,"id.resp_h":"192.0.2.2","id.resp_p":53,"proto":"udp","orig_bytes":4,"resp_bytes":8,"conn_state":"SF"}
+{"ts":1794312000.0,"site.id":"paris","uid":"NEG","id.orig_h":"192.0.2.1","id.orig_p":10001,"id.resp_h":"192.0.2.2","id.resp_p":80,"proto":"tcp","orig_bytes":8,"resp_bytes":16,"conn_state":"SF"}

@@ -82,8 +82,14 @@ mode must independently retain both exact correlation identities and threshold
 counts; repeated modes are not added together to count distinct correlations.
 Expected event/rule multiplicities and original payloads are checked. The historical text's inconsistent description
 of “42 requests” plus three legitimate controls is represented as separate
-populations. The 85-rule SigmaHQ loading claim and production bucket/normalization
-latency are outside this recreated rule set.
+populations. A separate [pinned SigmaHQ Webserver qualification](../tests/sigmahq-web/README.md)
+checks 85 explicitly identified reference rules and one supplemental rule at
+commit `ddf1d4f87fd283513ac1dbf7e178c8a4064047df`. It compares native and
+Antalya findings to 109 independently labeled request occurrences, including
+repeated payloads and negative controls. Its report includes the upstream
+legacy aggregation refusal and an incompatible SQL storage profile. The
+identities used in the historical 85-rule run and production bucket or
+normalization latency remain unverified.
 
 Generate amplified inputs without loading the population into memory:
 
@@ -134,6 +140,78 @@ timestamp and outcome are read from JSON. The typed fixture covers nine selected
 fields as strings, except nullable `linux.file`; it is not the original wider
 ECS numeric/date schema. Timestamp storage and compression conclusions must be
 limited to this declared representation.
+
+## Representative numeric and nested storage
+
+Build the matrix emitter and data CLI from the reconstructed checkout. Supply the
+matching upstream CLI used for rule conversion. Use a new output directory on a
+filesystem that permits executing private copies of the three binaries. Input
+receipts bind distinct roles to the bytes read from these copies and from the
+snapshotted rules, pipeline and oracle. The test matrix accepts these trusted
+case files through its optional `--fixtures DIRECTORY` argument.
+
+```sh
+CARGO_BUILD_JOBS=1 cargo build --locked --manifest-path tests/sigma-execution/Cargo.toml
+CARGO_BUILD_JOBS=1 cargo build --locked --manifest-path rsigma-data/Cargo.toml --bin rsigma-data
+python3 tests/historical/representative_models.py \
+  --binary /absolute/path/rsigma \
+  --data-binary rsigma-data/target/debug/rsigma-data \
+  --matrix-binary tests/sigma-execution/target/debug/rsigma-execution-matrix \
+  --output local/representative-storage --rows 50000000 --timeout 3600
+```
+
+Seven canonical events and a separate literal oracle cover signed
+epoch microseconds, tied identities, consecutive integers beyond binary64 integer
+precision, two exact Float64 values, numeric-looking text, booleans and ordered
+arrays with repeated nested objects and arguments. All three MergeTree layouts
+order by the physical UTC DateTime64(6) clock and String occurrence ID. The ID
+is carried in its own column. [Canonical events](../tests/historical/representative/events.ndjson) · [Expected records and matches](../tests/historical/representative/expected.json)
+
+Typed storage uses UInt32 process IDs, nullable
+UInt32 parent IDs, nullable Int32 audit user IDs, low-cardinality enums, nullable
+file names, native scalar arrays and an array of named tuples.
+
+The native JSON body retains the event fields and signed integer clock. The
+hybrid keeps process ID, process name, command line, file, category and outcome
+in physical columns and the remaining payload in native JSON. Both JSON
+carriers hint the numeric code array as `Array(Int64)` and the steps as
+`Array(JSON)`. An untyped empty array has insufficient information to infer
+either element type. The nullable parent, audit user, file, tags and code array
+each carry a UInt8 state column for absence, explicit null or presence. This
+also preserves the distinction when a JSON hint supplies an empty default.
+The loader checks source key membership before ingestion. It refuses duplicate
+and dotted keys, extra or malformed object members, mismatched scalar/array
+types, integers outside the declared range, clocks outside the signed integer
+interval [−1,000,000, 1,000,000] µs,
+and scores outside the two exact decimal values `-1.5` and `0.125`.
+
+Before amplification the harness reconstructs each event, compares exact
+physical values, JSON path/element types and Float64 bits, then checks Sigma
+match identities and signed microsecond correlation contributions. Flat views
+expose `process.command_line.text` and `process.name.text` as aliases.
+The matrix generates presence tests for the optional file and code array using
+their state columns, including a selection for an explicitly null file. The data CLI checks those rules against each observed view
+schema. Direct native JSON scalar predicates are tested separately, including
+the raw backend's common result for absent and explicit-null fields.
+An object-array scope is an expected conversion refusal on these routes.
+
+With `--rows 7` the run ends after the finite checks. Larger runs repeat
+templates with unique IDs inside the engine. For requests above one million,
+the actual million-row probe determines the largest population fitting twice
+the measured active disk bytes, the owned disk budget and current free space
+above a 4 GiB reserve. Before inserting into each representative table, the
+harness stops background merges for that table to bound concurrent memory use.
+It checks the active part count, zero active merges and level-zero parts after
+each insert, and verifies that all those parts survive through the final size
+measurement. Sizes and plans refer to this explicitly unmerged layout.
+The harness samples storage during each owned run and
+removes its container, anonymous volumes and database directory. Each template
+must retain its complete projected values, state codes and every canonical
+ordinal exactly once. Generated integer and array count queries must agree
+with the literal match classes. The reports retain actual plans, query read
+counters, active part counts, compressed bytes and on-disk sizes. These figures
+describe the seven repeated payloads under the common sort key. Read bytes
+are engine counters, and wall time on a shared host is diagnostic.
 
 ## Performance admission and clocks
 

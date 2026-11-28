@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from generate import HOT_FIELDS, write
@@ -107,12 +108,12 @@ def cleanup_profile(process, name, storage):
         raise ExceptionGroup('Owned scale cleanup failed', errors)
 
 
-def profile(binary, fixture, output, rows, image, disk_budget, timeout):
-    output.mkdir()
+def execute_owned(fixture, output, sql, image, disk_budget, timeout, minimum_free, report, stdout_name='stdout.ndjson'):
+    payload = sql.encode()
+    (output / 'queries.sql').write_bytes(payload)
+    report['query_sha256'] = hashlib.sha256(payload).hexdigest()
     storage = output / 'storage'
     storage.mkdir()
-    sql = sql_for(binary, fixture, rows)
-    (output / 'queries.sql').write_text(sql)
     name = 'rsigma-scale-' + uuid.uuid4().hex[:12]
     command = ['docker', 'run', '-i', '--rm', '--name', name, '--network=none', '--cpus=2',
                '--memory=1536m', '--memory-swap=1536m', '--user', f'{os.getuid()}:{os.getgid()}',
@@ -120,31 +121,55 @@ def profile(binary, fixture, output, rows, image, disk_budget, timeout):
                '--mount', f'type=bind,src={storage.resolve()},dst=/work', '--entrypoint=clickhouse', image,
                'local', '--path=/work/db', '--multiquery', '--max_threads=2', '--max_memory_usage=1073741824',
                '--max_insert_block_size=100000', '--min_insert_block_size_rows=100000', '--min_insert_block_size_bytes=0']
-    report = {'rows_requested': rows, 'expected': expected(rows), 'performance_qualified': False,
-              'image_reference': image, 'container_name': name,
-              'limits': {'container_memory': 1536 * 1024**2, 'cpus': 2, 'disk_budget_bytes': disk_budget,
-                         'minimum_free_bytes': 1024**3, 'timeout_seconds': timeout},
-              'query_sha256': hashlib.sha256(sql.encode()).hexdigest(),
-              'hybrid_hot_fields': list(HOT_FIELDS),
-              'schema_scope': 'Nine selected ECS fields; String except nullable file. Not a full numeric/date ECS schema.'}
+    report['container_name'] = name
     started = time.monotonic()
     process = None
     try:
-        with (output / 'stdout.ndjson').open('wb') as stdout, (output / 'stderr.log').open('wb') as stderr:
-            process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
-            process.stdin.write(sql.encode())
-            process.stdin.close()
-            while process.poll() is None:
+        with (
+            tempfile.TemporaryFile(dir=output) as source,
+            (output / stdout_name).open('wb') as stdout,
+            (output / 'stderr.log').open('wb') as stderr,
+        ):
+            # Feed exactly the hashed bytes through a private file descriptor. A long
+            # stdin pipe write would otherwise bypass storage and timeout polling.
+            source.write(payload)
+            source.seek(0)
+            process = subprocess.Popen(command, stdin=source, stdout=stdout, stderr=stderr)
+            while True:
+                finished = process.poll() is not None
                 used = storage_bytes(storage)
                 free = shutil.disk_usage(storage).free
                 report['observed_peak_storage_bytes'] = max(report.get('observed_peak_storage_bytes', 0), used)
-                if used > disk_budget or free < 1024**3:
+                report['observed_min_free_bytes'] = min(report.get('observed_min_free_bytes', free), free)
+                if used > disk_budget or free < minimum_free:
                     raise OSError(f'Storage admission lost: owned={used}, free={free}')
                 if time.monotonic() - started > timeout:
                     raise subprocess.TimeoutExpired(command, timeout)
+                if finished:
+                    break
                 time.sleep(1)
             if process.returncode:
                 raise subprocess.CalledProcessError(process.returncode, command)
+    finally:
+        try:
+            cleanup_profile(process, name, storage)
+        except ExceptionGroup as error:
+            report['cleanup_error'] = repr(error)
+            raise
+
+
+def profile(binary, fixture, output, rows, image, disk_budget, timeout):
+    output.mkdir()
+    sql = sql_for(binary, fixture, rows)
+    report = {'rows_requested': rows, 'expected': expected(rows), 'performance_qualified': False,
+              'image_reference': image,
+              'limits': {'container_memory': 1536 * 1024**2, 'cpus': 2, 'disk_budget_bytes': disk_budget,
+                         'minimum_free_bytes': 1024**3, 'timeout_seconds': timeout},
+              'hybrid_hot_fields': list(HOT_FIELDS),
+              'schema_scope': 'Nine selected ECS fields; String except nullable file. Not a full numeric/date ECS schema.'}
+    started = time.monotonic()
+    try:
+        execute_owned(fixture, output, sql, image, disk_budget, timeout, 1024**3, report)
         observations = {model: {} for model in ['typed', 'json', 'hybrid']}
         stored = {}
         for line in (output / 'stdout.ndjson').read_text().splitlines():
@@ -168,13 +193,7 @@ def profile(binary, fixture, output, rows, image, disk_budget, timeout):
         report.update(status='failed', error=repr(error))
         raise
     finally:
-        try:
-            cleanup_profile(process, name, storage)
-        except ExceptionGroup as error:
-            report.update(status='failed', cleanup_error=repr(error))
-            raise
-        finally:
-            (output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
+        (output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
 
 

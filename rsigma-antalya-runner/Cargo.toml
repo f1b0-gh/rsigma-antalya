@@ -31,11 +31,11 @@ arrow-array = "=59.3.3"
 arrow-schema = "=59.3.3"
 reqwest = { version = "=0.13.5", default-features = false }
 url = "=2.5.9"
-lo-tasks = { git = "https://github.com/f1b0-gh/promise.git", rev = "c2a3eb77f3d98c4ba726ead98df1bd14ab3e8395", default-features = false, features = ["adaptive-tasks"], optional = true }
+lo-tasks = { git = "https://github.com/f1b0-gh/promise.git", rev = "0c5889b21b3822b4eb76bf7104ec4a0097f2578c", default-features = false, features = ["adaptive-tasks"], optional = true }
 # Existing LO signed HTTPS transport, now consumed at snapshot dispatch.
-lo-gnap-client = { git = "https://github.com/f1b0-gh/gnap.git", rev = "e242577ffff8e11fc3b60e9b34518ae8c0a28959", optional = true }
+lo-gnap-client = { git = "https://github.com/f1b0-gh/gnap.git", rev = "8d78ffd28a7472ae1bb5c58d90610e31a4deee24", optional = true }
 
-lo-gnap-core = { git = "https://github.com/f1b0-gh/gnap.git", rev = "e242577ffff8e11fc3b60e9b34518ae8c0a28959", optional = true }
+lo-gnap-core = { git = "https://github.com/f1b0-gh/gnap.git", rev = "8d78ffd28a7472ae1bb5c58d90610e31a4deee24", optional = true }
 lo-appkey = { git = "https://github.com/f1b0-gh/lo.git", rev = "311f085e122cdc758fa74010bd89c87f38cd739c", optional = true }
 lo-kernel = { git = "https://github.com/f1b0-gh/lo.git", rev = "311f085e122cdc758fa74010bd89c87f38cd739c", optional = true }
 

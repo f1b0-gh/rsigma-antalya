@@ -31,7 +31,9 @@ the SQL path's bucket handoffs or a production completeness coordinator.
 
 ## Normalized artifact boundary
 
-The fixture consumes `normalizr.event/3` / `windows-zeek/3` JSONL artifacts.
+The fixture consumes JSONL artifacts with aligned `normalizr.event/4`,
+`windows-zeek/4` and `normalizr.windows-zeek/4` profiles. Historical artifacts
+require the corresponding aligned v3 profiles.
 Accepted nested payloads and ordered outcomes are separate files, bound with the
 layout and source bytes by the receipt. The actual normalizer verifier and the
 controller both check them before any event is delivered. Complete payloads enter
@@ -41,9 +43,10 @@ are manufactured. Dotted rule fields access the nested canonical paths.
 Current `normalizr.evidence/1` outcomes reference accepted payload rows by
 position and canonical content digest. The controller checks their ordered
 bijection and reconstructs `object_id:ordinal`; rejected and unsupported records
-retain their original ordinals. The referenced `normalizr.raw/1` receipt and
-archived source bytes remain required dependencies. Historical expanded v3
-outcomes require their matching verifier. No representation is inferred from
+retain their original ordinals. Current v4 artifacts require the compact journal,
+its referenced `normalizr.raw/2` receipt and the archived source bytes. Historical
+v3 compact journals require `normalizr.raw/1`. Expanded v3 outcomes require
+their matching verifier. No representation is inferred from
 missing fields when a physical evidence version is declared.
 
 This is a direct runner/daemon qualification. Detectr has a prepared-task library

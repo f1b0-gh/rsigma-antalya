@@ -1,0 +1,7 @@
+title: Explicit null file
+id: 40000000-0000-4000-8000-000000000052
+logsource: {category: test}
+detection:
+  present: {'S|exists': true}
+  empty: {S: null}
+  condition: present and empty
