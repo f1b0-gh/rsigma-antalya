@@ -11,6 +11,7 @@ description = "Bounded completion-verified Antalya adapter for LO-owned detectio
 [workspace]
 
 [features]
+emergency-hot = []
 default = ["tls", "lo"]
 lo = ["dep:lo-tasks", "dep:lo-gnap-client"]
 lo-test = ["lo", "dep:lo-gnap-core", "dep:lo-appkey", "dep:lo-kernel"]
@@ -85,3 +86,8 @@ required-features = ["lo-test"]
 [[test]]
 name = "execution"
 required-features = ["lo-test"]
+
+[[example]]
+name = "emergency_hot"
+path = "src/deployment/emergency_hot/main.rs"
+required-features = ["emergency-hot"]
