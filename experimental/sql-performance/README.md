@@ -394,6 +394,11 @@ python experimental/sql-performance/run_storage_comparison.py \
   --output "$PWD/local/storage-comparison"
 ```
 
+RSigma generates a scalar detection count for hot, pinned Iceberg and catalogue
+reads. The report records both this query and the ordinary query used for the
+identity check. Add `--no-direct-count` to compare with the earlier profile
+that wrapped the generated row query.
+
 Two fresh sequential sessions give Antalya and Elasticsearch 4 GiB and two CPUs
 each. Elasticsearch uses a 2 GiB heap; Antalya uses two query threads and a 1 GiB
 query limit. Local S3 (512 MiB) and the REST catalogue (384 MiB) are additional
@@ -426,7 +431,9 @@ object-store volumes on exit. Remove the owned build target after qualification.
 `run_iceberg_tuning.py` screens bounded file counts, row-group/page sizes,
 compression, dictionary encoding and timestamp ordering against the same logical
 million-event fixture. It then tests supported reader settings and an optional
-256 MiB filesystem cache. Existing metadata caches stay enabled. Obsolete,
+256 MiB filesystem cache. Detection counts use the same generated scalar profile
+as the matched comparison. Pass `--no-direct-count` for reader or layout
+comparisons against earlier wrapped-row runs. Existing metadata caches stay enabled. Obsolete,
 missing and already-default settings are recorded separately from candidates.
 
 ```sh

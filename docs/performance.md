@@ -39,6 +39,27 @@ See [reproduction](../experimental/sql-performance/README.md#runner-correlations
 [canonical/spill boundaries](../iceberg-optim.md#full-runner-costs-and-bounded-aggregation)
 and [catalogue eligibility](runner-consumer.md#automatically-plan-correlation-scans).
 
+### Storing the event ID once
+
+On flat scalar sources the runner keeps the event ID in the grouping key and
+checks the remaining fields for conflicting copies. Two fresh release-runner
+sessions compared this change with storing the ID in both the key and the
+aggregate. Each used one client, one-second query-log publication and the same
+one-million-event fixture. Session B reversed the order. All 32 requests
+returned 2,931 findings and 93,750 contributions, with byte-identical evidence
+for both versions on each source.
+
+| Source | Confirmed seconds, baseline → candidate (A) | Confirmed seconds, baseline → candidate (B) | Compressed spill, baseline → candidate |
+|---|---:|---:|---:|
+| Hot MergeTree | 3.400 → 3.265 | 3.319 → 3.278 | 19.1 → 14.4 MiB |
+| Direct Iceberg | 3.409 → 3.464 | 3.291 → 3.289 | 19.3 → 14.7 MiB |
+
+Each latency is the median of three measured requests after one warmup.
+Compressed spill fell on both tiers in both sessions. Direct Iceberg's median
+data SELECT was faster in both sessions, while its confirmed completion time
+moved by +1.6% and −0.1%. The full clock includes the wait for the terminal
+query-log record.
+
 ### Time to confirmed completion
 
 The runner waits for a matching terminal query-log record before accepting the
@@ -77,23 +98,23 @@ two CPUs and 4 GiB per server, on a shared host. [Completion protocol](../antaly
 
 ## Matched hot, Iceberg and Elasticsearch
 
-The current README comparison was rerun across all storage paths on 2026-11-27:
-Antalya **26.6.8.20004**, Elasticsearch **9.5.6**, pySigma **1.5.1**, ClickHouse
+The 2026-11-28 README comparison used Antalya **26.6.8.20004**, Elasticsearch **9.5.6**, pySigma **1.5.1**, ClickHouse
 backend **1.1.1**, Elasticsearch backend **2.1.1**, and PyArrow **20.0.0**.
 The [reproduction procedure](../experimental/sql-performance/README.md#matched-hot-iceberg-and-elasticsearch-comparison)
 uses a current release build of the converter and pinned service images.
 
 The [README comparison table](../README.md#performance-comparison) shows the range
 of session medians for each route. To compare routes within the same session, use
-the pairs below. The first value is the median for session A and the second is
-the median for session B, both in milliseconds.
+the pairs below, in milliseconds for session A / session B. RSigma generated
+a scalar `countIf` query for substring detection on all three storage paths.
+The control used a separate generated query for the matching event IDs.
 
 | Workload | RSigma hot (ClickHouse) | RSigma cold (Iceberg) | pySigma hot | pySigma ES\|QL | pySigma Lucene |
 |---|---:|---:|---:|---:|---:|
-| Substring detection | 29.27 / 30.81 | 54.76 / 67.71 | 57.57 / 56.90 | 41.78 / 57.17 | 14.57 / 19.92 |
-| Event count | 95.33 / 95.21 | 114.43 / 92.19 | unsupported | 139.89 / 110.34 | unsupported |
-| Distinct, exact | 100.59 / 79.10 | 109.36 / 79.58 | unsupported | unsupported | unsupported |
-| Distinct, approx | 114.64 / 96.13 | 118.71 / 128.04 | unsupported | 182.38 / 150.25 | unsupported |
+| Substring detection (count) | 38.20 / 40.02 | 65.26 / 60.33 | 66.24 / 60.16 | 61.36 / 52.78 | 18.89 / 18.87 |
+| Event count | 123.12 / 126.76 | 110.46 / 131.94 | unsupported | 182.34 / 213.33 | unsupported |
+| Distinct, exact | 104.19 / 117.02 | 125.27 / 124.05 | unsupported | unsupported | unsupported |
+| Distinct, approx | 114.13 / 111.66 | 124.33 / 124.42 | unsupported | 186.05 / 187.82 | unsupported |
 
 The cold Iceberg column uses direct snapshot reads. The same benchmark also measured the cost of
 [resolving the snapshot through the REST catalogue](#iceberg-catalogue-overhead) on each query.
@@ -153,25 +174,26 @@ through the runner.
 Both routes read the same snapshot. Routine rule runs and replay use the direct
 binding to its metadata JSON. The REST catalogue column measures a query by
 logical table name through `DataLakeCatalog`, including Antalya's per-query
-lookup. Values are median milliseconds for sessions A / B.
+lookup. Values are median milliseconds for sessions A / B. The added latency
+uses the unrounded medians.
 [Read path use cases and runner checks](iceberg-read-pin.md#choosing-a-read-path)
 
 | Workload | Direct snapshot read | REST catalogue | Added latency |
 |---|---:|---:|---:|
-| Substring detection | 54.76 / 67.71 | 91.70 / 81.31 | +36.94 / +13.60 |
-| Event count | 114.43 / 92.19 | 173.78 / 126.28 | +59.35 / +34.09 |
-| Distinct, exact | 109.36 / 79.58 | 135.83 / 106.30 | +26.47 / +26.72 |
-| Distinct, approx | 118.71 / 128.04 | 156.41 / 143.88 | +37.70 / +15.84 |
+| Substring detection (count) | 65.26 / 60.33 | 92.60 / 99.62 | +27.34 / +39.28 |
+| Event count | 110.46 / 131.94 | 167.70 / 183.91 | +57.24 / +51.96 |
+| Distinct, exact | 125.27 / 124.05 | 149.76 / 157.64 | +24.48 / +33.59 |
+| Distinct, approx | 124.33 / 124.42 | 147.35 / 143.73 | +23.02 / +19.31 |
 
-Every query read all four files and all four Parquet row groups. Direct reads
+Every Iceberg query read all four files and all four Parquet row groups. Direct reads
 issued four S3 GETs and four HEADs. The catalogue route added one REST lookup,
 one S3 GET and one S3 HEAD per query in both sessions. The latency difference
-includes all of that work. Iceberg reports 500,000 rows after filtering on the
-detection query, while hot reports 1,000,000 rows.
+includes all of that work. The scalar detection reported 1,000,000 rows read on
+hot and on both Iceberg paths, and 500,000 matches.
 
 ### Preparation, storage and interpretation
 
-Complete million-event fixture preparation takes **127.0 / 111.8 s**, including data
+Complete million-event fixture preparation takes **155.2 / 164.6 s**, including data
 generation, upload, Elasticsearch bulk indexing, Iceberg import, hot materialization
 and both consolidations. This is a combined preparation cost, not an ingestion
 throughput comparison between engines. Recorded storage counters, decimal MB:
@@ -180,13 +202,13 @@ throughput comparison between engines. Recorded storage counters, decimal MB:
 |---|---:|
 | Parquet data files, excluding Iceberg metadata | 1.86 / 1.86 |
 | MergeTree compressed data, excluding other server storage | 10.99 / 10.99 |
-| Elasticsearch primary index store | 35.46 / 35.35 |
+| Elasticsearch primary index store | 35.37 / 35.40 |
 
-Repeated patterns compress especially well; these counters describe different
-representations, not total deployment footprints. Direct Iceberg beats ES|QL for
-event count and approx distinct in both sessions; substring detection still
-favors ES|QL and Lucene. Explicit metadata binding removes the per-query engine
-catalogue lookup, while the catalog route retains that overhead.
+The eight repeated patterns compress well. Both sessions recorded lower latency
+on direct Iceberg than on ES|QL for event count and approximate distinct.
+ES|QL and Lucene each returned the substring count faster than direct Iceberg.
+The indexed and selective-access experiments keep their filters in `WHERE`
+so the engine can use them for pruning.
 
 The separate [paired layout qualification](../iceberg-optim.md#qualified-broad-scan-layout)
 measures **38–52% lower latency** against the original sixteen-file/128-group

@@ -1,0 +1,5 @@
+name: direct_count
+transformations:
+  - type: set_state
+    key: query_expression_template
+    val: SELECT countIf({query}) AS matches FROM {table}

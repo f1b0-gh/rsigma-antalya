@@ -444,6 +444,13 @@ SELECT *, {rule.title} AS sigma_title, {rule.id} AS sigma_id
 FROM {table} WHERE {query}
 ```
 
+For a full scan with one detection and a scalar match count,
+the [count pipeline](../tests/performance/detection-count.yml) renders
+`SELECT countIf({query}) AS matches FROM {table}`. From the repository root,
+pass `-p tests/performance/detection-count.yml` to `rsigma backend convert -t clickhouse`.
+Keep selective index or source-pruning predicates in `WHERE`. Use the ordinary
+event query when the consumer needs matching identities or payloads.
+
 Placeholders are expanded once, only from the original template. Braces inside
 inserted predicates, identifiers and metadata remain data. Put supported
 placeholders outside SQL quotes and comments; old forms such as `'{rule.title}'`

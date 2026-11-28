@@ -25,10 +25,25 @@ def bucket_micros(value):
     return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
 
 
+def detection_count(rows):
+    if len(rows) != 1 or not isinstance(rows[0], dict) or set(rows[0]) != {"matches"}:
+        raise ValueError("Expected one detection count")
+    value = rows[0]["matches"]
+    # FORMAT JSON may encode UInt64 as a decimal string.
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 20:
+        value = int(value)
+    if type(value) is not int or not 0 <= value < 2**64:
+        raise ValueError("Expected a UInt64 detection count")
+    return value
+
+
 def execute(services, case, route, compiled, identities=False):
     queries = compiled["queries"]
     if len(queries) != 1:
         raise ValueError("Benchmark requires one generated query per case")
+    direct_count = compiled.get("result_shape") == "detection_count"
+    if direct_count and (route != "rsigma_ch" or case.kind != "detection" or identities):
+        raise ValueError("Direct count requires an RSigma detection count")
     query = queries[0]
     metric = case.kind
     bucketed = case.kind != "detection" and case.window == "tumbling"
@@ -50,7 +65,8 @@ def execute(services, case, route, compiled, identities=False):
             if settings
             else ""
         )
-        sql = f"SELECT {columns} FROM ({query}){suffix}{settings_sql} FORMAT JSON"
+        select = query if direct_count else f"SELECT {columns} FROM ({query}){suffix}"
+        sql = f"{select}{settings_sql} FORMAT JSON"
         started = time.perf_counter_ns()
         body = json.loads(services.ch_query(sql))
         elapsed = time.perf_counter_ns() - started
@@ -65,7 +81,7 @@ def execute(services, case, route, compiled, identities=False):
         elif identities:
             value = [int(r["id"]) for r in rows]
         else:
-            value = int(rows[0]["matches"])
+            value = detection_count(rows)
         return value, {"wall_ns": elapsed, "engine": body.get("statistics", {})}
     if route == "pysigma_esql":
         if case.kind != "detection":

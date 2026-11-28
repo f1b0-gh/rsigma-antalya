@@ -64,6 +64,17 @@ sample must match its independent scaled count/group oracle. Conversion
 refusals, engine errors and semantic mismatches are recorded separately and
 excluded from speed comparisons; generated predicates are not repaired.
 
+RSigma generates a separate `countIf` query for detection counts using the
+[trusted pipeline](detection-count.yml). The eight-event control checks its
+scalar result alongside the matching IDs from the ordinary event query.
+`--no-direct-count` reproduces the wrapped-row profile. Conversion timings
+describe the ordinary query. The paired numeric comparison keeps its common
+row-query wrapper for prior converter binaries.
+
+The benchmark driver accepts an optional `pipelines` array of up to 16 trusted
+YAML strings, each at most 64 KiB. It applies them in ascending priority and
+preserves request order for ties.
+
 Default sizes are 10,000, 100,000 and 1,000,000 rows, with two query warmups and
 seven recorded samples, plus three conversion warmups and 25 conversion samples.
 Reports retain samples, median and nearest-rank p95 (the maximum with seven

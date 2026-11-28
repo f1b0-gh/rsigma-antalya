@@ -628,6 +628,7 @@ name = "rsigma-performance"
 version = "0.1.0"
 dependencies = [
  "rsigma-convert",
+ "rsigma-eval",
  "rsigma-parser",
  "serde",
  "serde_json",

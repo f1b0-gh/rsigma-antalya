@@ -36,6 +36,24 @@ class StorageComparisonTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compilation_request(CASES_BY_NAME['distinct'], 'default', 'x', 'unknown')
 
+    def test_generated_count_and_row_gate_share_the_bound_snapshot(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from common import CASES_BY_NAME
+        from run_storage_comparison import timed
+
+        route = {'tier': 'pin', 'engine': 'rsigma_ch', 'compiled': {'queries': ['row_query']},
+                 'count_query': {'queries': ['count_query'], 'result_shape': 'detection_count'}}
+        service = SimpleNamespace(last_query_id='checked', ch_query=Mock(side_effect=[
+            '{"data":[{"matches":4}]}', '{"data":[{"id":0},{"id":1},{"id":3},{"id":6}]}']))
+        count, sample = timed(service, CASES_BY_NAME['contains'], route, {'snapshot': 42})
+        self.assertEqual((count, sample['snapshot']), (4, 42))
+        self.assertEqual(service.ch_query.call_args.args, ('count_query FORMAT JSON',))
+        self.assertEqual(service.query_settings['iceberg_snapshot_id'], '42')
+        ids, _ = timed(service, CASES_BY_NAME['contains'], route, {'snapshot': 42}, identities=True)
+        self.assertEqual(ids, [0, 1, 3, 6])
+        self.assertIn('SELECT id FROM (row_query) ORDER BY id', service.ch_query.call_args.args[0])
+
     def test_exact_and_approximate_reference_contracts_are_separate(self):
         from storage_comparison import reference_contract
         self.assertTrue(reference_contract('contains', 'pysigma_lucene'))

@@ -58,9 +58,10 @@ def sql_for(binary, fixture, rows):
             sql += f'INSERT INTO hybrid SELECT {hot_names}, {representation} FROM amplified;\n'
             sql += f'CREATE VIEW security_hybrid AS SELECT {hybrid_projection} FROM hybrid;\n'
         query = subprocess.check_output([str(binary), 'backend', 'convert', '-t', 'clickhouse',
-                    '--without-pipeline', '-O', f'table=security_{model}', str(fixture / 'sudo.yml')], text=True, timeout=30)
+                    '-p', str(Path(__file__).resolve().parents[1] / 'performance/detection-count.yml'),
+                    '-O', f'table=security_{model}', str(fixture / 'sudo.yml')], text=True, timeout=30)
         query = query.strip().rstrip(';')
-        sql += f"SELECT '{model}' AS model, count() AS matches FROM ({query}) FORMAT JSONEachRow;\n"
+        sql += f"SELECT '{model}' AS model, matches FROM ({query}) FORMAT JSONEachRow;\n"
         sql += f"SELECT '{model}' AS model, count() AS rows, countIf(`linux.file` IS NULL) AS null_files, countIf(`event.outcome` = '') AS empty_outcomes FROM security_{model} FORMAT JSONEachRow;\n"
         sql += f"SELECT '{model}' AS plan_for FORMAT JSONEachRow;\nEXPLAIN indexes=1 SELECT count() FROM security_{model} WHERE `host.name` = 'db02-prod' AND `event.category` = 'file' FORMAT JSONEachRow;\n"
     sql += "SELECT table AS storage_model, sum(rows) AS rows, sum(data_compressed_bytes) AS compressed_bytes, sum(bytes_on_disk) AS disk_bytes FROM system.parts WHERE active AND table IN ('typed', 'json', 'hybrid') GROUP BY table FORMAT JSONEachRow;\n"

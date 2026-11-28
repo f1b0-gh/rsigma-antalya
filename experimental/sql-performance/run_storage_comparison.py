@@ -30,7 +30,7 @@ def snapshot_dependencies(output):
     paths += list((common.ROOT/'tests/performance').glob('*.toml'))
     paths += list((common.ROOT/'tests/performance').glob('*.lock'))
     paths += list((common.ROOT/'tests/performance/src').glob('*.rs'))
-    paths += [common.ROOT/'tests/performance/requirements.txt']
+    paths += [common.ROOT/'tests/performance/requirements.txt', common.ROOT/'tests/performance/detection-count.yml']
     paths += [common.ROOT/'rsigma-antalya-runner/scripts/iceberg_fixture.py',
               common.ROOT/'rust-toolchain.toml']
     paths += list((common.ROOT/'patches').rglob('*.patch'))
@@ -147,13 +147,15 @@ def prepare(services, ice, client, out, size, layout=LAYOUTS['baseline']):
             'elastic_storage': services.es_request('GET', '/rsigma-bench/_stats/store,docs,segments')}
 
 
-def route_queries(binary, workload, source):
+def route_queries(binary, workload, source, *, direct_count=True):
     case_name, mode = WORKLOADS[workload]
     case = CASES_BY_NAME[case_name]
     routes = {}
     for name, database, table in [('hot', 'default', 'events'), ('catalogue', 'exp_ice', 'logs.'+source['table']), ('pin', 'default', 'cold_pinned')]:
         routes[name] = {'engine': 'rsigma_ch', 'tier': name,
                        'compiled': compile_rsigma(binary, case, database, table, mode)}
+        if direct_count and case.kind == 'detection':
+            routes[name]['count_query'] = compile_rsigma(binary, case, database, table, mode, direct_count=True)
     refusals = {}
     for route in ('pysigma_ch', 'pysigma_esql', 'pysigma_lucene'):
         if not reference_contract(workload, route):
@@ -173,7 +175,8 @@ def timed(services, case, route, source, identities=False):
     snapshot = source['snapshot'] if route['tier'] in ('catalogue', 'pin') else None
     services.query_settings = {} if snapshot is None else dict(
         reader_settings(getattr(services, 'iceberg_reader_settings', {})), iceberg_snapshot_id=str(snapshot))
-    actual, sample = execute(services, case, route['engine'], route['compiled'], identities)
+    compiled = route['compiled'] if identities else route.get('count_query', route['compiled'])
+    actual, sample = execute(services, case, route['engine'], compiled, identities)
     sample.update(tier=route['tier'], snapshot=snapshot)
     if route['tier'] != 'elastic':
         sample['query_id'] = services.last_query_id
@@ -211,6 +214,7 @@ def run(args):
     report = {'complete': False, 'rows': args.rows, 'source_hashes': source_hashes,
               'dependency_hashes': snapshot_dependencies(args.output),
               'binary_sha256': hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+              'direct_count': args.direct_count,
               'layout': LAYOUTS[args.layout].record(), 'iceberg_reader_settings': reader_settings(dict(item.split('=', 1) for item in args.reader_setting)),
               'packages': {name: importlib.metadata.version(name) for name in ('pysigma', 'pysigma-backend-elasticsearch', 'pysigma-backend-clickhouse', 'pyarrow')},
               'scope': 'Matched generated query HTTP/JSON latency, full-span eight-pattern fixture; exact and approximate contracts separated. Host source checks/runner/triage/delivery excluded; local S3 and warm metadata/OS permitted.',
@@ -232,7 +236,7 @@ def run(args):
                         source = prepare(services, ice, client, out, size, LAYOUTS[args.layout])
                         record['source_'+str(size)] = source
                         for workload in WORKLOADS:
-                            case, routes, refusals = route_queries(args.binary, workload, source)
+                            case, routes, refusals = route_queries(args.binary, workload, source, direct_count=args.direct_count)
                             oracle = expected(case, size)
                             if size == 8:
                                 routes = admit_routes(services, case, workload, routes, source, oracle, refusals)
@@ -283,6 +287,8 @@ if __name__ == '__main__':
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--layout', choices=tuple(LAYOUTS), default='baseline')
+    parser.add_argument('--direct-count', action=argparse.BooleanOptionalAction, default=True,
+                        help='Generate scalar RSigma detection counts (use --no-direct-count for the wrapped-row baseline)')
     parser.add_argument('--reader-setting', action='append', default=[], metavar='NAME=VALUE')
     parser.add_argument('--rows', type=int, choices=(8192, 1000000), default=1000000)
     parser.add_argument('--sessions', type=int, choices=(1, 2), default=2)
