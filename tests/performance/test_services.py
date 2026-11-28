@@ -27,7 +27,11 @@ class Cleanup(unittest.TestCase):
                 with self.assertRaises(ServiceError):
                     service.__exit__(None, None, None)
             removals = [args for args in calls if "rm" in args]
-            self.assertEqual(len(removals), 3)
+            self.assertEqual(removals, [
+                ["docker", "rm", "-fv", service.prefix + "-es"],
+                ["docker", "rm", "-fv", service.prefix + "-ch"],
+                ["docker", "network", "rm", service.prefix],
+            ])
             self.assertEqual(
                 len(json.loads((Path(directory) / "cleanup.json").read_text())), 5
             )

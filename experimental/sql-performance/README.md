@@ -204,9 +204,19 @@ A separate control disables pruning and must return the same complete result.
 Read `ParquetReadRowGroups`, `ParquetPrunedRowGroups`, object-store bytes/requests
 and file metadata counters together. The reader can report post-filter
 `read_rows`, so identical row counts do not establish identical decoding work.
-Files are unpartitioned; this fixture does not qualify partition evolution,
-position/equality deletes or swarm execution. It preserves existing source
-integrity checks and does not infer a new production table layout.
+The pruning benchmark covers unpartitioned, append-only snapshots on a single
+server using the existing source integrity checks.
+
+The equality-delete regression runs the exported tumbling correlation and checks
+the surviving occurrence on a real Iceberg v2 snapshot. It uses the same Docker
+services and the Python 3.13 performance environment. Set `CURRENT_EXPORTER`
+to the executable printed by the Cargo command above.
+
+```sh
+uv pip install --python local/performance-venv/bin/python pyarrow==20.0.0 pyiceberg==0.10.0
+RSIGMA_ICEBERG_QUERY_EXPORTER="$CURRENT_EXPORTER" local/performance-venv/bin/python \
+  -m unittest discover -s experimental/sql-performance -p test_iceberg_equality_delete.py
+```
 
 A separate untimed control writes four Parquet row groups **without timestamp
 statistics**, verifies their footers, and compares old/current generated detection

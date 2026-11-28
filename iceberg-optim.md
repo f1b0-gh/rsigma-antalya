@@ -339,6 +339,25 @@ The tempting `singleValueOrNull` alternative is excluded: on the pinned engine,
 forced external aggregation changes valid single-value groups into NULL results.
 See [the engine reproduction](antalya-question.md#6-exact-single-value-state-after-external-aggregation).
 
+## Repeated scalar counts and tumbling windows
+
+On an immutable snapshot, exact per-file value frequencies can answer a scalar
+count over a bounded String field. The experiment admitted the authorized
+full snapshot and verified file identities, digest, schema, value coverage and
+absence of deletes. It applied the generated LSASS suffix predicate to the
+observed values with their exact frequencies. Fetching the index from S3 on
+every query reduced median latency 35–36% over 374 original process-access
+events from ten Scenar captures and 58–59% over 917,504 replicated events.
+Both paid back a backfill within 16 repeated queries in each of two sessions.
+Building for one query cost more than a scan in every cohort. This measurement
+covers scalar counts only. The runner still scans for individual findings
+and their contributing events.
+
+For the tumbling-window experiment, proving a snapshot fits one time bucket
+and precedes the cutoff left all 14 data files to read. Across ten qualifying
+Scenar cases, none reduced client latency by 10% in both sessions. The runner
+retains ordinary window SQL on these layouts.
+
 ## Reproduction entry points
 
 - [Runner-generated snapshot benchmark and missing-statistics control](experimental/sql-performance/README.md#runner-generated-iceberg-scans).

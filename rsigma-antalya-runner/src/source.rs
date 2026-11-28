@@ -1220,6 +1220,9 @@ pub(crate) fn prepare_scan_backend_with_output(
     for spec in &source.sources {
         if let SourceVersion::Iceberg { snapshot_id, .. } = spec.version {
             settings.insert("iceberg_snapshot_id".into(), snapshot_id.to_string());
+            // On Antalya 26.6.8.20004, PREWHERE movement can lose timestamp
+            // expressions when the selected Iceberg snapshot has equality deletes.
+            settings.insert("optimize_move_to_prewhere".into(), "0".into());
         }
     }
     let binding = Arc::new(source.binding_with_clock(window, None)?);
