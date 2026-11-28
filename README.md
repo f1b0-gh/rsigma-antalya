@@ -47,15 +47,17 @@ PostgreSQL-managed Sigma exceptions and documents the current integration limits
 ## Performance comparison
 
 Same **1 million events**, **4 GiB / 2 CPUs per query engine**. Query medians in
-**milliseconds, sessions A / B**, including HTTP/JSON. Iceberg scans four time-ordered
-files on local S3.
+**milliseconds, sessions A / B**, including HTTP/JSON.
 
-| Workload | RSigma hot | RSigma Iceberg | RSigma Iceberg catalog | pySigma hot | pySigma ES\|QL | pySigma Lucene |
-|---|---:|---:|---:|---:|---:|---:|
-| Substring detection | 29.27 / 30.81 | 54.76 / 67.71 | 91.70 / 81.31 | 57.57 / 56.90 | 41.78 / 57.17 | 14.57 / 19.92 |
-| Event count | 95.33 / 95.21 | 114.43 / 92.19 | 173.78 / 126.28 | — | 139.89 / 110.34 | — |
-| Distinct, exact | 100.59 / 79.10 | 109.36 / 79.58 | 135.83 / 106.30 | — | — | — |
-| Distinct, approx | 114.64 / 96.13 | 118.71 / 128.04 | 156.41 / 143.88 | — | 182.38 / 150.25 | — |
+| Workload | RSigma hot | RSigma Iceberg | pySigma hot | pySigma ES\|QL | pySigma Lucene |
+|---|---:|---:|---:|---:|---:|
+| Substring detection | 29.27 / 30.81 | 54.76 / 67.71 | 57.57 / 56.90 | 41.78 / 57.17 | 14.57 / 19.92 |
+| Event count | 95.33 / 95.21 | 114.43 / 92.19 | — | 139.89 / 110.34 | — |
+| Distinct, exact | 100.59 / 79.10 | 109.36 / 79.58 | — | — | — |
+| Distinct, approx | 114.64 / 96.13 | 118.71 / 128.04 | — | 182.38 / 150.25 | — |
+
+RSigma Iceberg uses a direct snapshot read for routine rule runs and replay. This
+benchmark reads four time-ordered files on local S3. [Iceberg read paths](docs/iceberg-read-pin.md#choosing-a-read-path)
 
 “—” means an unsupported output contract. See [methodology and limits](docs/performance.md).
 
