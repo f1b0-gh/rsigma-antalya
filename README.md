@@ -41,7 +41,7 @@ One million events. Ranges span two session medians in milliseconds. Distinct co
 | Distinct scan (1–2 values/group) | 24.58–29.50 / 29.97–30.35 | 28.39–28.83 / 29.33–30.25 | unsupported | unsupported / 56.17–58.21 | unsupported |
 | Distinct, hot projection (500,000 values in one group) | 24.78–27.34 / 11.20–13.62 | not measured | not measured | not measured | not measured |
 
-[Cross-engine results](https://github.com/f1b0-gh/socathlon/actions/runs/46278547884) · [Iceberg index results](https://github.com/f1b0-gh/socathlon/actions/runs/46278547707) · [Hot projection results](https://github.com/f1b0-gh/rsigma-antalya/actions/runs/46278455114) · [Methodology](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
+[Full results and CI runs](https://github.com/f1b0-gh/rsigma-antalya/pull/66) · [Methodology](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
 
 ## How it integrates
 
