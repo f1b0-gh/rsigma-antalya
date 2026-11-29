@@ -2,7 +2,27 @@
 
 ## Hosted README benchmarks
 
-The README combines the hosted substring comparison below, the million-event grouped event count, and the high-cardinality distinct comparison. The original distinct fixture, with 1–2 integers per group, remains a correctness control. [Event-count results and controls](https://github.com/f1b0-gh/rsigma-antalya/pull/66)
+The README compares five workloads on two independent GitHub-hosted machines. Each query engine had two CPUs and 4 GiB. Each host rotated the query order, ran two warmups and recorded twelve trials per route. The displayed range spans the two client medians in milliseconds, including HTTP and result decoding. Preparation and index builds are outside the timer. [Campaign and raw samples](https://github.com/f1b0-gh/socathlon/actions/runs/46290512796) · [Reproduce the matrix](https://github.com/f1b0-gh/socathlon/blob/81b1902e9b16d816bca567669b49eb260e6827f4/docs/search-comparison.md#complete-engine-comparison)
+
+- **Counts.** Hot and direct Iceberg each held the full million-event input. The mixed route read disjoint halves and aggregated across both tiers. The substring matched 500,000 events. Grouped event count returned 978 bucket/group/count tuples. For distinct counting, 500,000 selected integer values fell in one group. The scan and hot projection timings appear below.
+- **URL substring.** Each timed route returned the same 144 ordered occurrence/event-ID pairs from one million events. Mixed storage contributed 48 from hot and 96 from Iceberg. The indexed Iceberg route read three of eight files, retaining the file with Unicode matches and the file omitted from the index. Elasticsearch used a lowercase keyword. The timed pySigma ClickHouse query used a stored `lowerUTF8(url)` column (5,229,543 compressed bytes on each host). On the raw column its generated `ILIKE '%attack%'` found 96 occurrences and missed all 48 containing `ATTACK`.
+- **Regex.** The 49-hour fixture contains 13,009 source occurrences. Ten match, and nine events remain after deduplicating a hot/archive overlap. The generated routes all used `.*[0-9]+/v[12]/[0-9]+.*`. It matched the native RE2 oracle on this corpus. The original Sigma expression `\d+/v[12]/\d+` also passed on ClickHouse but returned zero hits through both pySigma Elasticsearch backends. The native mixed and Lucene controls are labelled separately in the README.
+
+The unsupported cells refer to the pinned pySigma backends and the requested output. The ClickHouse backend omits the time bucket from its grouped count and distinct results. The Lucene backend refuses correlation rules. ES|QL exposes approximate `COUNT_DISTINCT` for the distinct workload. [Backend admission rules](qualification/performance.md#workload-and-admission)
+
+| Access path | Exact (A / B, ms) | Approx (A / B, ms) | Approx count |
+|---|---:|---:|---:|
+| Hot scan | 33.57 / 33.94 | 32.97 / 32.81 | 500,412 |
+| Hot projection | 22.04 / 21.54 | 11.24 / 12.60 | 500,412 |
+| Direct Iceberg | 38.43 / 38.92 | 38.13 / 39.08 | 500,412 |
+| Hot + Iceberg | 42.92 / 43.61 | 41.98 / 44.44 | 500,412 |
+| Elasticsearch ES\|QL | unsupported | 29.33 / 31.95 | 503,015 |
+
+The handwritten single-tier regex controls took 6.44 / 6.85 ms on hot ClickHouse and 17.80 / 18.14 ms on direct Iceberg (session A / B).
+
+### Earlier hosted comparisons
+
+The earlier distinct campaign also measured the Iceberg REST catalogue. The smaller fixture with one or two values per group serves as a correctness control. [Event-count results and controls](https://github.com/f1b0-gh/rsigma-antalya/pull/66)
 
 For the distinct timings, the same Sigma rule selects 500,000 unique integer event IDs in one group and one time bucket across hot ClickHouse, direct Iceberg and Elasticsearch. Both sessions rotated the routes, ran two warmups and recorded seven timings per route. Each execution had to return the expected bucket and group. The exact count was 500,000. The approximate counts were 500,412 on Antalya (+0.0824%) and 503,015 on ES|QL (+0.603%). The hot scan read one million rows and the hot projection read eight. [Matched run and samples](https://github.com/f1b0-gh/rsigma-antalya/actions/runs/46280829023)
 
