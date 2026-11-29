@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import time
 from corpus import FIELDS, matches, templates, terms
+from corpus_batches import input_batches
 from scale_models import DEFAULT_IMAGE as IMAGE, execute_owned
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -72,12 +73,14 @@ def occurrence_queries(corpus, manifest, files):
 
 
 def qualify(dataset, output, image, *, mode='query', timeout_seconds=300, max_disk_bytes=8*GIB,
-            insert_block_rows=32768):
+            insert_block_rows=32768, insert_batch_rows=100000):
     import hashlib
     if mode not in MODES or not 30 <= timeout_seconds <= 3600 or not GIB <= max_disk_bytes <= 16*GIB:
         raise ValueError('Require a declared mode, timeout 30..3600 seconds and disk budget 1..16 GiB')
     if type(insert_block_rows) is not int or not 1000 <= insert_block_rows <= 1000000:
         raise ValueError('Require an insert block limit of 1000..1000000 rows')
+    if type(insert_batch_rows) is not int or not 0 <= insert_batch_rows <= 1000000:
+        raise ValueError('Require insertion request rows of 0 (single request) or 1..1000000')
     manifest = json.loads((dataset / 'manifest.json').read_text())
     with (dataset / 'events.ndjson').open('rb') as source:
         if hashlib.file_digest(source, 'sha256').hexdigest() != manifest['sha256']:
@@ -105,9 +108,11 @@ def qualify(dataset, output, image, *, mode='query', timeout_seconds=300, max_di
                     "AND engine='MaterializedView') AS installed_views FROM alerts FORMAT JSONEachRow;\n")
     report = {'classification': 'synthetic functional occurrence qualification', 'rows': manifest['rows'],
               'mode': mode, 'image_reference': image, 'rule_version': revision,
-              'performance_qualified': False, 'clocks': 'process includes Docker startup, ingestion and qualification queries',
+              'performance_qualified': False,
+              'clocks': 'process includes batch preparation, Docker startup, ingestion and qualification queries',
               'limits': {'cpus': 2, 'container_memory_bytes': 1536*1024**2,
                          'query_memory_bytes': GIB, 'insert_block_rows': insert_block_rows,
+                         'insertion_request_rows': insert_batch_rows,
                          'use_strict_insert_block_limits': True,
                          'disk_budget_bytes': max_disk_bytes, 'minimum_free_bytes': 4*GIB,
                          'timeout_seconds': timeout_seconds},
@@ -119,14 +124,20 @@ def qualify(dataset, output, image, *, mode='query', timeout_seconds=300, max_di
         columns = ', '.join('`' + field + '`' for field in fields)
         # INSERT SELECT otherwise treats the row target as a squashing minimum.
         # Bound transient predicate arrays in the MV without relaxing memory limits.
-        ingestion = (f"SET use_strict_insert_block_limits=1, max_insert_block_size={insert_block_rows}, "
-                     f"min_insert_block_size_rows={insert_block_rows}, min_insert_block_size_bytes=0;\n"
-                     f"INSERT INTO detect_ins ({columns}) SELECT {columns} FROM "
-                     f"file('/inputs/events.ndjson', 'JSONEachRow', '{structure}');\n")
-        (output / 'ingestion.sql').write_text(ingestion)
-        execute_owned(dataset, output, files['schema.sql'] + installation + ingestion + queries,
-                      image, max_disk_bytes, timeout_seconds, 4*GIB, report, stdout_name='results.ndjson',
-                      query_parameters={'tenant': 'tenant-a', 'wm': '2026-11-24 12:00:00', 'now': '2026-11-24 12:10:00'})
+        with input_batches(dataset, output / 'input-batches', manifest, insert_batch_rows,
+                           max_disk_bytes, 4*GIB, report,
+                           deadline=start + timeout_seconds) as (inputs, parts, copied_bytes):
+            ingestion = (f"SET use_strict_insert_block_limits=1, max_insert_block_size={insert_block_rows}, "
+                         f"min_insert_block_size_rows={insert_block_rows}, min_insert_block_size_bytes=0;\n")
+            ingestion += ''.join(f"INSERT INTO detect_ins ({columns}) SELECT {columns} FROM "
+                                 f"file('/inputs/{part}', 'JSONEachRow', '{structure}');\n" for part in parts)
+            (output / 'ingestion.sql').write_text(ingestion)
+            remaining = timeout_seconds - (time.monotonic() - start)
+            if remaining <= 0:
+                raise TimeoutError('Corpus preparation exhausted the qualification deadline')
+            execute_owned(inputs, output, files['schema.sql'] + installation + ingestion + queries,
+                          image, max_disk_bytes - copied_bytes, remaining, 4*GIB, report, stdout_name='results.ndjson',
+                          query_parameters={'tenant': 'tenant-a', 'wm': '2026-11-24 12:00:00', 'now': '2026-11-24 12:10:00'})
         observations = {}
         for line in (output / 'results.ndjson').read_text().splitlines():
             row = json.loads(line)
@@ -167,6 +178,8 @@ def qualify(dataset, output, image, *, mode='query', timeout_seconds=300, max_di
         report['error'] = repr(error)
         raise
     finally:
+        report['observed_peak_owned_bytes'] = (report.get('copied_input_bytes', 0)
+                                               + report.get('observed_peak_storage_bytes', 0))
         (output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     return report
 
@@ -180,7 +193,9 @@ if __name__ == '__main__':
     parser.add_argument('--timeout-seconds', type=int, default=300)
     parser.add_argument('--max-disk-bytes', type=int, default=8*GIB)
     parser.add_argument('--insert-block-rows', type=int, default=32768)
+    parser.add_argument('--insert-batch-rows', type=int, default=100000,
+                        help='rows per insertion request; 0 keeps one request for the entire source')
     args = parser.parse_args()
     qualify(args.dataset, args.output, args.image, mode=args.mode,
             timeout_seconds=args.timeout_seconds, max_disk_bytes=args.max_disk_bytes,
-            insert_block_rows=args.insert_block_rows)
+            insert_block_rows=args.insert_block_rows, insert_batch_rows=args.insert_batch_rows)

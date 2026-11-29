@@ -20,11 +20,23 @@ Its 303,000-row regression covers the previously failing ingestion path without
 raising memory limits or removing rules. The full 4M bundled-MV run also retained
 all 6,561,060 expected alerts with exact occurrence attribution and rule versions.
 
-The 263 individual MVs passed the finite controls but exceeded the same memory
-cap during the 4M insert, even with strict 32,768-row blocks. A separate control
-setting `min_insert_block_size_rows=0` also failed. That alternative has no
-successful full-scale receipt in this resource profile; disabling insertion
-squashing alone is not a demonstrated fix.
+The 263 individual MVs exceeded the same memory cap during a single 4M-row
+insertion, even with strict 32,768-row blocks. Disabling insertion squashing,
+lowering the MV-specific threshold, and disabling parallel input parsing did not
+establish a successful single-request profile.
+
+Splitting the same byte-identical input into forty 100,000-row insertion requests
+passed the full occurrence oracle with all 263 MVs and the same resource limits.
+All 6,561,060 expected streaming alerts retained the correct rule versions and
+attribution; the full and scheduled query checks also passed. The qualifier now
+defaults to these request boundaries, independently of its 32,768-row block cap.
+Use `--insert-batch-rows=0` to retain the single-request failure witness.
+
+A diagnostic readback after the failed insertion found committed source rows
+and alerts from only some rules. A memory refusal does not roll back the whole
+insertion. Recovery must reconcile occurrence and rule identities against the
+retained input before claiming complete evaluation; source or alert totals alone
+cannot establish it.
 
 These are fixture resource profiles, not universal batch sizes or throughput
 results. Other payloads, rule sets and concurrent work require their own memory
