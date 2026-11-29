@@ -31,7 +31,7 @@ rsigma backend convert rsigma-data/examples/rule.yml -t clickhouse
 
 ## Performance comparison
 
-SOCathlon on one million events. Ranges show the two session medians in milliseconds. Index gains are relative to the same Iceberg scan without the index.
+Median query times in milliseconds on one million events. Ranges span two sessions. Iceberg index gains use the same scan without the index as the baseline.
 
 | Workload | Rsigma hot (clickhouse) | Rsigma cold (iceberg) | pySigma hot | pySigma ES\|QL | pySigma Lucene |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -39,10 +39,12 @@ SOCathlon on one million events. Ranges show the two session medians in millisec
 | Selective `host` substring (144 events) | not measured | 27.79–29.60 with index (37–40% faster) | not measured | not measured | not measured |
 | Selective `url` substring (144 events) | not measured | 29.15–30.49 with index (36–43% faster) | not measured | not measured | not measured |
 | Event count | 28.34–28.63 | 31.65–31.85 | unsupported | 57.67–65.92 | unsupported |
-| Distinct, exact | 24.05–24.12 | 29.46–30.17 | unsupported | unsupported | unsupported |
-| Distinct, approx | 29.59–29.66 | 27.58–30.82 | unsupported | 55.53–57.59 | unsupported |
+| Distinct, exact (scan, 1–2 values/group) | 24.05–24.12 | 29.46–30.17 | unsupported | unsupported | unsupported |
+| Distinct, approx (scan, 1–2 values/group) | 29.59–29.66 | 27.58–30.82 | unsupported | 55.53–57.59 | unsupported |
+| Distinct, hot projection (1–2 values/group) | 8.54 exact · 8.48 approx | not measured | not measured | not measured | not measured |
+| Distinct, hot projection (500,000 values/group) | 24.36 exact · 11.62 approx | not measured | not measured | not measured | not measured |
 
-[Cross-engine results](https://github.com/f1b0-gh/socathlon/actions/runs/46235492377) · [Iceberg index results](https://github.com/f1b0-gh/socathlon/actions/runs/46246420986) · [Methodology and local measurements](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
+[SOCathlon cross-engine results](https://github.com/f1b0-gh/socathlon/actions/runs/46235492377) · [Hot projection results](https://github.com/f1b0-gh/rsigma-antalya/actions/runs/46276447800) · [Iceberg index results](https://github.com/f1b0-gh/socathlon/actions/runs/46246420986) · [Methodology](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
 
 ## How it integrates
 
