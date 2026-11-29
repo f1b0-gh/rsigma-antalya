@@ -60,6 +60,14 @@ and estimator. The matched storage fixture has at most two selected values
 per group. Its ES|QL `COUNT_DISTINCT` route uses HyperLogLog++ and qualifies only
 for the approximate comparison. [Matched results](performance.md#matched-hot-iceberg-and-elasticsearch)
 
+The cross-engine benchmark runs exact and approx scans in separate blocks. A
+dedicated hot scan alternated the modes on the same million rows. With one or
+two integers per group, exact keeps at most two values and approx hashes the
+inputs into a small array. The approx median was 0.05 ms slower in one session
+and 0.46 ms slower in the other. With 500,000 distinct integers in one group,
+approx saved about 4.8 ms in both sessions on the same full scan.
+[Session results](https://github.com/f1b0-gh/rsigma-antalya/pull/66) · [ClickHouse aggregate](https://clickhouse.com/docs/reference/functions/aggregate-functions/uniqCombined64)
+
 ### Aggregate projections on hot tables
 
 For a single-source tumbling `value_count` without contribution evidence, a qualified non-null integer or Bool field can use a MergeTree aggregate projection. The result is a bucket, grouping key and distinct count. The host creates the projection on its hot table. Keep the columns used by the detection, the time filter and the grouping in the projection, and include the aggregate for each distinct mode the host serves.
