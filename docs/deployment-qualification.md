@@ -97,7 +97,14 @@ Generate amplified inputs without loading the population into memory:
 # The 300 supplied SQL predicates, with 303 witness/control templates.
 python3 tests/historical/corpus.py --rows 4000000 --output local/corpus-4m
 python3 tests/historical/qualify_corpus.py --dataset local/corpus-4m \
-  --output local/corpus-4m-execution
+  --output local/corpus-4m-execution --timeout-seconds 1800
+
+# Independently ingest through each MV alternative. The individual variant
+# exceeded this memory profile at 4M; retain its failed receipt.
+python3 tests/historical/qualify_corpus.py --dataset local/corpus-4m \
+  --mode mv-bundle --output local/corpus-4m-mv-bundle --timeout-seconds 1800
+python3 tests/historical/qualify_corpus.py --dataset local/corpus-4m \
+  --mode mv-individual --output local/corpus-4m-mv-individual --timeout-seconds 1800
 
 # Separate sudoers/model scaling input; requires sufficient free disk.
 python3 tests/historical/generate.py --rows 50000000 --output local/sudo-50m
@@ -117,14 +124,34 @@ tenant and timestamps, including inputs with no expected detection. For each
 returned occurrence it checks the exact rule array and original identity/context.
 An exact bitmap and the independent expected cardinality reject missing or
 duplicated identities; all 300 per-rule counts are checked in the same queries.
-This audits query outputs, not downstream delivery or materialized-view ingestion.
-The existing [corpus engine tests](../scripts/clickhouse-corpus/README.md#tests)
-separately exercise both materialized-view alternatives and replay on finite inputs.
+The default `query` mode audits query outputs. `mv-bundle` and `mv-individual`
+install one bundled MV or 263 individual MVs before ingestion and apply the
+streaming occurrence checks to stored alerts through the `FINAL` read view.
+They also check the installed view count and every stored alert's rule version.
+The full and scheduled reference queries still run in each mode. These checks
+do not establish downstream delivery; the separate
+[corpus engine tests](../scripts/clickhouse-corpus/README.md#tests) exercise replay
+on finite inputs.
+
+Each mode uses a fresh database, two CPUs, 1,536 MiB container memory, a 1 GiB
+query memory limit and strict 32,768-row insert blocks. `--insert-block-rows`
+sets the block limit. Larger blocks can exhaust memory while the bundled MV
+constructs its per-rule arrays; the 100,000-row profile exceeded the 1 GiB cap.
+The qualifier polls storage
+once per second against an 8 GiB default disk budget and a 4 GiB free-space
+reserve, and removes its container and database on exit. Sampling can miss
+transient overshoot. `--max-disk-bytes` and `--timeout-seconds` set the bounds;
+the default timeout is 300 seconds. Reports retain the executed SQL, input and
+occurrence checks and resource limits. Process durations include startup,
+ingestion and verification and are not admitted performance measurements.
 
 The Docker controls are skipped by default. With an existing owned scratch
-directory, explicitly run the unchanged case and five corruptions that preserve
+directory, explicitly run all three modes and five query corruptions that preserve
 rule counts: duplicate IDs, a missing negative input, out-of-range IDs, swapped
-rule attribution and a null tenant. Each corruption must be refused.
+rule attribution and a null tenant. Two further controls corrupt the stored MV
+rule version or swap stored event attribution. Each corruption must be refused.
+A 303,000-row bundled-MV case also exercises multiple insertion blocks within
+the same memory envelope.
 
 ```sh
 RSIGMA_CORPUS_DOCKER_TESTS=1 \

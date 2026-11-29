@@ -108,7 +108,8 @@ def cleanup_profile(process, name, storage):
         raise ExceptionGroup('Owned scale cleanup failed', errors)
 
 
-def execute_owned(fixture, output, sql, image, disk_budget, timeout, minimum_free, report, stdout_name='stdout.ndjson'):
+def execute_owned(fixture, output, sql, image, disk_budget, timeout, minimum_free, report,
+                  stdout_name='stdout.ndjson', *, query_parameters=None):
     payload = sql.encode()
     (output / 'queries.sql').write_bytes(payload)
     report['query_sha256'] = hashlib.sha256(payload).hexdigest()
@@ -121,6 +122,9 @@ def execute_owned(fixture, output, sql, image, disk_budget, timeout, minimum_fre
                '--mount', f'type=bind,src={storage.resolve()},dst=/work', '--entrypoint=clickhouse', image,
                'local', '--path=/work/db', '--multiquery', '--max_threads=2', '--max_memory_usage=1073741824',
                '--max_insert_block_size=100000', '--min_insert_block_size_rows=100000', '--min_insert_block_size_bytes=0']
+    if query_parameters:
+        command.extend(f'--param_{key}={value}' for key, value in sorted(query_parameters.items()))
+        report['query_parameters'] = dict(query_parameters)
     report['container_name'] = name
     started = time.monotonic()
     process = None
