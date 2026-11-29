@@ -164,6 +164,23 @@ returns success. The [standalone provider witness](../experimental/promise-recov
 injects `WalError::Fenced` during writer cleanup and observes both results.
 The Promise adapter can retain only the errors its provider returns.
 
+## BENCHMARK-JSON-001: full-population verification memory limit
+
+**Component:** the original native-JSON layout qualification on Antalya 26.6.8.20004.
+
+After inserting 50M rows, the exhaustive identity/field/decision query exceeds
+its 1 GiB memory cap. Insertion completion does not establish that every stored
+event can be verified or evaluated; the detection queries were not reached.
+
+The small-process default reduces the requested two threads to one. At 1M rows,
+the plan then uses 31 ordered readers through Concat. Setting
+`max_threads_min_free_memory_per_thread=536870912` after ingestion selects two
+pooled readers and preserves every oracle under the same total memory cap.
+This passes 101 and 1M rows; the 50M failure has not yet been retested with that
+setting. It is a qualification candidate, not a production default or a proven
+large-volume fix. The per-thread threshold uses available process memory;
+it does not raise the query limit. See the [qualification matrix](test-completeness.md).
+
 ## BENCHMARK-DDL-001: nullable text index in the original fixture
 
 **Component:** the typed and hybrid table definitions in the original benchmark.
@@ -173,7 +190,9 @@ On Antalya 26.6.8.20004, both definitions are refused because `idx_file` places
 nullable source field. Use a separate non-nullable lowercase column for the
 qualified ASCII predicate. A 101-row check preserves the original schema types
 and matching identities after materializing this column and its index on loaded
-tables. Large-volume backfill cost and the original latency comparison remain
+tables. The corrected typed layout also passes complete checks before and after
+materialization at 50M rows. Ordinary merges run during that backfill, so its cost
+is not isolated. Original hybrid backfill and the latency comparison remain
 unqualified. See [shadow-column scope](optimizations.md#shadow-column-pruning).
 
 ## Qualification and accounting

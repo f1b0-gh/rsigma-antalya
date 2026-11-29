@@ -153,6 +153,16 @@ checks all four mutations completed. All three layouts retain the 101 identities
 index has physical bytes and appears in each typed layout's plan. This finite
 check does not establish large-volume backfill cost or pruning.
 
+The corrected original typed schema also passes at 50 million rows. Full identity,
+field, null/empty and rule-decision checks pass before and after both materialization
+mutations. The shadow column is physically stored for every row. The rare suffix
+still returns 84 matches and reads 65,212 rows; the common prefix and complete rule
+still read all 50 million. Initial insertion leaves 1,526 parts; ordinary merges
+run during materialization and leave one part. Mutation clocks and storage changes
+therefore include compaction and do not isolate index-building cost. The fixture
+uses one date and one category, so it establishes no partition pruning or benefit
+from a selective category predicate. Original hybrid backfill remains unqualified.
+
 These are correctness and physical-read observations, not admitted latency
 measurements. The large string-layout run uses explicitly unmerged parts. The original 50-iteration comparison
 remains open. Source SQL, complete plans and receipts are retained locally; this
