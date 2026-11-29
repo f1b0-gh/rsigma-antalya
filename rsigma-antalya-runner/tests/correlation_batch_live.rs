@@ -21,6 +21,12 @@ use std::{io::Read, time::Duration};
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[cfg(feature = "iceberg-wildcard")]
+    #[error(transparent)]
+    Puffin(#[from] libwildcard::puffin::Error),
+    #[cfg(feature = "iceberg-wildcard")]
+    #[error(transparent)]
+    Parse(#[from] rsigma_parser::SigmaParserError),
     #[error(transparent)]
     Integer(#[from] std::num::ParseIntError),
     #[error(transparent)]

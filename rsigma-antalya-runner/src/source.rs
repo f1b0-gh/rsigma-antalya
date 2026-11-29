@@ -31,6 +31,8 @@ mod planning_tests;
 mod registry;
 mod restore;
 mod selection;
+#[cfg(feature = "iceberg-wildcard")]
+mod wildcard;
 
 #[derive(thiserror::Error)]
 pub enum SourceError {
@@ -426,6 +428,9 @@ pub struct SourceManifest {
     #[serde(skip)]
     identity_proof: Option<Arc<identity::SnapshotIdentityProof>>,
     #[serde(skip)]
+    #[cfg(feature = "iceberg-wildcard")]
+    wildcard_index: Option<Arc<crate::wildcard::AuthenticatedFileIndex>>,
+    #[serde(skip)]
     restored_clock: Option<CorrelationClock>,
     #[serde(skip)]
     clock_fallback: TimestampFallback,
@@ -619,6 +624,8 @@ impl SourceManifest {
             swarm: None,
             lease: None,
             identity_proof: None,
+            #[cfg(feature = "iceberg-wildcard")]
+            wildcard_index: None,
             restored_clock: None,
             clock_fallback: TimestampFallback::default(),
         })
@@ -886,6 +893,7 @@ impl SourceManifest {
         &self,
         backend: &ClickHouseBackend,
         identity_proof: Option<&identity::SnapshotIdentityProof>,
+        file_guard: Option<&str>,
     ) -> Result<String, SourceError> {
         let payload = backend.json_string_field.as_deref();
         let clock_fields = backend
@@ -994,7 +1002,16 @@ impl SourceManifest {
                     quote_ident(&self.timestamp)?
                 )
             };
-            branches.push(format!("SELECT {} FROM {relation} WHERE toString({}) = {{rsigma_tenant:String}}{time_filter}{}",projected.join(", "),quote_ident(&self.tenant_field)?, self.selection_predicate()?));
+            let mut branch = format!(
+                "SELECT {} FROM {relation} WHERE toString({}) = {{rsigma_tenant:String}}{time_filter}{}",
+                projected.join(", "),
+                quote_ident(&self.tenant_field)?,
+                self.selection_predicate()?
+            );
+            if let Some(guard) = file_guard {
+                write!(&mut branch, " AND ({guard})")?;
+            }
+            branches.push(branch);
         }
         // Normalize physical carriers per source, then decode their shared
         // contract once. Deduplication must still compare canonical documents,
@@ -1356,12 +1373,23 @@ pub(crate) fn prepare_scan_backend_with_output(
             None,
         )?;
     }
-    let clock_prefix = source.prefix(&backend, proof.map(Arc::as_ref))?;
+    let clock_prefix = source.prefix(&backend, proof.map(Arc::as_ref), None)?;
+    #[cfg(feature = "iceberg-wildcard")]
+    let wildcard = if let Some(proof) = proof
+        && let Some((predicate, guard)) = source.wildcard_guard(collection)
+    {
+        Some((
+            predicate,
+            source.prefix(&backend, Some(proof), Some(&guard))?,
+        ))
+    } else {
+        None
+    };
     let prefix = if backend.timestamp_clock.is_some() {
         let mut physical = backend.clone();
         physical.timestamp_clock = None;
         physical.timestamp_clock_column = None;
-        source.prefix(&physical, None)?
+        source.prefix(&physical, None, None)?
     } else {
         clock_prefix.clone()
     };
@@ -1412,6 +1440,23 @@ pub(crate) fn prepare_scan_backend_with_output(
             &clock_prefix
         } else {
             &prefix
+        };
+        #[cfg(feature = "iceberg-wildcard")]
+        let prefix = if let Some((predicate, guarded)) = &wildcard
+            && draft
+                .sql
+                .strip_prefix("SELECT * FROM __rsigma_input WHERE ")
+                == Some(predicate)
+            && guarded
+                .len()
+                .saturating_add(draft.sql.len())
+                .saturating_add(suffix.len())
+                <= crate::effective_query_limit(&draft.settings, limits.max_query_bytes)?
+                    .min(limits.max_total_sql_bytes.saturating_sub(total))
+        {
+            guarded
+        } else {
+            prefix
         };
         let size = prefix
             .len()

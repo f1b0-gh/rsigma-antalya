@@ -2216,6 +2216,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libwildcard"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01989e151d678cfa25346979153e0afdcd53e89dc7bf2b65e16f5772475c623f"
+dependencies = [
+ "idna",
+ "lz4_flex",
+ "regex",
+ "regex-automata",
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "zstd 0.14.4",
+]
+
+[[package]]
 name = "libyaml-rs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4145,6 +4163,7 @@ dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
+ "libwildcard",
  "lo-appkey",
  "lo-gnap-client",
  "lo-gnap-core",
@@ -4154,6 +4173,7 @@ dependencies = [
  "rsigma-convert",
  "rsigma-data",
  "rsigma-eval",
+ "rsigma-ir",
  "rsigma-parser",
  "rustls",
  "serde",

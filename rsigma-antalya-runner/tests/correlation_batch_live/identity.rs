@@ -16,6 +16,9 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "iceberg-wildcard")]
+mod wildcard;
+
 const READER: &str = "team_dmz";
 const MAIN: &str = "correlation_bench";
 const IDENTICAL: &str = "identity_identical";
@@ -174,21 +177,26 @@ impl Table {
         };
         // Host journal and immutable data/DDL fence both precede remote dispatch.
         let receipt = prepared.recovery_receipt();
-        let retained = std::path::PathBuf::from(std::env::var("RSIGMA_IDENTITY_RETENTION")?);
-        let dir = retained.parent().ok_or(Error::Fixture)?;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(format!("{}.json", receipt.query_id())))?;
-        serde_json::to_writer(
-            &file,
-            &json!({"query_id":receipt.query_id(),"marker":receipt.marker(),
-            "endpoint":receipt.endpoint(),"principal":receipt.principal(),"log_since":receipt.log_since()}),
-        )?;
-        file.sync_all()?;
-        std::fs::File::open(dir)?.sync_all()?;
+        journal(receipt)?;
         Ok(prepared.issue().await?)
     }
+}
+
+fn journal(receipt: &antalya_rs::RecoveryReceipt) -> Result<(), Error> {
+    let retained = std::path::PathBuf::from(std::env::var("RSIGMA_IDENTITY_RETENTION")?);
+    let dir = retained.parent().ok_or(Error::Fixture)?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(format!("{}.json", receipt.query_id())))?;
+    serde_json::to_writer(
+        &file,
+        &json!({"query_id":receipt.query_id(),"marker":receipt.marker(),
+        "endpoint":receipt.endpoint(),"principal":receipt.principal(),"log_since":receipt.log_since()}),
+    )?;
+    file.sync_all()?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 fn batch(
@@ -219,6 +227,25 @@ struct Reader {
     client: AntalyaClient,
     endpoint: Endpoint,
     config: Config,
+}
+
+fn clients() -> Result<(AntalyaClient, Reader), Error> {
+    let endpoint = Endpoint::parse(&std::env::var("ANTALYA_TEST_URL")?)?;
+    let config = |token| -> Result<Config, Error> {
+        Ok(Config::new(
+            endpoint.clone(),
+            Credentials::bearer(&std::env::var(token)?)?,
+        )
+        .timeout(Duration::from_secs(60)))
+    };
+    let issuer = AntalyaClient::new(config("ANTALYA_TEST_TOKEN")?)?;
+    let config = config("ANTALYA_TEST_DMZ_TOKEN")?;
+    let reader_ctx = Reader {
+        client: AntalyaClient::new(config.clone())?,
+        endpoint: endpoint.clone(),
+        config,
+    };
+    Ok((issuer, reader_ctx))
 }
 
 struct Sample {
@@ -446,21 +473,8 @@ async fn verified_snapshot_identity() -> Result<(), Error> {
         std::fs::File::open(std::env::var("RSIGMA_IDENTITY_RETENTION")?)?.take(262145),
     )?;
     let main = Table::bind(&retention, MAIN)?;
-    let endpoint = Endpoint::parse(&std::env::var("ANTALYA_TEST_URL")?)?;
-    let config = |token| -> Result<Config, Error> {
-        Ok(Config::new(
-            endpoint.clone(),
-            Credentials::bearer(&std::env::var(token)?)?,
-        )
-        .timeout(Duration::from_secs(60)))
-    };
-    let issuer = AntalyaClient::new(config("ANTALYA_TEST_TOKEN")?)?;
-    let config = config("ANTALYA_TEST_DMZ_TOKEN")?;
-    let reader_ctx = Reader {
-        client: AntalyaClient::new(config.clone())?,
-        endpoint: endpoint.clone(),
-        config,
-    };
+    let (issuer, reader_ctx) = clients()?;
+    let endpoint = reader_ctx.endpoint.clone();
     let start = Instant::now();
     let proof = Arc::new(
         main.issue(&issuer, &endpoint, &grant())
