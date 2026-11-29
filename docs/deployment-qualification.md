@@ -99,8 +99,7 @@ python3 tests/historical/corpus.py --rows 4000000 --output local/corpus-4m
 python3 tests/historical/qualify_corpus.py --dataset local/corpus-4m \
   --output local/corpus-4m-execution --timeout-seconds 1800
 
-# Independently ingest through each MV alternative. The individual variant
-# exceeded this memory profile at 4M; retain its failed receipt.
+# Independently ingest through each MV alternative in 100,000-row requests.
 python3 tests/historical/qualify_corpus.py --dataset local/corpus-4m \
   --mode mv-bundle --output local/corpus-4m-mv-bundle --timeout-seconds 1800
 python3 tests/historical/qualify_corpus.py --dataset local/corpus-4m \
@@ -137,19 +136,35 @@ Each mode uses a fresh database, two CPUs, 1,536 MiB container memory, a 1 GiB
 query memory limit and strict 32,768-row insert blocks. `--insert-block-rows`
 sets the block limit. Larger blocks can exhaust memory while the bundled MV
 constructs its per-rule arrays; the 100,000-row profile exceeded the 1 GiB cap.
-The qualifier polls storage
-once per second against an 8 GiB default disk budget and a 4 GiB free-space
-reserve, and removes its container and database on exit. Sampling can miss
-transient overshoot. `--max-disk-bytes` and `--timeout-seconds` set the bounds;
-the default timeout is 300 seconds. Reports retain the executed SQL, input and
-occurrence checks and resource limits. Process durations include startup,
-ingestion and verification and are not admitted performance measurements.
+Separately, `--insert-batch-rows` bounds each insertion request to 100,000 input
+rows by default; `0` retains the original single-request profile. The qualifier
+copies the source into byte-preserving parts and checks their combined SHA-256
+and row count against the input manifest before executing SQL. Reports retain
+each part's hash, row count and byte size. This changes request boundaries, not
+the input population, predicates or occurrence checks.
+At most 1,000 requests are admitted per run to bound the file inventory and SQL
+script; smaller batches that would exceed this count are refused before copying.
+
+The additional input copies count against the 8 GiB default disk budget. The
+qualifier checks free space while preparing parts, then polls database storage
+once per second while preserving a 4 GiB free-space reserve. Sampling can miss
+transient overshoot. It removes its container, database and owned input parts on
+exit; if container cleanup fails, it retains the parts and reports their path.
+`--max-disk-bytes` and `--timeout-seconds` set the bounds; the default timeout is
+300 seconds. Preparation checks the deadline every 1,024 rows and deducts its
+elapsed time from the execution allowance; these checks cannot interrupt a
+blocked filesystem operation.
+Reports retain the executed SQL, input and occurrence checks and resource limits.
+Process durations include batch preparation, startup, ingestion and verification
+and are not admitted performance measurements. Compare strategies with the same
+request profile; a successful batched run does not qualify single-request latency.
 
 The Docker controls are skipped by default. With an existing owned scratch
 directory, explicitly run all three modes and five query corruptions that preserve
 rule counts: duplicate IDs, a missing negative input, out-of-range IDs, swapped
 rule attribution and a null tenant. Two further controls corrupt the stored MV
 rule version or swap stored event attribution. Each corruption must be refused.
+The positive controls split the input across two requests in each mode.
 A 303,000-row bundled-MV case also exercises multiple insertion blocks within
 the same memory envelope.
 

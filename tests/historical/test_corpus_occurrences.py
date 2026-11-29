@@ -27,8 +27,9 @@ class OccurrenceTests(unittest.TestCase):
             raise AssertionError('The swapped templates must have different rule assignments')
 
     def test_unchanged_occurrences_pass(self):
-        report = qualify(self.dataset, self.root / 'unchanged', IMAGE)
+        report = qualify(self.dataset, self.root / 'unchanged', IMAGE, insert_batch_rows=303)
         self.assertEqual(report['status'], 'passed')
+        self.assertEqual([part['rows'] for part in report['insertion_batches']], [303, 303])
 
     def refuse_mutation(self, name, replace, **options):
         run = qualify_corpus.execute_owned
@@ -77,8 +78,9 @@ class OccurrenceTests(unittest.TestCase):
     def test_both_materialized_installations_emit_exact_occurrences(self):
         for mode, views in [('mv-bundle', 1), ('mv-individual', 263)]:
             with self.subTest(mode=mode):
-                report = qualify(self.dataset, self.root / mode, IMAGE, mode=mode)
+                report = qualify(self.dataset, self.root / mode, IMAGE, mode=mode, insert_batch_rows=303)
                 self.assertEqual(report['status'], 'passed')
+                self.assertEqual([part['rows'] for part in report['insertion_batches']], [303, 303])
                 self.assertEqual(report['materialized_view_checks']['installed_views'], views)
                 self.assertEqual(report['materialized_view_checks']['alerts'], report['matches_by_route']['hot'])
 
@@ -89,7 +91,8 @@ class OccurrenceTests(unittest.TestCase):
     def test_materialized_bundle_handles_multiple_insert_blocks(self):
         dataset = self.root / 'multiple-blocks-input'
         generate(dataset, 303000)
-        report = qualify(dataset, self.root / 'multiple-blocks-output', IMAGE, mode='mv-bundle')
+        report = qualify(dataset, self.root / 'multiple-blocks-output', IMAGE, mode='mv-bundle',
+                         insert_batch_rows=0)
         self.assertEqual(report['observed_input_rows'], 303000)
 
     def test_swapped_stored_attribution_with_identical_counts_is_refused(self):
