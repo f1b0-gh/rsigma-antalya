@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Cargo version updates need the upstream and sibling crates used during a build.
+  - package-ecosystem: uv
+    directory: /tests/performance
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      pysigma:
+        patterns:
+          - "pysigma*"
