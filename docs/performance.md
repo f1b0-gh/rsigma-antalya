@@ -1,5 +1,19 @@
 # Performance comparison
 
+## Hosted README benchmarks
+
+The README uses the million-event SOCathlon runs for substring detection, indexed URL search and event count. The original distinct fixture, with 1–2 integers per group, remains a correctness control. [SOCathlon results and controls](https://github.com/f1b0-gh/rsigma-antalya/pull/66)
+
+For the distinct timings, the same Sigma rule selects 500,000 unique integer event IDs in one group and one time bucket across hot ClickHouse, direct Iceberg and Elasticsearch. Both sessions rotated the routes, ran two warmups and recorded seven timings per route. Each execution had to return the expected bucket and group. The exact count was 500,000. The approximate counts were 500,412 on Antalya (+0.0824%) and 503,015 on ES|QL (+0.603%). The hot scan read one million rows and the hot projection read eight. [Matched run and samples](https://github.com/f1b0-gh/rsigma-antalya/actions/runs/46280829023)
+
+| Access path | Exact (A / B, ms) | Approx (A / B, ms) | Approx count |
+| --- | ---: | ---: | ---: |
+| Hot scan | 53.81 / 44.83 | 47.58 / 46.90 | 500,412 |
+| Hot projection | 28.83 / 29.72 | 14.76 / 14.68 | 500,412 |
+| Direct Iceberg | 55.64 / 53.98 | 51.88 / 54.26 | 500,412 |
+| Iceberg catalogue | 69.27 / 63.88 | 62.60 / 63.81 | 500,412 |
+| Elasticsearch ES\|QL | unsupported | 48.29 / 45.68 | 503,015 |
+
 ## Matched hot, Iceberg and Elasticsearch
 
 The local campaign on 2026-11-28 compared generated queries on one million events.
