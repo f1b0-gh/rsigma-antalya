@@ -10,3 +10,7 @@ updates:
       pysigma:
         patterns:
           - "pysigma*"
+    ignore:
+      # Revisit when the Elasticsearch backend supports pySigma 2.
+      - dependency-name: pysigma
+        update-types: ["version-update:semver-major"]
