@@ -25,9 +25,15 @@ share a scan with complete contributions. [Snapshot eligibility](iceberg-read-pi
 
 ## Distinct cardinality policy
 
-Approximate counting (`distinct_mode=hll`) is the default for `value_count`. ClickHouse
-`uniqCombined64(17)` uses an array, hash table and then HyperLogLog with 64-bit
-hashes. `distinct_mode=exact` selects `uniqExact`. Ordinary event counts and
+Approximate counting (`distinct_mode=hll`) is the default for `value_count`.
+On Antalya 26.6.8.20004, `uniqCombined64(17)` stores up to 16 distinct 64-bit
+hashes per group in an array. The 17th distinct hash moves the state to a hash
+table. Once the table holds 4,096 distinct hashes, the next insertion switches
+to HyperLogLog, even for a duplicate. These thresholds describe the aggregate
+state. The latency crossover depends on the workload.
+[Aggregate parameters](https://github.com/Altinity/ClickHouse/blob/bc7f520bc366fac69d3ff7323fecc35197a9b2c6/src/AggregateFunctions/AggregateFunctionUniqCombined.h#L56-L70) · [State transitions](https://github.com/Altinity/ClickHouse/blob/bc7f520bc366fac69d3ff7323fecc35197a9b2c6/src/Common/CombinedCardinalityEstimator.h#L86-L115)
+
+`distinct_mode=exact` selects `uniqExact`. Ordinary event counts and
 temporal rule-identity counts stay exact. Both modes apply the same key
 normalization, NULL handling, windows and input limits. Per-trigger and chained
 outputs recompute distinct values over the current replay queue. [ClickHouse aggregate](https://clickhouse.com/docs/reference/functions/aggregate-functions/uniqCombined64)
@@ -56,17 +62,14 @@ keys and buckets after two warmups and five rotating samples per route.
 
 For one million unique values, tracked query memory fell from 48.55 MB to
 4.26 MB and user CPU from 317 to 253 ms. Error depends on data, representation
-and estimator. The matched storage fixture has at most two selected values
+and estimator. The earlier local storage comparison used at most two selected values
 per group. Its ES|QL `COUNT_DISTINCT` route uses HyperLogLog++ and qualifies only
 for the approximate comparison. [Matched results](performance.md#matched-hot-iceberg-and-elasticsearch)
 
-The cross-engine benchmark runs exact and approx scans in separate blocks. A
-dedicated hot scan alternated the modes on the same million rows. With one or
-two integers per group, exact keeps at most two values and approx hashes the
-inputs into a small array. The approx median was 0.05 ms slower in one session
-and 0.46 ms slower in the other. With 500,000 distinct integers in one group,
-approx saved about 4.8 ms in both sessions on the same full scan.
-[Session results](https://github.com/f1b0-gh/rsigma-antalya/pull/66) · [ClickHouse aggregate](https://clickhouse.com/docs/reference/functions/aggregate-functions/uniqCombined64)
+The 1–2-value fixture checks small-group correctness. Both modes return the
+same counts. In the alternating hot scan control, the approx median was
+0.05 ms slower in one session and 0.46 ms slower in the other.
+[Small-group controls](https://github.com/f1b0-gh/rsigma-antalya/pull/66)
 
 ### Aggregate projections on hot tables
 
@@ -84,7 +87,7 @@ ALTER TABLE events ADD PROJECTION p_distinct
 ALTER TABLE events MATERIALIZE PROJECTION p_distinct;
 ```
 
-New inserts maintain the projection. Materialization builds it for existing parts. Check `system.query_log.projections` and `read_rows` for the generated query with `optimize_use_projections=1`. The benefit depends on repetition of the full projection key, including the timestamp. A high-resolution event stream with few repeated keys can read almost as many rows as the base table. The published cross-engine benchmark measures ordinary scans with projections disabled. [ClickHouse projections](https://clickhouse.com/docs/data-modeling/projections)
+New inserts maintain the projection. Materialization builds it for existing parts. Check `system.query_log.projections` and `read_rows` for the generated query with `optimize_use_projections=1`. The benefit depends on repetition of the full projection key, including the timestamp. A high-resolution event stream with few repeated keys can read almost as many rows as the base table. The benchmark disables projections for scan timings and verifies the selected projection for projected timings. [ClickHouse projections](https://clickhouse.com/docs/data-modeling/projections)
 
 ## What the measurements establish
 

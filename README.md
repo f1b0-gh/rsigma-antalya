@@ -38,10 +38,10 @@ One million events. Ranges span two session medians in milliseconds.
 | Substring count (500,000 matches) | 12.49–12.98 | 17.24–19.01 | 23.08–26.86 | 15.27–15.72 | 5.42–6.45 |
 | Indexed URL substring (144 matches) | not measured | 35.74–37.24 (44–45% below full scan) | not measured | not measured | not measured |
 | Event count by group | 27.21–27.59 | 29.48–30.54 | unsupported | 53.10–58.62 | unsupported |
-| Distinct scan (1–2 values/group) | exact 24.58–29.50 · approx 29.97–30.35 | exact 28.39–28.83 · approx 29.33–30.25 | unsupported | exact unsupported · approx 56.17–58.21 | unsupported |
-| Distinct, hot projection (500,000 values in one group) | exact 24.78–27.34 · approx 11.20–13.62 | not measured | not measured | not measured | not measured |
+| Distinct scan (500,000 values in one group) | exact 44.83–53.81 · approx 46.90–47.58 | exact 53.98–55.64 · approx 51.88–54.26 | unsupported | exact unsupported · approx 45.68–48.29 | unsupported |
+| Distinct, hot projection (500,000 values in one group) | exact 28.83–29.72 · approx 14.68–14.76 | not measured | not measured | not measured | not measured |
 
-[Full results and CI runs](https://github.com/f1b0-gh/rsigma-antalya/pull/66) · [Methodology](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
+[Full results and CI runs](docs/performance.md#hosted-readme-benchmarks) · [Methodology](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
 
 ## How it integrates
 
