@@ -166,19 +166,22 @@ The Promise adapter can retain only the errors its provider returns.
 
 ## BENCHMARK-JSON-001: full-population verification memory limit
 
-**Component:** the original native-JSON layout qualification on Antalya 26.6.8.20004.
+**Component:** the original native-JSON and hybrid layout qualifications on Antalya
+26.6.8.20004.
 
-After inserting 50M rows, the exhaustive identity/field/decision query exceeds
-its 1 GiB memory cap. Insertion completion does not establish that every stored
-event can be verified or evaluated; the detection queries were not reached.
+After inserting 50M rows, both exhaustive identity/field/decision queries exceed
+the 1 GiB memory cap while using `ReadPoolInOrder`. Insertion completion does
+not establish that every stored event can be verified or evaluated; the detection queries were not reached.
 
 The small-process default reduces the requested two threads to one. At 1M rows,
 the plan then uses 31 ordered readers through Concat. Setting
 `max_threads_min_free_memory_per_thread=536870912` after ingestion selects two
 pooled readers and preserves every oracle under the same total memory cap.
-This passes 101 and 1M rows; the 50M failure has not yet been retested with that
-setting. It is a qualification candidate, not a production default or a proven
-large-volume fix. The per-thread threshold uses available process memory;
+Both layouts pass 101 and 1M rows with this setting. The hybrid pilot also
+verifies post-load shadow materialization and unchanged decisions. Completed
+50M results are still missing for this reader configuration; it remains a
+qualification candidate rather than a production default or a proven large-volume
+fix. The per-thread threshold uses available process memory;
 it does not raise the query limit. See the [qualification matrix](test-completeness.md).
 
 ## BENCHMARK-DDL-001: nullable text index in the original fixture
