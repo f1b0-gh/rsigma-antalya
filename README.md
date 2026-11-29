@@ -31,20 +31,17 @@ rsigma backend convert rsigma-data/examples/rule.yml -t clickhouse
 
 ## Performance comparison
 
-Median query times in milliseconds on one million events. Ranges span two sessions. Iceberg index gains use the same scan without the index as the baseline.
+One million events. Ranges span two session medians in milliseconds. Distinct counts show exact / approx.
 
 | Workload | Rsigma hot (clickhouse) | Rsigma cold (iceberg) | pySigma hot | pySigma ES\|QL | pySigma Lucene |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Substring detection (count) | 12.80–12.88 | 16.63–19.74 | 16.95–23.02 | 14.20–16.09 | 5.31–6.08 |
-| Selective `host` substring (144 events) | not measured | 27.79–29.60 with index (37–40% faster) | not measured | not measured | not measured |
-| Selective `url` substring (144 events) | not measured | 29.15–30.49 with index (36–43% faster) | not measured | not measured | not measured |
-| Event count | 28.34–28.63 | 31.65–31.85 | unsupported | 57.67–65.92 | unsupported |
-| Distinct, exact (scan, 1–2 values/group) | 24.05–24.12 | 29.46–30.17 | unsupported | unsupported | unsupported |
-| Distinct, approx (scan, 1–2 values/group) | 29.59–29.66 | 27.58–30.82 | unsupported | 55.53–57.59 | unsupported |
-| Distinct, hot projection (1–2 values/group) | 8.54 exact · 8.48 approx | not measured | not measured | not measured | not measured |
-| Distinct, hot projection (500,000 values/group) | 24.36 exact · 11.62 approx | not measured | not measured | not measured | not measured |
+| Substring count (500,000 matches) | 12.49–12.98 | 17.24–19.01 | 23.08–26.86 | 15.27–15.72 | 5.42–6.45 |
+| Indexed URL substring (144 matches) | not measured | 35.74–37.24 (44–45% below full scan) | not measured | not measured | not measured |
+| Event count by group | 27.21–27.59 | 29.48–30.54 | unsupported | 53.10–58.62 | unsupported |
+| Distinct scan (1–2 values/group) | 24.58–29.50 / 29.97–30.35 | 28.39–28.83 / 29.33–30.25 | unsupported | unsupported / 56.17–58.21 | unsupported |
+| Distinct, hot projection (500,000 values in one group) | 24.78–27.34 / 11.20–13.62 | not measured | not measured | not measured | not measured |
 
-[SOCathlon cross-engine results](https://github.com/f1b0-gh/socathlon/actions/runs/46235492377) · [Hot projection results](https://github.com/f1b0-gh/rsigma-antalya/actions/runs/46276447800) · [Iceberg index results](https://github.com/f1b0-gh/socathlon/actions/runs/46246420986) · [Methodology](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
+[Cross-engine results](https://github.com/f1b0-gh/socathlon/actions/runs/46278547884) · [Iceberg index results](https://github.com/f1b0-gh/socathlon/actions/runs/46278547707) · [Hot projection results](https://github.com/f1b0-gh/rsigma-antalya/actions/runs/46278455114) · [Methodology](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
 
 ## How it integrates
 
