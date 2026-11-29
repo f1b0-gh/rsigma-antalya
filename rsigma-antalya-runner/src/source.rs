@@ -23,8 +23,11 @@ use std::{
 
 pub mod ecspect;
 pub mod hot;
+pub mod identity;
 mod mapping;
 mod metadata;
+#[cfg(test)]
+mod planning_tests;
 mod registry;
 mod restore;
 mod selection;
@@ -421,6 +424,8 @@ pub struct SourceManifest {
     #[serde(skip_serializing_if = "Option::is_none")]
     row_selection: Option<selection::RowSelection>,
     #[serde(skip)]
+    identity_proof: Option<Arc<identity::SnapshotIdentityProof>>,
+    #[serde(skip)]
     restored_clock: Option<CorrelationClock>,
     #[serde(skip)]
     clock_fallback: TimestampFallback,
@@ -514,6 +519,7 @@ impl SourceManifest {
             write!(&mut id, "{byte:02x}")?;
         }
         Ok(SourceBinding {
+            identity_proof: None,
             manifest,
             id,
             tenant: source.tenant.clone(),
@@ -612,10 +618,71 @@ impl SourceManifest {
             row_selection: None,
             swarm: None,
             lease: None,
+            identity_proof: None,
             restored_clock: None,
             clock_fallback: TimestampFallback::default(),
         })
     }
+    /// Opt in to the direct source plan before submitting drafts for approval.
+    /// A proof for a different source, read pin or reader leaves planning
+    /// canonical. Authorization and transport failures during the fresh checks
+    /// are returned to the host. Restoring a manifest requires a fresh opt-in.
+    pub async fn with_checked_identity(
+        mut self,
+        proof: Arc<identity::SnapshotIdentityProof>,
+        client: &antalya_rs::AntalyaClient,
+        endpoint: &antalya_rs::Endpoint,
+        authorization: &antalya_rs::AuthorizationContext,
+        catalogs: &crate::catalog::Catalogs,
+    ) -> Result<Self, SourceError> {
+        self.identity_proof = None;
+        if proof.matches_source(&self, endpoint, &authorization.expected_principal, catalogs) {
+            match self
+                .validate_identity_source(
+                    client,
+                    endpoint,
+                    authorization,
+                    catalogs,
+                    SourceCheck::Proven(&proof),
+                )
+                .await
+            {
+                Ok(()) => self.identity_proof = Some(proof),
+                Err(
+                    SourceError::ChangedSource
+                    | SourceError::Catalog(
+                        crate::catalog::CatalogError::ReadPin
+                        | crate::catalog::CatalogError::TableChanged
+                        | crate::catalog::CatalogError::SnapshotUnavailable,
+                    ),
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(self)
+    }
+
+    async fn validate_identity_source(
+        &self,
+        client: &antalya_rs::AntalyaClient,
+        endpoint: &antalya_rs::Endpoint,
+        grant: &antalya_rs::AuthorizationContext,
+        catalogs: &crate::catalog::Catalogs,
+        check: SourceCheck<'_>,
+    ) -> Result<(), SourceError> {
+        let manifest = serde_json::to_value(self)?;
+        validate_manifest(
+            &manifest,
+            client,
+            endpoint,
+            &grant.receipt_id,
+            &grant.expected_principal,
+            Some(catalogs),
+            check,
+        )
+        .await
+    }
+
     /// Freeze an explicit object-storage swarm route with this source manifest.
     /// Cluster membership, worker grants and identical engine builds remain
     /// host deployment obligations. Hot MergeTree scans stay on the initiator.
@@ -815,7 +882,11 @@ impl SourceManifest {
             .map_err(|e| SourceError::Projection(Box::new(e)))?;
         Ok(Some(format!("({sql})")))
     }
-    fn prefix(&self, backend: &ClickHouseBackend) -> Result<String, SourceError> {
+    fn prefix(
+        &self,
+        backend: &ClickHouseBackend,
+        identity_proof: Option<&identity::SnapshotIdentityProof>,
+    ) -> Result<String, SourceError> {
         let payload = backend.json_string_field.as_deref();
         let clock_fields = backend
             .timestamp_clock
@@ -968,6 +1039,9 @@ impl SourceManifest {
         } else {
             raw
         };
+        if identity_proof.is_some() {
+            return Ok(format!("WITH __rsigma_input AS ({raw}) SELECT * FROM ("));
+        }
         let id = quote_ident(&self.event_id)?;
         // Two distinct canonical values suffice to reject a conflicting identity.
         // One bounded exact set also supplies the accepted row. Restrict this to
@@ -1029,6 +1103,7 @@ impl SourceManifest {
     }
 }
 pub(crate) struct SourceBinding {
+    pub(crate) identity_proof: Option<Arc<identity::SnapshotIdentityProof>>,
     pub(crate) manifest: Value,
     pub(crate) id: String,
     pub(crate) tenant: String,
@@ -1237,7 +1312,22 @@ pub(crate) fn prepare_scan_backend_with_output(
             settings.insert("optimize_move_to_prewhere".into(), "0".into());
         }
     }
-    let binding = Arc::new(source.binding_with_clock(window, None)?);
+    // Qualification and extracted clocks can add throwing expressions to the
+    // projected row. Keep their canonical evaluation before rule predicates.
+    let proof = source.identity_proof.as_ref().filter(|proof| {
+        backend.timestamp_clock.is_none()
+            && !backend.canonical_field_refs
+            && backend.json_field.is_none()
+            && backend.json_string_field.is_none()
+            && backend.tagged_json.is_none()
+            && backend.keyword_fields.is_none()
+            && backend.state_fields.is_empty()
+            && backend.correlation_event_field.is_none()
+            && proof.matches_manifest(source)
+    });
+    let mut binding = source.binding_with_clock(window, None)?;
+    binding.identity_proof = proof.cloned();
+    let binding = Arc::new(binding);
     let clock_binding = match &backend.timestamp_clock {
         Some(clock) => Arc::new(source.binding_with_clock(window, Some(clock))?),
         None => Arc::clone(&binding),
@@ -1266,12 +1356,12 @@ pub(crate) fn prepare_scan_backend_with_output(
             None,
         )?;
     }
-    let clock_prefix = source.prefix(&backend)?;
+    let clock_prefix = source.prefix(&backend, proof.map(Arc::as_ref))?;
     let prefix = if backend.timestamp_clock.is_some() {
         let mut physical = backend.clone();
         physical.timestamp_clock = None;
         physical.timestamp_clock_column = None;
-        source.prefix(&physical)?
+        source.prefix(&physical, None)?
     } else {
         clock_prefix.clone()
     };
@@ -1398,6 +1488,14 @@ pub(crate) fn prepare_scan_backend_with_output(
 }
 
 impl SourceBinding {
+    pub(crate) fn shares_identity_proof(&self, other: &Self) -> bool {
+        match (&self.identity_proof, &other.identity_proof) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
     /// Bounded metadata observations under the same reviewed destination and
     /// principal. The host still must retain immutable snapshots until the run
     /// ends; this check is not a transaction spanning subsequent data reads.
@@ -1409,17 +1507,31 @@ impl SourceBinding {
         principal: &str,
         catalogs: Option<&crate::catalog::Catalogs>,
     ) -> Result<(), SourceError> {
+        if let Some(proof) = &self.identity_proof
+            && !proof.matches_authority(endpoint, principal)
+        {
+            return Err(SourceError::ChangedSource);
+        }
         validate_manifest(
-            &self.manifest,
+            self.manifest.get("source").ok_or(SourceError::Schema)?,
             client,
             endpoint,
             receipt,
             principal,
             catalogs,
-            false,
+            self.identity_proof
+                .as_deref()
+                .map_or(SourceCheck::Frozen, SourceCheck::Proven),
         )
         .await
     }
+}
+
+enum SourceCheck<'a> {
+    LiveHot,
+    Frozen,
+    Issuing(&'a crate::catalog::read_pin::ReadPin),
+    Proven(&'a identity::SnapshotIdentityProof),
 }
 
 async fn validate_manifest(
@@ -1429,13 +1541,12 @@ async fn validate_manifest(
     receipt: &str,
     principal: &str,
     catalogs: Option<&crate::catalog::Catalogs>,
-    live_input: bool,
+    check: SourceCheck<'_>,
 ) -> Result<(), SourceError> {
     use antalya_rs::{AuthorizationContext, AuthorizedRequest, Format, Outcome, Query};
     use arrow_array::{Array, StringArray};
     let sources = manifest
-        .get("source")
-        .and_then(|s| s.get("sources"))
+        .get("sources")
         .and_then(Value::as_array)
         .ok_or(SourceError::Schema)?;
     for source in sources {
@@ -1457,27 +1568,40 @@ async fn validate_manifest(
             .get("table_uuid")
             .and_then(Value::as_str)
             .ok_or(SourceError::Schema)?;
-        if !hot {
-            let catalog = catalogs.ok_or(crate::catalog::CatalogError::MissingBinding)?;
-            catalog
-                .verify_source(
-                    database,
-                    table,
-                    uuid::Uuid::parse_str(expected_id)
-                        .map_err(crate::catalog::CatalogError::Uuid)?,
-                    version
-                        .get("snapshot_id")
-                        .and_then(Value::as_i64)
-                        .ok_or(SourceError::Schema)?,
-                )
-                .await?;
-        }
         let pin = if hot {
             None
         } else {
-            catalogs
-                .ok_or(crate::catalog::CatalogError::MissingBinding)?
-                .read_pin(database, table)?
+            let catalog = catalogs.ok_or(crate::catalog::CatalogError::MissingBinding)?;
+            let pin = catalog.read_pin(database, table)?;
+            match check {
+                SourceCheck::Issuing(observed) => {
+                    // The issuer just validated the catalog observation and inventories.
+                    // Check the physical table under the same pin before the full scan.
+                    if pin != Some(observed) {
+                        return Err(SourceError::ChangedSource);
+                    }
+                }
+                SourceCheck::Proven(proof) => {
+                    if !proof.current_snapshot(catalog).await? {
+                        return Err(SourceError::ChangedSource);
+                    }
+                }
+                SourceCheck::Frozen | SourceCheck::LiveHot => {
+                    catalog
+                        .verify_source(
+                            database,
+                            table,
+                            uuid::Uuid::parse_str(expected_id)
+                                .map_err(crate::catalog::CatalogError::Uuid)?,
+                            version
+                                .get("snapshot_id")
+                                .and_then(Value::as_i64)
+                                .ok_or(SourceError::Schema)?,
+                        )
+                        .await?;
+                }
+            }
+            pin
         };
         let physical = hot || pin.is_some();
         // A pinned IcebergS3 table is physical: verify its UUID, exact engine
@@ -1589,7 +1713,7 @@ async fn validate_manifest(
                 {
                     if identity != Some(expected_id)
                         || engine != Some("MergeTree")
-                        || (!live_input && ttl != Some("0"))
+                        || (!matches!(check, SourceCheck::LiveHot) && ttl != Some("0"))
                     {
                         return Err(SourceError::ChangedSource);
                     }

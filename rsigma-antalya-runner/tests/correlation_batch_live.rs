@@ -2,6 +2,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 #[path = "correlation_batch_live/benchmark.rs"]
 mod benchmark;
+#[path = "correlation_batch_live/identity.rs"]
+mod identity;
 use antalya_rs::{
     AntalyaClient, AuthorizationContext, AuthorizedRequest, Config, Credentials, Endpoint, Format,
     Query,
@@ -47,6 +49,10 @@ enum Error {
     Run(#[from] rsigma_antalya_runner::execution::RunError),
     #[error(transparent)]
     Output(#[from] rsigma_antalya_runner::output::OutputError),
+    #[error("fixture host command exited with {0}")]
+    Host(std::process::ExitStatus),
+    #[error(transparent)]
+    Utf8(#[from] std::string::FromUtf8Error),
     #[error("invalid native batch fixture")]
     Fixture,
 }

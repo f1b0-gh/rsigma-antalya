@@ -122,6 +122,7 @@ fn compatible(a: &PreparedSelect, b: &PreparedSelect) -> bool {
     eligible(b)
         && same_deployment
         && a.registry == b.registry
+        && sa.shares_identity_proof(sb)
         && sa.id == sb.id
         && sa.manifest == sb.manifest
         && sa.window == sb.window

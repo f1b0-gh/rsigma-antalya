@@ -11,9 +11,9 @@ use uuid::Uuid;
 
 const MAX_PIN: usize = 8192;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReadPin(Record);
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     version: u8,
@@ -132,6 +132,9 @@ impl ReadPin {
     }
     pub fn table_location(&self) -> &str {
         &self.0.location
+    }
+    pub(crate) fn metadata_location(&self) -> &str {
+        &self.0.metadata_location
     }
     pub fn table_uuid(&self) -> Uuid {
         self.0.physical_uuid

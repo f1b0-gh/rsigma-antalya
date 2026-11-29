@@ -175,7 +175,8 @@ impl PreparedDetectionBatch {
                 (Some(a), Some(b)) => a.tenant == b.tenant && a.stream == b.stream,
                 _ => false,
             };
-            if current.id != source.id
+            if !current.shares_identity_proof(source)
+                || current.id != source.id
                 || current.manifest != source.manifest
                 || current.window != source.window
                 || current.tenant != source.tenant

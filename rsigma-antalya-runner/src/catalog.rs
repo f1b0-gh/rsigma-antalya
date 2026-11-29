@@ -183,7 +183,7 @@ impl Catalogs {
         table: &str,
         uuid: uuid::Uuid,
     ) -> Result<Option<i64>, CatalogError> {
-        let bytes = self.observe(self.target(database, table)?).await?;
+        let bytes = self.observe_table(database, table).await?;
         read_head(&bytes, uuid)
     }
     /// Prepare from a fresh authenticated observation. This performs one GET;
@@ -196,8 +196,22 @@ impl Catalogs {
         uuid: uuid::Uuid,
         snapshot: i64,
     ) -> Result<read_pin::ReadPin, CatalogError> {
-        let bytes = self.observe(self.target(database, table)?).await?;
+        let bytes = self.observe_table(database, table).await?;
         read_pin::ReadPin::from_observation(database, table, collection, &bytes, uuid, snapshot)
+    }
+    pub(crate) async fn observe_table(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<Vec<u8>, CatalogError> {
+        self.observe(self.target(database, table)?).await
+    }
+    pub(crate) fn observation_url(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Result<&str, CatalogError> {
+        Ok(self.target(database, table)?.url.as_str())
     }
     pub(crate) fn read_pin(
         &self,
@@ -367,7 +381,7 @@ fn check_metadata(metadata: &Metadata, uuid: uuid::Uuid) -> Result<(), CatalogEr
     }
     Ok(())
 }
-fn read_head(bytes: &[u8], uuid: uuid::Uuid) -> Result<Option<i64>, CatalogError> {
+pub(crate) fn read_head(bytes: &[u8], uuid: uuid::Uuid) -> Result<Option<i64>, CatalogError> {
     let metadata = decode_metadata(bytes)?;
     check_metadata(&metadata, uuid)?;
     match metadata.current {

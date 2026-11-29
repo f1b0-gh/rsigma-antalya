@@ -1,7 +1,9 @@
 //! Physical hot-copy operations; LO owns intent, dispatch, recovery and retention.
 //! A plan is neither an acquisition proof nor permission to replay a command.
 use super::ecspect::{Projection, ProjectionBinding, ProjectionError};
-use super::{ScanWindow, SourceError, SourceSpec, SourceVersion, identifier, validate_manifest};
+use super::{
+    ScanWindow, SourceCheck, SourceError, SourceSpec, SourceVersion, identifier, validate_manifest,
+};
 use crate::deployment::{Deployment, DeploymentError};
 use antalya_rs::{
     AntalyaClient, AuthorizationContext, AuthorizedRequest, Endpoint, Format, PreparedCommand,
@@ -412,7 +414,7 @@ impl HotCopyPlan {
             &self.table,
             self.saved.copy_uuid,
         )?;
-        self.validate_spec(client, &grant, &spec, false).await?;
+        self.validate_spec(client, &grant, &spec).await?;
         Ok(client
             .prepare_authorized_command(AuthorizedRequest::new(
                 Query::new(self.release_sql()?, self.release_query_id())?
@@ -522,16 +524,16 @@ impl HotCopyPlan {
         let columns: std::collections::BTreeMap<_, _> =
             input.columns.iter().map(|(n, t)| (n, t)).collect();
         validate_manifest(
-            &serde_json::json!({"source":{"sources":[{
+            &serde_json::json!({"sources":[{
                 "database":input.database,"table":input.table,"columns":columns,
                 "version":SourceVersion::SealedHot { table_uuid:input.table_uuid }
-            }]}}),
+            }]}),
             client,
             &endpoint,
             &grant.receipt_id,
             &grant.expected_principal,
             None,
-            true,
+            SourceCheck::LiveHot,
         )
         .await?;
         Ok(client
@@ -577,7 +579,7 @@ impl HotCopyPlan {
             &self.table,
             self.saved.copy_uuid,
         )?;
-        self.validate_spec(client, grant, &spec, false).await?;
+        self.validate_spec(client, grant, &spec).await?;
         Ok(spec)
     }
     async fn validate_spec(
@@ -585,16 +587,15 @@ impl HotCopyPlan {
         client: &AntalyaClient,
         grant: &AuthorizationContext,
         spec: &SourceSpec,
-        live: bool,
     ) -> Result<(), HotCopyError> {
         validate_manifest(
-            &serde_json::json!({"source":{"sources":[spec]}}),
+            &serde_json::json!({"sources":[spec]}),
             client,
             &Endpoint::parse(&self.saved.endpoint)?,
             &grant.receipt_id,
             &grant.expected_principal,
             None,
-            live,
+            SourceCheck::Frozen,
         )
         .await?;
         Ok(())

@@ -46,6 +46,8 @@ pub enum Error {
     MissingEventIdentity,
     #[error("stable rule identity is required")]
     MissingRuleIdentity,
+    #[error("snapshot identity proof does not cover the authorized reader")]
+    SnapshotIdentityAuthority,
     #[error("conflicting query settings")]
     SettingConflict,
     #[error("invalid client request")]
@@ -264,6 +266,14 @@ impl PreparedSelect {
         authorization: AuthorizationContext,
     ) -> Result<ApprovedSelect, Error> {
         self.validate_registry()?;
+        if let Some(proof) = self
+            .source
+            .as_ref()
+            .and_then(|source| source.identity_proof.as_ref())
+            && !proof.matches_authority(&endpoint, &authorization.expected_principal)
+        {
+            return Err(Error::SnapshotIdentityAuthority);
+        }
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         fn field(hash: &mut Sha256, value: &[u8]) -> Result<(), Error> {

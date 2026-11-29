@@ -82,6 +82,40 @@ independent metadata objects and snapshots. Old/new/old reads return exactly
 result and all checked source-object hashes. The restriction observed for
 schema-copy DDL is therefore not a concurrent-pin restriction.
 
+## Reusing event-ID validation
+
+By default, each scan groups rows by event ID so identical events count once and
+conflicting copies raise an error. A host that runs several rule bundles over
+one immutable direct snapshot can pay for an exact uniqueness check once and
+let eligible scans skip that grouping.
+
+1. Implement `source::identity::ProtectedSnapshot` for a storage guard. Bind it
+   to the exact `ReadPin`. Read the manifest list and manifests, verify that the
+   snapshot has only data files, and sum the live files' record counts. Protect
+   the metadata JSON, manifest list, manifests, data files, read alias and named
+   collection from replacement or deletion for as long as a remote read can
+   still run. This includes cancellation, loss of the client and process restart.
+2. Call `SnapshotIdentityProof::prepare` with the source, authenticated Antalya
+   client, endpoint, issuer authorization, intended reader principal, catalogue
+   and guard. The runner checks the catalogue head, schema and delete totals.
+   Journal the returned check's `recovery_receipt()` with the guard before
+   calling `issue()`. That call counts all visible rows, invalid IDs and exact
+   distinct IDs on the pin and waits for confirmed query completion.
+   A proof requires the manifest count to match the complete query result and
+   every row to have a distinct nonempty ID. Issuance accepts up to 1,000,000
+   rows. A row policy that hides rows fails the count comparison. `Ok(None)`
+   leaves ordinary planning available.
+3. Pass the proof to `SourceManifest::with_checked_identity` before preparing
+   the rules for approval. It applies to a single direct source with a native
+   `String` event ID. A catalogue read, mixed-source scan or unsupported mapping
+   keeps the ordinary plan. Reuse is bound to the same catalogue URL, Antalya
+   endpoint and reader principal. The reader still needs current authorization for
+   each run. The runner rechecks the head when selecting the plan and during
+   `Runner::prepare`. A newer head at that second check rejects the approved
+   plan, even if the original snapshot remains readable. Prepare and authorize
+   a new plan in that case. The proof lives in memory and must be obtained
+   again after restart.
+
 ## Checks and limits
 
 Every attempt still observes the original REST route with current credentials.
@@ -112,6 +146,21 @@ Pins are at most 8 KiB; REST documents retain the catalogue's existing 256 KiB l
 No credential value is embedded in the generated DDL or saved pin.
 
 ## Qualification
+
+To exercise event-ID validation through the Rust runner, start in
+`rsigma-antalya-runner/` with Docker and a Python environment containing
+PyIceberg 0.10, PyArrow and boto3. The live test runs both plans through
+completion, decodes findings and compares their contribution evidence.
+
+```sh
+cargo test --release --locked --no-default-features --test correlation_batch_live --no-run
+RSIGMA_CORRELATION_BENCH_ROWS=1000000 python3 ../../antalya-rs/scripts/fixture.py \
+  python3 ../experimental/sql-performance/runner_fixture_4g.py \
+  python3 scripts/iceberg_fixture.py \
+  python3 tests/correlation_batch_live/identity_fixture.py \
+  cargo test --release --locked --no-default-features --test correlation_batch_live \
+    -- --exact identity::verified_snapshot_identity --ignored --nocapture
+```
 
 `tests/read_pin.rs` covers bounded parsing, original-record restoration, metadata
 history, snapshot/source drift and physical-definition checks. The execution

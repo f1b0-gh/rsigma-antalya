@@ -11,23 +11,63 @@ use sha2::{Digest, Sha256};
 use std::time::Instant;
 
 #[derive(Default, serde::Serialize)]
-struct Phases {
-    planning_ns: u128,
-    admission_ns: u128,
-    execution_and_completion_ns: u128,
-    response_ns: u128,
-    terminal_proof_ns: u128,
-    decode_ns: u128,
-    evidence_encoding_ns: u128,
+pub(super) struct Phases {
+    pub(super) planning_ns: u128,
+    pub(super) admission_ns: u128,
+    pub(super) execution_and_completion_ns: u128,
+    pub(super) response_ns: u128,
+    pub(super) terminal_proof_ns: u128,
+    pub(super) decode_ns: u128,
+    pub(super) evidence_encoding_ns: u128,
 }
 
 #[derive(Debug, PartialEq, serde::Serialize)]
-struct Semantic {
-    id: [u8; 32],
-    aggregate: serde_json::Value,
-    evidence: Vec<u8>,
-    group: u64,
-    is_event_count: bool,
+pub(super) struct Semantic {
+    pub(super) id: [u8; 32],
+    pub(super) aggregate: serde_json::Value,
+    pub(super) evidence: Vec<u8>,
+    pub(super) group: u64,
+    pub(super) is_event_count: bool,
+}
+
+pub(super) fn deployments(mixed: bool) -> Result<Vec<Deployment>, Error> {
+    let mut deployments = Vec::new();
+    for (index, id) in IDS.iter().take(3).enumerate() {
+        let (kind, condition) = if mixed && index == 0 {
+            ("event_count", "gte: 32")
+        } else if mixed && index == 1 {
+            ("value_count", "field: Value, gte: 3")
+        } else if index == 0 {
+            ("event_count", "gte: 1")
+        } else {
+            ("value_count", "field: Value, gte: 1")
+        };
+        let yaml = format!(
+            "title: source\nname: selected\nid: 99999999-9999-4999-8999-999999999999\nlogsource: {{category: test}}\ndetection: {{s: {{E: attack}}, condition: s}}\n---\ntitle: member\nid: {id}\ncorrelation: {{type: {kind}, rules: [selected], group-by: [User], timespan: 10s, window: tumbling, condition: {{{condition}}}}}\n"
+        );
+        deployments.push(Deployment::compile_with_distinct_mode(
+            DeploymentConfig {
+                tenant: "a".into(),
+                stream: "benchmark".into(),
+                release: "v1".into(),
+                rule_id: (*id).into(),
+                compiler: [7; 32],
+                origin: 100_000_000,
+                cadence: 10_000_000,
+                allowed_lateness: 0,
+                page_limit: 1,
+                session_history: None,
+            },
+            &yaml,
+            CorrelationOutput::WindowAggregates,
+            if index == 2 {
+                DistinctMode::Hll
+            } else {
+                DistinctMode::Exact
+            },
+        )?);
+    }
+    Ok(deployments)
 }
 
 #[tokio::test]
@@ -58,38 +98,7 @@ async fn complete_runner_shared_scan_benchmark() -> Result<(), Error> {
     )
     .timeout(Duration::from_secs(60));
     let client = AntalyaClient::new(config.clone())?;
-    let mut deployments = Vec::new();
-    for (index, id) in IDS.iter().take(3).enumerate() {
-        let (kind, condition) = if index == 0 {
-            ("event_count", "gte: 1")
-        } else {
-            ("value_count", "field: Value, gte: 1")
-        };
-        let yaml = format!(
-            "title: source\nname: selected\nid: 99999999-9999-4999-8999-999999999999\nlogsource: {{category: test}}\ndetection: {{s: {{E: attack}}, condition: s}}\n---\ntitle: member\nid: {id}\ncorrelation: {{type: {kind}, rules: [selected], group-by: [User], timespan: 10s, window: tumbling, condition: {{{condition}}}}}\n"
-        );
-        deployments.push(Deployment::compile_with_distinct_mode(
-            DeploymentConfig {
-                tenant: "a".into(),
-                stream: "benchmark".into(),
-                release: "v1".into(),
-                rule_id: (*id).into(),
-                compiler: [7; 32],
-                origin: 100_000_000,
-                cadence: 10_000_000,
-                allowed_lateness: 0,
-                page_limit: 1,
-                session_history: None,
-            },
-            &yaml,
-            CorrelationOutput::WindowAggregates,
-            if index == 2 {
-                DistinctMode::Hll
-            } else {
-                DistinctMode::Exact
-            },
-        )?);
-    }
+    let deployments = deployments(false)?;
     let contexts = deployments
         .iter()
         .zip(["bench-count", "bench-exact", "bench-approx"])
@@ -321,7 +330,7 @@ async fn complete_runner_shared_scan_benchmark() -> Result<(), Error> {
     Ok(())
 }
 
-async fn complete_phases(
+pub(super) async fn complete_phases(
     runner: &mut Runner,
     id: AttemptId,
     phases: &mut Phases,
@@ -345,6 +354,12 @@ async fn complete_phases(
 }
 
 fn encode_semantic(draft: OccurrenceDraft<'_>) -> Result<Semantic, Error> {
+    Ok(encode_finding(draft)?.0)
+}
+
+pub(super) fn encode_finding(
+    draft: OccurrenceDraft<'_>,
+) -> Result<(Semantic, serde_json::Value), Error> {
     let HitIdentity::Correlation { groups, .. } = draft.identity() else {
         return Err(Error::Fixture);
     };
@@ -369,16 +384,19 @@ fn encode_semantic(draft: OccurrenceDraft<'_>) -> Result<Semantic, Error> {
         },
     )?;
     let envelope = serde_json::to_value(draft.attach(reference)?)?;
-    Ok(Semantic {
-        id,
-        aggregate: envelope["aggregate"].clone(),
-        evidence,
-        group,
-        is_event_count: envelope["scope"]["rule_id"] == IDS[0],
-    })
+    Ok((
+        Semantic {
+            id,
+            aggregate: envelope["aggregate"].clone(),
+            evidence,
+            group,
+            is_event_count: envelope["scope"]["rule_id"] == IDS[0],
+        },
+        envelope,
+    ))
 }
 
-fn verify_semantic(result: &Semantic, rows: u64) -> Result<(), Error> {
+pub(super) fn verify_semantic(result: &Semantic, rows: u64) -> Result<(), Error> {
     if result.group >= rows.div_ceil(1024) {
         return Err(Error::Fixture);
     }
