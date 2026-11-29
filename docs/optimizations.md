@@ -112,6 +112,53 @@ Iceberg does not prove file pruning, predicate pushdown or comparable latency.
 The current generated-SQL Iceberg pruning and end-to-end runner throughput are
 not qualified by these hot measurements.
 
+## Shadow-column pruning
+
+A retained synthetic check uses the historical sudoers predicate with a physical
+`linux.file.idx` column and an `ngrambf_v1` skipping index on hot MergeTree:
+
+```sql
+`linux.file.idx` String MATERIALIZED lower(ifNull(`linux.file`, '')),
+INDEX idx_file_shadow `linux.file.idx` TYPE ngrambf_v1(4, 4096, 3, 0) GRANULARITY 4
+```
+
+The fixture retains the historical amplifier's string layouts and sort keys;
+it does not reproduce the original document's timestamp partitioning. The
+candidate replaces the file predicate's `ILIKE` with `LIKE` on that column.
+The command-line alternative and exclusions remain unchanged. This experiment
+qualifies fixed, nonempty ASCII patterns; it does not establish a general Unicode
+case-folding rewrite. Ten separate controls cover uppercase ASCII, Unicode path
+content, null and empty files, the exact command-line alternative and exclusions.
+The large-volume index is populated during insertion; its post-load
+materialization cost is outside that check.
+
+The 101-event, one-million-event and 50-million-event checks preserve every
+baseline decision on typed, native JSON and hybrid layouts, including null and
+empty-value cases. The typed and hybrid shadow variants also preserve every
+full-rule decision: 10,396,050 matches at 50 million rows. The common prefix
+returns 31,188,121 matches and retains all granules; the full rule also reads
+all rows. The rare `%_#180214` pattern returns 84 matches: both shadow variants
+read 65,536 rows instead of 50 million. Each retains eight granules, out of
+6,115 for typed and 6,116 for hybrid. The one-million-row suffix probe has zero
+matches; it is an absence control, not a rare positive witness.
+
+The original document's typed and hybrid DDL is refused by Antalya
+26.6.8.20004 because `idx_file` indexes `Nullable(String)`. Remove that invalid
+index from the initial DDL; keep the nullable source column. A separate 101-row
+check retains the original date, numeric and LowCardinality types, sort keys,
+monthly partitions, command index and text aliases. After loading, it adds the
+shadow column and index, runs `MATERIALIZE COLUMN` and `MATERIALIZE INDEX`, and
+checks all four mutations completed. All three layouts retain the 101 identities,
+17 null files, one empty outcome and the same 21 matching identities. The shadow
+index has physical bytes and appears in each typed layout's plan. This finite
+check does not establish large-volume backfill cost or pruning.
+
+These are correctness and physical-read observations, not admitted latency
+measurements. The large string-layout run uses explicitly unmerged parts. The original 50-iteration comparison
+remains open. Source SQL, complete plans and receipts are retained locally; this
+experiment is separate from the maintained converter and installs no production
+schema changes.
+
 ## Deployment choices and experimental boundaries
 
 Physical ordering, PREWHERE, projections, stored normalization and
