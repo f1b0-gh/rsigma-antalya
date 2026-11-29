@@ -1,6 +1,6 @@
 # Occurrence completeness and replay selection
 
-The [comparison fixture](../tests/pipeline-comparison/README.md) accounts for
+The [comparison fixture](qualification/pipeline-comparison.md) accounts for
 each input at normalization, daemon evaluation, SQL ingestion and SQL
 evaluation. A valid negative detection still needs an evaluation receipt.
 

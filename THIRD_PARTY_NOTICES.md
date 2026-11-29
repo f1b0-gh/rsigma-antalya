@@ -35,6 +35,6 @@ SOFTWARE.
 
 ## Build dependencies
 
-The [pinned dependency sources](rsigma-antalya-runner/dependencies/README.md) and
+The [pinned dependency sources](docs/runner-dependencies.md) and
 registry dependencies retain their own licences. Source bundles preserve their
 original licence files and notices.

@@ -19,7 +19,7 @@ manifest has no verified delete inventory at preparation. Hot-only scans use
 the engine setting. For standalone SQL use the backend option
 `-O settings=optimize_move_to_prewhere=0`. On the qualified fixture the Iceberg
 reader also returned results beyond `max_rows_to_read` with throw mode. Qualify
-any required hard row ceiling on the installed reader. [Reproducer and counters](../antalya-question.md#9-iceberg-equality-deletes-and-automatic-prewhere)
+any required hard row ceiling on the installed reader. [Reproducer and counters](antalya-reader.md#iceberg-equality-deletes-and-automatic-prewhere)
 
 ## Host workflow
 
@@ -92,7 +92,7 @@ table UUID, snapshot, sequence number, Iceberg field ID and physical column name
 Its listed paths must identify the corresponding immutable objects in Antalya's
 virtual `_path` column. The producer must certify every non-null value in each
 covered file as ASCII. Keep files containing Unicode and files of unknown coverage
-in the scan. [Producer and coverage format](../experimental/iceberg-wildcard/README.md)
+in the scan. [Producer and coverage format](qualification/iceberg-wildcard.md)
 
 Pass the trusted coverage and bounded Puffin bytes to
 `AuthenticatedFileIndex::from_ascii_coverage`. On `Ok(Some(index))`, attach it
@@ -141,4 +141,4 @@ The runner's `read_pin` tests cover restoration, metadata history, schema drift
 and physical table replacement. The separate lab checks direct and REST reads,
 catalogue requests and file access, independently of LO dispatch and scheduling.
 [Read-pin lab](../experimental/sql-performance/run_iceberg_read_pin.py) ·
-[Optimization inventory](../iceberg-optim.md)
+[Optimization inventory](iceberg-optim.md)

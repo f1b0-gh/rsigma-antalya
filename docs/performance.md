@@ -2,7 +2,7 @@
 
 ## Hosted README benchmarks
 
-The README uses the million-event SOCathlon runs for substring detection, indexed URL search and event count. The original distinct fixture, with 1–2 integers per group, remains a correctness control. [SOCathlon results and controls](https://github.com/f1b0-gh/rsigma-antalya/pull/66)
+The README combines the hosted substring comparison below, the million-event grouped event count, and the high-cardinality distinct comparison. The original distinct fixture, with 1–2 integers per group, remains a correctness control. [Event-count results and controls](https://github.com/f1b0-gh/rsigma-antalya/pull/66)
 
 For the distinct timings, the same Sigma rule selects 500,000 unique integer event IDs in one group and one time bucket across hot ClickHouse, direct Iceberg and Elasticsearch. Both sessions rotated the routes, ran two warmups and recorded seven timings per route. Each execution had to return the expected bucket and group. The exact count was 500,000. The approximate counts were 500,412 on Antalya (+0.0824%) and 503,015 on ES|QL (+0.603%). The hot scan read one million rows and the hot projection read eight. [Matched run and samples](https://github.com/f1b0-gh/rsigma-antalya/actions/runs/46280829023)
 
@@ -14,13 +14,30 @@ For the distinct timings, the same Sigma rule selects 500,000 unique integer eve
 | Iceberg catalogue | 69.27 / 63.88 | 62.60 / 63.81 | 500,412 |
 | Elasticsearch ES\|QL | unsupported | 48.29 / 45.68 | 503,015 |
 
+### Hosted substring and regex comparison
+
+Two fresh SOCathlon hosts ran Antalya 26.6.8.20004 and Elasticsearch 9.5.6 with two CPUs and 4 GiB per engine. Each route ran two warmups and twelve measured queries in rotating order. The table gives median client milliseconds in session A / B, including HTTP, decoding and result shaping. Data preparation and index builds are outside the timer. [CI run and raw samples](https://github.com/f1b0-gh/socathlon/actions/runs/46283182256)
+
+| Workload | Antalya baseline | Antalya with optimization | Lucene |
+|---|---:|---:|---:|
+| Scalar substring count on hot data | 8.16 / 7.81 | 4.59 / 3.97 | 6.27 / 5.62 |
+| Ordered URL occurrences on direct Iceberg | 53.29 / 52.68 | 34.72 / 29.90 | 56.87 / 56.88 |
+| Scoped regex over hot and direct Iceberg | 17.38 / 17.59 | 19.20 / 18.82 | 10.42 / 9.82 |
+
+**Broad count.** Four of eight raw values of `E` matched the Sigma predicate, for 500,000 events out of one million. The hot count projection read eight frequency rows in one mark. The ordinary scan read one million rows in 123 marks. The projection was faster than the scan in 11 of 12 pairs on each host. It added 443 bytes per host and took 33.94 / 34.60 ms to create and materialize on the existing part. Its advantage depends on repeated values and a count-only result. The remaining routes were direct Iceberg 15.20 / 13.54 ms, pySigma ClickHouse 25.30 / 20.45 ms and pySigma ES|QL 15.83 / 14.70 ms. [Count pipeline and required grouping](clickhouse.md#default)
+
+**Selective URL.** The Iceberg scan, the libwildcard file guard and the generated pySigma Lucene query returned the same 144 ordered occurrence/event-ID pairs from one million events. Each of three files contributed 48 matches: one indexed ASCII file, one containing `ATTACK` that failed the ASCII coverage check, and one deliberately omitted from the index build. The guard cut reads from eight files and 128 row groups to three files and 48 groups. Including the planner call, it beat the scan in all 24 pairs. The producer checked seven files and indexed six. The build took 0.665 s on each host and used 702 bytes plus a 482 / 492-byte coverage record. Elasticsearch used a lowercase-normalized `keyword` URL, with the same Paris site and half-open time scope. That mapping and the distribution of matches across files matter to this comparison.
+
+**Scoped regex.** This engine control uses handwritten ClickHouse SQL and a native Elasticsearch regexp. A 49-hour window contained nine matching logical events across overlapping hot and archived data. The exact RE2 query, the candidate trigram prefilter followed by RE2, and a native Lucene regexp agreed on all ten source occurrences before deduplication. The additional hot prefilter for `/v1` or `/v2` reduced hot marks from 17 to four. Both SQL routes still read three archive files and 184 row groups. The prefilter was faster in only 1/12 and 3/12 pairs, with paired median penalties of 1.90 and 1.23 ms. Keep the ordinary exact query for this workload. Lucene searched one resident keyword index containing both tiers and deduplicated the response on the client. [Queries and fixture](https://github.com/f1b0-gh/socathlon/blob/889d4a88555d3327c3a49406eaaf7b794d2ca5b9/experiments/search_regex.py)
+
 ## Matched hot, Iceberg and Elasticsearch
 
 The local campaign on 2026-11-28 compared generated queries on one million events.
 Direct Iceberg and hot MergeTree both beat ES|QL for the two supported fixed-bucket
-aggregations in both sessions. Lucene returned the broad substring count fastest.
+aggregations in both sessions. Lucene returned the broad substring count fastest
+among the access paths in this local run.
 Each cell gives **median client milliseconds in session A / session B**. These are
-local measurements on a shared Ryzen 5 PRO 4650U. [Reproduce the local comparison](../experimental/sql-performance/README.md#matched-hot-iceberg-and-elasticsearch-comparison)
+local measurements on a shared Ryzen 5 PRO 4650U. [Reproduce the local comparison](qualification/sql-performance.md#matched-hot-iceberg-and-elasticsearch-comparison)
 
 | Workload | RSigma hot (ClickHouse) | RSigma cold (Iceberg) | pySigma hot | pySigma ES\|QL | pySigma Lucene |
 |---|---:|---:|---:|---:|---:|
@@ -39,7 +56,7 @@ tuples. Groups contained at most two selected distinct values.
 ES|QL emits approximate `COUNT_DISTINCT`. Lucene cannot return the required
 correlation tuples. The generated pySigma ClickHouse correlation lacks
 `correlation_bucket` and Antalya refuses it with `UNKNOWN_IDENTIFIER`. These
-cells have no execution time. [Backend admission rules](../tests/performance/README.md#workload-and-admission)
+cells have no execution time. [Backend admission rules](qualification/performance.md#workload-and-admission)
 
 ### Dataset, physical access and timing contract
 
@@ -83,7 +100,7 @@ fresh host-side authority checks. [Read path contract](iceberg-read-pin.md#choos
 
 Generating, uploading, indexing/importing and consolidating all representations
 took 155.2 / 164.6 seconds in total. The eight repeated patterns compress unusually
-well. The storage counters below use decimal MB. [Separate layout comparison](../iceberg-optim.md#qualified-broad-scan-layout)
+well. The storage counters below use decimal MB. [Separate layout comparison](iceberg-optim.md#qualified-broad-scan-layout)
 
 | Stored representation | Session A / B, MB |
 |---|---:|
@@ -99,7 +116,7 @@ runner fixture, one event in 32 matched, all at one timestamp. The three rules
 returned **2,931 findings and 93,750 contributions**. This clock starts with
 compiled deployments and includes planning, admission, Arrow transfer, terminal
 query confirmation, finding decoding and evidence encoding. The independent
-oracle and downstream publication are outside it. [Catalogue eligibility](runner-consumer.md#automatically-plan-correlation-scans) · [Run the fixture](../experimental/sql-performance/README.md#runner-correlations-with-complete-evidence)
+oracle and downstream publication are outside it. [Catalogue eligibility](runner-consumer.md#automatically-plan-correlation-scans) · [Run the fixture](qualification/sql-performance.md#runner-correlations-with-complete-evidence)
 
 ### Reusing event-ID validation on a protected snapshot
 
@@ -128,7 +145,7 @@ Without a proof, the runner groups by ID and checks for conflicting copies
 before filtering. On flat discrete scalars, keeping the ID in the key alone
 reduced compressed spill from 19.1 to 14.4 MiB on hot and from 19.3 to 14.7 MiB
 on direct Iceberg. Confirmed time on Iceberg changed by +1.6% / −0.1% across
-two sessions. [Canonical checks and spill limits](../iceberg-optim.md#full-runner-costs-and-bounded-aggregation)
+two sessions. [Canonical checks and spill limits](iceberg-optim.md#full-runner-costs-and-bounded-aggregation)
 
 An earlier release-runner comparison isolated bounded exact aggregation and
 buffered evidence writes on an already shared scan. Median seconds in sessions
@@ -175,7 +192,7 @@ and reversed treatment order. Every request returned all 2,931 findings and
 With one client, the median wait for terminal proof fell from 3.88 to 0.85 s
 on hot and 7.65 to 0.61 s on direct Iceberg. Combined new-part and merge output
 rose 16% across the tested workloads. The server configuration below selects the
-shorter interval. [Completion protocol](../antalya-question.md#8-response-completion-versus-query-log-publication)
+shorter interval. [Completion protocol](antalya-reader.md#response-completion-versus-query-log-publication)
 
 ```xml
 <clickhouse>
@@ -261,7 +278,7 @@ A projection returned the same IDs and payloads in 34 / 29 ms. The layout
 controls disabled automatic PREWHERE. Four rules sharing the same scan returned
 all rule/occurrence/payload rows in 217 / 193 ms versus 456 / 394 ms individually.
 The append-once preaggregation experiment counted three occurrences after a retry
-where a fresh identity-aware scan counted two. [Experimental controls](../experimental/sql-performance/README.md#staged-hot-promotion-checks)
+where a fresh identity-aware scan counted two. [Experimental controls](qualification/sql-performance.md#staged-hot-promotion-checks)
 
 ## Iceberg source-window pruning
 
@@ -291,7 +308,7 @@ detection decoded zero groups. The after-data correlation still read its require
 lookback. The 65.536-second window covered 6.25% of stored events. All 160 measured
 queries passed, and eight deliberate duplicate-conflict controls refused.
 All mixed benchmark matches also occurred on hot. Missing-statistics and full-span
-controls checked completeness. [Runner-generated scans](../experimental/sql-performance/README.md#runner-generated-iceberg-scans) · [File-level pruning](../iceberg-optim.md#window-and-layout-qualification)
+controls checked completeness. [Runner-generated scans](qualification/sql-performance.md#runner-generated-iceberg-scans) · [File-level pruning](iceberg-optim.md#window-and-layout-qualification)
 
 ## Combined Iceberg catalog and concurrency
 
@@ -300,4 +317,4 @@ from 36.07 / 25.94 s for individual scans over interleaved files to 3.31 / 1.55 
 for clustered files, read pins and four concurrent 16-rule batches. Every route
 returned all 62,651 rule/event matches. The HTTP/JSON clock included fresh source
 checks and rule dispatch. Arrow completion, correlation evidence and publication
-were outside it. [Per-route costs and physical reads](../iceberg-optim.md#combined-million-event-catalog)
+were outside it. [Per-route costs and physical reads](iceberg-optim.md#combined-million-event-catalog)

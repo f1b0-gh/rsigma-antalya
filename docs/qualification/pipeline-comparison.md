@@ -10,7 +10,7 @@ Each runs in paired and periodic query modes: **18 cases**.
 ## Run
 
 Use Python 3.10+, Docker, the pinned upstream checkout and the runner dependencies
-from the [runner guide](../../rsigma-antalya-runner/README.md). Supply an explicit
+from the [runner guide](../runner.md). Supply an explicit
 Normalizr binary producing the aligned event, mapping and schema profiles
 `normalizr.event/4`, `windows-zeek/4` and `normalizr.windows-zeek/4`, with
 JSONL output, compact evidence and `normalizr.raw/2` receipts. Historical aligned
@@ -103,7 +103,7 @@ Per-case directories retain inputs, receipts, projections, generated SQL,
 outputs and daemon logs. Failures return nonzero and leave evidence; unavailable
 services never count as passing empty comparisons. Graceful restart uses the
 same SQLite state file. This campaign does not claim arbitrary crash recovery;
-see the separate [Promise recovery experiment](../../experimental/promise-recovery/README.md).
+see the separate [Promise recovery experiment](promise-recovery.md).
 
 Delivery is accelerated and event clocks are offset into the near future.
 The additional boundary suite exercises historical snapshot restore. Timing
@@ -116,7 +116,7 @@ Each case in report version `pipeline-comparison/5` includes the rule hash and
 versioned `rsigma-comparison/2` contract. A delivery ledger rejects conflicting
 payloads for one occurrence ID before either path and records exact retries,
 lateness and eligibility for ordered-window comparison. See the
-[execution contract](../../docs/execution-contract.md) for identity scope,
+[execution contract](../execution-contract.md) for identity scope,
 closed window boundaries, late arrivals and separate acknowledgement meanings.
 
 Run the additional three boundary cases with the same disposable fixture and
@@ -147,5 +147,5 @@ Default mode retains the initial reports and checks the source digest, physical
 delivery multiplicities and expected results. It reruns four original checkpoints
 and reads the inventory twice per affected case before recording missing reads
 as verified. `recovery.json` contains the comparisons. See the
-[receipt and replay contract](../../docs/completeness.md) for attempt selection,
+[receipt and replay contract](../completeness.md) for attempt selection,
 uncertain effects and recovery limits.

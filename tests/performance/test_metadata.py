@@ -13,13 +13,17 @@ class Metadata(unittest.TestCase):
             source = root / "tests" / "performance"
             (source / "src").mkdir(parents=True)
             (source / "target").mkdir()
+            guide = root / "docs" / "qualification" / "performance.md"
+            guide.parent.mkdir(parents=True)
+            guide.write_text("benchmark protocol")
             (source / "run.py").write_text("source")
             (source / "src" / "main.rs").write_text("rust")
             (source / "target" / "large.bin").write_text("not source")
             values = source_hashes(root, source)
             self.assertEqual(
                 set(values),
-                {"tests/performance/run.py", "tests/performance/src/main.rs"},
+                {"tests/performance/run.py", "tests/performance/src/main.rs",
+                 "docs/qualification/performance.md"},
             )
 
 

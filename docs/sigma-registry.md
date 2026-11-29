@@ -28,7 +28,7 @@ empty or differently cased values grant no exception. Observations count targete
 inputs before operational exclusions. Overlapping observations count independently.
 Enforcement removes targeted matches before dependent correlations while
 preserving raw events and group keys. Estimating changes to final correlation
-alerts requires separate evaluation. [Filter example and guard rules](docs/registry-package.md#wire-format-and-authoring-policy)
+alerts requires separate evaluation. [Filter example and guard rules](registry-package.md#wire-format-and-authoring-policy)
 
 ## Governance
 
@@ -38,7 +38,7 @@ generations and idempotency keys. Activation requires qualification of the exact
 body in the deployed compiler, processing and catalogue context and a current
 human-approver grant. Exceptions are tenant-specific. Deployment scope also
 includes environment and pipeline. Rule updates require requalification. Tags
-and ATT&CK enrichment confer no exception authority. [ATT&CK enrichment](docs/attack-detection-strategies.md)
+and ATT&CK enrichment confer no exception authority. [ATT&CK enrichment](attack-detection-strategies.md)
 
 ## Identity and admission
 
@@ -46,9 +46,9 @@ The package ID covers the exact serialized bytes. Snapshots lease up to 300
 seconds. Admission ends at the earliest lease end, future exception start or
 active exception end. Revocation reaches disconnected consumers on replacement
 or expiry. Hosts must explicitly authorize historical replay and represent failed
-refresh without extending the old lease. [Build and decode](docs/registry-package.md) ·
-[SQL admission](docs/runner-consumer.md#governed-site-exceptions) · [Host recovery](docs/continuous-host.md)
+refresh without extending the old lease. [Build and decode](registry-package.md) ·
+[SQL admission](runner-consumer.md#governed-site-exceptions) · [Host recovery](continuous-host.md)
 
 The local lifecycle fixture exercises trusted-site normalization, qualification,
 approval, LO execution and destination recovery using PostgreSQL, Antalya and
-the selected PostgreSQL or Elasticsearch destination. [Run the fixture](tests/registry-lifecycle/README.md)
+the selected PostgreSQL or Elasticsearch destination. [Run the fixture](qualification/registry-lifecycle.md)

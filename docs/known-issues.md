@@ -17,7 +17,7 @@ The qualifier defaults to `--insert-block-rows 32768` and
 control. These settings qualify the fixture's payload and rules. After a
 failure, reconcile source occurrences, rule versions and attribution. Replay
 all 300 rules against the retained interval to repair missing streaming hits.
-[Corpus installation and recovery](../scripts/clickhouse-corpus/README.md#installation-recovery-and-deduplication)
+[Corpus installation and recovery](qualification/clickhouse-corpus.md#installation-recovery-and-deduplication)
 
 ## RSIGMA-WINDOW-001: late-event qualification boundary
 
@@ -29,7 +29,7 @@ In the five-second `late-outside-window` fixture, deliveries at `10, 0, 11`
 produce contributions at `10, 11`. The SQL checkpoint skips the expired input.
 `--literal-windows` preserves that gap. Default mode verifies a read-only
 recovery at `0, 10, 11` against the frozen inventory. This covers those
-deliveries and their original timestamps. [Window fixture](../tests/pipeline-comparison/README.md#explicit-execution-profile-and-window-boundaries)
+deliveries and their original timestamps. [Window fixture](qualification/pipeline-comparison.md#explicit-execution-profile-and-window-boundaries)
 
 ## PIPELINE-COVERAGE-001: gaps between periodic evaluation windows
 
@@ -57,7 +57,7 @@ Pipelinr's explicitly selected original-JSON route maps compatible fields on
 valid JSON directly to the native detector. It requires its own rule mappings
 and admission. Malformed JSON and incompatible field types still fail.
 Automatic raw-text fallback and deployed continuation past a decoding failure
-are outside the fixture. [Original-stream field observations](../rsigma-data/README.md#original-stream-field-observations)
+are outside the fixture. [Original-stream field observations](data-contracts.md#original-stream-field-observations)
 and [occurrence accounting](completeness.md)
 
 ## LO-PROMISE-SHUTDOWN-001: graceful shutdown deadline
@@ -66,7 +66,7 @@ A final memtable flush can wait for L0 capacity. The LO SlateDB adapter uses a
 final WAL flush. The RustFS fixture checks completed S3 effects, resolved
 tasks and a five-second exit deadline using explicit Promise and RSigma
 executables. Provider work can exceed that shared deadline. Keep effect and
-completion receipts even on timeout. [Recovery campaign](../experimental/promise-recovery/README.md)
+completion receipts even on timeout. [Recovery campaign](qualification/promise-recovery.md)
 
 ## LO-CLOSE-ERROR-001: remaining cleanup error reporting limits
 
@@ -79,7 +79,7 @@ phase pending at timeout. A lost reply leaves completion uncertain.
 
 SlateDB 0.18.1 can log `WalError::Fenced` during writer cleanup while returning
 success from public close. The adapter can retain only errors returned by the
-provider. [Provider witness](../experimental/promise-recovery/README.md#slatedb-writer-cleanup-witness)
+provider. [Provider witness](qualification/promise-recovery.md#slatedb-writer-cleanup-witness)
 
 ## BENCHMARK-JSON-001: full-population verification memory limit
 

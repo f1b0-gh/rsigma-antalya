@@ -12,4 +12,9 @@ def snapshot(output):
         data=source.read_bytes()
         (destination/source.name).write_bytes(data)
         hashes[source.name]=hashlib.sha256(data).hexdigest()
+    guide = Path(__file__).resolve().parents[2] / "docs/qualification/sql-performance.md"
+    if guide.is_file():
+        data = guide.read_bytes()
+        (destination / "README.md").write_bytes(data)
+        hashes["README.md"] = hashlib.sha256(data).hexdigest()
     return hashes

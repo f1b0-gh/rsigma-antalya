@@ -5,7 +5,7 @@ patched upstream checkout and the pinned CPython 3.13 performance environment
 as described in the benchmark setup. Activate that environment for all Python
 commands below. Use a fresh output path for each run, finish builds before
 timing and run campaigns sequentially. Reports retain the parameters, SQL,
-oracle results and available counters. [Benchmark setup](../../tests/performance/README.md#run) · [Measured results](../../docs/performance.md)
+oracle results and available counters. [Benchmark setup](performance.md#run) · [Measured results](../performance.md)
 
 ## Run
 
@@ -40,7 +40,7 @@ admitted route. Add `--rows 8192 --sessions 1 --warmups 1 --samples 1` for
 a smoke test. Exact and approximate distinct have separate admission policies.
 The scalar substring count and the control query for complete matching IDs
 appear separately in the report. `--no-direct-count` measures a count around
-the generated row query. [Local fixture, versions and timing contract](../../docs/performance.md#matched-hot-iceberg-and-elasticsearch)
+the generated row query. [Local fixture, versions and timing contract](../performance.md#matched-hot-iceberg-and-elasticsearch)
 
 ## Coverage
 
@@ -101,7 +101,7 @@ Restore the runner's pinned Antalya dependency before building runner test
 targets. To compare revisions, build the query exporter in each checkout and
 save the executable path Cargo prints. Set `BASELINE_EXPORTER` and
 `CURRENT_EXPORTER` to those two files. The exporter only produces SQL,
-settings and parameters. [Runner setup](../../rsigma-antalya-runner/README.md#setup)
+settings and parameters. [Runner setup](../runner.md#setup)
 
 ```sh
 cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml \
@@ -168,7 +168,7 @@ python experimental/sql-performance/run_detection_batch_scale.py \
 
 The generated SQL uses `PreparedDetectionBatch` with an explicit maximum for
 each group. HTTP/JSON bytes and times cover SQL execution. Real Arrow result
-budgets are enforced separately. [Sizing results](../../iceberg-optim.md#runner-batch-sizing)
+budgets are enforced separately. [Sizing results](../iceberg-optim.md#runner-batch-sizing)
 
 ## Producer, layout and metadata qualification
 
@@ -197,7 +197,7 @@ as `--files`. Build the runner's `read_pin` test and set `PIN_EXPORTER` to the
 executable Cargo prints. The
 fixture checks original rows and old/new/old snapshots, fresh host authority,
 binding replacement, peer removal and source-object hashes. The clock includes
-a fresh catalogue read, physical/schema lookup and SELECT. [Read-pin contract](../../docs/iceberg-read-pin.md)
+a fresh catalogue read, physical/schema lookup and SELECT. [Read-pin contract](../iceberg-read-pin.md)
 
 ```sh
 cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml --test read_pin --no-run
@@ -220,7 +220,7 @@ python experimental/sql-performance/run_iceberg_tuning.py \
 
 For confirmation, fix the selected layout with `--layouts baseline time256k
 --finalist time256k --sessions 2 --samples 7`. Use `--no-direct-count` for
-the published wrapped-row layout comparison. [Layout results](../../iceberg-optim.md#qualified-broad-scan-layout)
+the published wrapped-row layout comparison. [Layout results](../iceberg-optim.md#qualified-broad-scan-layout)
 
 ### Combined optimizations and concurrent rule execution
 
@@ -262,7 +262,7 @@ shared plans against an independent input oracle. It uses one million events in
 four Parquet files, three correlation rules and both hot and Iceberg sources.
 Build first, then set `CORRELATION_TEST` to the release executable path Cargo
 prints. The bearer and Iceberg fixture wrappers require the pinned Antalya
-sibling and the runner's Python fixture dependencies. [Runner setup](../../rsigma-antalya-runner/README.md#setup)
+sibling and the runner's Python fixture dependencies. [Runner setup](../runner.md#setup)
 
 ```sh
 cargo test --locked --release --manifest-path rsigma-antalya-runner/Cargo.toml \
@@ -288,4 +288,4 @@ For shared-only runs use `RSIGMA_CORRELATION_BENCH_VARIANTS=shared`. The
 `probe_runner_spills.py` diagnostic accepts `--report` and a fresh `--output`
 inside an active fixture. It measures HTTP/JSON at varying spill thresholds.
 The separate protected-snapshot identity test measures through confirmed
-findings and attached evidence. [Protected-snapshot test command](../../docs/iceberg-read-pin.md#qualification)
+findings and attached evidence. [Protected-snapshot test command](../iceberg-read-pin.md#qualification)

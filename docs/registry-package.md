@@ -90,4 +90,4 @@ a future revision's start or an active revision's end. `check_valid_at(now)`
 checks the interval at the supplied instant. The host owns wall-clock checks,
 refresh and historical replay authorization. Failed refresh preserves the original
 expiry. [SQL admission and restoration](runner-consumer.md#governed-site-exceptions) ·
-[Governance responsibilities](../sigma-registry.md)
+[Governance responsibilities](sigma-registry.md)

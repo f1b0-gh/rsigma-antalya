@@ -5,7 +5,7 @@ inclusive partition bounds exclude a required half-open microsecond interval.
 It supports identity, hour and day transforms with signed floor division,
 including pre-epoch timestamps. The caller must bind the source field and
 partition spec to the pinned snapshot and derive a necessary time condition
-from the query. [Predicate](TimeSummary.h)
+from the query. [Predicate](../../experimental/iceberg-manifest-pruning/TimeSummary.h)
 
 Missing or reversed bounds, nullable partitions, unsupported transforms,
 invalid intervals, unqualified bindings and delete manifests all retain the
@@ -26,4 +26,4 @@ local/manifest-test/test
 The predicate runs independently of Antalya. The pinned reader opened all four
 manifests in the diagnostic even though two had summaries outside the requested
 window. The Python fixture checks those candidate exclusions against full file
-metrics. No manifest read was avoided in the measured engine. [Manifest diagnostics](../sql-performance/README.md#producer-layout-and-metadata-qualification) · [Pinned reader behavior](../../antalya-question.md#2-manifest-list-partition-summaries)
+metrics. No manifest read was avoided in the measured engine. [Manifest diagnostics](sql-performance.md#producer-layout-and-metadata-qualification) · [Pinned reader behavior](../antalya-reader.md#manifest-list-partition-summaries)

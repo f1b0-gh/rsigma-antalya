@@ -2,13 +2,13 @@
 
 The harness compares RSigma and pinned pySigma converters, then executes their
 queries on a local hot MergeTree table or Elasticsearch index. For Iceberg use
-the [matched storage comparison](../../experimental/sql-performance/README.md#matched-hot-iceberg-and-elasticsearch-comparison),
+the [matched storage comparison](sql-performance.md#matched-hot-iceberg-and-elasticsearch-comparison),
 which reuses the converters, data and output oracles.
 
 The RSigma routes explicitly select `distinct_mode=exact`; Elasticsearch
 `COUNT_DISTINCT` remains approximate. The small-set oracle verifies the measured
-fixture, not a general estimation bound. See the [current results](../../docs/performance.md)
-and the separate [HLL measurements](../../docs/optimizations.md#distinct-cardinality-policy).
+fixture, not a general estimation bound. See the [current results](../performance.md)
+and the separate [HLL measurements](../optimizations.md#distinct-cardinality-policy).
 
 Conversion time includes parsing and backend construction. Query time includes
 HTTP and JSON decoding; process startup and ingestion are outside those intervals.
@@ -57,7 +57,7 @@ refusals, engine errors and semantic mismatches are recorded separately and
 excluded from speed comparisons; generated predicates are not repaired.
 
 RSigma generates a separate `countIf` query for detection counts using the
-[trusted pipeline](detection-count.yml). The eight-event control checks its
+[trusted pipeline](../../tests/performance/detection-count.yml). The eight-event control checks its
 scalar result alongside the matching IDs from the ordinary event query.
 `--no-direct-count` reproduces the wrapped-row profile. Conversion timings
 describe the ordinary query. The paired numeric comparison keeps its common

@@ -24,7 +24,7 @@ The checks cover server/client certificate refusal, mTLS, health, readiness,
 metrics, HTTP and OTLP enqueue, two evaluated occurrences in a SQLite checkpoint,
 hard restart with preserved state, changed-source refusal and a separate Core
 NATS occurrence. Checkpoint readback establishes saved evaluation state.
-Downstream delivery and broker replay require their own checks. [Crash profile](../experimental/promise-recovery/README.md#run) · [Alert delivery](continuous-host.md)
+Downstream delivery and broker replay require their own checks. [Crash profile](qualification/promise-recovery.md#run) · [Alert delivery](continuous-host.md)
 
 ## Synthetic recreation of historical scenarios
 
@@ -43,7 +43,7 @@ Each layout must yield 21 matching identities, 17 null files and one empty outco
 against 24 indicator rules. It expects 77 attack matches, zero control matches,
 12 background matches and two source-IP burst groups independently in finite
 evaluation and the HTTP daemon. The pinned SigmaHQ Webserver fixture has its own
-rules and labeled requests. [Webserver qualification](../tests/sigmahq-web/README.md)
+rules and labeled requests. [Webserver qualification](qualification/sigmahq-web.md)
 
 ```sh
 # The 300 supplied SQL predicates, with 303 witness/control templates.
@@ -152,5 +152,5 @@ unmerged layout.
 Process wall times include preparation, startup, ingestion and verification.
 They exclude host scheduling, triage and confirmed destination delivery. Use
 the independent harness with its workload and host-admission criteria for
-performance comparisons. [HTTP harness](../tests/http-performance/README.md) ·
-[SQL harness](../tests/performance/README.md)
+performance comparisons. [HTTP harness](qualification/http-performance.md) ·
+[SQL harness](qualification/performance.md)

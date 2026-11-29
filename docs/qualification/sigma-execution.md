@@ -100,7 +100,7 @@ Converter regressions separately check ambiguous references, graph/input limits
 and unsupported runtime behavior. Approximate sessions are not used by this matrix.
 Untagged native JSON cannot recover distinctions lost at ingestion, such as explicit
 null versus an absent path for distinct counting. See the
-[backend limits](../../docs/clickhouse.md).
+[backend limits](../clickhouse.md).
 
 Signed-clock fixtures cover pre-epoch chains, epoch-aligned tumbling boundaries,
 sliding/session windows, nested child metrics and original-event evidence. Fixture

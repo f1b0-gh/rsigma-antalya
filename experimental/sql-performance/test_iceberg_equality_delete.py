@@ -1,4 +1,4 @@
-"""Live equality-delete regression. See README.md for the exporter and dependencies."""
+"""Live equality-delete regression. See docs/qualification/sql-performance.md for the exporter and dependencies."""
 import json
 import os
 from pathlib import Path

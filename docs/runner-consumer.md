@@ -132,8 +132,8 @@ an otherwise identical occurrence. Observations use their own identity namespace
 Runner tests cover prepared receipts, partial jobs, cancellation and unknown
 execution. Live tests cover zero matches, cursor exhaustion and batch/individual
 identity across two Iceberg snapshots. The pipeline comparison separately
-consumes verified Normalizr output. [Runner checks](../rsigma-antalya-runner/README.md#checks) ·
-[Pipeline fixture](../tests/pipeline-comparison/README.md)
+consumes verified Normalizr output. [Runner checks](runner.md#checks) ·
+[Pipeline fixture](qualification/pipeline-comparison.md)
 
 Detectr's `plan-sql` output supports review. Its library `prepare_sql` retains
 the executable `PreparedSelect` in a `SqlTask`. Authorization yields an approved

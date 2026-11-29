@@ -1,0 +1,5 @@
+name: count_by_e
+transformations:
+  - type: set_state
+    key: query_expression_template
+    val: SELECT sumIf(n, {query}) AS matches FROM (SELECT E, count() AS n FROM {table} GROUP BY E)

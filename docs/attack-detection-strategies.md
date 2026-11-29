@@ -4,7 +4,7 @@ The daemon's optional `attack_detection` enricher adds compact ATT&CK Detection
 Strategy and Analytic references to alerts. It uses the emitting rule's exact
 technique tags and a catalogue prepared when the pipeline starts or reloads.
 The references describe technique associations. A claim that a rule implements
-a particular Analytic requires separate provenance. [Rule registry](../sigma-registry.md)
+a particular Analytic requires separate provenance. [Rule registry](sigma-registry.md)
 
 ## Configure and retain the catalogue
 
