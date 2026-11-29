@@ -43,9 +43,9 @@ def source_hashes(root, directory):
             "detection-count.yml",
             "requirements.in",
             "requirements.txt",
-            "README.md",
         ]
     ]
+    paths.append(root / "docs/qualification/performance.md")
     return {
         str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
         for p in sorted(paths)

@@ -2,7 +2,7 @@
 
 This Linux/Python 3.11+ standard-library harness compares two release RSigma
 daemon binaries on the same events and checks every expected alert. For generated
-SQL query timings, use the [SQL harness](../performance/README.md).
+SQL query timings, use the [SQL harness](performance.md).
 
 The default routes use 16 rules with 500-event requests, 300 rules with
 2,000-event requests, and 16 rules with 4,000-event requests. The last route crosses

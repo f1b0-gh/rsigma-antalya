@@ -1,7 +1,7 @@
 # Supplied synthetic SQL corpus
 
 This fixed SQL corpus contains 263 streaming predicates and 37 scheduled
-predicates. [corpus.json](corpus.json) retains the original rules, partition,
+predicates. [corpus.json](../../scripts/clickhouse-corpus/corpus.json) retains the original rules, partition,
 prefilter and source digests. The exporter supplies the schema and replay SQL.
 
 ## Export

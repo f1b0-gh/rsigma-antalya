@@ -15,7 +15,7 @@ receipt and keep originals and error records through reconciliation.
 
 The RustFS experiment uses four buckets for source NDJSON, fixture-transformed
 JSON, RSigma results and published alerts. The transformations are synthetic.
-The daemon/SQL comparison verifies a separate Normalizr boundary. [S3 recovery experiment](../experimental/promise-recovery/README.md)
+The daemon/SQL comparison verifies a separate Normalizr boundary. [S3 recovery experiment](qualification/promise-recovery.md)
 
 ## Normalized artifact boundary
 
@@ -29,7 +29,7 @@ and preserve original ordinals for rejected/unsupported rows. V4 requires a
 `normalizr.raw/1`. Expanded V3 requires its matching verifier.
 
 The engines receive full nested payloads plus explicit transport ID and time.
-Dotted rules traverse nested fields. [Pipeline comparison](../tests/pipeline-comparison/README.md)
+Dotted rules traverse nested fields. [Pipeline comparison](qualification/pipeline-comparison.md)
 
 ## Event identity and replay
 
@@ -84,7 +84,7 @@ cross-interval contributions, exact retries and session anchors for sliding,
 tumbling and session rules. For beyond-lateness arrivals, backfill every
 potentially affected committed interval against an explicitly selected new
 source. Preserve original attempts and the forward cursor. Reconciliation may
-add, amend or retract a finding. [Run the scheduled fixture](../rsigma-antalya-runner/README.md#scheduled-replay-qualification)
+add, amend or retract a finding. [Run the scheduled fixture](runner.md#scheduled-replay-qualification)
 
 The comparison controller separately recovers periodic and expired-late-input
 SQL gaps from a verified final inventory. Keep the original incomplete receipts

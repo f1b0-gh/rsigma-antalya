@@ -3,24 +3,24 @@
 The runner queries retained snapshots on Antalya **26.6.8.20004**. For the
 cross-engine local baseline, use the matched hot/Iceberg/Elasticsearch fixture.
 The experiments below answer narrower questions about files, metadata,
-batching and full runner costs. [Matched measurements](docs/performance.md#matched-hot-iceberg-and-elasticsearch) · [Laboratory commands](experimental/sql-performance/README.md)
+batching and full runner costs. [Matched measurements](performance.md#matched-hot-iceberg-and-elasticsearch) · [Laboratory commands](qualification/sql-performance.md)
 
 ## Maintained paths and experiments
 
 | Area | Current behavior |
 |---|---|
 | Source integrity | Each scan checks source coverage, snapshot, schema and authorization. The default plan groups by event ID, collapses identical copies and refuses conflicts before rule filtering. |
-| Direct source | A host can bind metadata JSON to a snapshot. On one protected data-only direct snapshot with up to one million rows, a verified proof can replace repeated event-ID aggregation. Fresh authority checks still apply. [Read bindings and proof eligibility](docs/iceberg-read-pin.md) |
-| Shared scans | Compatible flat detections can be explicitly batched. The catalogue planner shares compatible fixed-window count/distinct scans with complete evidence. [Runner consumer](docs/runner-consumer.md) |
-| Distinct policy | Hybrid HLL by default for `value_count`, exact on request. [Cardinality guarantees](docs/optimizations.md#distinct-cardinality-policy) |
-| Physical design | File size, clustering, partitions and indexes belong to the producer/deployment. The manifest-summary helper and frequency index are experimental. [Manifest prototype](experimental/iceberg-manifest-pruning/README.md) |
+| Direct source | A host can bind metadata JSON to a snapshot. On one protected data-only direct snapshot with up to one million rows, a verified proof can replace repeated event-ID aggregation. Fresh authority checks still apply. [Read bindings and proof eligibility](iceberg-read-pin.md) |
+| Shared scans | Compatible flat detections can be explicitly batched. The catalogue planner shares compatible fixed-window count/distinct scans with complete evidence. [Runner consumer](runner-consumer.md) |
+| Distinct policy | Hybrid HLL by default for `value_count`, exact on request. [Cardinality guarantees](optimizations.md#distinct-cardinality-policy) |
+| Physical design | File size, clustering, partitions and indexes belong to the producer/deployment. The manifest-summary helper and frequency index are experimental. [Manifest prototype](qualification/iceberg-manifest-pruning.md) |
 
 ## Runner scan qualification
 
 Flat and column-mapped native timestamps keep typed microsecond bounds, tenant
 filters and complete correlation lookbacks. Projected ECSpect timestamps and
 logical rule clocks use their own validation paths. A selective generated scan
-read one of 116 row groups while all four files remained candidates. [Source-window results](docs/performance.md#iceberg-source-window-pruning)
+read one of 116 row groups while all four files remained candidates. [Source-window results](performance.md#iceberg-source-window-pruning)
 
 ## Access-path audit: metrics, layout and transport
 
@@ -29,7 +29,7 @@ zero null count. Missing counts retain candidates even for required columns.
 `use_iceberg_partition_pruning` also controls file min/max exclusion on
 unpartitioned data. Match statistics to field IDs and observed nulls.
 Compare files, Parquet groups, S3 requests and bytes separately.
-`read_rows` can reflect rows after Parquet filtering. [Engine questions](antalya-question.md)
+`read_rows` can reflect rows after Parquet filtering. [Reader observations](antalya-reader.md)
 
 ### Payload retrieval and shared scans
 
@@ -59,7 +59,7 @@ Grouping 64 instead of 16 reduced Parquet group reads from four to one and
 S3 read requests from 16 to four. Per-query peak memory rose from 22–39 MB to
 80–103 MB. The 64-rule response was 1.59–25.85 MB of JSON. Arrow uses separate
 budgets, by default 8 MiB per attempt and 4 MiB per batch. Choose the group
-size against the actual result width. [Batch fixture](experimental/sql-performance/README.md#runner-batch-sizing)
+size against the actual result width. [Batch fixture](qualification/sql-performance.md#runner-batch-sizing)
 
 ## Qualified broad-scan layout
 
@@ -91,7 +91,7 @@ zero source bytes and zero GETs but still four HEADs. OS/metadata caches could
 remain warm throughout. A 16 KiB-page control had column/offset indexes but
 showed no additional reduction in groups or S3 bytes for the selected ID.
 Native-written Bloom filters grew a file from 10.27 to 16.27 MB without excluding
-extra groups for present or absent keys. [Reader probes](antalya-question.md#4-nested-statistics-pages-and-bloom-filters)
+extra groups for present or absent keys. [Reader probes](antalya-reader.md#nested-statistics-pages-and-bloom-filters)
 
 ## Window and layout qualification
 
@@ -145,7 +145,7 @@ The four pinned catalogue calls were fresh host checks. Pinned batches returned
 versus 18.1 MB for clustered individual queries. At concurrency four the active
 window maxima were 4.29 / 2.67 s on the shared host. Fixture setup, Arrow
 admission/completion, downstream publication and delivery were outside this
-clock. [Combined fixture](experimental/sql-performance/README.md#combined-optimizations-and-concurrent-rule-execution)
+clock. [Combined fixture](qualification/sql-performance.md#combined-optimizations-and-concurrent-rule-execution)
 
 ## Full runner costs and bounded aggregation
 
@@ -154,7 +154,7 @@ For flat discrete scalars the ordinary plan groups by event ID and uses
 signals conflicting copies even for fields the rule never reads. Empty IDs
 also fail. Floats, arrays, documents and projected data keep the general
 `any` plus `uniqExact` path. A protected snapshot proof can remove this work
-entirely on eligible repeated scans. [Full runner measurements](docs/performance.md#reusing-event-id-validation-on-a-protected-snapshot)
+entirely on eligible repeated scans. [Full runner measurements](performance.md#reusing-event-id-validation-on-a-protected-snapshot)
 
 The runner sets an absolute 256 MiB external-aggregation threshold under its
 512 MiB query cap. A lower relative threshold remains effective. The explicit
@@ -162,13 +162,13 @@ setting overrides a lower absolute profile default, while a lower server MAX
 constraint refuses the request. In a spill probe, peaks were 203.4 MiB at
 128 MiB and 330.8 MiB at 256 MiB. Merge, output and concurrent requests need
 their own headroom. The pinned engine also reproduced incorrect NULL results
-from `singleValueOrNull` under forced spill. [Engine reproducer](antalya-question.md#6-exact-single-value-state-after-external-aggregation)
+from `singleValueOrNull` under forced spill. [Engine reproducer](antalya-reader.md#exact-single-value-state-after-external-aggregation)
 
 The evidence encoder buffers 8 KiB before hashing/staging and enforces a
 64 MiB output limit. An isolated release benchmark reduced encoding time from
 32.39 to 8.59 µs for 32 contributions and 3.62 to 1.11 ms for 4,096. Published
 runner measurements also include Arrow, terminal proof and finding decoding.
-[Complete-evidence timings](docs/performance.md#automatic-correlation-scans-with-complete-evidence)
+[Complete-evidence timings](performance.md#automatic-correlation-scans-with-complete-evidence)
 
 ## Repeated scalar counts and tumbling windows
 

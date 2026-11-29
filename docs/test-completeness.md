@@ -13,18 +13,18 @@ execution requires the engine run.
 |---|---|---|
 | T01 | Typed, JSON and hybrid representations of 101 synthetic rows, including 21 matching identities, 17 null files, empty values and dotted paths | [Synthetic storage fixtures](deployment-qualification.md#synthetic-recreation-of-historical-scenarios) |
 | T02 | Full-population identity, field and decision comparisons across storage layouts, including shadow materialization | [Storage checks](deployment-qualification.md#representative-numeric-and-nested-storage) and [50M JSON memory limit](known-issues.md#benchmark-json-001-full-population-verification-memory-limit). Latency requires a separate admitted run. |
-| T03 | Tenant-scoped 300-rule queries and two streaming MV alternatives, with per-occurrence attribution, version and replay checks | [SQL corpus](../scripts/clickhouse-corpus/README.md) and [ingestion limits](known-issues.md#corpus-mv-001-materialized-ingestion-memory-limits) |
-| T04 | Pinned SigmaHQ Webserver rules on labeled requests, checked independently on native and SQL routes. A separate synthetic attack fixture covers correlations. | [Webserver oracle and refusal controls](../tests/sigmahq-web/README.md) and [synthetic scenarios](deployment-qualification.md#synthetic-recreation-of-historical-scenarios) |
+| T03 | Tenant-scoped 300-rule queries and two streaming MV alternatives, with per-occurrence attribution, version and replay checks | [SQL corpus](qualification/clickhouse-corpus.md) and [ingestion limits](known-issues.md#corpus-mv-001-materialized-ingestion-memory-limits) |
+| T04 | Pinned SigmaHQ Webserver rules on labeled requests, checked independently on native and SQL routes. A separate synthetic attack fixture covers correlations. | [Webserver oracle and refusal controls](qualification/sigmahq-web.md) and [synthetic scenarios](deployment-qualification.md#synthetic-recreation-of-historical-scenarios) |
 | T05 | HTTP body limit, override precedence, exact limit, oversized rejection and enqueue behavior | [Daemon admission](daemon-operations.md#bounded-http-ingestion) |
-| T06 | Health, readiness, reload and SQLite restart, including retention of working rules on failed reload | [Daemon selectors](daemon-operations.md#reproduce-the-operational-checks) and [crash fixture](../experimental/promise-recovery/README.md#run) |
+| T06 | Health, readiness, reload and SQLite restart, including retention of working rules on failed reload | [Daemon selectors](daemon-operations.md#reproduce-the-operational-checks) and [crash fixture](qualification/promise-recovery.md#run) |
 | T07 | Analyst disposition capture, generated tuning filters and protection of true positives | [Daemon selectors](daemon-operations.md#reproduce-the-operational-checks) |
 | T08 | Rule lint, validation, exemplars and gaps in tagged technique coverage | [Rule-quality gates](rule-quality.md#verify-the-gates) |
 | T09 | Dynamic-source refresh, cached fallback and required-source refusal | [Dynamic source tests](daemon-operations.md#optional-transports-and-enrichment) |
 | T10 | Local MITRE bundle import and exact technique references on emitted alerts | [Enrichment tests](daemon-operations.md#optional-transports-and-enrichment). Remote synchronization requires separate evidence. |
 | T11 | NATS, OTLP and TLS with daemon features enabled | [Transport selectors](daemon-operations.md#optional-transports-and-enrichment) and [packaging checks](deployment-qualification.md). Record whether NATS actually started. |
-| T12 | Windows, chains, cardinality, regex, Unicode, field state and compatible scan planning | [Execution matrix](../tests/sigma-execution/README.md), [supported profiles](rule-support.md), [planner](runner-consumer.md#automatically-plan-correlation-scans) and [prefilter proof](../scripts/clickhouse-corpus/README.md#prefilter-limits) |
-| T13 | Paired and periodic queries vs. daemon deliveries, late inputs, restart and frozen-source read recovery | [Comparison commands](../tests/pipeline-comparison/README.md), [receipt scope](completeness.md#fixture-proof-limits) and [host selectors](#host-and-source-commands) |
-| T14 | Durable publication to PostgreSQL and Elasticsearch, immutable readback after a lost reply, conditional S3 effects and snapshot recovery | [Registry lifecycle](../tests/registry-lifecycle/README.md), [S3 recovery](../experimental/promise-recovery/README.md) and [host selectors](#host-and-source-commands) |
+| T12 | Windows, chains, cardinality, regex, Unicode, field state and compatible scan planning | [Execution matrix](qualification/sigma-execution.md), [supported profiles](rule-support.md), [planner](runner-consumer.md#automatically-plan-correlation-scans) and [prefilter proof](qualification/clickhouse-corpus.md#prefilter-limits) |
+| T13 | Paired and periodic queries vs. daemon deliveries, late inputs, restart and frozen-source read recovery | [Comparison commands](qualification/pipeline-comparison.md), [receipt scope](completeness.md#fixture-proof-limits) and [host selectors](#host-and-source-commands) |
+| T14 | Durable publication to PostgreSQL and Elasticsearch, immutable readback after a lost reply, conditional S3 effects and snapshot recovery | [Registry lifecycle](qualification/registry-lifecycle.md), [S3 recovery](qualification/promise-recovery.md) and [host selectors](#host-and-source-commands) |
 | T15 | Null semantics, measured performance and timing admission for a particular query, source layout and output | [Field comparisons](clickhouse.md#modifier-mapping), [benchmarks](performance.md) and [performance acceptance](#performance-acceptance) |
 
 The volume and attack fixtures use deterministic synthetic data with their own
@@ -37,7 +37,7 @@ unavailable. Reproducing totals alone cannot establish per-occurrence agreement.
   and alert attachments. [ATT&CK reference contract](attack-detection-strategies.md)
 - Governed site exceptions exercise trusted site projection, compiler-specific
   approvals, failed refresh, expiry, successor replay and revocation for each
-  destination. [Governance fixture](../tests/registry-lifecycle/README.md)
+  destination. [Governance fixture](qualification/registry-lifecycle.md)
 - Invalid or unsupported input can stop at the record or object boundary.
   Account for source ordinals and retain the original bytes for replay.
   [Normalization boundary](known-issues.md#normalizr-input-001-decode-failures-withhold-valid-neighboring-records)
@@ -49,7 +49,7 @@ unavailable. Reproducing totals alone cannot establish per-occurrence agreement.
 For destination readback run `python3 tests/registry-lifecycle/run.py` once
 with `--destination postgresql` and once with `--destination elasticsearch`.
 Give each run a new `--evidence` path and the dependencies listed in the
-[fixture guide](../tests/registry-lifecycle/README.md#run-locally).
+[fixture guide](qualification/registry-lifecycle.md#run-locally).
 
 Run the following default-ignored selector from the matching Pipelinr checkout
 with its sibling Antalya fixture and an existing private scratch directory.
@@ -72,7 +72,7 @@ latest snapshots and check changed-snapshot refusal. [Iceberg read binding](iceb
 
 ## Fresh Scenar chain
 
-The maintained [pipeline comparison](../tests/pipeline-comparison/README.md)
+The maintained [pipeline comparison](qualification/pipeline-comparison.md)
 starts with public Windows XML, an explicit XML-to-JSON adapter and Normalizr.
 A full Scenar → EVTX → Debinarizr → Normalizr → Detectr check also needs the
 generator, EVTX bridge, pinned tools and independent expected records. This
@@ -93,9 +93,9 @@ verify the harness on a busy host. An environment refusal yields no performance
 decision. Require admitted samples, exact outputs, before/before controls and
 the specified confidence bounds before reporting a nonregression result.
 
-- [HTTP run and analysis](../tests/http-performance/README.md#run-and-analyze)
+- [HTTP run and analysis](qualification/http-performance.md#run-and-analyze)
   measure daemon CPU and completed-output wall time.
-- [SQL nonregression](../tests/performance/README.md#sql-nonregression-decision)
+- [SQL nonregression](qualification/performance.md#sql-nonregression-decision)
   measures generated-query request latency for selected cases.
-- [Full-runner measurements](../experimental/sql-performance/README.md#runner-correlations-with-complete-evidence)
+- [Full-runner measurements](qualification/sql-performance.md#runner-correlations-with-complete-evidence)
   include the runner and complete correlation evidence.

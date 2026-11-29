@@ -32,7 +32,7 @@ validation and qualification diagnostics, exact findings and input identities
 go into the output directory. The harness copies both executables, the archive,
 manifest, contract, events and oracle into a private directory before use.
 The report binds each input role to the digest of its consumed copy and
-records the original path separately. The private copies are removed on exit. [Pinned upstream build](../../docs/upstream.md)
+records the original path separately. The private copies are removed on exit. [Pinned upstream build](../upstream.md)
 
 ```sh
 docker pull altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf

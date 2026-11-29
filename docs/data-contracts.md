@@ -28,7 +28,7 @@ the decoder descriptor for a version 3 contract.
 
 ## Contract
 
-The [example](examples/contract.json) is the complete version 1 format. Each field
+The [example](../rsigma-data/examples/contract.json) is the complete version 1 format. Each field
 has a Sigma name, a source `path` expressed as literal JSON object-key components,
 a physical flat `column`, and a scalar `type`: `string`, `bool`, `int64`, `uint64`
 or `float64`. Dotted keys in a path component are literal keys, not separators.
@@ -87,7 +87,7 @@ physical schema exactly; this profile does not infer safe ingestion casts.
 `project` validates the rows passed to it. Schema metadata alone cannot establish
 that historical rows obeyed the contract, or repair information already lost.
 The caller must use authoritative metadata, validate ingestion and reject drift.
-ECSpect sources use the [runner’s contract-aware adapters](../rsigma-antalya-runner/README.md#optional-data-contract-gate); support depends on the retained physical descriptor.
+ECSpect sources use the [runner’s contract-aware adapters](runner.md#optional-data-contract-gate); support depends on the retained physical descriptor.
 
 ### Original-stream field observations
 
@@ -110,8 +110,8 @@ A version 2 contract selects exactly one profile.
 
 | Profile | Physical representation | Qualification |
 |---|---|---|
-| [JSON text](examples/nested-contract.json) | A required `String` in `json_string_column`. Root column names equal the logical Sigma names. Raw paths map to those names. | Preserves missing, null, empty values, nullable members and numeric types. Validates scopes and positional reads against the declared object/array shapes. |
-| [Flat state](examples/state-contract.json) | A distinct `UInt8` `state_column` on one or more fields. Values are 0 for absent, 1 for explicit null, 2 for present. A missing or null array uses a physical empty array with the corresponding state. | Presence tests and distinct counts inspect the state. Invalid states or inconsistent state/value pairs fail execution. Fields without state columns use flat semantics. |
+| [JSON text](../rsigma-data/examples/nested-contract.json) | A required `String` in `json_string_column`. Root column names equal the logical Sigma names. Raw paths map to those names. | Preserves missing, null, empty values, nullable members and numeric types. Validates scopes and positional reads against the declared object/array shapes. |
+| [Flat state](../rsigma-data/examples/state-contract.json) | A distinct `UInt8` `state_column` on one or more fields. Values are 0 for absent, 1 for explicit null, 2 for present. A missing or null array uses a physical empty array with the corresponding state. | Presence tests and distinct counts inspect the state. Invalid states or inconsistent state/value pairs fail execution. Fields without state columns use flat semantics. |
 
 Both profiles require `short_circuit_function_evaluation=disable`. Byte
 ingestion refuses duplicate JSON keys and encodes integer token `-0` as
@@ -150,7 +150,7 @@ Tuples support signed indices, implicit member paths, quantified scopes and SQL
 ingestion in JSON-text/tagged profiles. They cannot combine `elements` with
 `items`, array flags or optional positions. Flat storage does not support tuples.
 The runner reconstructs retained positional
-ECSpect tuples; see its [fixture contract](../rsigma-antalya-runner/tests/fixtures/ecspect-tuples/README.md).
+ECSpect tuples; see its [fixture contract](fixtures.md#ecspect-tuples).
 
 Use `type: union` with 2–16 `alternatives` for declared heterogeneous values:
 
@@ -167,12 +167,12 @@ or nullable. Nested unions, arrays and tuples share the existing shape limits.
 Each visited alternative node adds 16 bytes to the cumulative projection work
 budget, including unsuccessful probes; only the selected value is projected.
 Flat storage does not support unions. Retained ECSpect variants require the
-runner’s [descriptor checks](../rsigma-antalya-runner/tests/fixtures/ecspect-variants/README.md).
+runner’s [descriptor checks](fixtures.md#ecspect-variants).
 
 ## Version 3 tagged native JSON
 
 `tagged_json_column` selects a required physical `JSON` or `String` column. The
-[native contract](examples/native-contract.json) supports the same declared
+[native contract](../rsigma-data/examples/native-contract.json) supports the same declared
 shapes as version 2 JSON text. Ingest through `native_row` or the CLI:
 
 ```sh
@@ -215,7 +215,7 @@ present, including null. An optional nullable/array literal key that could
 mask a path requires state metadata (`timestamp_path_state_lost`). Required
 literal keys do not require their shadowed array roots. Malformed escaped
 paths retain the evaluator's root-presence dependency. The source scan
-extracts the effective clock before filtering. [Clock semantics](../docs/clickhouse.md#correlations)
+extracts the effective clock before filtering. [Clock semantics](clickhouse.md#correlations)
 
 For Iceberg export the envelope as Parquet UTF8 with `toJSONString(payload) AS
 payload` and `SETTINGS output_format_json_quote_64bit_integers=0`. This
@@ -276,18 +276,18 @@ JSON text or tagged storage. Cased references preserve scalar types. Structured
 equality preserves nested types, string case and array order. Explicit null
 equals explicit null. Missing operands never match. Correlation references
 resolve by ID/name. Displayed names such as `length(x)`, `x as y` and `*` are
-literal and must resolve to declared fields. [Predicate and session semantics](../docs/clickhouse.md)
+literal and must resolve to declared fields. [Predicate and session semantics](clickhouse.md)
 
 Qualification binds observed numeric and non-floating scalar metadata to the
 backend. Prebound metadata must match exactly, and changed columns require
 requalification. Every dependency in a chain must qualify. Runtime limits
-still apply to history, identity and group size. [Chain limits](../docs/clickhouse.md#chained-correlations)
+still apply to history, identity and group size. [Chain limits](clickhouse.md#chained-correlations)
 
 The backend defaults to hybrid HLL for `value_count`. Affected rules and
 dependent correlations carry `distinct_mode: "hll"` in a version 2 report.
 Exact-only reports use version 1 and omit the field. Other converter warnings
 block qualification. For strict comparisons set `distinct_mode=exact`.
-[Cardinality policy](../docs/optimizations.md#distinct-cardinality-policy)
+[Cardinality policy](optimizations.md#distinct-cardinality-policy)
 
 ## Runner and tests
 
@@ -299,7 +299,7 @@ snapshot binding, authorization, retention and execution.
 `data::prepare_qualified_scan` carries the checked backend into immutable hot or
 Iceberg scans. JSON-text payloads require a String column; tagged payloads accept
 the contract’s JSON or String carrier. Flat inputs must have identical physical
-schemas. ECSpect sources pass through their [contract-aware adapters](../rsigma-antalya-runner/README.md#optional-data-contract-gate).
+schemas. ECSpect sources pass through their [contract-aware adapters](runner.md#optional-data-contract-gate).
 
 ```sh
 cargo test --locked --manifest-path rsigma-data/Cargo.toml --features original-stream
@@ -310,7 +310,7 @@ cargo run --locked --manifest-path tests/sigma-execution/Cargo.toml -- \
 The engine fixtures check independent expected results in Rust and SQL after
 raw-event projection, field mapping, flat-state or JSON-text storage. Cases
 include missing/null/empty detection and grouped distinct counting across
-adjacent integers above 2^53. [Execution matrix](../tests/sigma-execution/README.md)
+adjacent integers above 2^53. [Execution matrix](qualification/sigma-execution.md)
 
 ## Governed site packages
 
@@ -324,6 +324,6 @@ The host maps logical `site.id` to Normalizr's trusted
 `ecspect.target.ingestion_site.id` and binds that mapping into its processing
 identity. Reusing a prepared collection does not renew its lease.
 
-See the [registry responsibilities](../sigma-registry.md) and the
-[package reference](../docs/registry-package.md) for the wire schema, predicate
+See the [registry responsibilities](sigma-registry.md) and the
+[package reference](registry-package.md) for the wire schema, predicate
 semantics, preparation APIs and admission limits.

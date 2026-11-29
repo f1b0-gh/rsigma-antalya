@@ -103,5 +103,5 @@ the original task. A legacy row without preparation lacks its source pin.
 
 The repository's governed fixture exercises task reopening, failed refresh,
 linked replay, handover and lost-write reconciliation with installed companion
-tools. Service credentials and custody are disposable. [Governed fixture](../tests/registry-lifecycle/README.md) ·
+tools. Service credentials and custody are disposable. [Governed fixture](qualification/registry-lifecycle.md) ·
 [Daemon transport checks](deployment-qualification.md)

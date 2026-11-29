@@ -24,7 +24,7 @@ See the [cardinality policy](optimizations.md#distinct-cardinality-policy).
 Filter targets omitted, `rules: any` and `rules: []` intentionally apply to all
 compatible detections. Temporal any/all/N selectors are an RSigma extension;
 ordered correlations still require the full declared sequence.
-See [backend semantics](clickhouse.md) and [filter qualification](../rsigma-data/README.md#sigma-filters).
+See [backend semantics](clickhouse.md) and [filter qualification](data-contracts.md#sigma-filters).
 
 ## Data and source boundaries
 
@@ -46,8 +46,8 @@ See [backend semantics](clickhouse.md) and [filter qualification](../rsigma-data
   declared and are interpreted as literal mapped names or canonical paths.
 
 Storage formats, presence encodings and shape limits are specified in the
-[data contract](../rsigma-data/README.md). ECSpect layouts and restoration
-requirements are detailed in the [runner's data gate](../rsigma-antalya-runner/README.md#optional-data-contract-gate).
+[data contract](data-contracts.md). ECSpect layouts and restoration
+requirements are detailed in the [runner's data gate](runner.md#optional-data-contract-gate).
 
 ## Correlation boundaries
 
@@ -72,7 +72,7 @@ Use the [scheduled replay contract](execution-contract.md#scheduled-event-time-r
 
 ## Evidence and performance
 
-The [execution matrix](../tests/sigma-execution/README.md) checks independent
+The [execution matrix](qualification/sigma-execution.md) checks independent
 expected results against the pinned evaluator and actual Antalya SQL in exact
 distinct mode. Guard tests verify refusals; runner tests separately cover
 transport, authorization and retained sources. Each result applies to the declared fixture and output profile.

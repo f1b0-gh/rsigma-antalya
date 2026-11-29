@@ -29,7 +29,7 @@ cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml --features 
 The restore command checks file membership and hashes before publishing the
 directory. Cargo pins Git and registry dependencies. Defaults enable TLS and LO.
 Use `--no-default-features` for core SQL and `--offline` with a populated cache.
-[Build dependencies](dependencies/README.md)
+[Build dependencies](runner-dependencies.md)
 
 ## Checks
 
@@ -74,13 +74,13 @@ complete rule lookback. Source SQL uses a 512 MiB memory limit and an absolute
 earlier. A server maximum below the requested absolute setting refuses the scan.
 Native bounds on flat and column-mapped timestamps allow Parquet pruning.
 Iceberg reads also bind the PREWHERE setting required by the pinned engine.
-[Read bindings and uniqueness proofs](../docs/iceberg-read-pin.md)
+[Read bindings and uniqueness proofs](iceberg-read-pin.md)
 
 `batch::prepare_catalog` groups compatible tumbling count correlations.
 `PreparedDetectionBatch` explicitly groups compatible flat detections. Authorize
 each final physical request, retain its recovery receipt before dispatch and
 drain verified results before acknowledging a run, including a zero-match run.
-[Batch limits, recovery and governed execution](../docs/runner-consumer.md)
+[Batch limits, recovery and governed execution](runner-consumer.md)
 
 ## Per-trigger correlation alerts
 
@@ -93,7 +93,7 @@ emits alerts in the requested interval. Keep the timestamp, event ID and
 `MatchRun` retains dispatch identity, the Float64 `correlation_value` and the
 complete contribution manifest. Aggregate output keeps integer counts and finite
 floats as JSON numbers and emits nonfinite values as the strings `"Infinity"`,
-`"-Infinity"` and `"NaN"`. [Backend output contract](../docs/clickhouse.md#per-trigger-correlation-output)
+`"-Infinity"` and `"NaN"`. [Backend output contract](clickhouse.md#per-trigger-correlation-output)
 
 `value_count` defaults to HLL (`uniqCombined64(17)`). Select
 `DistinctMode::Exact` with `Deployment::compile_with_distinct_mode` for exact
@@ -103,7 +103,7 @@ dependency graph and links the new request through `confirmation_of`. Authorize
 it under a separate logical invocation. A confirmation can add or remove findings.
 Ordinary counts are exact. Retained deployment bundle versions 1–3 restore exact
 mode, version 4 carries the distinct policy and version 5 retains governed packages.
-[Accuracy and reporting](../docs/optimizations.md#distinct-cardinality-policy)
+[Accuracy and reporting](optimizations.md#distinct-cardinality-policy)
 
 Rules declaring `rsigma.timestamp_field` extract the logical clock before
 correlation bounds. `SourceManifest::with_timestamp_fallback` selects `Skip`,
@@ -112,7 +112,7 @@ a non-null DateTime or DateTime64 column with at most six fractional digits in
 every source. Tagged decoding and literal field mappings apply before extraction.
 Simple detections use the physical scan window. For original event bytes,
 use `Deployment::prepare_with_originals` with a separately retained non-null
-String column in every source. [Timestamp semantics](../docs/clickhouse.md)
+String column in every source. [Timestamp semantics](clickhouse.md)
 
 ## Optional data contract gate
 
@@ -123,13 +123,13 @@ validate rows before deduplication. A tagged logical event can use hot `JSON`
 and cold `String` carriers. Conflicting copies of one identity fail the scan.
 Retain the effective prepared settings. The query SQL ceiling is 1 MiB or a
 smaller parser limit, accounting for the transport suffix.
-[Contract formats and validation](../rsigma-data/README.md)
+[Contract formats and validation](data-contracts.md)
 
 | Source layout | Binding and admission |
 | --- | --- |
 | Different physical column names | `SourceSpec::mapped` maps canonical outputs to literal inputs, including ID, timestamp, tenant and state columns. All selected types must agree. The complete physical schema stays bound. |
 | Exact metadata selection | `SourceManifest::with_row_selection` pins a digest and equality predicates. `with_row_selections` accepts 2–8 distinct scopes. Version 9 manifests apply the selection before identity checks. The host authorizes it. Mappings, projections, swarm, leases, session history and array/JSON columns are outside this profile. |
-| Rust SDK `ecspect-native-typed-v1` | `Projection::compile_native_contract` binds the descriptor, exact reader schema, contract and metadata recipe. Supply host publication columns or a tenant, namespace, document ID and UTC timestamp path. Document IDs are nonempty strings, namespaced as `hex(namespace):hex(id)`, with clocks at microsecond precision or coarser. Validate each original immutable file with the SDK because analytical readers can erase list nullability. [Native fixtures](tests/fixtures/ecspect-native/README.md) |
+| Rust SDK `ecspect-native-typed-v1` | `Projection::compile_native_contract` binds the descriptor, exact reader schema, contract and metadata recipe. Supply host publication columns or a tenant, namespace, document ID and UTC timestamp path. Document IDs are nonempty strings, namespaced as `hex(namespace):hex(id)`, with clocks at microsecond precision or coarser. Validate each original immutable file with the SDK because analytical readers can erase list nullability. [Native fixtures](fixtures.md#ecspect-native) |
 | Retained SDK `ecspect.parquet.v1` | `Projection::compile_contract` uses a flat contract for scalars and homogeneous scalar arrays or a V3 tagged contract for nested structures. Presence sidecars distinguish missing, null and empty values. Bind with `SourceSpec::projected`, restore with `bind_projection` and the same descriptor and contract. Mappings may rename publication metadata while preserving identity and contracted values. |
 
 Tagged projections validate declared dictionary keys, tuple lengths and tails,
@@ -139,9 +139,9 @@ nanoseconds. Event clocks must divide exactly into microseconds. The retained SD
 requires string timestamps for Iceberg export. Whole-document validation has a
 depth limit of 32, with 4,096 array elements and 1 MiB of encoded payload.
 Projection limits are 16 path components, 64 columns and 128 KiB of SQL.
-[Timestamp fixtures](tests/fixtures/ecspect-timestamps/README.md) ·
-[Tuple budget check](tests/fixtures/ecspect-tuples/README.md) ·
-[Variant cases](tests/fixtures/ecspect-variants/README.md) · [Tree cases](tests/fixtures/ecspect-trees/README.md)
+[Timestamp fixtures](fixtures.md#ecspect-timestamps) ·
+[Tuple budget check](fixtures.md#ecspect-tuples) ·
+[Variant cases](fixtures.md#ecspect-variants) · [Tree cases](fixtures.md#ecspect-trees)
 
 ## Scheduled sessions and filters
 
@@ -153,7 +153,7 @@ derive bounds from retained aggregate values. Empty epochs have no publishable
 closure. The half-open publication interval contains the closure, and identity
 uses the session start and group keys. Sigma Filters expand before mapping, and
 the original rule and filter bytes bind the deployment revision.
-[Scheduling and late corrections](../docs/execution-contract.md#scheduled-event-time-replay)
+[Scheduling and late corrections](execution-contract.md#scheduled-event-time-replay)
 
 ## Scheduled replay qualification
 

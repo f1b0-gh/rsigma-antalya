@@ -2,7 +2,7 @@
 
 The `clickhouse` backend (aliases `ch` and `antalya`) converts Sigma detections
 and correlations to ClickHouse SQL. Engine tests use Altinity Antalya
-`26.6.8.20004.altinityantalya`. The [runner](../rsigma-antalya-runner/README.md)
+`26.6.8.20004.altinityantalya`. The [runner](runner.md)
 handles source-bound execution. A host owns scheduling and alert publication.
 
 After [preparing the CLI](upstream.md), run `rsigma backend convert --help`
@@ -19,7 +19,7 @@ This selects from ``ice.`security.windows` `` and appends
 
 Detection conditions support `N of` selectors by counting true selection
 predicates, including under negation and other boolean expressions. This avoids
-expanding every possible combination. The [execution matrix](../tests/sigma-execution/README.md)
+expanding every possible combination. The [execution matrix](qualification/sigma-execution.md)
 checks these cases against explicit expected results.
 
 ## Backend options
@@ -40,7 +40,7 @@ Pass options via `-O key=value`. Unknown keys are ignored.
 | `correlation_event_field` | unset | Exact `String` column containing the original JSON for per-trigger event display. A non-tagged JSON-text payload can supply the original directly. See [per-trigger output](#per-trigger-correlation-output). |
 | `json_field` | unset | Events live in this native `JSON` column; see [JSON mode](#json-mode). |
 | `json_string_field` | unset | Events live in a validated `String` column containing JSON documents; supports [object scopes and positional paths](#json-text-and-object-scopes). Mutually exclusive with `json_field` and `array_fields`. |
-| `tagged_json_schema` | unset | Version 3 tagged JSON decoder descriptor exported by `rsigma-data native-schema`. With this option, `json_string_field` names the physical column; SQL restores its logical document before applying predicates. See [tagged storage](../rsigma-data/README.md#version-3-tagged-native-json). |
+| `tagged_json_schema` | unset | Version 3 tagged JSON decoder descriptor exported by `rsigma-data native-schema`. With this option, `json_string_field` names the physical column; SQL restores its logical document before applying predicates. See [tagged storage](data-contracts.md#version-3-tagged-native-json). |
 | `tagged_json_storage` | `json` | Physical carrier for `tagged_json_schema`: `json` requires `JSON`, `text` requires `String` (including encoded Iceberg payloads). Both preserve the same logical contract. Tagged conversion requires `output_format_json_quote_64bit_integers=0`; conflicting overrides are rejected. |
 | `array_fields` | unset | Comma-separated flat columns declared as scalar arrays, for example `tags,EventIDs`. The execution host must validate the source schema before dispatch. Incompatible with both JSON profiles. |
 | `keyword_field` | unset | Column searched by keyword detections, such as a raw `message` column; see [Keywords](#keywords). |
@@ -179,7 +179,7 @@ With raw flat columns, a non-nullable String can store an absent value as
 `''`, matching an empty-string rule. Nullable columns can store SQL NULL,
 but alone cannot encode both missing and explicit null. Untagged native JSON
 also collapses that distinction. JSON text, tagged JSON and qualified flat
-state columns preserve it. [Presence encodings](../rsigma-data/README.md#flat-storage-and-fidelity)
+state columns preserve it. [Presence encodings](data-contracts.md#flat-storage-and-fidelity)
 
 ## Keywords
 
@@ -305,7 +305,7 @@ this setting; `take_query_settings` transfers it to the host together with
 The `rsigma-data` version 2 JSON-text contract qualifies this profile and carries
 it through runner source scans. Version 3 tagged JSON restores the same logical
 document from native `JSON` or encoded `String` storage before applying these
-predicates. See [data contracts](../rsigma-data/README.md) for ingestion, shape
+predicates. See [data contracts](data-contracts.md) for ingestion, shape
 validation and the Iceberg export path.
 
 ## Antalya: Iceberg tables and swarms
@@ -362,6 +362,23 @@ using query-log counters such as `ParquetReadRowGroups`. A generic numeric
 predicate can scan every row group even on a sorted field. Both pipelines
 return one count, including zero.
 Use the ordinary event query for matching identities or payloads.
+
+For repeated full-table counts on a low-cardinality hot column `E`, a MergeTree
+projection can store the frequency of each raw value. Add it once and
+materialize it for existing parts.
+
+```sql
+ALTER TABLE events ADD PROJECTION counts_by_e (SELECT E, count() GROUP BY E);
+ALTER TABLE events MATERIALIZE PROJECTION counts_by_e SETTINGS mutations_sync = 2;
+```
+
+Pass `-p tests/performance/detection-count-by-e.yml` when converting a scalar
+count whose entire predicate depends on `E`. The pipeline sums the frequencies
+for values matching the generated Sigma predicate. This preserves the original
+case handling. Enable `optimize_use_projections` and check `projections` and
+`read_rows` in `system.query_log`. Counts scoped by tenant, site, time or other
+columns need those dimensions in the grouping or the ordinary scoped query.
+[Hosted comparison](performance.md#hosted-substring-and-regex-comparison)
 
 Placeholders are expanded once, only from the original template. Braces inside
 inserted predicates, identifiers and metadata remain data. Put supported
@@ -695,7 +712,7 @@ RSIGMA_SIGMA_CORPUS=/path/to/pinned/sigma \
 ### Qualified state and scheduled sessions
 
 The Rust backend exposes `state_fields` for the version 2 flat
-[data contract](../rsigma-data/README.md). Each `FieldState` declares its UInt8
+[data contract](data-contracts.md). Each `FieldState` declares its UInt8
 state column and permitted absent/null/array states. `validate_schema` verifies
 metadata; generated predicates and distinct-count expressions guard row states.
 These guards require the same disabled short-circuit setting as JSON text.
@@ -704,7 +721,7 @@ The option is a typed integration API, not an inferred storage convention.
 The runner can set `session_history_start` when retaining a fixed scan origin.
 Exact sessions then require an observed quiet gap after that boundary before
 accepting session anchors. Scheduled queries publish only completed sessions;
-see the [runner](../rsigma-antalya-runner/README.md#scheduled-sessions-and-filters).
+see the [runner](runner.md#scheduled-sessions-and-filters).
 
 
 ## Numeric SQL specialization

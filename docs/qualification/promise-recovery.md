@@ -114,7 +114,7 @@ write. A pending task with a verified effect is
 Unknown contract versions or fields fail validation. Work/effect IDs hash ASCII
 JSON with sorted keys, compact separators and no NaNs. Separate content hashes
 cover exact object bytes. An attempt ID is outside the work and effect IDs.
-[Record definitions](contracts.py)
+[Record definitions](../../experimental/promise-recovery/contracts.py)
 
 | Record | Bound fields |
 | --- | --- |

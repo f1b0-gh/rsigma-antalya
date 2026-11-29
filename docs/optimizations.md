@@ -21,7 +21,7 @@ use the generic conversion. [Backend options and qualification](clickhouse.md#nu
 For runner scans, flat discrete scalars normally use a bounded exact state for
 conflicting event IDs. Eligible protected direct Iceberg snapshots can reuse
 a separate, verified identity proof. Compatible fixed-window correlations can
-share a scan with complete contributions. [Snapshot eligibility](iceberg-read-pin.md#reusing-event-id-validation) · [Canonical checks and spill settings](../iceberg-optim.md#full-runner-costs-and-bounded-aggregation) · [Catalogue planner](runner-consumer.md#automatically-plan-correlation-scans)
+share a scan with complete contributions. [Snapshot eligibility](iceberg-read-pin.md#reusing-event-id-validation) · [Canonical checks and spill settings](iceberg-optim.md#full-runner-costs-and-bounded-aggregation) · [Catalogue planner](runner-consumer.md#automatically-plan-correlation-scans)
 
 ## Distinct cardinality policy
 
@@ -133,4 +133,4 @@ large-volume backfill cost are unqualified. [Storage limits](known-issues.md#ben
 Hosts choose physical order, text indexes, projections, normalizations and
 result budgets. The converter installs none of them. Immutable preaggregated
 buckets and append-once state have separate laboratory profiles. A retry can
-double-count an occurrence in the append-only prototype. [SQL laboratory](../experimental/sql-performance/README.md#coverage)
+double-count an occurrence in the append-only prototype. [SQL laboratory](qualification/sql-performance.md#coverage)

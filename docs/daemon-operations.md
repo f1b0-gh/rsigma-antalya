@@ -37,7 +37,7 @@ refusals occur before the parser. For correlation checkpoints, use
 supply the same `--state-source-namespace`, `--state-source-stream` and
 `--state-source-generation` across restart. `--state-save-interval` defaults to
 30 seconds. Abrupt termination can lose evaluations since the last checkpoint.
-[SQLite crash and replay cases](../experimental/promise-recovery/README.md#run)
+[SQLite crash and replay cases](qualification/promise-recovery.md#run)
 
 ## Optional transports and enrichment
 

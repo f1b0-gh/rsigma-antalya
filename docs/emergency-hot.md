@@ -2,11 +2,11 @@
 
 This opt-in runner example reads an externally sealed MergeTree batch through a
 V2 JSON-text contract. The bundled triage rule finds an `exec` command mentioning
-`/etc/sudoers`. [Rule and input fields](emergency-sudoers.yml)
+`/etc/sudoers`. [Rule and input fields](../rsigma-antalya-runner/src/deployment/emergency_hot/emergency-sudoers.yml)
 
 ## Prepare ingestion
 
-Build from the repository root after [runner setup](../../../README.md#setup).
+Build from the repository root after [runner setup](runner.md#setup).
 
 ```sh
 cargo build --locked --manifest-path rsigma-antalya-runner/Cargo.toml \
