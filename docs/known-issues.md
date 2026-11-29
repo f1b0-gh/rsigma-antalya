@@ -127,6 +127,18 @@ returns success. The [standalone provider witness](../experimental/promise-recov
 injects `WalError::Fenced` during writer cleanup and observes both results.
 The Promise adapter can retain only the errors its provider returns.
 
+## BENCHMARK-DDL-001: nullable text index in the original fixture
+
+**Component:** the typed and hybrid table definitions in the original benchmark.
+
+On Antalya 26.6.8.20004, both definitions are refused because `idx_file` places
+`ngrambf_v1` directly on `Nullable(String)`. Omit that index and preserve the
+nullable source field. Use a separate non-nullable lowercase column for the
+qualified ASCII predicate. A 101-row check preserves the original schema types
+and matching identities after materializing this column and its index on loaded
+tables. Large-volume backfill cost and the original latency comparison remain
+unqualified. See [shadow-column scope](optimizations.md#shadow-column-pruning).
+
 ## Qualification and accounting
 
 Conflicting payloads/work identities, conditional-write collisions and missing
