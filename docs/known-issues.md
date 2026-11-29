@@ -181,7 +181,13 @@ and 1M rows with this setting, including hybrid shadow materialization, but both
 still fail at 50M. Changing the reader alone is therefore insufficient. This
 threshold uses available process memory and does not raise the query limit.
 No workaround is qualified at 50M for these original JSON and hybrid layouts.
-See the [qualification matrix](test-completeness.md).
+
+At the accepted 1M scale, compacting each target table before exhaustive
+verification passes with the original 1 GiB thread threshold, 1 GiB query cap
+and 1,536 MiB container limit. Both layouts preserve all identities, field values
+and decisions; hybrid shadow materialization also passes. This establishes the
+functional profile at 1M, not latency or a 50M workaround. See the
+[qualification matrix](test-completeness.md).
 
 ## BENCHMARK-DDL-001: nullable text index in the original fixture
 
@@ -194,8 +200,9 @@ qualified ASCII predicate. A 101-row check preserves the original schema types
 and matching identities after materializing this column and its index on loaded
 tables. The corrected typed layout also passes complete checks before and after
 materialization at 50M rows. Ordinary merges run during that backfill, so its cost
-is not isolated. Original hybrid backfill and the latency comparison remain
-unqualified. See [shadow-column scope](optimizations.md#shadow-column-pruning).
+is not isolated. Hybrid materialization passes at 1M after compaction, with exact
+before/after field and decision checks. The latency comparison at the accepted
+1M scale remains unqualified. See [shadow-column scope](optimizations.md#shadow-column-pruning).
 
 ## Qualification and accounting
 

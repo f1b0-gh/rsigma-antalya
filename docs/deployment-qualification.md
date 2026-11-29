@@ -224,6 +224,14 @@ attribution at 4M. Both alternatives also pass the 1M pilot. These runs use fort
 100,000-row requests at 4M, strict 32,768-row blocks,
 two CPUs, 1,536 MiB process memory and a 1 GiB query cap.
 
+At the accepted 1M scale, all 35 full-result requests pass the per-occurrence
+oracle: seven repetitions of each of the five query routes. The two full
+300-rule routes each return 1,738,855 matches; the streaming routes return
+205,760 and scheduled work contributes 1,533,095. Both MV alternatives retain
+the same 205,760 alerts on 110,510 source occurrences, using ten 100,000-row
+requests. These are diagnostic checks on a busy host; they do not qualify
+strategy timings, ingestion rates or nonregression.
+
 This is a local qualification, not another mode of the maintained generator.
 Reproduction requires the retained `profile.py`, `mv_probe.py`, source manifest,
 compressed inputs and executed SQL. Matched strategy timings, ingestion rates,
