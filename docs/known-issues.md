@@ -5,6 +5,31 @@ remaining deployment and provider limits. See the [test completeness matrix](tes
 for the qualification scope and commands. Keep logs and execution reports under
 ignored `local/`.
 
+## CORPUS-MV-001: materialized ingestion memory limits
+
+**Component:** the supplied 263-rule materialized-view alternatives.
+
+At a 1 GiB query memory limit, the synthetic corpus exceeded memory while
+constructing the MV's per-rule arrays with 100,000-row insertion settings.
+Enforcing that block limit strictly did not make the insertion fit. Query-only
+evaluation of the same population passed; it does not qualify MV ingestion.
+
+The [corpus qualifier](deployment-qualification.md#synthetic-recreation-of-historical-scenarios)
+uses strict 32,768-row blocks by default and exposes `--insert-block-rows`.
+Its 303,000-row regression covers the previously failing ingestion path without
+raising memory limits or removing rules. The full 4M bundled-MV run also retained
+all 6,561,060 expected alerts with exact occurrence attribution and rule versions.
+
+The 263 individual MVs passed the finite controls but exceeded the same memory
+cap during the 4M insert, even with strict 32,768-row blocks. A separate control
+setting `min_insert_block_size_rows=0` also failed. That alternative has no
+successful full-scale receipt in this resource profile; disabling insertion
+squashing alone is not a demonstrated fix.
+
+These are fixture resource profiles, not universal batch sizes or throughput
+results. Other payloads, rule sets and concurrent work require their own memory
+and ingestion qualification.
+
 ## RSIGMA-WINDOW-001: late-event qualification boundary
 
 **Component:** the pinned daemon's sliding correlation state.

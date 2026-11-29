@@ -4,14 +4,13 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
-import subprocess
 import time
-import sys
-import uuid
 from corpus import FIELDS, matches, templates, terms
+from scale_models import DEFAULT_IMAGE as IMAGE, execute_owned
 
 ROOT = Path(__file__).resolve().parents[2]
-IMAGE = 'altinity/clickhouse-server@sha256:aec9534624af9142abe87aab1b51ff5bcca9e74ca3b7e58fead2c1ec5e157cdf'
+MODES = {'query': None, 'mv-bundle': 'mv_bundle.sql', 'mv-individual': 'mv_individuelles.sql'}
+GIB = 1024**3
 
 
 def sql_literal(value):
@@ -72,8 +71,13 @@ def occurrence_queries(corpus, manifest, files):
     return sql, expected_occurrences
 
 
-def qualify(dataset, output, image):
+def qualify(dataset, output, image, *, mode='query', timeout_seconds=300, max_disk_bytes=8*GIB,
+            insert_block_rows=32768):
     import hashlib
+    if mode not in MODES or not 30 <= timeout_seconds <= 3600 or not GIB <= max_disk_bytes <= 16*GIB:
+        raise ValueError('Require a declared mode, timeout 30..3600 seconds and disk budget 1..16 GiB')
+    if type(insert_block_rows) is not int or not 1000 <= insert_block_rows <= 1000000:
+        raise ValueError('Require an insert block limit of 1000..1000000 rows')
     manifest = json.loads((dataset / 'manifest.json').read_text())
     with (dataset / 'events.ndjson').open('rb') as source:
         if hashlib.file_digest(source, 'sha256').hexdigest() != manifest['sha256']:
@@ -87,29 +91,42 @@ def qualify(dataset, output, image):
         raise ValueError('SQL corpus differs from oracle source')
     output.mkdir(parents=True, exist_ok=False)
     files = exporter.render(corpus)
+    revision = exporter.version(corpus)
+    installation = ''
+    if mode != 'query':
+        installation = files[MODES[mode]] + "SET short_circuit_function_evaluation='force_enable';\n"
+        files['bundle_prefiltre.sql'] = ("SELECT tenant, event_id, ts, groupArray(rule_id) AS matched "
+                                        "FROM alerts GROUP BY tenant, event_id, ts")
     queries, expected_occurrences = occurrence_queries(corpus, manifest, files)
-    (output / 'queries.sql').write_text(queries)
-    name = 'rsigma-corpus-' + uuid.uuid4().hex[:12]
-    command = ['docker', 'run', '-i', '--rm', '--name', name, '--network=none', '--cpus=2',
-               '--memory=1536m', '--memory-swap=1536m',
-               '--mount', f'type=bind,src={dataset.resolve()},dst=/inputs,readonly',
-               '--entrypoint=clickhouse', image, 'local',
-               '--multiquery', '--max_threads=2', '--max_memory_usage=1073741824',
-               '--param_tenant=tenant-a', '--param_wm=2026-11-24 12:00:00', '--param_now=2026-11-24 12:10:00']
+    if mode != 'query':
+        queries += ("SELECT 'materialized' AS route, count() AS alerts, "
+                    f"countIf(ifNull(rule_version != {sql_literal(revision)},1)) AS version_errors, "
+                    "(SELECT count() FROM system.tables WHERE database=currentDatabase() "
+                    "AND engine='MaterializedView') AS installed_views FROM alerts FORMAT JSONEachRow;\n")
     report = {'classification': 'synthetic functional occurrence qualification', 'rows': manifest['rows'],
-              'performance_qualified': False, 'container_name': name, 'clocks': 'process includes Docker startup, ingestion and qualification queries',
+              'mode': mode, 'image_reference': image, 'rule_version': revision,
+              'performance_qualified': False, 'clocks': 'process includes Docker startup, ingestion and qualification queries',
+              'limits': {'cpus': 2, 'container_memory_bytes': 1536*1024**2,
+                         'query_memory_bytes': GIB, 'insert_block_rows': insert_block_rows,
+                         'use_strict_insert_block_limits': True,
+                         'disk_budget_bytes': max_disk_bytes, 'minimum_free_bytes': 4*GIB,
+                         'timeout_seconds': timeout_seconds},
               'exclusions': ['No SIEM delivery or controller time in this clock.', 'No quiet-host performance admission.']}
     start = time.monotonic()
     try:
         fields = ['tenant', 'event.id', 'event.kind', '@timestamp', 'ingest_ts', *exporter.FIELDS]
         structure = ', '.join(f'`{field}` ' + ('Nullable(String)' if field in exporter.FIELDS else 'String') for field in fields)
         columns = ', '.join('`' + field + '`' for field in fields)
-        ingestion = (f"INSERT INTO detect_ins ({columns}) SELECT {columns} FROM "
+        # INSERT SELECT otherwise treats the row target as a squashing minimum.
+        # Bound transient predicate arrays in the MV without relaxing memory limits.
+        ingestion = (f"SET use_strict_insert_block_limits=1, max_insert_block_size={insert_block_rows}, "
+                     f"min_insert_block_size_rows={insert_block_rows}, min_insert_block_size_bytes=0;\n"
+                     f"INSERT INTO detect_ins ({columns}) SELECT {columns} FROM "
                      f"file('/inputs/events.ndjson', 'JSONEachRow', '{structure}');\n")
         (output / 'ingestion.sql').write_text(ingestion)
-        with (output / 'stderr.log').open('wb') as stderr, (output / 'results.ndjson').open('wb') as stdout:
-            subprocess.run(command, input=(files['schema.sql'] + ingestion + queries).encode(),
-                           stdout=stdout, stderr=stderr, check=True, timeout=300)
+        execute_owned(dataset, output, files['schema.sql'] + installation + ingestion + queries,
+                      image, max_disk_bytes, timeout_seconds, 4*GIB, report, stdout_name='results.ndjson',
+                      query_parameters={'tenant': 'tenant-a', 'wm': '2026-11-24 12:00:00', 'now': '2026-11-24 12:10:00'})
         observations = {}
         for line in (output / 'results.ndjson').read_text().splitlines():
             row = json.loads(line)
@@ -117,6 +134,13 @@ def qualify(dataset, output, image):
             if route in observations:
                 raise AssertionError('Duplicate occurrence observation')
             observations[route] = row
+        if mode != 'query':
+            metadata = observations.pop('materialized')
+            report['materialized_view_checks'] = metadata
+            expected_views = 1 if mode == 'mv-bundle' else len(corpus['hot'])
+            expected_alerts = sum(manifest['expected_matches_by_rule'][rule] for rule in corpus['hot'])
+            if metadata != {'alerts': expected_alerts, 'version_errors': 0, 'installed_views': expected_views}:
+                raise AssertionError(f'Materialized view installation or alert version mismatch: {metadata}')
         report['occurrence_checks'] = observations
         if set(observations) != {'input', 'all', 'hot', 'scheduled'}:
             raise AssertionError('Incomplete occurrence observations')
@@ -143,27 +167,7 @@ def qualify(dataset, output, image):
         report['error'] = repr(error)
         raise
     finally:
-        original = sys.exception()
-        cleanup_errors = []
-        try:
-            inspection = subprocess.run(['docker', 'inspect', name], capture_output=True, text=True, timeout=30)
-            if inspection.returncode == 0:
-                report['container_state'] = json.loads(inspection.stdout)[0]['State']
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
-            cleanup_errors.append(error)
-        try:
-            cleanup = subprocess.run(['docker', 'rm', '-f', '-v', name], capture_output=True, text=True, timeout=30)
-            if cleanup.returncode and 'No such container' not in cleanup.stderr:
-                raise subprocess.CalledProcessError(cleanup.returncode, cleanup.args, cleanup.stdout, cleanup.stderr)
-        except (OSError, subprocess.SubprocessError) as error:
-            cleanup_errors.append(error)
-        if cleanup_errors:
-            report['cleanup_errors'] = [repr(error) for error in cleanup_errors]
-            report['status'] = 'failed'
         (output / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
-        if cleanup_errors:
-            raise BaseExceptionGroup('Owned container cleanup failed',
-                                     ([original] if original is not None else []) + cleanup_errors)
     return report
 
 
@@ -172,5 +176,11 @@ if __name__ == '__main__':
     parser.add_argument('--dataset', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--image', default=IMAGE)
+    parser.add_argument('--mode', choices=MODES, default='query')
+    parser.add_argument('--timeout-seconds', type=int, default=300)
+    parser.add_argument('--max-disk-bytes', type=int, default=8*GIB)
+    parser.add_argument('--insert-block-rows', type=int, default=32768)
     args = parser.parse_args()
-    qualify(args.dataset, args.output, args.image)
+    qualify(args.dataset, args.output, args.image, mode=args.mode,
+            timeout_seconds=args.timeout_seconds, max_disk_bytes=args.max_disk_bytes,
+            insert_block_rows=args.insert_block_rows)

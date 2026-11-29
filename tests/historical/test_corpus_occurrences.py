@@ -2,12 +2,13 @@
 import json
 import os
 from pathlib import Path
-import subprocess
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from corpus import generate
+import qualify_corpus
 from qualify_corpus import IMAGE, qualify
 
 
@@ -29,23 +30,20 @@ class OccurrenceTests(unittest.TestCase):
         report = qualify(self.dataset, self.root / 'unchanged', IMAGE)
         self.assertEqual(report['status'], 'passed')
 
-    def refuse_mutation(self, name, replace):
-        run = subprocess.run
+    def refuse_mutation(self, name, replace, **options):
+        run = qualify_corpus.execute_owned
         injected = []
 
-        def execute(command, **kwargs):
-            if command[:2] == ['docker', 'run']:
-                original = kwargs['input'].decode()
-                mutated = replace(original)
-                self.assertNotEqual(original, mutated)
-                kwargs['input'] = mutated.encode()
-                injected.append(True)
-            return run(command, **kwargs)
+        def execute(fixture, destination, sql, *args, **kwargs):
+            mutated = replace(sql)
+            self.assertNotEqual(sql, mutated)
+            injected.append(True)
+            return run(fixture, destination, mutated, *args, **kwargs)
 
         output = self.root / name
-        with patch('qualify_corpus.subprocess.run', side_effect=execute):
+        with patch('qualify_corpus.execute_owned', side_effect=execute):
             with self.assertRaises(AssertionError):
-                qualify(self.dataset, output, IMAGE)
+                qualify(self.dataset, output, IMAGE, **options)
         self.assertEqual(injected, [True])
         self.assertEqual(json.loads((output / 'report.json').read_text())['status'], 'failed')
 
@@ -75,6 +73,31 @@ class OccurrenceTests(unittest.TestCase):
             'SELECT `tenant`, `event.id`, `event.kind`',
             "SELECT `tenant`, if(`event.id`='corpus-0000000603',"
             "'corpus-0000000300',`event.id`), `event.kind`"))
+
+    def test_both_materialized_installations_emit_exact_occurrences(self):
+        for mode, views in [('mv-bundle', 1), ('mv-individual', 263)]:
+            with self.subTest(mode=mode):
+                report = qualify(self.dataset, self.root / mode, IMAGE, mode=mode)
+                self.assertEqual(report['status'], 'passed')
+                self.assertEqual(report['materialized_view_checks']['installed_views'], views)
+                self.assertEqual(report['materialized_view_checks']['alerts'], report['matches_by_route']['hot'])
+
+    def test_wrong_stored_rule_version_is_refused(self):
+        self.refuse_mutation('wrong-version', lambda sql: re.sub(
+            r"'[a-f0-9]{64}' AS rule_version", "'wrong-version' AS rule_version", sql), mode='mv-bundle')
+
+    def test_materialized_bundle_handles_multiple_insert_blocks(self):
+        dataset = self.root / 'multiple-blocks-input'
+        generate(dataset, 303000)
+        report = qualify(dataset, self.root / 'multiple-blocks-output', IMAGE, mode='mv-bundle')
+        self.assertEqual(report['observed_input_rows'], 303000)
+
+    def test_swapped_stored_attribution_with_identical_counts_is_refused(self):
+        # Only the first occurrence is changed: the installed MV, not reference queries.
+        self.refuse_mutation('swapped-stored', lambda sql: sql.replace(
+            '`event.id` AS event_id',
+            "multiIf(`event.id`='corpus-0000000000','corpus-0000000001',"
+            "`event.id`='corpus-0000000001','corpus-0000000000',`event.id`) AS event_id", 1), mode='mv-bundle')
 
 
 if __name__ == '__main__':
