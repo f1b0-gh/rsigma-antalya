@@ -198,6 +198,37 @@ fields as strings, except nullable `linux.file`; it is not the original wider
 ECS numeric/date schema. Timestamp storage and compression conclusions must be
 limited to this declared representation.
 
+## Category-scoped corpus
+
+A separate retained experiment reconstructs the original benchmark's 40 topics
+and eight event categories with typed UUID, timestamp, numeric and string fields.
+Each category has 500,000 of the four million rows. Lowercase shadow fields serve
+the supplied ASCII predicates. This fixture uses 302 non-null witness/control
+templates; the dense all-alert generator above uses 303 templates and has different
+expected counts. Comma-separated values remain strings, not Sigma arrays.
+
+The 1M pilot and 4M query run verify every input identity and field, shadow value,
+per-occurrence rule array, tenant, timestamp and per-rule count. The category guard
+inside the full bundle and the category-filtered query produce the same 6,955,290
+matches. The 263-rule streaming alternatives agree on 822,830 matches; the 37-rule
+scheduled query produces 6,132,460. Removing the category restriction deliberately
+produces 3.5M out-of-scope occurrences and fails the oracle.
+
+The category-filtered queries report 541,298 logical rows read, against 4,000,302
+for the full guarded scan; both include the 302-row reference table. These counters
+are not physical disk reads or latency measurements.
+
+The bundled MV retains all 822,830 streaming alerts on 442,060 distinct source
+occurrences with exact rule versions and attribution. Both MV alternatives pass
+the 1M pilot; the 263 individual MVs remain unqualified at 4M on this category
+fixture. These runs use forty 100,000-row requests at 4M, strict 32,768-row blocks,
+two CPUs, 1,536 MiB process memory and a 1 GiB query cap.
+
+This is a local qualification, not another mode of the maintained generator.
+Reproduction requires the retained `profile.py`, `mv_probe.py`, source manifest,
+compressed inputs and executed SQL. Matched strategy timings, ingestion rates,
+downstream delivery and production sizing remain outside this result.
+
 ## Representative numeric and nested storage
 
 Build the matrix emitter and data CLI from the reconstructed checkout. Supply the
