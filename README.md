@@ -31,16 +31,18 @@ rsigma backend convert rsigma-data/examples/rule.yml -t clickhouse
 
 ## Performance comparison
 
-SOCathlon on one million events. Ranges show the two session medians, low to high, in milliseconds.
+SOCathlon on one million events. Ranges show the two session medians in milliseconds. Index gains are relative to the same Iceberg scan without the index.
 
 | Workload | Rsigma hot (clickhouse) | Rsigma cold (iceberg) | pySigma hot | pySigma ES\|QL | pySigma Lucene |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Substring detection (count) | 12.80–12.88 | 16.63–19.74 | 16.95–23.02 | 14.20–16.09 | 5.31–6.08 |
+| Selective `host` substring (144 events) | not measured | 35.24–41.23 with index (40–43% faster) | not measured | not measured | not measured |
+| Selective `url` substring (144 events) | not measured | 37.17–40.08 with index (40–41% faster) | not measured | not measured | not measured |
 | Event count | 28.34–28.63 | 31.65–31.85 | unsupported | 57.67–65.92 | unsupported |
 | Distinct, exact | 24.05–24.12 | 29.46–30.17 | unsupported | unsupported | unsupported |
 | Distinct, approx | 29.59–29.66 | 27.58–30.82 | unsupported | 55.53–57.59 | unsupported |
 
-[GitHub Actions run](https://github.com/f1b0-gh/socathlon/actions/runs/46235492377) · [Methodology and local measurements](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
+[Cross-engine results](https://github.com/f1b0-gh/socathlon/actions/runs/46235492377) · [Iceberg index results](https://github.com/f1b0-gh/socathlon/actions/runs/46244064095) · [Methodology and local measurements](docs/performance.md#matched-hot-iceberg-and-elasticsearch)
 
 ## How it integrates
 
