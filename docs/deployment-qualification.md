@@ -218,10 +218,10 @@ The category-filtered queries report 541,298 logical rows read, against 4,000,30
 for the full guarded scan; both include the 302-row reference table. These counters
 are not physical disk reads or latency measurements.
 
-The bundled MV retains all 822,830 streaming alerts on 442,060 distinct source
-occurrences with exact rule versions and attribution. Both MV alternatives pass
-the 1M pilot; the 263 individual MVs remain unqualified at 4M on this category
-fixture. These runs use forty 100,000-row requests at 4M, strict 32,768-row blocks,
+The bundled MV and the 263 individual MVs each retain all 822,830 streaming
+alerts on 442,060 distinct source occurrences with exact rule versions and
+attribution at 4M. Both alternatives also pass the 1M pilot. These runs use forty
+100,000-row requests at 4M, strict 32,768-row blocks,
 two CPUs, 1,536 MiB process memory and a 1 GiB query cap.
 
 This is a local qualification, not another mode of the maintained generator.
