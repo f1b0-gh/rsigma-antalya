@@ -170,19 +170,18 @@ The Promise adapter can retain only the errors its provider returns.
 26.6.8.20004.
 
 After inserting 50M rows, both exhaustive identity/field/decision queries exceed
-the 1 GiB memory cap while using `ReadPoolInOrder`. Insertion completion does
-not establish that every stored event can be verified or evaluated; the detection queries were not reached.
+the 1 GiB memory cap. This happens with both the original `ReadPoolInOrder`
+plan and the pooled `ReadPool`/`Thread` plan. Insertion completion does not
+establish that every stored event can be verified or evaluated; the detection
+queries were not reached.
 
-The small-process default reduces the requested two threads to one. At 1M rows,
-the plan then uses 31 ordered readers through Concat. Setting
-`max_threads_min_free_memory_per_thread=536870912` after ingestion selects two
-pooled readers and preserves every oracle under the same total memory cap.
-Both layouts pass 101 and 1M rows with this setting. The hybrid pilot also
-verifies post-load shadow materialization and unchanged decisions. Completed
-50M results are still missing for this reader configuration; it remains a
-qualification candidate rather than a production default or a proven large-volume
-fix. The per-thread threshold uses available process memory;
-it does not raise the query limit. See the [qualification matrix](test-completeness.md).
+Setting `max_threads_min_free_memory_per_thread=536870912` after ingestion
+selects two pooled readers in the small-process profile. Both layouts pass 101
+and 1M rows with this setting, including hybrid shadow materialization, but both
+still fail at 50M. Changing the reader alone is therefore insufficient. This
+threshold uses available process memory and does not raise the query limit.
+No workaround is qualified at 50M for these original JSON and hybrid layouts.
+See the [qualification matrix](test-completeness.md).
 
 ## BENCHMARK-DDL-001: nullable text index in the original fixture
 
