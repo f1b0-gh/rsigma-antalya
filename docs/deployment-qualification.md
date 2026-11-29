@@ -110,12 +110,27 @@ python3 tests/historical/scale_models.py --binary /absolute/path/rsigma \
 The 300-rule generator constructs a witness for every rule and evaluates each
 finite template with an independent Python predicate interpreter. It records
 all expected rule identities by template and exact amplified counts. This keeps
-overlapping matches, nulls and empty strings visible. The aggregate qualification
-executes the complete bundle, the 263-rule streaming query and the 37-rule
-scheduled query against real Antalya, requiring exact per-rule counts. At scale,
-this checks aggregates; it does not audit every emitted occurrence. The existing
-[corpus engine tests](../scripts/clickhouse-corpus/README.md#tests) separately
-exercise exact finite identities, both materialized-view alternatives and replay.
+overlapping matches, nulls and empty strings visible. The qualification executes
+the complete bundle, the 263-rule streaming query and the 37-rule scheduled query
+against real Antalya. It verifies the stored input identities, template values,
+tenant and timestamps, including inputs with no expected detection. For each
+returned occurrence it checks the exact rule array and original identity/context.
+An exact bitmap and the independent expected cardinality reject missing or
+duplicated identities; all 300 per-rule counts are checked in the same queries.
+This audits query outputs, not downstream delivery or materialized-view ingestion.
+The existing [corpus engine tests](../scripts/clickhouse-corpus/README.md#tests)
+separately exercise both materialized-view alternatives and replay on finite inputs.
+
+The Docker controls are skipped by default. With an existing owned scratch
+directory, explicitly run the unchanged case and five corruptions that preserve
+rule counts: duplicate IDs, a missing negative input, out-of-range IDs, swapped
+rule attribution and a null tenant. Each corruption must be refused.
+
+```sh
+RSIGMA_CORPUS_DOCKER_TESTS=1 \
+RSIGMA_TEST_ROOT="${QUALIFICATION_SCRATCH:?Set an owned scratch directory}" \
+python3 -m unittest discover -s tests/historical -p test_corpus_occurrences.py -v
+```
 
 Generators refuse insufficient free disk before writing. Their estimates are
 conservative preflight bounds, not reservations against other processes. A failed
