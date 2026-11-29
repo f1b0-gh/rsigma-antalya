@@ -31,17 +31,17 @@ rsigma backend convert rsigma-data/examples/rule.yml -t clickhouse
 
 ## Performance comparison
 
-Median query time in milliseconds across two hosted sessions. The single-tier workloads use one million events.
+Query times in milliseconds, shown as the range of two hosted session medians.
 
-| Workload | Rsigma hot (clickhouse) | Rsigma cold (iceberg) | Antalya hot + cold | pySigma hot | pySigma ES\|QL | Elasticsearch Lucene |
-|---|---:|---:|---:|---:|---:|---:|
-| Substring count (500,000 matches) | scan 7.81–8.16 · count projection 3.97–4.59 | 13.54–15.20 | not measured | 20.45–25.30 | 14.70–15.83 | 5.62–6.27 |
-| URL substring (144 occurrences) | not measured | scan 52.68–53.29 · indexed 29.90–34.72 | not measured | not measured | not measured | 56.87–56.88 |
-| Native regex (49 hours, 9 events) | not measured | not measured | exact 17.38–17.59 · prefilter + exact 18.82–19.20 | not measured | not measured | native 9.82–10.42 |
-| Event count by group | 27.21–27.59 | 29.48–30.54 | not measured | unsupported | 53.10–58.62 | unsupported |
-| Distinct scan (500,000 values in one group) | exact 44.83–53.81 · approx 46.90–47.58 | exact 53.98–55.64 · approx 51.88–54.26 | not measured | unsupported | exact unsupported · approx 45.68–48.29 | unsupported |
+| Workload | RSigma hot (ClickHouse) | RSigma cold (Iceberg) | Antalya hot + cold | pySigma hot (ClickHouse) | pySigma ES\|QL | Elasticsearch Lucene |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Substring count (500,000 matches) | scan 10.29–12.31 · projection 3.95–4.23 | 14.57–18.28 | 14.76–17.13 | 21.45–23.50 | 15.15–16.13 | 6.32–6.45 |
+| URL substring (144 occurrences) | 28.22–34.44 | scan 51.73–54.82 · indexed 33.40–35.11 | 52.05–54.20 | normalized 20.87–23.51 | 65.28–68.07 | 52.47–55.66 |
+| Scoped regex (49 hours, 9 events) | 6.38–6.43 | 18.94–19.57 | RSigma 19.97–20.50 · native 18.15–19.30 · native + prefilter 18.37–20.95 | 6.22–7.61 | 14.72–16.79 | pySigma 7.73–8.89 · native 6.74–8.63 |
+| Event count by group | 24.84–27.16 | 30.31–33.44 | 33.11–37.56 | unsupported | 42.31–44.16 | unsupported |
+| Distinct scan (500,000 values in one group) | exact 33.57–33.94 · approx 32.81–32.97 | exact 38.43–38.92 · approx 38.13–39.08 | exact 42.92–43.61 · approx 41.98–44.44 | unsupported | exact unsupported · approx 29.33–31.95 | unsupported |
 
-[Full results and CI runs](docs/performance.md#hosted-readme-benchmarks) · [Hosted search methodology](https://github.com/f1b0-gh/socathlon/blob/main/docs/search-comparison.md) · [Previous comparison](https://github.com/f1b0-gh/rsigma-antalya/blob/b4306ad219576eca57cc792d6ca7d4653232a1f2/README.md#performance-comparison)
+[Full results and CI runs](docs/performance.md#hosted-readme-benchmarks) · [Previous comparison](https://github.com/f1b0-gh/rsigma-antalya/blob/38acbf72f65c18483927cc7a66a37432be192fb1/README.md#performance-comparison)
 
 ## How it integrates
 
