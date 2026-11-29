@@ -12,12 +12,15 @@ description = "Bounded completion-verified Antalya adapter for LO-owned detectio
 
 [features]
 emergency-hot = []
+iceberg-wildcard = ["dep:libwildcard", "dep:rsigma-ir"]
 default = ["tls", "lo"]
 lo = ["dep:lo-tasks", "dep:lo-gnap-client"]
 lo-test = ["lo", "dep:lo-gnap-core", "dep:lo-appkey", "dep:lo-kernel"]
 tls = ["antalya-rs/tls", "reqwest/rustls"]
 
 [dependencies]
+libwildcard = { version = "=0.2.3", features = ["hot", "puffin"], optional = true }
+rsigma-ir = { path = "../local/upstream/rsigma/crates/rsigma-ir", optional = true }
 rsigma-data = { path = "../rsigma-data" }
 rsigma-convert = { path = "../local/upstream/rsigma/crates/rsigma-convert" }
 rsigma-parser = { path = "../local/upstream/rsigma/crates/rsigma-parser" }

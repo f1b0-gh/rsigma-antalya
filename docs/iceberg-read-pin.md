@@ -84,6 +84,36 @@ Pins accept bounded ASCII identifiers, unencoded `s3://` locations and a
 documents to 256 KiB. Credential-bearing paths, traversal, unknown fields and
 fallback to a new head are refused.
 
+## Optional substring file pruning
+
+Build the runner with `--features iceberg-wildcard` to attach a per-field Puffin
+n-gram index. Authenticate the producer's `AsciiCoverage` against the retained
+table UUID, snapshot, sequence number, Iceberg field ID and physical column name.
+Its listed paths must identify the corresponding immutable objects in Antalya's
+virtual `_path` column. The producer must certify every non-null value in each
+covered file as ASCII. Keep files containing Unicode and files of unknown coverage
+in the scan. [Producer and coverage format](../experimental/iceberg-wildcard/README.md)
+
+Pass the trusted coverage and bounded Puffin bytes to
+`AuthenticatedFileIndex::from_ascii_coverage`. On `Ok(Some(index))`, attach it
+with `SourceManifest::with_wildcard_index(Arc::new(index))` and prepare the
+ordinary scan. A missing sidecar, a rejected binding or a decoding error permits
+the host to continue using the manifest without that index. Global event-ID
+validation still reads the full protected snapshot. Each guarded scan requires
+the independent reader-bound identity proof described above. Restore both
+capabilities from trusted host inputs before reusing the optimization on replay.
+
+The planner admits one detection whose complete compiled condition is a single
+positive, case-insensitive `contains` on a direct `String` or `Nullable(String)`
+column. The literal must be printable ASCII and contain no wildcard or pattern
+escape. The default compiler quotes names such as `process.name`. For names it
+emits bare, the planner admits `E`, `User`, `Message`, `CommandLine`, `Image`,
+`host`, `url`, `event_id` and `process_name`, in any letter case. Other conditions,
+filtered collections, projected or mapped sources, a physical column named
+`_path`, and oversized guards use the ordinary scan. The guard excludes only
+covered files proved negative. All rows in the remaining files still pass
+through the original Sigma predicate, tenant restriction and time bounds.
+
 ## Qualification
 
 From `rsigma-antalya-runner/`, use Docker and Python with PyIceberg 0.10,
@@ -99,6 +129,13 @@ RSIGMA_CORRELATION_BENCH_ROWS=1000000 python3 ../../antalya-rs/scripts/fixture.p
   cargo test --release --locked --no-default-features --test correlation_batch_live \
     -- --exact identity::verified_snapshot_identity --ignored --nocapture
 ```
+
+For the guarded detection check, use the same fixture chain with
+`RSIGMA_ICEBERG_WILDCARD=1` and `RSIGMA_CORRELATION_BENCH_ROWS=1024`. Add
+`--features iceberg-wildcard` to the Cargo command and select
+`--exact identity::wildcard::guarded_detection_preserves_occurrences`. The
+fixture checks every returned event ID across a covered negative file, a mixed
+candidate file and an uncovered file containing Unicode.
 
 The runner's `read_pin` tests cover restoration, metadata history, schema drift
 and physical table replacement. The separate lab checks direct and REST reads,

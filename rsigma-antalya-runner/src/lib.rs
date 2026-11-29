@@ -22,6 +22,8 @@ pub mod registry;
 pub mod scheduler;
 pub mod source;
 mod statement;
+#[cfg(feature = "iceberg-wildcard")]
+pub mod wildcard;
 
 use antalya_rs::{AuthorizationContext, AuthorizedRequest, Endpoint, Format, Parameter, Query};
 use rsigma_convert::backends::clickhouse::{CORRELATION_PLANNING_DEFAULTS, ClickHouseBackend};

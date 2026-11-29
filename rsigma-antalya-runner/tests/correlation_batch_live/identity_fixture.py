@@ -122,6 +122,16 @@ def main():
         table = catalog.create_table(("logs", label), schema=main_table.schema())
         append(table, props, rows)
         tables[label] = table
+    if os.environ.get("RSIGMA_ICEBERG_WILDCARD") == "1":
+        label = "identity_wildcard"
+        table = catalog.create_table(("logs", label), schema=main_table.schema())
+        for batch in [
+            [("a1", "absent")],
+            [("b1", "NEEDLE"), ("b2", "Needle"), ("b3", "absent")],
+            [("c1", "雪/needle"), ("c2", "雪")],
+        ]:
+            append(table, props, [dict(row(), event_id=event_id, E=value) for event_id, value in batch])
+        tables[label] = table
     guard_start = monotonic_ns()
     records = {}
     for principal in ["team_dmz", "fixture"]:
@@ -129,6 +139,9 @@ def main():
                "max_threads=2, max_memory_usage=536870912, log_queries=1, log_query_settings=1")
     for label, table in tables.items():
         records[label] = inventory(table, props)
+        if label == "identity_wildcard":
+            records[label]["field_id"] = table.schema().find_field("E").field_id
+            records[label]["sequence_number"] = table.current_snapshot().sequence_number
         with table.io.new_input(table.metadata_location).open() as source:
             records[label]["observation"] = {"metadata-location": table.metadata_location,
                                              "metadata": json.load(source)}
