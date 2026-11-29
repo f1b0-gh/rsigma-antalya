@@ -1,0 +1,72 @@
+{
+  "id": "scalar_ref_optional",
+  "description": "Typed scalar fieldref with explicit presence: mixed required",
+  "family": "data_contract",
+  "rule": "title: scalar refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref': B}, condition: sel}\n",
+  "schema": {
+    "A": "Nullable(Int64)",
+    "B": "Nullable(String)"
+  },
+  "events": [
+    {
+      "id": 0,
+      "t": 0
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": 42,
+      "b": "42"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": 42
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "b": "42"
+    }
+  ],
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    }
+  ],
+  "data_contract": {
+    "version": 1,
+    "dataset": "refs",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "int64",
+        "nullable": false,
+        "optional": true
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "string",
+        "nullable": false,
+        "optional": true
+      }
+    }
+  }
+}

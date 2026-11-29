@@ -1,0 +1,72 @@
+{
+  "id": "session_inputs_value_sum_leading",
+  "description": "Only retained aggregate values anchor session gap and span; excluded hits still evaluate state",
+  "family": "session",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: session\ncorrelation:\n  type: value_sum\n  rules: [hit]\n  group-by: [User]\n  timespan: 5s\n  window: session\n  gap: 3s\n  condition: {field: V, gte: 0}\n",
+  "events": [
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 0,
+      "t": 0
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 1,
+      "t": 1,
+      "V": []
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 2,
+      "t": 2,
+      "V": "2"
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 3,
+      "t": 5,
+      "V": {}
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 4,
+      "t": 6,
+      "V": "4"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 6,
+  "evaluation": "last",
+  "target": "session",
+  "select": "User, value_sum AS value, session_id, toUnixTimestamp64Micro(first_seen) AS first, toUnixTimestamp64Micro(last_seen) AS last",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2,
+      "session_id": 1,
+      "first": 2000000,
+      "last": 2000000
+    },
+    {
+      "User": "alice",
+      "value": 4,
+      "session_id": 2,
+      "first": 6000000,
+      "last": 6000000
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 4
+    }
+  ]
+}

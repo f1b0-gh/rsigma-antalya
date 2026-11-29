@@ -1,0 +1,133 @@
+{
+  "id": "data_contract_scoped_fieldref",
+  "description": "Raw nested source is projected, qualified and executed with same-member semantics",
+  "family": "data_contract",
+  "rule": "title: nested\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    Connections[any]:\n      port: 443\n      label|fieldref|contains: User\n  condition: sel\n",
+  "events": [
+    {
+      "raw": {
+        "connections": [
+          {
+            "port": 443,
+            "label": "admin"
+          }
+        ]
+      },
+      "id": 0,
+      "t": 0,
+      "user": "admin"
+    },
+    {
+      "raw": {
+        "connections": [
+          {
+            "port": 443,
+            "label": "user"
+          },
+          {
+            "port": 80,
+            "label": "admin"
+          }
+        ]
+      },
+      "id": 1,
+      "t": 0,
+      "user": "admin"
+    },
+    {
+      "id": 2,
+      "t": 0,
+      "user": "admin"
+    },
+    {
+      "raw": {
+        "connections": null
+      },
+      "id": 3,
+      "t": 0,
+      "user": "admin"
+    },
+    {
+      "raw": {
+        "connections": []
+      },
+      "id": 4,
+      "t": 0,
+      "user": "admin"
+    },
+    {
+      "raw": {
+        "connections": [
+          null,
+          {
+            "port": 443,
+            "label": "admin"
+          }
+        ]
+      },
+      "id": 5,
+      "t": 0,
+      "user": "admin"
+    }
+  ],
+  "schema": {
+    "data": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 5
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 5
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "nested",
+    "json_string_column": "data",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "Connections": {
+        "path": [
+          "raw",
+          "connections"
+        ],
+        "column": "Connections",
+        "type": "object",
+        "array": true,
+        "optional": true,
+        "nullable": true,
+        "element_nullable": true,
+        "properties": {
+          "port": {
+            "type": "int64"
+          },
+          "label": {
+            "type": "string",
+            "optional": true,
+            "nullable": true
+          }
+        }
+      },
+      "User": {
+        "path": [
+          "user"
+        ],
+        "type": "string"
+      }
+    }
+  }
+}

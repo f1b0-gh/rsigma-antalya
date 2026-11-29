@@ -1,0 +1,60 @@
+{
+  "id": "objects_index_missing",
+  "description": "index_missing",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel: {\"items[3]\": null}\n  condition: sel\n",
+  "events": [
+    {
+      "items": [
+        "a"
+      ],
+      "id": 0,
+      "t": 100
+    },
+    {
+      "items": [
+        "a",
+        "b",
+        "c",
+        "d"
+      ],
+      "id": 1,
+      "t": 101
+    },
+    {
+      "items": {},
+      "id": 2,
+      "t": 102
+    },
+    {
+      "id": 3,
+      "t": 103
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ]
+}

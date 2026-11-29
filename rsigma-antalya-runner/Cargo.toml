@@ -1,0 +1,93 @@
+[package]
+name = "rsigma-antalya-runner"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/f1b0-gh/rsigma-antalya"
+description = "Bounded completion-verified Antalya adapter for LO-owned detection"
+
+[workspace]
+
+[features]
+emergency-hot = []
+default = ["tls", "lo"]
+lo = ["dep:lo-tasks", "dep:lo-gnap-client"]
+lo-test = ["lo", "dep:lo-gnap-core", "dep:lo-appkey", "dep:lo-kernel"]
+tls = ["antalya-rs/tls", "reqwest/rustls"]
+
+[dependencies]
+rsigma-data = { path = "../rsigma-data" }
+rsigma-convert = { path = "../local/upstream/rsigma/crates/rsigma-convert" }
+rsigma-parser = { path = "../local/upstream/rsigma/crates/rsigma-parser" }
+antalya-rs = { version = "=0.1.1", path = "../../antalya-rs", default-features = false, features = ["arrow"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "=0.11.1"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["raw_value"] }
+arrow-array = "=59.3.3"
+arrow-schema = "=59.3.3"
+reqwest = { version = "=0.13.5", default-features = false }
+url = "=2.5.9"
+lo-tasks = { git = "https://github.com/f1b0-gh/promise.git", rev = "0c5889b21b3822b4eb76bf7104ec4a0097f2578c", default-features = false, features = ["adaptive-tasks"], optional = true }
+# Existing LO signed HTTPS transport, now consumed at snapshot dispatch.
+lo-gnap-client = { git = "https://github.com/f1b0-gh/gnap.git", rev = "8d78ffd28a7472ae1bb5c58d90610e31a4deee24", optional = true }
+
+lo-gnap-core = { git = "https://github.com/f1b0-gh/gnap.git", rev = "8d78ffd28a7472ae1bb5c58d90610e31a4deee24", optional = true }
+lo-appkey = { git = "https://github.com/f1b0-gh/lo.git", rev = "311f085e122cdc758fa74010bd89c87f38cd739c", optional = true }
+lo-kernel = { git = "https://github.com/f1b0-gh/lo.git", rev = "311f085e122cdc758fa74010bd89c87f38cd739c", optional = true }
+
+# Preserve LO's reviewed dependency overrides in this standalone workspace.
+[patch.crates-io]
+object_store = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "0a4fb090d9420ab3db8d9fe0ac2d01647b9230f4" }
+pingora-proxy = { git = "https://github.com/f1b0-gh/lo.git", rev = "311f085e122cdc758fa74010bd89c87f38cd739c" }
+rustls = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "0a4fb090d9420ab3db8d9fe0ac2d01647b9230f4" }
+slh-dsa = { git = "https://github.com/f1b0-gh/lo.git", rev = "311f085e122cdc758fa74010bd89c87f38cd739c" }
+
+[dev-dependencies]
+# Differential oracle only; production execution remains SQL.
+rsigma-eval = { path = "../local/upstream/rsigma/crates/rsigma-eval" }
+# Real TLS fixture; identical already-resolved versions/features to LO's client.
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+arrow-ipc = "=59.3.3"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[[test]]
+name = "output"
+required-features = ["lo-test"]
+
+[[test]]
+name = "hot_copy"
+required-features = ["lo-test"]
+
+[[test]]
+name = "snapshot_plan"
+required-features = ["lo-test"]
+
+[[test]]
+name = "live_antalya"
+required-features = ["lo-test"]
+
+[[test]]
+name = "execution"
+required-features = ["lo-test"]
+
+[[example]]
+name = "emergency_hot"
+path = "src/deployment/emergency_hot/main.rs"
+required-features = ["emergency-hot"]

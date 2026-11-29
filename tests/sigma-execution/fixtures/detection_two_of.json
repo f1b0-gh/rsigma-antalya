@@ -1,0 +1,58 @@
+{
+  "id": "detection_two_of",
+  "description": "detection two of",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel_a: {E|contains: a}\n  sel_b: {E|contains: b}\n  sel_c: {E|contains: c}\n  condition: 2 of sel_*\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "ab"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "bc"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "abc"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "id": "detection_one_of",
+  "description": "detection one of",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  first: {E: a}\n  second: {E: b}\n  condition: 1 of them\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "b"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "c"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ]
+}

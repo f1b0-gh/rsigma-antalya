@@ -1,0 +1,13 @@
+{
+  "source": "scenar public observations retained by normalizr",
+  "capture": "02446520121ea07e313183c9cef90af8ea91fb2c957a3ab5d0173754a7854197",
+  "source_path": "../normalizr/fixtures/scenar/public/02446520121ea07e313183c9cef90af8ea91fb2c957a3ab5d0173754a7854197/data/WS-01.office.example/windows_event_sysmon.xml",
+  "source_sha256": "6be99dc83423939f551921cb6b3bf19d3e749d83362e87a9d8cd84e9d3ca97c8",
+  "source_zero_based_ordinals": [
+    1,
+    14,
+    25
+  ],
+  "excerpt_sha256": "fc1ec7126d9140b9b1d6a8c3b76c0faab7b12b2a504e671cdf71efd27bc5d2ee",
+  "derivation": "Unmodified XML events extracted in the listed order. The harness separately records timing derivatives and repeats; no maliciousness labels are inferred."
+}

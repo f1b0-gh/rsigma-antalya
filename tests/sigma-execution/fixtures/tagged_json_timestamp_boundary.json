@@ -1,0 +1,61 @@
+{
+  "id": "tagged_json_timestamp_boundary",
+  "description": "JSONEachRow DateTime64 integer input uses microseconds; a late event must stay inside the selected ten-second window",
+  "family": "event_count",
+  "rule": "title: hits\nname: hits\nlogsource: {category: test}\ndetection: {sel: [k], condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: event_count\n  rules: [hits]\n  timespan: 10s\n  window: sliding\n  condition: {gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "K"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": "x",
+      "hidden": "k"
+    },
+    {
+      "id": 2,
+      "t": 12,
+      "a": "k"
+    }
+  ],
+  "schema": {
+    "data": "JSON"
+  },
+  "profiles": [
+    "tagged_json",
+    "tagged_json_text"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 12,
+  "select": "event_count AS value",
+  "expected": [
+    {
+      "value": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "value": 1
+    }
+  ],
+  "data_contract": {
+    "version": 3,
+    "dataset": "keywords",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "type": "string"
+      }
+    },
+    "tagged_json_column": "data"
+  }
+}

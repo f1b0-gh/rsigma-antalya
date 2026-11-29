@@ -1,0 +1,45 @@
+{
+  "id": "keywords_text_bool",
+  "description": "Whole-event keywords visit individual string and numeric leaves, excluding keys, booleans and null",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: ['true']\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": true
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": "true"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": [
+        false,
+        null
+      ]
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "true": "x"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    }
+  ]
+}

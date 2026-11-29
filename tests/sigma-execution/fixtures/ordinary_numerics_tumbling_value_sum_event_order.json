@@ -1,0 +1,49 @@
+{
+  "id": "ordinary_numerics_tumbling_value_sum_event_order",
+  "description": "Float reduction follows timestamp and stable textual identity, not physical row order",
+  "family": "numeric",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: session\ncorrelation:\n  type: value_sum\n  rules: [hit]\n  group-by: [User]\n  timespan: 5s\n  window: tumbling\n  condition: {field: V, gte: 0}\n",
+  "events": [
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 0,
+      "t": 0,
+      "V": "1e16"
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 1,
+      "t": 2,
+      "V": "-1e16"
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 2,
+      "t": 1,
+      "V": "1"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 2,
+  "evaluation": "last",
+  "target": "session",
+  "select": "User, value_sum AS value",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 0
+    }
+  ]
+}

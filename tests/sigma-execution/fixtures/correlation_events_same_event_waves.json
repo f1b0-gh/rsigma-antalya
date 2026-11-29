@@ -1,0 +1,78 @@
+{
+  "id": "correlation_events_same_event_waves",
+  "description": "Every event_count root alert in sliding replay",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {gte: 1}}\n---\ntitle: corr\ncorrelation: {type: event_count, rules: [a, child], group-by: [User], timespan: 10s, window: sliding, condition: {gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 101,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value",
+  "expected": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 3
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 3
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 4
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+{
+  "id": "micro_clock_boundary_negative_bucket",
+  "description": "One-microsecond boundary: negative_bucket",
+  "family": "value_sum",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 1s, window: tumbling, condition: {gte: 1}}\n---\ntitle: corr\ncorrelation: {rules: [child], group-by: [User], timespan: 20s, type: value_sum, condition: {field: sigma_metric, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": -1,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 1,
+      "t": 0,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 2,
+      "t": 1,
+      "E": "a",
+      "User": "alice"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 1,
+  "time_unit": "microseconds",
+  "select": "User, value_sum AS value",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 4
+    }
+  ]
+}

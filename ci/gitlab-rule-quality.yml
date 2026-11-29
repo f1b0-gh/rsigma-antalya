@@ -1,0 +1,21 @@
+# Include from a rule repository with a prepared runner or an explicit image.
+# RSIGMA_BIN must point to a CLI built from the reviewed upstream.lock.json.
+.rsigma-rule-quality:
+  stage: test
+  variables:
+    RSIGMA_RULES: rules
+    RSIGMA_TARGETS: attack-targets.txt
+    RSIGMA_REPORTS: local/rule-quality-${CI_JOB_ID}
+  script:
+    - >-
+      python3 scripts/rule_quality.py
+      --rsigma "$RSIGMA_BIN"
+      --rules "$RSIGMA_RULES"
+      --targets "$RSIGMA_TARGETS"
+      --output "$RSIGMA_REPORTS"
+  artifacts:
+    when: always
+    paths:
+      - $RSIGMA_REPORTS/
+    reports:
+      junit: $RSIGMA_REPORTS/junit.xml

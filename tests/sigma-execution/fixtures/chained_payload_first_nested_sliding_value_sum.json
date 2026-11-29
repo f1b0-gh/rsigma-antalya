@@ -1,0 +1,60 @@
+{
+  "id": "chained_payload_first_nested_sliding_value_sum",
+  "description": "A grandparent consumes the first metric emitted per middle group/event/wave, even when later child groups update the same intermediate",
+  "family": "value_sum",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "SourceBudget": "String",
+    "TargetBudget": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 102,
+  "select": "User, value_sum AS value",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: [a,both]}, condition: s}\n---\ntitle: target\nname: target\nlogsource: {category: test}\ndetection: {s: {E: [b,both]}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [source,target], group-by: [User,Budget], aliases: {Budget: {source: SourceBudget, target: TargetBudget}}, timespan: 10s, window: sliding, condition: {gte: 1}}\n---\ntitle: middle\nname: middle\ncorrelation: {type: value_sum, rules: [child], group-by: [User], timespan: 10s, window: sliding, condition: {field: event_count, gte: 1}}\n---\ntitle: root\nname: root\ncorrelation: {type: value_sum, rules: [middle], group-by: [User], timespan: 10s, window: sliding, condition: {field: sigma_metric, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "both",
+      "User": "alice",
+      "SourceBudget": "7",
+      "TargetBudget": "11"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "SourceBudget": "7",
+      "TargetBudget": "11"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "both",
+      "User": "alice",
+      "SourceBudget": "7",
+      "TargetBudget": "11"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 12
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 12
+    }
+  ]
+}

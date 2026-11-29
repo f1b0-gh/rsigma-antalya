@@ -1,0 +1,56 @@
+{
+  "id": "chained_payload_metric_tumbling_value_avg",
+  "description": "Numeric and distinct parents consume child aggregate occurrences; the metric is not a physical source column",
+  "family": "value_avg",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Budget": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 102,
+  "select": "User, value_avg AS value",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [source], group-by: [User,Budget], timespan: 10s, window: tumbling, condition: {gte: 1}}\n---\ntitle: root\nname: root\ncorrelation: {type: value_avg, rules: [child], group-by: [User], timespan: 10s, window: tumbling, condition: {field: event_count, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "match",
+      "User": "alice",
+      "Budget": "7"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "match",
+      "User": "alice",
+      "Budget": "7"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "match",
+      "User": "alice",
+      "Budget": "7"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ]
+}

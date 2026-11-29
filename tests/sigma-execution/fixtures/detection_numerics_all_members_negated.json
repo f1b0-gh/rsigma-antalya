@@ -1,0 +1,82 @@
+{
+  "id": "detection_numerics_all_members_negated",
+  "description": "All numeric alternatives can match distinct array members; negation applies to the whole selection",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {N|all: [0, 1]}\n  condition: not sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "N": [
+        "-1e-999",
+        "1"
+      ]
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "N": [
+        "0"
+      ]
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "N": [
+        "1"
+      ]
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "N": []
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "N": [
+        "invalid",
+        "1"
+      ]
+    }
+  ],
+  "schema": {
+    "N": "Array(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "options": {
+    "array_fields": "N"
+  },
+  "expected": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 4
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "id": "value_count_multiple_fields",
+  "description": "value count multiple fields",
+  "family": "value_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: value_count\n  rules: [a,b]\n  group-by: [User]\n  timespan: 10s\n  window: sliding\n  condition: {field: [Value, Other], gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": 1,
+      "Other": "a"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Value": 1,
+      "Other": "b"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "alice",
+      "Value": 1,
+      "Other": "a"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64",
+    "Other": "String"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 102,
+  "select": "User, value_count AS value",
+  "filter": "User='alice'",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ]
+}

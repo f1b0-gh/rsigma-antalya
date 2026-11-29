@@ -1,0 +1,38 @@
+[
+  [
+    "@timestamp",
+    "Tuple(\n    state Int32,\n    value Tuple(\n        kind Nullable(Int32),\n        epoch Tuple(\n            value Nullable(Int64),\n            token Nullable(String)),\n        text Nullable(String)))"
+  ],
+  [
+    "container",
+    "Tuple(\n    state Int32,\n    value Tuple(\n        labels Tuple(\n            state Nullable(Int32),\n            value Array(Tuple(\n                parent Nullable(Int32),\n                key Nullable(String),\n                kind Int32,\n                boolean Nullable(Bool),\n                text Nullable(String),\n                number Nullable(Float64),\n                token Nullable(String))))))"
+  ],
+  [
+    "dns",
+    "Tuple(\n    state Int32,\n    value Tuple(\n        answers Tuple(\n            state Nullable(Int32),\n            items Array(Tuple(\n                data Tuple(\n                    state Int32,\n                    value Nullable(String)),\n                name Tuple(\n                    state Int32,\n                    value Nullable(String)))))))"
+  ],
+  [
+    "entity",
+    "Tuple(\n    state Int32,\n    value Tuple(\n        raw Tuple(\n            state Nullable(Int32),\n            value Tuple(\n                evidence Tuple(\n                    state Nullable(Int32),\n                    value Nullable(String))))))"
+  ],
+  [
+    "event",
+    "Tuple(\n    state Int32,\n    value Tuple(\n        action Tuple(\n            state Nullable(Int32),\n            value Nullable(String)),\n        dataset Tuple(\n            state Nullable(Int32),\n            value Nullable(String)),\n        id Tuple(\n            state Nullable(Int32),\n            value Nullable(String))))"
+  ],
+  [
+    "process",
+    "Tuple(\n    state Int32,\n    value Tuple(\n        name Tuple(\n            state Nullable(Int32),\n            value Nullable(String),\n            items Array(String)),\n        pid Tuple(\n            state Nullable(Int32),\n            value Tuple(\n                value Nullable(Int64),\n                token Nullable(String)))))"
+  ],
+  [
+    "host_tenant",
+    "String"
+  ],
+  [
+    "host_event_id",
+    "String"
+  ],
+  [
+    "host_time",
+    "DateTime64(6, 'UTC')"
+  ]
+]

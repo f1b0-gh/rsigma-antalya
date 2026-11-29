@@ -1,0 +1,87 @@
+{
+  "id": "tagged_json_keywords_qualified_empty",
+  "description": "Tagged native JSON ingestion: Keyword search excludes undeclared raw fields and physical event metadata",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: ['']\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "message": "clear",
+      "hidden": "needle other"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "message": "needle",
+      "tags": [
+        "other"
+      ]
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "needle": "other"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "message": ""
+    }
+  ],
+  "schema": {
+    "data": "JSON"
+  },
+  "profiles": [
+    "tagged_json",
+    "tagged_json_text"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 3
+    }
+  ],
+  "data_contract": {
+    "version": 3,
+    "dataset": "keywords",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "Message": {
+        "path": [
+          "message"
+        ],
+        "type": "string",
+        "optional": true,
+        "nullable": true
+      },
+      "Tags": {
+        "path": [
+          "tags"
+        ],
+        "type": "string",
+        "array": true,
+        "optional": true
+      }
+    },
+    "tagged_json_column": "data"
+  }
+}

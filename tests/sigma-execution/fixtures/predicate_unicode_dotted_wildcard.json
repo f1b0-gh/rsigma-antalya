@@ -1,0 +1,73 @@
+{
+  "id": "predicate_unicode_dotted_wildcard",
+  "description": "Field matching distinguishes Unicode lowercase from wildcard regex folding",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel: {\"E\": \"i*\"}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "İ"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "i̇"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "i"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "I"
+    },
+    {
+      "id": 4,
+      "t": 104,
+      "E": "xİ"
+    },
+    {
+      "id": 5,
+      "t": 105,
+      "E": "İx"
+    },
+    {
+      "id": 6,
+      "t": 106,
+      "E": "xİx"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ]
+}

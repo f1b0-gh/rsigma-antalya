@@ -1,0 +1,17 @@
+{
+  "version": 3,
+  "dataset": "native",
+  "tagged_json_column": "payload",
+  "logsource": {"category": "test"},
+  "fields": {
+    "S": {"path": ["s"], "type": "string"},
+    "F": {"path": ["f"], "type": "float64"},
+    "I": {"path": ["i"], "type": "int64"},
+    "U": {"path": ["u"], "type": "uint64"},
+    "A": {
+      "path": ["a"], "type": "object", "array": true,
+      "optional": true, "nullable": true, "element_nullable": true,
+      "properties": {"x": {"type": "string", "optional": true, "nullable": true}}
+    }
+  }
+}

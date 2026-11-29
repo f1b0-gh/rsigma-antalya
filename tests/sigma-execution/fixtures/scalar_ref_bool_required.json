@@ -1,0 +1,88 @@
+{
+  "id": "scalar_ref_bool_required",
+  "description": "Typed scalar fieldref with explicit presence: bool required",
+  "family": "data_contract",
+  "rule": "title: scalar refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref': B}, condition: sel}\n",
+  "schema": {
+    "A": "Nullable(Bool)",
+    "B": "Nullable(String)"
+  },
+  "events": [
+    {
+      "a": null,
+      "b": null,
+      "id": 0,
+      "t": 0
+    },
+    {
+      "a": true,
+      "b": "TRUE",
+      "id": 1,
+      "t": 1
+    },
+    {
+      "a": false,
+      "b": "false",
+      "id": 2,
+      "t": 2
+    },
+    {
+      "a": false,
+      "b": "true",
+      "id": 3,
+      "t": 3
+    }
+  ],
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    }
+  ],
+  "data_contract": {
+    "version": 1,
+    "dataset": "refs",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "bool",
+        "nullable": true,
+        "optional": false
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "string",
+        "nullable": true,
+        "optional": false
+      }
+    }
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "id": "scalar_ref_endswith_required",
+  "description": "Typed scalar fieldref with explicit presence: mixed required",
+  "family": "data_contract",
+  "rule": "title: scalar refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref|endswith': B}, condition: sel}\n",
+  "schema": {
+    "A": "Nullable(Float64)",
+    "B": "Nullable(String)"
+  },
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": null,
+      "b": null
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": 123.5,
+      "b": "23."
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": -12.5,
+      "b": "-12"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": 0.125,
+      "b": "125"
+    }
+  ],
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 3
+    }
+  ],
+  "data_contract": {
+    "version": 1,
+    "dataset": "refs",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "float64",
+        "nullable": true,
+        "optional": false
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "string",
+        "nullable": true,
+        "optional": false
+      }
+    }
+  }
+}

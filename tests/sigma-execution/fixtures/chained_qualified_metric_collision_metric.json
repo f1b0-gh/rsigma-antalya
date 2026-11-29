@@ -1,0 +1,77 @@
+{
+  "id": "chained_qualified_metric_collision_metric",
+  "description": "Physical field mapping preserves child metric aliases and group-field precedence",
+  "family": "value_sum",
+  "schema": {
+    "physical_e": "String",
+    "physical_user": "String",
+    "stored_count": "String"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 101,
+  "select": "physical_user AS User, value_sum AS value",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 10s, condition: {gte: 1}}\n---\ntitle: root\nname: root\ncorrelation: {type: value_sum, rules: [child], group-by: [User], timespan: 10s, condition: {field: event_count, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "match",
+      "User": "alice",
+      "event_count": "100"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "match",
+      "User": "alice",
+      "event_count": "100"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "data_contract": {
+    "version": 1,
+    "dataset": "test",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "E"
+        ],
+        "type": "string",
+        "column": "physical_e"
+      },
+      "User": {
+        "path": [
+          "User"
+        ],
+        "type": "string",
+        "column": "physical_user"
+      },
+      "event_count": {
+        "path": [
+          "event_count"
+        ],
+        "type": "string",
+        "column": "stored_count"
+      }
+    }
+  }
+}

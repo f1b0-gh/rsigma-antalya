@@ -1,0 +1,59 @@
+{
+  "id": "predicate_unicode_correlation_sliding",
+  "description": "Qualified Unicode field predicates feed count correlation windows",
+  "family": "event_count",
+  "rule": "title: hits\nname: hits\nlogsource: {category: test}\ndetection: {sel: {A: \"σ\"}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: event_count\n  rules: [hits]\n  timespan: 10s\n  window: sliding\n  condition: {gte: 2}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "Σ"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": "ς"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": "σ"
+    }
+  ],
+  "schema": {
+    "physical_A": "String"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 2,
+  "select": "event_count AS value",
+  "expected": [
+    {
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "value": 2
+    }
+  ],
+  "data_contract": {
+    "version": 1,
+    "dataset": "keywords",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "type": "string",
+        "column": "physical_A"
+      }
+    }
+  }
+}

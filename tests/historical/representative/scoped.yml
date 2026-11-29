@@ -1,0 +1,8 @@
+title: scoped steps
+sigma-version: 3
+logsource: {category: test}
+detection:
+  sel:
+    audit.steps[any]:
+      code: 9007199254740993
+  condition: sel

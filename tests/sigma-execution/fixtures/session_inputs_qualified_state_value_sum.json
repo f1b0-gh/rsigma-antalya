@@ -1,0 +1,117 @@
+{
+  "id": "session_inputs_qualified_state_value_sum",
+  "description": "Qualified native/JSON nullable numeric strings preserve validity and session anchors",
+  "family": "data_contract",
+  "data_contract": {
+    "version": 2,
+    "dataset": "presence",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string",
+        "optional": false
+      },
+      "User": {
+        "path": [
+          "user"
+        ],
+        "column": "User",
+        "type": "string",
+        "optional": false
+      },
+      "V": {
+        "path": [
+          "v"
+        ],
+        "column": "V",
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "state_column": "V_state"
+      }
+    }
+  },
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: session\ncorrelation:\n  type: value_sum\n  rules: [hit]\n  group-by: [User]\n  window: session\n  gap: 3s\n  timespan: 5s\n  condition: {field: V, gte: 1}\n",
+  "events": [
+    {
+      "e": "match",
+      "user": "alice",
+      "id": 0,
+      "t": 0
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "id": 1,
+      "t": 1,
+      "v": null
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "id": 2,
+      "t": 2,
+      "v": "invalid"
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "id": 3,
+      "t": 3,
+      "v": "2"
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "id": 4,
+      "t": 6,
+      "v": " 3"
+    },
+    {
+      "e": "match",
+      "user": "alice",
+      "id": 5,
+      "t": 7,
+      "v": "4"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "V": "Nullable(String)",
+    "V_state": "UInt8"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "as_of": 7,
+  "evaluation": "last",
+  "target": "session",
+  "select": "User, value_sum AS value, toUnixTimestamp64Micro(first_seen) AS first, toUnixTimestamp64Micro(last_seen) AS last",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2,
+      "first": 3000000,
+      "last": 3000000
+    },
+    {
+      "User": "alice",
+      "value": 4,
+      "first": 7000000,
+      "last": 7000000
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 4
+    }
+  ]
+}

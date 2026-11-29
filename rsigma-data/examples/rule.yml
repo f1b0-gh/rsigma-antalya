@@ -1,0 +1,9 @@
+title: PowerShell process example
+id: 052ec7d6-56d2-4e29-a07a-a914321cb199
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    CommandLine|contains: powershell
+  condition: selection

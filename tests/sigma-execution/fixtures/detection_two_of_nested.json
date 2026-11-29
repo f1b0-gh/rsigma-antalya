@@ -1,0 +1,56 @@
+{
+  "id": "detection_two_of_nested",
+  "description": "detection two of nested",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel_a: {E|contains: a}\n  sel_b: {E|contains: b}\n  sel_c: {E|contains: c}\n  blocked: {E: abc}\n  condition: (2 of sel_*) and not blocked\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "ab"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "bc"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "abc"
+    },
+    {
+      "id": 4,
+      "t": 104
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    }
+  ]
+}

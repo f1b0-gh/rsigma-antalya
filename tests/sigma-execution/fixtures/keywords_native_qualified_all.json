@@ -1,0 +1,73 @@
+{
+  "id": "keywords_native_qualified_all",
+  "description": "Declared native fields: Keyword search excludes undeclared raw fields and physical event metadata",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel:\n    '|all': ['needle', 'other']\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "message": "clear",
+      "hidden": "needle other"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "message": "needle",
+      "tags": [
+        "other"
+      ]
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "needle": "other"
+    }
+  ],
+  "schema": {
+    "physical_Message": "Nullable(String)",
+    "state_Tags": "UInt8",
+    "physical_Tags": "Array(String)"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "keywords",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "Message": {
+        "path": [
+          "message"
+        ],
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "column": "physical_Message"
+      },
+      "Tags": {
+        "path": [
+          "tags"
+        ],
+        "type": "string",
+        "array": true,
+        "optional": true,
+        "column": "physical_Tags",
+        "state_column": "state_Tags"
+      }
+    }
+  }
+}

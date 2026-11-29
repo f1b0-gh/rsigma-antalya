@@ -1,0 +1,6 @@
+title: UDP connection
+id: 49f487da-7466-4025-9ee0-55ac847e418c
+logsource: {product: zeek, category: network_connection}
+detection:
+  selected: {Transport: udp}
+  condition: selected

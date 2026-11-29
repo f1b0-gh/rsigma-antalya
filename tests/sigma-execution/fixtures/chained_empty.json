@@ -1,0 +1,23 @@
+{
+  "id": "chained_empty",
+  "description": "chained empty",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  timespan: 10s\n  condition: {gte: 2}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [User]\n  timespan: 10s\n  condition: {gte: 2}\n",
+  "events": [],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 102,
+  "select": "User, event_count AS value",
+  "filter": "User='alice'",
+  "expected": [],
+  "expected_eval": []
+}

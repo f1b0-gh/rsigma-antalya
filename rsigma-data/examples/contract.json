@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "dataset": "windows_processes",
+  "logsource": {"category": "process_creation", "product": "windows"},
+  "fields": {
+    "CommandLine": {
+      "path": ["process", "command_line"],
+      "column": "command_line",
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    }
+  }
+}

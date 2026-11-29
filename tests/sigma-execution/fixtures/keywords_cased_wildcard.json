@@ -1,0 +1,48 @@
+{
+  "id": "keywords_cased_wildcard",
+  "description": "Explicit case-sensitive keyword modifiers preserve original event text",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {'|cased': 'K*X'}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "KX"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": "kx"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": "KX"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": "K--X"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    }
+  ]
+}

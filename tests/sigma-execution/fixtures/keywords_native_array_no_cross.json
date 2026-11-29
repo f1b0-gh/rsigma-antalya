@@ -1,0 +1,85 @@
+{
+  "id": "keywords_native_array_no_cross",
+  "description": "Native keyword leaves retain their declared types and field states",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: [\"a*b\"]\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "v": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "v": [
+        "a-b"
+      ]
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "v": []
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "v": null
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "v": [
+        null,
+        "ab"
+      ]
+    }
+  ],
+  "schema": {
+    "physical_v": "Array(Nullable(String))",
+    "v_state": "UInt8"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 1
+    },
+    {
+      "id": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    },
+    {
+      "id": 4
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "native_keywords",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "Value": {
+        "path": [
+          "v"
+        ],
+        "column": "physical_v",
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "array": true,
+        "element_nullable": true,
+        "state_column": "v_state"
+      }
+    }
+  }
+}

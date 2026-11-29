@@ -1,0 +1,69 @@
+{
+  "description": "Qualify emitted group aliases independently of physical event columns",
+  "family": "event_count",
+  "schema": {
+    "physical_e": "String",
+    "physical_user": "String"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 101,
+  "select": "Account, event_count AS value",
+  "filter": "1",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Host": "x"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Host": "y"
+    }
+  ],
+  "id": "chained_qualified_groups_flat",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: child\nname: child\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  timespan: 10s\n  condition: {gte: 1}\n---\ntitle: root\nname: root\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [Account]\n  timespan: 10s\n  condition: {gte: 1}\n  aliases: {Account: {child: User}}\n",
+  "expected": [
+    {
+      "Account": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "Account": "alice",
+      "value": 2
+    }
+  ],
+  "data_contract": {
+    "version": 1,
+    "dataset": "test",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "E"
+        ],
+        "type": "string",
+        "column": "physical_e"
+      },
+      "User": {
+        "path": [
+          "User"
+        ],
+        "type": "string",
+        "column": "physical_user"
+      }
+    }
+  }
+}

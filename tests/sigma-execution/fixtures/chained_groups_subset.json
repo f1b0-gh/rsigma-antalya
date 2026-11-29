@@ -1,0 +1,49 @@
+{
+  "description": "Preserve logical groups and occurrence multiplicity through correlation chains",
+  "family": "event_count",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Host": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 101,
+  "select": "User, event_count AS value",
+  "filter": "1",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Host": "x"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Host": "y"
+    }
+  ],
+  "id": "chained_groups_subset",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: child\nname: child\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [Host,User]\n  timespan: 10s\n  condition: {gte: 1}\n---\ntitle: root\nname: root\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [User]\n  timespan: 10s\n  condition: {gte: 1}\n",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ]
+}

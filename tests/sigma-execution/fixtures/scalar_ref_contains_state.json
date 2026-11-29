@@ -1,0 +1,102 @@
+{
+  "id": "scalar_ref_contains_state",
+  "description": "Typed scalar fieldref with explicit presence: mixed state",
+  "family": "data_contract",
+  "rule": "title: scalar refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref|contains': B}, condition: sel}\n",
+  "schema": {
+    "A": "Nullable(Float64)",
+    "B": "Nullable(String)",
+    "A_state": "UInt8",
+    "B_state": "UInt8"
+  },
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": null,
+      "b": null
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": 123.5,
+      "b": "23."
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": -12.5,
+      "b": "-12"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": 0.125,
+      "b": "125"
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "a": null
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "b": null
+    }
+  ],
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "refs",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "float64",
+        "nullable": true,
+        "optional": true,
+        "state_column": "A_state"
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "string",
+        "nullable": true,
+        "optional": true,
+        "state_column": "B_state"
+      }
+    }
+  }
+}

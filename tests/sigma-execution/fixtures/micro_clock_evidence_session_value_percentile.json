@@ -1,0 +1,77 @@
+{
+  "id": "micro_clock_evidence_session_value_percentile",
+  "description": "Microsecond replay: Signed pre-epoch replay: Complete original detection/event evidence through child occurrences; Original contribution fields remain paired within each event and independent from child summary fields",
+  "family": "value_percentile",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Int64"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": -497999999,
+  "select": "User, pct_value AS value, arrayMap(e -> [e.detection,e.event_id,toString(e.timestamp)], __rsigma_contributions) AS evidence",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 10s, window: session, gap: 3s, condition: {gte: 1}}\n---\ntitle: root\nname: root\ncorrelation: {type: value_percentile, rules: [child], group-by: [User], timespan: 10s, window: session, gap: 3s, condition: {field: Value, percentile: 25, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": -499999999,
+      "E": "match",
+      "User": "alice",
+      "Value": 2
+    },
+    {
+      "id": 1,
+      "t": -498999999,
+      "E": "match",
+      "User": "alice",
+      "Value": 3
+    },
+    {
+      "id": 2,
+      "t": -497999999,
+      "E": "match",
+      "User": "alice",
+      "Value": 5
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2,
+      "evidence": [
+        [
+          "source",
+          "0",
+          "-499999999"
+        ],
+        [
+          "source",
+          "1",
+          "-498999999"
+        ],
+        [
+          "source",
+          "2",
+          "-497999999"
+        ]
+      ]
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "options": {
+    "correlation_evidence_limit": "3"
+  },
+  "time_unit": "microseconds"
+}

@@ -1,0 +1,48 @@
+{
+  "id": "keywords_cased_plain",
+  "description": "Explicit case-sensitive keyword modifiers preserve original event text",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {'|cased': K}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "K"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": "k"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": "K"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": "xKx"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 3
+    }
+  ]
+}

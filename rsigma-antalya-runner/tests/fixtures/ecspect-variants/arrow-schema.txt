@@ -1,0 +1,54 @@
+tenant: string not null
+producer: string not null
+occurrence_id: string not null
+finding_ref: string
+document: struct<@timestamp: string, compact: struct<bool: bool, float64: double, int64: int64, string: string (... 795 chars omitted) not null
+  child 0, @timestamp: string
+  child 1, compact: struct<bool: bool, float64: double, int64: int64, string: string, uint64_decimal: decimal128(20, 0)>
+      child 0, bool: bool
+      child 1, float64: double
+      child 2, int64: int64
+      child 3, string: string
+      child 4, uint64_decimal: decimal128(20, 0)
+  child 2, complex: struct<tag: string not null, v_00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96: str (... 330 chars omitted)
+      child 0, tag: string not null
+      child 1, v_00404e686415370f1711c4d7acfa2905444d3cf23cef2e10c47d445ebe690f96: string
+      child 2, v_77e004b609efef69cf631e11e78f509e2a9432107e2df1b828db41280d8f39d8: list<element: string>
+          child 0, element: string
+      child 3, v_7c3ee33bae32c75a98beadeefd5ede2eff62d7feca678cfc5a8583bd33f73e97: struct<name: string, score: int64>
+          child 0, name: string
+          child 1, score: int64
+      child 4, v_d768b552745d92f4b40589b9aaa650ff1e5332c680f962938af62746882d2be2: struct<length: int64 not null, slot_0: int64, slot_1: string>
+          child 0, length: int64 not null
+          child 1, slot_0: int64
+          child 2, slot_1: string
+  child 3, ecs: struct<version: string>
+      child 0, version: string
+  child 4, ecspect: struct<activity: string, class: string>
+      child 0, activity: string
+      child 1, class: string
+  child 5, event: struct<dataset: string, id: string, kind: string>
+      child 0, dataset: string
+      child 1, id: string
+      child 2, kind: string
+  child 6, many: list<element: struct<bool: bool, float64: double, int64: int64, string: string, uint64_decimal: deci (... 15 chars omitted)
+      child 0, element: struct<bool: bool, float64: double, int64: int64, string: string, uint64_decimal: decimal128(20, 0)>
+          child 0, bool: bool
+          child 1, float64: double
+          child 2, int64: int64
+          child 3, string: string
+          child 4, uint64_decimal: decimal128(20, 0)
+  child 7, user: struct<domain: string, id: string, name: string>
+      child 0, domain: string
+      child 1, id: string
+      child 2, name: string
+null_paths: list<element: string not null> not null
+  child 0, element: string not null
+scalar_paths: list<element: string not null> not null
+  child 0, element: string not null
+absent_paths: list<element: string not null> not null
+  child 0, element: string not null
+-- schema metadata --
+ecspect.selection: '{"dataset":"identity.events","finding":false,"layout"' + 9344
+ecspect.schema_id: 'b8197eb7f53e9e9f5ace09d9e9a7cbd1e7c43c70094296f03d4e1' + 11
+ecspect.writer: 'ecspect-sdk/0.1.0;pyarrow/26.0.1'

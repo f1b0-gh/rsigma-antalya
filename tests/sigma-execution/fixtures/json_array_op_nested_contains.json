@@ -1,0 +1,130 @@
+{
+  "id": "json_array_op_nested_contains",
+  "description": "Nested JSON arrays use recursive member matching, while object and RHS containers are not scalar text",
+  "family": "fieldref",
+  "rule": "title: nested array operators\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref|contains': B}, condition: sel}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "A": [
+        [],
+        [
+          [
+            "Hello",
+            null
+          ]
+        ]
+      ],
+      "B": "ell"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "A": [
+        {
+          "k": "Hello"
+        }
+      ],
+      "B": "ell"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "A": [
+        [
+          "hello"
+        ]
+      ],
+      "B": "ELL"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "A": [
+        "Hello"
+      ],
+      "B": [
+        "ell"
+      ]
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "A": [
+        "Hello"
+      ],
+      "B": {
+        "k": "ell"
+      }
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "A": null,
+      "B": null
+    },
+    {
+      "id": 6,
+      "t": 6,
+      "A": [],
+      "B": ""
+    },
+    {
+      "id": 7,
+      "t": 7,
+      "A": [
+        [
+          ""
+        ]
+      ],
+      "B": ""
+    },
+    {
+      "id": 8,
+      "t": 8,
+      "A": [
+        null
+      ],
+      "B": ""
+    },
+    {
+      "id": 9,
+      "t": 9,
+      "B": "ell"
+    },
+    {
+      "id": 10,
+      "t": 10,
+      "A": [
+        "Hello"
+      ]
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 7
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 7
+    }
+  ]
+}

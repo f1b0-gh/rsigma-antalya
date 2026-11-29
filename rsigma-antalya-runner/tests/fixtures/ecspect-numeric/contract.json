@@ -1,0 +1,52 @@
+{
+  "version": 3,
+  "dataset": "identity.events",
+  "tagged_json_column": "payload",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "Signed": {
+      "path": [
+        "signed"
+      ],
+      "type": "number",
+      "optional": true,
+      "nullable": true
+    },
+    "Unsigned": {
+      "path": [
+        "unsigned"
+      ],
+      "type": "number",
+      "optional": true,
+      "nullable": true
+    },
+    "Decimal": {
+      "path": [
+        "decimal"
+      ],
+      "type": "number",
+      "optional": true,
+      "nullable": true
+    },
+    "Floating": {
+      "path": [
+        "floating"
+      ],
+      "type": "number",
+      "optional": true,
+      "nullable": true
+    },
+    "Many": {
+      "path": [
+        "many"
+      ],
+      "type": "number",
+      "optional": true,
+      "nullable": true,
+      "scalar_or_array": true,
+      "element_nullable": true
+    }
+  }
+}

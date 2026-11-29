@@ -1,0 +1,30 @@
+{
+  "version": 2,
+  "dataset": "test",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "S": {
+      "path": [
+        "s"
+      ],
+      "column": "s",
+      "type": "string",
+      "optional": true,
+      "nullable": true,
+      "state_column": "s_state"
+    },
+    "A": {
+      "path": [
+        "a"
+      ],
+      "column": "a",
+      "type": "int64",
+      "array": true,
+      "optional": true,
+      "nullable": true,
+      "state_column": "a_state"
+    }
+  }
+}

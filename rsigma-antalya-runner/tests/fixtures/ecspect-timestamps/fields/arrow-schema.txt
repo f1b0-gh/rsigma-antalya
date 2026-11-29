@@ -1,0 +1,36 @@
+tenant: string not null
+producer: string not null
+occurrence_id: string not null
+finding_ref: string
+document: struct<@timestamp: string, ecs: struct<version: string>, ecspect: struct<activity: string, class: st (... 300 chars omitted) not null
+  child 0, @timestamp: string
+  child 1, ecs: struct<version: string>
+      child 0, version: string
+  child 2, ecspect: struct<activity: string, class: string>
+      child 0, activity: string
+      child 1, class: string
+  child 3, event: struct<dataset: string, id: string, kind: string>
+      child 0, dataset: string
+      child 1, id: string
+      child 2, kind: string
+  child 4, times: list<element: struct<instant: timestamp[ns, tz=UTC] not null, original: string not null>>
+      child 0, element: struct<instant: timestamp[ns, tz=UTC] not null, original: string not null>
+          child 0, instant: timestamp[ns, tz=UTC] not null
+          child 1, original: string not null
+  child 5, user: struct<domain: string, id: string, name: string>
+      child 0, domain: string
+      child 1, id: string
+      child 2, name: string
+  child 6, when: struct<instant: timestamp[ns, tz=UTC] not null, original: string not null>
+      child 0, instant: timestamp[ns, tz=UTC] not null
+      child 1, original: string not null
+null_paths: list<element: string not null> not null
+  child 0, element: string not null
+scalar_paths: list<element: string not null> not null
+  child 0, element: string not null
+absent_paths: list<element: string not null> not null
+  child 0, element: string not null
+-- schema metadata --
+ecspect.selection: '{"dataset":"identity.events","finding":false,"layout"' + 7911
+ecspect.schema_id: '37726ee3f1e510ef74355152e610413bcaf743f5ea6785c05ea27' + 11
+ecspect.writer: 'ecspect-sdk/0.1.0;pyarrow/26.0.1'

@@ -1,0 +1,134 @@
+{
+  "version": 2,
+  "dataset": "sigmahq_web_requests",
+  "logsource": {
+    "category": "webserver"
+  },
+  "json_string_column": "payload",
+  "fields": {
+    "cs-uri-query": {
+      "path": [
+        "url",
+        "original"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    },
+    "cs-uri-stem": {
+      "path": [
+        "url",
+        "path"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    },
+    "cs-method": {
+      "path": [
+        "http",
+        "request",
+        "method"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    },
+    "sc-status": {
+      "path": [
+        "http",
+        "response",
+        "status_code"
+      ],
+      "type": "int64",
+      "optional": true,
+      "nullable": true
+    },
+    "cs-user-agent": {
+      "path": [
+        "user_agent",
+        "original"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    },
+    "cs-referer": {
+      "path": [
+        "http",
+        "request",
+        "referrer"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    },
+    "cs-username": {
+      "path": [
+        "user",
+        "name"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    },
+    "cs-host": {
+      "path": [
+        "url",
+        "domain"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    },
+    "cs-content-type": {
+      "path": [
+        "http",
+        "request",
+        "mime_type"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    },
+    "query_component": {
+      "path": [
+        "url",
+        "query"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    },
+    "observation": {
+      "path": [
+        "web",
+        "observation"
+      ],
+      "type": "object",
+      "optional": true,
+      "properties": {
+        "probe": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "body": {
+                "type": "string",
+                "optional": true
+              },
+              ".git/": {
+                "type": "string",
+                "optional": true
+              },
+              "count": {
+                "type": "int64",
+                "optional": true
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

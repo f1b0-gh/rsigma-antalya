@@ -1,0 +1,63 @@
+{
+  "id": "retention_child_checkpoint",
+  "description": "A non-emitted capped child is validated as replay input for a checkpoint root",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\nrsigma.max_group_entries: '2'\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, window: sliding, condition: {gte: 1}}\n---\ntitle: corr\nname: corr\ncorrelation: {type: value_sum, rules: [child], group-by: [User], timespan: 10s, window: sliding, condition: {field: sigma_metric, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": "1"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Value": "2"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "alice",
+      "Value": "8"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "a",
+      "User": "alice",
+      "Value": "4"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 103,
+  "format": "default",
+  "select": "User, value_sum AS value",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 7
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 7
+    }
+  ]
+}

@@ -1,0 +1,187 @@
+{
+  "id": "scalar_ref_float_scoped_cased",
+  "description": "Typed scalar fieldref with explicit presence: float json",
+  "family": "data_contract",
+  "rule": "title: scoped refs\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    Members[any]:\n      'a|fieldref|cased': B\n  condition: sel\n",
+  "schema": {
+    "data": "String"
+  },
+  "events": [
+    {
+      "b": null,
+      "id": 0,
+      "t": 0,
+      "members": [
+        {
+          "a": null,
+          "B": "member RHS must be ignored"
+        }
+      ]
+    },
+    {
+      "b": 0.0,
+      "id": 1,
+      "t": 1,
+      "members": [
+        {
+          "a": null,
+          "B": "member RHS must be ignored"
+        }
+      ]
+    },
+    {
+      "b": -0.0,
+      "id": 2,
+      "t": 2,
+      "members": [
+        {
+          "a": 0.0,
+          "B": "member RHS must be ignored"
+        }
+      ]
+    },
+    {
+      "b": 1.0,
+      "id": 3,
+      "t": 3,
+      "members": [
+        {
+          "a": 1.0,
+          "B": "member RHS must be ignored"
+        }
+      ]
+    },
+    {
+      "b": 1.0000000000000002,
+      "id": 4,
+      "t": 4,
+      "members": [
+        {
+          "a": 1.0,
+          "B": "member RHS must be ignored"
+        }
+      ]
+    },
+    {
+      "b": 1e+300,
+      "id": 5,
+      "t": 5,
+      "members": [
+        {
+          "a": 1e+300,
+          "B": "member RHS must be ignored"
+        }
+      ]
+    },
+    {
+      "b": 5e-324,
+      "id": 6,
+      "t": 6,
+      "members": [
+        {
+          "a": 5e-324,
+          "B": "member RHS must be ignored"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "t": 7,
+      "members": [
+        {
+          "B": "member RHS must be ignored"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "t": 8,
+      "members": [
+        {
+          "a": null,
+          "B": "member RHS must be ignored"
+        }
+      ]
+    },
+    {
+      "b": null,
+      "id": 9,
+      "t": 9,
+      "members": [
+        {
+          "B": "member RHS must be ignored"
+        }
+      ]
+    }
+  ],
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 5
+    },
+    {
+      "id": 6
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 5
+    },
+    {
+      "id": 6
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "refs",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "float64",
+        "nullable": true,
+        "optional": true
+      },
+      "Members": {
+        "path": [
+          "members"
+        ],
+        "type": "object",
+        "array": true,
+        "properties": {
+          "a": {
+            "type": "float64",
+            "nullable": true,
+            "optional": true
+          }
+        }
+      }
+    },
+    "json_string_column": "data"
+  }
+}

@@ -1,0 +1,62 @@
+{
+  "id": "value_median_numeric_strings",
+  "description": "value median numeric strings",
+  "family": "value_median",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\nname: corr\ncorrelation:\n  type: value_median\n  rules: [a,b]\n  group-by: [User]\n  timespan: 10s\n  window: sliding\n  condition: {field: Value, gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": "2"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Value": "invalid"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "alice",
+      "Value": null
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "a",
+      "User": "alice",
+      "Value": "4"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 103,
+  "select": "User, pct_value AS value",
+  "filter": "User='alice'",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ]
+}

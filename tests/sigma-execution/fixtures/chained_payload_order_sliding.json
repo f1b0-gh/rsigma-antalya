@@ -1,0 +1,50 @@
+{
+  "id": "chained_payload_order_sliding",
+  "description": "Numeric root preserves child declaration/propagation order; (1e16 + -1e16) + 1 is 1",
+  "family": "value_sum",
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "A": "Float64",
+    "B": "Float64",
+    "C": "Float64"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 100,
+  "select": "User, value_sum AS value",
+  "filter": "1",
+  "rule": "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: z_positive\nname: z_positive\ncorrelation: {type: value_sum, rules: [source], group-by: [User], timespan: 10s, window: sliding, condition: {field: A, gt: 0}}\n---\ntitle: m_negative\nname: m_negative\ncorrelation: {type: value_sum, rules: [source], group-by: [User], timespan: 10s, window: sliding, condition: {field: B, lt: 0}}\n---\ntitle: a_small\nname: a_small\ncorrelation: {type: value_sum, rules: [source], group-by: [User], timespan: 10s, window: sliding, condition: {field: C, gt: 0}}\n---\ntitle: root\nname: root\ncorrelation: {type: value_sum, rules: [a_small,z_positive,m_negative], group-by: [User], timespan: 10s, window: sliding, condition: {field: sigma_metric, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "match",
+      "User": "alice",
+      "A": 1e+16,
+      "B": -1e+16,
+      "C": 1.0
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 1e+16
+    },
+    {
+      "User": "alice",
+      "value": 1
+    }
+  ]
+}

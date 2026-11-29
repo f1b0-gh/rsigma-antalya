@@ -1,0 +1,76 @@
+{
+  "id": "chained_contract",
+  "description": "chained contract",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  timespan: 10s\n  condition: {gte: 2}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [child]\n  group-by: [User]\n  timespan: 10s\n  condition: {gte: 2}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "Value": 1,
+      "raw_e": "a",
+      "raw_user": "alice"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "Value": 1,
+      "raw_e": "a",
+      "raw_user": "alice"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "Value": 1,
+      "raw_e": "a",
+      "raw_user": "alice"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "evaluation": "last",
+  "target": "corr",
+  "as_of": 102,
+  "select": "User, event_count AS value",
+  "filter": "User='alice'",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "data_contract": {
+    "version": 1,
+    "dataset": "test",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "raw_e"
+        ],
+        "column": "E",
+        "type": "string"
+      },
+      "User": {
+        "path": [
+          "raw_user"
+        ],
+        "column": "User",
+        "type": "string"
+      }
+    }
+  }
+}

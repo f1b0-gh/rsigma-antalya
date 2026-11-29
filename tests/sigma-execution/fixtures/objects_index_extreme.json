@@ -1,0 +1,39 @@
+{
+  "id": "objects_index_extreme",
+  "description": "index_extreme",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel: {\"items[-9223372036854775808]\": null}\n  condition: sel\n",
+  "events": [
+    {
+      "items": [
+        "a"
+      ],
+      "id": 0,
+      "t": 100
+    },
+    {
+      "id": 1,
+      "t": 101
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ]
+}

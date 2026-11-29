@@ -1,0 +1,15 @@
+title: all audit
+name: all_audit
+id: 40000000-0000-4000-8000-000000000050
+logsource: {category: test}
+detection:
+  sel: {event.category: audit}
+  condition: sel
+---
+title: one second
+id: 40000000-0000-4000-8000-000000000051
+correlation:
+  type: event_count
+  rules: [all_audit]
+  timespan: 1s
+  condition: {gte: 5}

@@ -1,0 +1,57 @@
+{
+  "id": "chained_alias_root_detection_and_child",
+  "description": "Preserve aliased groups and per-input child emissions through correlation chains",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: [a, x]}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: [b, x]}, condition: s}\n---\ntitle: middle\nname: middle\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [User]\n  aliases:\n    User: {a: SourceUser, b: TargetUser}\n  timespan: 10s\n  condition: {gte: 1}\n---\ntitle: root\nname: root\nid: 33333333-3333-4333-8333-333333333333\ncorrelation:\n  type: event_count\n  rules: [b,middle]\n  group-by: [User]\n  aliases:\n    User: {b: TargetUser}\n  timespan: 10s\n  condition: {gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "x",
+      "SourceUser": "alice",
+      "TargetUser": "bob"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "x",
+      "SourceUser": "alice",
+      "TargetUser": "alice"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "SourceUser": "String",
+    "TargetUser": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 102,
+  "select": "User, event_count AS value",
+  "filter": "1",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 3
+    },
+    {
+      "User": "bob",
+      "value": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ]
+}

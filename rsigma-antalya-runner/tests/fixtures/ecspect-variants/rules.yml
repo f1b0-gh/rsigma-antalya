@@ -1,0 +1,16 @@
+title: exact unsigned variant
+name: unsigned
+id: 64000001-3333-4333-8333-333333333333
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {Value: 18446744073709551615}, condition: s}
+---
+title: unsigned variant boundary
+id: 64000002-3333-4333-8333-333333333333
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {'Value|gte': 18446744073709551615}, condition: s}
+---
+title: count unsigned variants
+id: 64000003-3333-4333-8333-333333333333
+correlation: {type: event_count, rules: [unsigned], timespan: 10s, window: tumbling, condition: {gte: 1}}

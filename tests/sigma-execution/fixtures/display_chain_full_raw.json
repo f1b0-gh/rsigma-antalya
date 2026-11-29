@@ -1,0 +1,99 @@
+{
+  "id": "display_chain_full_raw",
+  "description": "Display is separate from computational retention and child display mode",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: child\nname: child\nrsigma.correlation_event_mode: none\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n---\ntitle: corr\nname: corr\nrsigma.correlation_event_mode: full\nrsigma.max_correlation_events: '2'\nrsigma.max_group_entries: '1'\ncorrelation: {type: event_count, rules: [child], timespan: 10s, condition: {gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "Value": "1"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "Value": "bad"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "Value": "3"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "columns",
+    "json"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 102,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, correlation_value AS value, correlation_events AS events, NULL AS refs",
+  "expected": [
+    {
+      "id": 0,
+      "value": 1,
+      "events": [
+        "{\"E\":\"a\",\"Value\":\"1\",\"id\":0,\"t\":100}"
+      ],
+      "refs": null
+    },
+    {
+      "id": 1,
+      "value": 1,
+      "events": [
+        "{\"E\":\"a\",\"Value\":\"1\",\"id\":0,\"t\":100}",
+        "{\"E\":\"a\",\"Value\":\"bad\",\"id\":1,\"t\":101}"
+      ],
+      "refs": null
+    },
+    {
+      "id": 2,
+      "value": 1,
+      "events": [
+        "{\"E\":\"a\",\"Value\":\"bad\",\"id\":1,\"t\":101}",
+        "{\"E\":\"a\",\"Value\":\"3\",\"id\":2,\"t\":102}"
+      ],
+      "refs": null
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0,
+      "value": 1,
+      "events": [
+        "{\"E\":\"a\",\"Value\":\"1\",\"id\":0,\"t\":100}"
+      ],
+      "refs": null
+    },
+    {
+      "id": 1,
+      "value": 1,
+      "events": [
+        "{\"E\":\"a\",\"Value\":\"1\",\"id\":0,\"t\":100}",
+        "{\"E\":\"a\",\"Value\":\"bad\",\"id\":1,\"t\":101}"
+      ],
+      "refs": null
+    },
+    {
+      "id": 2,
+      "value": 1,
+      "events": [
+        "{\"E\":\"a\",\"Value\":\"bad\",\"id\":1,\"t\":101}",
+        "{\"E\":\"a\",\"Value\":\"3\",\"id\":2,\"t\":102}"
+      ],
+      "refs": null
+    }
+  ],
+  "display": true,
+  "options": {
+    "correlation_event_field": "original"
+  }
+}

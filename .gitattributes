@@ -1,0 +1,2 @@
+patches/** -text -whitespace
+*.lock text eol=lf

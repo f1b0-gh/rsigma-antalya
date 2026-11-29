@@ -1,0 +1,59 @@
+{
+  "id": "literal_projection_0_json_string",
+  "description": "Literal displayed names are data, including SQL-looking names",
+  "family": "data_contract",
+  "rule": "title: literal output\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\nfields: [\"length(secret)\"]\n",
+  "schema": {
+    "data": "String"
+  },
+  "events": [
+    {
+      "id": 0,
+      "t": 1,
+      "e": "match"
+    },
+    {
+      "id": 1,
+      "t": 2,
+      "e": "other"
+    }
+  ],
+  "profiles": [
+    "json_string"
+  ],
+  "select": "`length(secret)` AS id",
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "display",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string"
+      },
+      "length(secret)": {
+        "path": [
+          "id"
+        ],
+        "column": "length(secret)",
+        "type": "int64"
+      }
+    },
+    "json_string_column": "data"
+  }
+}

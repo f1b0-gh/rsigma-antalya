@@ -1,0 +1,96 @@
+{
+  "id": "keywords_unicode_sigma_plain",
+  "description": "Plain keywords use Rust lowercase, wildcard keywords use Unicode regex folding",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: [\"σ\"]\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "Σ"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": "σ"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": "ς"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": "ΟΣ"
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "a": "ΟΣΑ"
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "a": "ΟΣ'"
+    },
+    {
+      "id": 6,
+      "t": 6,
+      "a": "Ο'Σ"
+    },
+    {
+      "id": 7,
+      "t": 7,
+      "a": "ΣΣ"
+    },
+    {
+      "id": 8,
+      "t": 8,
+      "a": "AΣ́"
+    },
+    {
+      "id": 9,
+      "t": 9,
+      "a": "AΣ́A"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 4
+    },
+    {
+      "id": 7
+    },
+    {
+      "id": 9
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 4
+    },
+    {
+      "id": 7
+    },
+    {
+      "id": 9
+    }
+  ]
+}

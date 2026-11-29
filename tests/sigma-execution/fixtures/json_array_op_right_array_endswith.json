@@ -1,0 +1,80 @@
+{
+  "id": "json_array_op_right_array_endswith",
+  "description": "JSON-text string field references traverse array members without coercing containers to text",
+  "family": "fieldref",
+  "data_contract": {
+    "version": 2,
+    "dataset": "arrays",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "string",
+        "array": false,
+        "element_nullable": false,
+        "optional": true,
+        "nullable": true
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "string",
+        "array": true,
+        "element_nullable": true,
+        "optional": true,
+        "nullable": true
+      }
+    },
+    "json_string_column": "data"
+  },
+  "rule": "title: native refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref|endswith': B}, condition: sel}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "x",
+      "b": [
+        "x"
+      ]
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": "",
+      "b": []
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": null,
+      "b": null
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": "null",
+      "b": [
+        null
+      ]
+    },
+    {
+      "id": 4,
+      "t": 4
+    }
+  ],
+  "schema": {
+    "data": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [],
+  "expected_eval": []
+}

@@ -1,0 +1,110 @@
+{
+  "id": "native_array_ref_string_required",
+  "description": "Native scalar arrays retain element types, whole-field state, order and strict nested case",
+  "family": "fieldref",
+  "data_contract": {
+    "version": 1,
+    "dataset": "arrays",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "string",
+        "array": true,
+        "element_nullable": true,
+        "optional": false,
+        "nullable": false
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "string",
+        "array": true,
+        "element_nullable": true,
+        "optional": false,
+        "nullable": false
+      }
+    }
+  },
+  "rule": "title: arrays\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref': B}, condition: sel}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": [
+        "X",
+        null
+      ],
+      "b": [
+        "X",
+        null
+      ]
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": [
+        "X"
+      ],
+      "b": [
+        "x"
+      ]
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": [],
+      "b": []
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": [
+        "a",
+        "b"
+      ],
+      "b": [
+        "b",
+        "a"
+      ]
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "a": [
+        null
+      ],
+      "b": []
+    }
+  ],
+  "schema": {
+    "A": "Array(Nullable(String))",
+    "B": "Array(Nullable(String))"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ]
+}

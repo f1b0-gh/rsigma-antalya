@@ -1,0 +1,65 @@
+{
+  "version": 3,
+  "dataset": "identity.events",
+  "tagged_json_column": "payload",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "Object": {
+      "path": [
+        "optional"
+      ],
+      "type": "object",
+      "optional": true,
+      "nullable": true,
+      "properties": {
+        "label": {
+          "type": "string",
+          "optional": true,
+          "nullable": true
+        },
+        "items": {
+          "type": "object",
+          "optional": true,
+          "nullable": true,
+          "array": true,
+          "element_nullable": true,
+          "properties": {
+            "name": {
+              "type": "string",
+              "optional": true,
+              "nullable": true
+            },
+            "n": {
+              "type": "uint64",
+              "optional": true,
+              "nullable": true
+            },
+            "bits": {
+              "type": "float64",
+              "optional": true,
+              "nullable": true
+            }
+          }
+        },
+        "flags": {
+          "type": "bool",
+          "optional": true,
+          "nullable": true,
+          "array": true,
+          "element_nullable": true
+        }
+      }
+    },
+    "Selected": {
+      "path": [
+        "optional",
+        "label"
+      ],
+      "type": "string",
+      "optional": true,
+      "nullable": true
+    }
+  }
+}

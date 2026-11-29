@@ -1,0 +1,80 @@
+{
+  "id": "data_contract_detection",
+  "description": "Project raw events without conflating empty, null and missing; map typed large integers into SQL",
+  "family": "data_contract",
+  "data_contract": {
+    "version": 1,
+    "dataset": "test",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "payload",
+          "e"
+        ],
+        "column": "physical_e",
+        "type": "string",
+        "optional": true,
+        "nullable": true
+      },
+      "N": {
+        "path": [
+          "n"
+        ],
+        "column": "physical_n",
+        "type": "int64"
+      }
+    }
+  },
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E: \"\", N: 9007199254740993}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "n": 9007199254740993
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "n": 9007199254740993,
+      "payload": {
+        "e": null
+      }
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "n": 9007199254740993,
+      "payload": {
+        "e": ""
+      }
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "n": 9007199254740992,
+      "payload": {
+        "e": ""
+      }
+    }
+  ],
+  "schema": {
+    "physical_e": "Nullable(String)",
+    "physical_n": "Int64"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 2
+    }
+  ]
+}

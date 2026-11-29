@@ -1,0 +1,46 @@
+{
+  "version": 2,
+  "dataset": "identity.events",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "E": {
+      "path": [
+        "optional",
+        "tags"
+      ],
+      "column": "E",
+      "type": "string",
+      "array": true,
+      "optional": true,
+      "nullable": true,
+      "element_nullable": true,
+      "state_column": "E_state"
+    },
+    "Peer": {
+      "path": [
+        "peer"
+      ],
+      "column": "peer",
+      "type": "string",
+      "array": true
+    },
+    "Counter": {
+      "path": [
+        "counter"
+      ],
+      "column": "counter",
+      "type": "uint64",
+      "array": true
+    },
+    "Bits": {
+      "path": [
+        "bits"
+      ],
+      "column": "bits",
+      "type": "float64",
+      "array": true
+    }
+  }
+}

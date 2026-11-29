@@ -1,0 +1,22 @@
+title: recursive matrix
+name: recursive_matrix
+id: 40000001-2222-4222-8222-222222222222
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {'Matrix[0][-1]|gte': 9}, condition: s}
+---
+title: recursive object scope
+id: 40000002-2222-4222-8222-222222222222
+sigma-version: 3
+logsource: {category: test}
+detection: {s: {'Records[1][any]': {x: 9}}, condition: s}
+---
+title: recursive missing
+id: 40000003-2222-4222-8222-222222222222
+logsource: {category: test}
+detection: {s: {'Matrix|exists': false}, condition: s}
+---
+title: recursive count
+id: 40000004-2222-4222-8222-222222222222
+generate: true
+correlation: {type: event_count, rules: [recursive_matrix], window: tumbling, timespan: 10s, condition: {gte: 1}}

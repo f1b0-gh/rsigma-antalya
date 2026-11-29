@@ -1,0 +1,16 @@
+{
+  "format": "ecspect-native-typed-v1",
+  "sdk_original_file_admission": true,
+  "sdk_roundtrip_rows": 3,
+  "files": {
+    "generate.rs": "e0d9b1422b825151f23ddf57f69a0639560b447b3e6de1a22e58506e937db1a6",
+    "events.jsonl": "33b91f316adbae6fbecde74760172fa7a2098cd1ab633588beb371dc6d43c5e8",
+    "descriptor.sha256": "65ba8e4d977c86c366b34814205fef4e0c50228da81f75e1602fa29e61b6b414",
+    "native.parquet": "7539a9eb9072bb3fd0a4c5fb3cbe892da7906e84d2073f336fcc980f981fc14f",
+    "descriptor.json": "b6dbf1191463417f557786f5091c9cd8c0cefce670471998949b2b884e443036",
+    "catalogue/release.ncl": "6887e489ef5fc4e3401bdc0b1e76fc884f738428303573b80d5bade261861806",
+    "catalogue/manifest.ncl": "899889c5e3601684b90eebe81dd51b0fdfa329eb3a3024cc3edcea0f76059b28",
+    "catalogue/record.ncl": "ef406621f956ee09a4ff61c834958738bcc60dc7f62442774d8b1d1edf07ca2a",
+    "catalogue/config.ncl": "76a15129ab3f423caf4dfc0aaa71c7c71930eba0b0879bb89ae19578206aabb3"
+  }
+}

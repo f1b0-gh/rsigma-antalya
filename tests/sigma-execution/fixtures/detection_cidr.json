@@ -1,0 +1,41 @@
+{
+  "id": "detection_cidr",
+  "description": "detection cidr",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E|cidr: 10.0.0.0/8}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "10.1.2.3"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "11.1.2.3"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "not-ip"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ]
+}

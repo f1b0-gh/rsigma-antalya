@@ -1,0 +1,86 @@
+{
+  "id": "session_inputs_value_count_span",
+  "description": "Only retained aggregate values anchor session gap and span; excluded hits still evaluate state",
+  "family": "session",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: session\ncorrelation:\n  type: value_count\n  rules: [hit]\n  group-by: [User]\n  timespan: 5s\n  window: session\n  gap: 3s\n  condition: {field: V, gte: 0}\n",
+  "events": [
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 0,
+      "t": 0
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 1,
+      "t": 1,
+      "V": []
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 2,
+      "t": 2,
+      "V": "2"
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 3,
+      "t": 5,
+      "V": "4"
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 4,
+      "t": 6,
+      "V": {}
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 5,
+      "t": 7,
+      "V": "6"
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 6,
+      "t": 8,
+      "V": "8"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 8,
+  "evaluation": "last",
+  "target": "session",
+  "select": "User, value_count AS value, session_id, toUnixTimestamp64Micro(first_seen) AS first, toUnixTimestamp64Micro(last_seen) AS last",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 3,
+      "session_id": 1,
+      "first": 2000000,
+      "last": 7000000
+    },
+    {
+      "User": "alice",
+      "value": 1,
+      "session_id": 2,
+      "first": 8000000,
+      "last": 8000000
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 1
+    }
+  ]
+}

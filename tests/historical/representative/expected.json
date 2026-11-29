@@ -1,0 +1,48 @@
+{
+  "physical_types": {
+    "event_id": "String", "ts": "DateTime64(6, 'UTC')",
+    "seq": "Int64", "score": "Float64", "text_code": "String", "flag": "Bool",
+    "pid": "UInt32", "parent_pid": "Nullable(UInt32)", "auid": "Nullable(Int32)", "file": "Nullable(String)",
+    "tags": "Array(String)", "codes": "Array(Int64)", "steps": "Array(Tuple(code Int64, args Array(String)))",
+    "category": "LowCardinality(String)", "outcome": "LowCardinality(String)", "name": "LowCardinality(String)", "cmd": "String",
+    "parent_pid_state": "UInt8", "auid_state": "UInt8", "file_state": "UInt8", "tags_state": "UInt8", "codes_state": "UInt8",
+    "data": "JSON(`audit.codes` Array(Int64), `audit.steps` Array(JSON))"
+  },
+  "common_physical": ["event_id","ts","parent_pid_state","auid_state","file_state","tags_state","codes_state"],
+  "hybrid_hot": ["pid","file","cmd","category","outcome","name"],
+  "state_order": ["parent_pid","auid","file","tags","codes"],
+  "native_fields": {
+    "seq": ["audit.seq","Int64"], "score": ["audit.score","Float64"], "text_code": ["audit.text_code","String"],
+    "flag": ["audit.flag","Bool"], "pid": ["process.pid","Int64"], "parent_pid": ["process.parent.pid","Int64"],
+    "auid": ["linux.auid","Int64"], "file": ["linux.file","String"], "tags": ["tags","Array(Nullable(String))"],
+    "codes": ["audit.codes","Array(Int64)"], "steps": ["audit.steps","Array(JSON)"],
+    "category": ["event.category","String"], "outcome": ["event.outcome","String"],
+    "name": ["process.name","String"], "cmd": ["process.command_line","String"]
+  },
+  "columns": ["event_id","observed_us","seq","score","text_code","flag","pid","parent_pid","auid","file","tags","codes","steps","states","category","outcome","name","cmd"],
+  "rows": [
+    ["before",-1000000,-9007199254740993,-1.5,"-9007199254740993",false,0,null,null,null,[],[],[],[0,0,0,0,0],"audit","unknown","sudo","sudo -l"],
+    ["lower",-999999,9007199254740992,0.125,"09007199254740992",true,4294967295,null,null,null,[],[],[{"code":-1,"args":[]}],[1,1,1,1,1],"audit","success","sudo","sudo -l"],
+    ["negative",-1,-9007199254740992,-1.5,"-0",false,17,0,-1,"",[],[],[{"code":0,"args":[""]}],[2,2,2,2,2],"audit","unknown","sudo","sudo -l"],
+    ["epoch",0,9007199254740993,0.125,"9007199254740993",true,19,4294967295,-2147483648,"/etc/sudoers",["a","b","a"],[1,1,2],[{"code":9007199254740993,"args":["a,b","a,b",""]},{"code":9007199254740993,"args":["a,b","a,b",""]}],[2,2,2,2,2],"audit","success","sudo","sudo -l"],
+    ["upper-a",1,9007199254740993,-1.5,"9007199254740993",false,21,17,2147483647,"/etc/sudoers",["a","a","b"],[1,2,1],[{"code":9007199254740992,"args":["","a,b","a,b"]},{"code":9007199254740993,"args":["a,b","a,b",""]}],[2,2,2,2,2],"audit","unknown","sudo","sudo -l"],
+    ["upper-b",1,9007199254740993,-1.5,"9007199254740993",false,21,17,2147483647,"/etc/sudoers",["a","a","b"],[1,2,1],[{"code":9007199254740992,"args":["","a,b","a,b"]},{"code":9007199254740993,"args":["a,b","a,b",""]}],[2,2,2,2,2],"audit","unknown","sudo","sudo -l"],
+    ["after",2,9007199254740994,0.125,"42",true,23,1,0,"/etc/unrelated",["b"],[],[{"code":3,"args":[]}],[2,2,2,2,0],"audit","success","sudo","sudo -l"]
+  ],
+  "matches": {
+    "seq_equal": ["epoch","upper-a","upper-b"],
+    "seq_negative": ["before"],
+    "tags_all": ["epoch","upper-a","upper-b"],
+    "cmd_alias": ["before","lower","negative","epoch","upper-a","upper-b","after"],
+    "name_alias": ["before","lower","negative","epoch","upper-a","upper-b","after"],
+    "file_alias": ["epoch","upper-a","upper-b"],
+    "positive_score": ["lower","epoch","after"],
+    "file_empty": ["negative"],
+    "missing": ["before"],
+    "explicit_null": ["lower"],
+    "null": ["before","lower"],
+    "exists": ["lower","negative","epoch","upper-a","upper-b"],
+    "raw_absent_or_null": ["before","lower"]
+  },
+  "contributions": [["all_audit","lower",-999999],["all_audit","negative",-1],["all_audit","epoch",0],["all_audit","upper-a",1],["all_audit","upper-b",1]]
+}

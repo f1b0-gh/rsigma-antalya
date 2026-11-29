@@ -1,0 +1,64 @@
+{
+  "id": "objects_numeric",
+  "description": "numeric",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      x: 9007199254740993\n  condition: sel\n",
+  "events": [
+    {
+      "items": [
+        {
+          "x": 9007199254740993
+        }
+      ],
+      "id": 0,
+      "t": 100
+    },
+    {
+      "items": [
+        {
+          "x": 9007199254740992
+        }
+      ],
+      "id": 1,
+      "t": 101
+    },
+    {
+      "items": [
+        {
+          "x": "9007199254740993"
+        }
+      ],
+      "id": 2,
+      "t": 102
+    },
+    {
+      "items": [
+        {
+          "x": null
+        }
+      ],
+      "id": 3,
+      "t": 103
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ]
+}

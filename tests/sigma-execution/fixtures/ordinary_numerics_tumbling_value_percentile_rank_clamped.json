@@ -1,0 +1,42 @@
+{
+  "id": "ordinary_numerics_tumbling_value_percentile_rank_clamped",
+  "description": "Percentile ranks above100 are clamped like the evaluator",
+  "family": "numeric",
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: session\ncorrelation:\n  type: value_percentile\n  rules: [hit]\n  group-by: [User]\n  timespan: 5s\n  window: tumbling\n  condition: {field: V, percentile: 150, gte: 0}\n",
+  "events": [
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 0,
+      "t": 0,
+      "V": "2"
+    },
+    {
+      "E": "match",
+      "User": "alice",
+      "id": 1,
+      "t": 1,
+      "V": "4"
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 1,
+  "evaluation": "last",
+  "target": "session",
+  "select": "User, pct_value AS value",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 4
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 4
+    }
+  ]
+}

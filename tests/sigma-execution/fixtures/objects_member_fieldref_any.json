@@ -1,0 +1,263 @@
+{
+  "id": "objects_member_fieldref_any",
+  "description": "Scoped left member compares with the event root",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      x|fieldref: other\n  condition: sel\n",
+  "events": [
+    {
+      "items": [
+        {
+          "x": "a"
+        }
+      ],
+      "other": "a",
+      "id": 0,
+      "t": 100
+    },
+    {
+      "items": [
+        {
+          "x": "a",
+          "other": "a"
+        }
+      ],
+      "other": "b",
+      "id": 1,
+      "t": 101
+    },
+    {
+      "items": [
+        {
+          "x": "b"
+        },
+        {
+          "x": "a"
+        }
+      ],
+      "other": "a",
+      "id": 2,
+      "t": 102
+    },
+    {
+      "items": [
+        {
+          "x": "A"
+        }
+      ],
+      "other": "a",
+      "id": 3,
+      "t": 103
+    },
+    {
+      "items": [
+        {
+          "x": 1
+        }
+      ],
+      "other": "1",
+      "id": 4,
+      "t": 104
+    },
+    {
+      "items": [
+        {
+          "x": 1
+        }
+      ],
+      "other": 1.0,
+      "id": 5,
+      "t": 105
+    },
+    {
+      "items": [
+        {
+          "x": null
+        }
+      ],
+      "other": null,
+      "id": 6,
+      "t": 106
+    },
+    {
+      "items": [
+        {}
+      ],
+      "other": null,
+      "id": 7,
+      "t": 107
+    },
+    {
+      "items": [
+        {
+          "x": null
+        }
+      ],
+      "id": 8,
+      "t": 108
+    },
+    {
+      "items": [],
+      "other": "a",
+      "id": 9,
+      "t": 109
+    },
+    {
+      "other": "a",
+      "id": 10,
+      "t": 110
+    },
+    {
+      "items": null,
+      "other": "a",
+      "id": 11,
+      "t": 111
+    },
+    {
+      "items": [
+        {
+          "x": true
+        }
+      ],
+      "other": "TRUE",
+      "id": 12,
+      "t": 112
+    },
+    {
+      "items": [
+        {
+          "x": -2
+        }
+      ],
+      "other": -2,
+      "id": 13,
+      "t": 113
+    },
+    {
+      "items": [
+        {
+          "x": 9007199254740993
+        }
+      ],
+      "other": 9007199254740992,
+      "id": 14,
+      "t": 114
+    },
+    {
+      "items": [
+        {
+          "x": 9223372036854775808
+        }
+      ],
+      "other": 9.223372036854776e+18,
+      "id": 15,
+      "t": 115
+    },
+    {
+      "items": [
+        {
+          "x": 1.5
+        }
+      ],
+      "other": 1.5,
+      "id": 16,
+      "t": 116
+    },
+    {
+      "items": [
+        {
+          "x": ""
+        }
+      ],
+      "other": "",
+      "id": 17,
+      "t": 117
+    },
+    {
+      "items": [
+        {
+          "x": "a"
+        },
+        {
+          "x": "b"
+        }
+      ],
+      "other": "a",
+      "id": 18,
+      "t": 118
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 4
+    },
+    {
+      "id": 5
+    },
+    {
+      "id": 6
+    },
+    {
+      "id": 12
+    },
+    {
+      "id": 13
+    },
+    {
+      "id": 16
+    },
+    {
+      "id": 17
+    },
+    {
+      "id": 18
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 4
+    },
+    {
+      "id": 5
+    },
+    {
+      "id": 6
+    },
+    {
+      "id": 12
+    },
+    {
+      "id": 13
+    },
+    {
+      "id": 16
+    },
+    {
+      "id": 17
+    },
+    {
+      "id": 18
+    }
+  ]
+}

@@ -1,0 +1,122 @@
+{
+  "id": "presence_count_composite_sliding",
+  "description": "Distinct tuples remain distinct when scalar strings contain the old separator, empty components or Unicode",
+  "family": "data_contract",
+  "data_contract": {
+    "version": 2,
+    "dataset": "presence",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string",
+        "optional": false
+      },
+      "User": {
+        "path": [
+          "user"
+        ],
+        "column": "User",
+        "type": "string",
+        "optional": false
+      },
+      "V": {
+        "path": [
+          "v"
+        ],
+        "column": "V",
+        "type": "string",
+        "optional": true,
+        "nullable": true
+      },
+      "W": {
+        "path": [
+          "w"
+        ],
+        "column": "W",
+        "type": "string",
+        "optional": true,
+        "nullable": true
+      }
+    },
+    "json_string_column": "data"
+  },
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: count\ncorrelation:\n  type: value_count\n  rules: [hit]\n  group-by: [User]\n  window: sliding\n  timespan: 10s\n  condition: {field: [V, W], gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "e": "match",
+      "user": "alice",
+      "v": "a\u001fb",
+      "w": "c"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "e": "match",
+      "user": "alice",
+      "v": "a",
+      "w": "b\u001fc"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "e": "match",
+      "user": "alice",
+      "v": "",
+      "w": "\u96ea"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "e": "match",
+      "user": "alice",
+      "v": "\u96ea",
+      "w": ""
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "e": "match",
+      "user": "alice",
+      "v": "1:a",
+      "w": "b"
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "e": "match",
+      "user": "alice",
+      "v": "a\u001fb",
+      "w": "c"
+    }
+  ],
+  "schema": {
+    "data": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 5,
+  "evaluation": "last",
+  "target": "count",
+  "select": "User, value_count AS value",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 5
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 5
+    }
+  ]
+}

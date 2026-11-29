@@ -1,0 +1,339 @@
+{
+  "format": "rsigma-antalya-source-bundle/1",
+  "archive": "sources.zip",
+  "archive_sha256": "1a4c82f75359341ef37775decd57c86a0083e21998a7ede9bad9b2e030397984",
+  "packages": [
+    {
+      "name": "antalya-rs",
+      "version": "0.1.1",
+      "manifest": "antalya-rs/Cargo.toml"
+    }
+  ],
+  "files": {
+    "antalya-rs/.gitattributes": {
+      "sha256": "b4cc1d189a8a8486542a4f450f290015065202f602dafff6e291881f82ac18f7",
+      "bytes": 22,
+      "executable": false
+    },
+    "antalya-rs/.github/dependabot.yml": {
+      "sha256": "c191f29702d7ade027cdf8c8ddbb7311b36b8474376632d1566c567c84b62d43",
+      "bytes": 980,
+      "executable": false
+    },
+    "antalya-rs/.github/workflows/ci.yml": {
+      "sha256": "49556547d2f2c40bff6167e614e537e673571d256889a62c9d195e3ba33013eb",
+      "bytes": 4889,
+      "executable": false
+    },
+    "antalya-rs/.gitignore": {
+      "sha256": "13ff37797c20d454f0e1bbd4efdd64730455c894b3c6c27de22f87a7f66e75f3",
+      "bytes": 126,
+      "executable": false
+    },
+    "antalya-rs/Cargo.lock": {
+      "sha256": "00c9e1ef541c5503f67cb487e4ed57ef161a67c885bf6658f2e6200b137b37e9",
+      "bytes": 53926,
+      "executable": false
+    },
+    "antalya-rs/Cargo.toml": {
+      "sha256": "9111522b1a9d669780b68b34effcac4d181258059649f0f8e69c0be75016377f",
+      "bytes": 2780,
+      "executable": false
+    },
+    "antalya-rs/LICENSE": {
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "bytes": 11358,
+      "executable": false
+    },
+    "antalya-rs/README.md": {
+      "sha256": "092bc3392d48dd6742e56f5ef5d4e93846ed0a605a44950dab6b6366a35cedef",
+      "bytes": 7987,
+      "executable": false
+    },
+    "antalya-rs/docs/client.md": {
+      "sha256": "19ee0826a6c59a5eea837092a0d0a9e11c13fdc1df96adbdbabd25e89d65d2c0",
+      "bytes": 21560,
+      "executable": false
+    },
+    "antalya-rs/docs/testing.md": {
+      "sha256": "dae0b9190b7bab2ddd0dfa34a351e64ab0701024ca5049794f98bab58de3f2f4",
+      "bytes": 7650,
+      "executable": false
+    },
+    "antalya-rs/examples/arrow.rs": {
+      "sha256": "b28cf6361ab2388fb1de2c1224168a03fe117b1d41ac2b632ff87bb8f37824d3",
+      "bytes": 1133,
+      "executable": false
+    },
+    "antalya-rs/examples/client_profile.rs": {
+      "sha256": "fb135794d39d966fe50128387470ee44d773ba63de528d1cd5097ebe28d6e182",
+      "bytes": 3943,
+      "executable": false
+    },
+    "antalya-rs/examples/ipc.rs": {
+      "sha256": "c04cfa5880bc051393777f4f443598b4a9226257a23d41d98023666b54cdd587",
+      "bytes": 1421,
+      "executable": false
+    },
+    "antalya-rs/rust-toolchain.toml": {
+      "sha256": "c979a7d4d66b770a4d59d6d56e3c078aeab1993af658480bfd1f89f90220457d",
+      "bytes": 86,
+      "executable": false
+    },
+    "antalya-rs/scripts/fixture.py": {
+      "sha256": "1938555d3493e18ff62e40e36970fb79cbd39118acda2f7c54d4a46be8556084",
+      "bytes": 14469,
+      "executable": false
+    },
+    "antalya-rs/src/config.rs": {
+      "sha256": "73f85da646e42ffa80c59367f826eb8ee4997514f34401c12df69e9024e7171a",
+      "bytes": 17331,
+      "executable": false
+    },
+    "antalya-rs/src/error.rs": {
+      "sha256": "e7dbe8716f7b67d10db3f8f97b58570ac605e84faa3f6ac6fde7ba76800793ae",
+      "bytes": 13370,
+      "executable": false
+    },
+    "antalya-rs/src/execution.rs": {
+      "sha256": "3ec7f64353930ad8d518b6b73b1dd2952ca7959260da046c00150b19f91d8873",
+      "bytes": 45504,
+      "executable": false
+    },
+    "antalya-rs/src/execution/command.rs": {
+      "sha256": "ac61856341c1105d1cf3eaeb168222db2630dc352bbcce475563681f703c230a",
+      "bytes": 9020,
+      "executable": false
+    },
+    "antalya-rs/src/execution/measured.rs": {
+      "sha256": "03771b1003656de62d18d3726e385fb3041f362c5ba1dd79ec72121ad0087b67",
+      "bytes": 6814,
+      "executable": false
+    },
+    "antalya-rs/src/execution/measured/compressed.rs": {
+      "sha256": "cb8db5e9b4f7042a3b6964a392d6e0cfc8d0ec1f7f167fc6a0984b72b573334c",
+      "bytes": 8733,
+      "executable": false
+    },
+    "antalya-rs/src/execution/measured/compressed_tests.rs": {
+      "sha256": "1a822982733ed5468150fe2fd147ad75eece568cd11923d4f96b8fee472a54b4",
+      "bytes": 6326,
+      "executable": false
+    },
+    "antalya-rs/src/execution/measured/framing.rs": {
+      "sha256": "966edca4f12b08816c66629fe31c247b0ced765e065bea86f4f4509a0abf74a5",
+      "bytes": 19752,
+      "executable": false
+    },
+    "antalya-rs/src/execution/measured/ipc_guard.rs": {
+      "sha256": "f0d0f7a21fba5f2fc068430cbe26929706ffdcb92e660ce895f8a3ec6c0fb347",
+      "bytes": 7939,
+      "executable": false
+    },
+    "antalya-rs/src/execution/transport.rs": {
+      "sha256": "823d49d40fa042cfea74165e712ea9f73b2834af60e0e4e75f6c219e10d8521d",
+      "bytes": 21881,
+      "executable": false
+    },
+    "antalya-rs/src/execution/transport/ipc.rs": {
+      "sha256": "450d0d68c97720be2bf66bff6216fc71fb2770fbed9e8a9441efa463ac36d2df",
+      "bytes": 16163,
+      "executable": false
+    },
+    "antalya-rs/src/execution/transport/ipc/decode.rs": {
+      "sha256": "b941fa5dd103172166681c5ae585057790dd4952bc4594d33923dadc018c7cfc",
+      "bytes": 25819,
+      "executable": false
+    },
+    "antalya-rs/src/execution/transport/ipc/decode/layout.rs": {
+      "sha256": "333d514c523939e41d791d3515f2c4c469d3dcc99ddb17af32fc649cbdecca68",
+      "bytes": 5957,
+      "executable": false
+    },
+    "antalya-rs/src/execution/transport/ipc/decode/schema.rs": {
+      "sha256": "b385caac85e23eb40a55c77ed41b021f7623592696669da08c998b3cf27f6e80",
+      "bytes": 11061,
+      "executable": false
+    },
+    "antalya-rs/src/export.rs": {
+      "sha256": "e449e16c69deb13fe0028183db897e82c4cfb8cb35f1286b8d2ef126174c7a86",
+      "bytes": 29706,
+      "executable": false
+    },
+    "antalya-rs/src/lib.rs": {
+      "sha256": "5aa817417b8c38cd048eaaeed79c78aa39addde7d42a61a36b782bfff833a151",
+      "bytes": 11938,
+      "executable": false
+    },
+    "antalya-rs/src/memory.rs": {
+      "sha256": "5f60c2d1114cec937e3e865c1ac35ca0561911d3d9234f17a27109db66641b86",
+      "bytes": 10487,
+      "executable": false
+    },
+    "antalya-rs/src/metrics.rs": {
+      "sha256": "687ee45665a51b6b101f970558e8351bbc45ff2d5402be5af6cfa6e6322a1f86",
+      "bytes": 3192,
+      "executable": false
+    },
+    "antalya-rs/src/read_timeout.rs": {
+      "sha256": "9477fa3752aad9deaf059a66e06b398ea6e1a8123c2b14b38158c3db2bdce653",
+      "bytes": 3000,
+      "executable": false
+    },
+    "antalya-rs/src/receiver.rs": {
+      "sha256": "ce273158abfd828f53aeca314c706d5186facc6977ed374d724ea854496aaf53",
+      "bytes": 14409,
+      "executable": false
+    },
+    "antalya-rs/src/resources.rs": {
+      "sha256": "c500d6dba4ec3e1523f4719ec5927f140a3f1b8dca3a643969e0ace59490d18e",
+      "bytes": 11386,
+      "executable": false
+    },
+    "antalya-rs/src/resources/bytes.rs": {
+      "sha256": "20f0a6a454d224315b41f5cddb00c7613d05f3e21f0f20313f7095c8357d6c0c",
+      "bytes": 22404,
+      "executable": false
+    },
+    "antalya-rs/src/sql.rs": {
+      "sha256": "96ec9a4cf24890763ca57e06c99654bc8a7f7476fee3a30542f67fb2f0f79d40",
+      "bytes": 9155,
+      "executable": false
+    },
+    "antalya-rs/tests/admitted_arrow.rs": {
+      "sha256": "b362f2c4931f90e5614b32cbfd95e34fbcdce1edd15cbc906079545cb314545a",
+      "bytes": 47709,
+      "executable": false
+    },
+    "antalya-rs/tests/admitted_ipc.rs": {
+      "sha256": "b5486483c35238775beffbe6f361fb264880eb369787d2352df477c09e224486",
+      "bytes": 21669,
+      "executable": false
+    },
+    "antalya-rs/tests/admitted_transport.rs": {
+      "sha256": "5658d33acb2363121fcd251d0624c8afb9de4fe1c9cf6172f9ba594bfeb53c42",
+      "bytes": 22729,
+      "executable": false
+    },
+    "antalya-rs/tests/admitted_transport/http.rs": {
+      "sha256": "1cd18127839d076d7696de4966d3bc0e454e010ac19c36dbcf0bc8d4851bee62",
+      "bytes": 6658,
+      "executable": false
+    },
+    "antalya-rs/tests/arrow_compression.rs": {
+      "sha256": "874e2b57b4be0f88751a77a912c108049cc709e7bb8eb1dc80d437ea7f1a5061",
+      "bytes": 6903,
+      "executable": false
+    },
+    "antalya-rs/tests/client_cancellation.rs": {
+      "sha256": "e553f60c5bfc3b8a2ef82830eb8475fe525e29d8f40245ea0dcd40ec0264eba8",
+      "bytes": 21853,
+      "executable": false
+    },
+    "antalya-rs/tests/client_limits.rs": {
+      "sha256": "fb19939cdbb1590443578c469e2d55623058b17b4c80d5966ea054f9f4635b03",
+      "bytes": 1788,
+      "executable": false
+    },
+    "antalya-rs/tests/client_provisional.rs": {
+      "sha256": "5c3ab006645db4830d091cd74a2ce301bf2f478d3a1c01a6a694f968034b659a",
+      "bytes": 7320,
+      "executable": false
+    },
+    "antalya-rs/tests/client_runtime.rs": {
+      "sha256": "61d7eddf93db0a95db1118ce051d9085b3f84a28da401209f6db7f6343c61000",
+      "bytes": 6946,
+      "executable": false
+    },
+    "antalya-rs/tests/config.rs": {
+      "sha256": "134cdee2a1243d22e9a8cb4ca1e2a47a4e25ee2a489de8ec721cfd36024f6096",
+      "bytes": 7165,
+      "executable": false
+    },
+    "antalya-rs/tests/deployment_qualification.rs": {
+      "sha256": "7350e000860da2ad71db998b219fe96630c33fd7387f1c89ef0395caae23daad",
+      "bytes": 9916,
+      "executable": false
+    },
+    "antalya-rs/tests/diagnostics.rs": {
+      "sha256": "96abffb10160f57c80565eb789e4dca099e56a3ed51ea1dbdae9d1021efcfc45",
+      "bytes": 6240,
+      "executable": false
+    },
+    "antalya-rs/tests/export_resources.rs": {
+      "sha256": "f392a7e92668f62a9958125da390fd9bf5ff1fd513dd9f31413ca98b6ec76d2a",
+      "bytes": 6495,
+      "executable": false
+    },
+    "antalya-rs/tests/faults.rs": {
+      "sha256": "c6bab35ee9becbbf089665f0a9d9a45cc6688dc4e2818aa040886e9c8b6be19f",
+      "bytes": 27007,
+      "executable": false
+    },
+    "antalya-rs/tests/in_band.rs": {
+      "sha256": "0c21ecee3bfae291659f4f08c5357b4c7f34005964e283cdd23feff3936dd504",
+      "bytes": 18281,
+      "executable": false
+    },
+    "antalya-rs/tests/lifecycle.rs": {
+      "sha256": "2842fe71108254593c03cd7e56ed611832a5e9c89a087f92182aa140d093ee04",
+      "bytes": 3179,
+      "executable": false
+    },
+    "antalya-rs/tests/live_qualification.rs": {
+      "sha256": "1305609dbdb40fb0fb9813c92541e3c3d0b4c2127758196c190f9529303cc54d",
+      "bytes": 15005,
+      "executable": false
+    },
+    "antalya-rs/tests/pool_reuse.rs": {
+      "sha256": "2b86d6afd65ae79dbd0a502abcef327c66dcf9306fbbce123fc9a7d874711119",
+      "bytes": 9379,
+      "executable": false
+    },
+    "antalya-rs/tests/prepared_command.rs": {
+      "sha256": "ef8f20ddcf160918315d03093ccc24687c739c33c8e0aaee38ee3f5b6626efd0",
+      "bytes": 28698,
+      "executable": false
+    },
+    "antalya-rs/tests/receiver_expiry.rs": {
+      "sha256": "3b45173c7fe4eaac105408b770a6ec7f4d1c6f57285d98b9e1988b37bc27f82d",
+      "bytes": 14171,
+      "executable": false
+    },
+    "antalya-rs/tests/request.rs": {
+      "sha256": "e804a7251c5da599322d8ff115a3e714dcadae8966818e65d905d107b81e54f7",
+      "bytes": 5221,
+      "executable": false
+    },
+    "antalya-rs/tests/resources.rs": {
+      "sha256": "aabcb63ea12a8ce41b3b2a07a866221b7266d9c864b304aa7cbdaaba696556c1",
+      "bytes": 3494,
+      "executable": false
+    },
+    "antalya-rs/tests/retained_accounting.rs": {
+      "sha256": "722437e8deadb9cfab7381717fd60b4724df3cc0a794575598bd3e303adb95a0",
+      "bytes": 9261,
+      "executable": false
+    },
+    "antalya-rs/tests/review_regressions.rs": {
+      "sha256": "68bcc7455685ae10b3126fc225ce43cfa86756068c2d0aac23772d9663817667",
+      "bytes": 7113,
+      "executable": false
+    },
+    "antalya-rs/tests/sql.rs": {
+      "sha256": "e84025cddeb89144bce1650467bd21e0db874d2334050cdb9d79a316ebf509ef",
+      "bytes": 5308,
+      "executable": false
+    },
+    "antalya-rs/tests/stream_waits.rs": {
+      "sha256": "28c38372ee9458d3a260e96ca1cf655f88bdc9ac9718ce101775ad55e7d40a87",
+      "bytes": 24846,
+      "executable": false
+    },
+    "antalya-rs/tests/support/mod.rs": {
+      "sha256": "e68aa689230e0984984e7574c49d36b0b203e8e7bbc36f010beaf175afb1e0db",
+      "bytes": 4558,
+      "executable": false
+    }
+  }
+}

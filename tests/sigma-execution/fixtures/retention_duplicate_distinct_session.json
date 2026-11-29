@@ -1,0 +1,95 @@
+{
+  "id": "retention_duplicate_distinct_session",
+  "description": "Repeated keys consume entries even when they do not add a distinct value",
+  "family": "value_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\nname: corr\nrsigma.max_group_entries: '2'\ncorrelation: {type: value_count, rules: [a], group-by: [User], timespan: 10s, window: session, gap: 10s, condition: {field: Value, gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "User": "alice",
+      "Value": "a"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "User": "alice",
+      "Value": "b"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "User": "alice",
+      "Value": "b"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "a",
+      "User": "alice",
+      "Value": "c"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "Value": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 103,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value",
+  "expected": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 2,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 2
+    }
+  ]
+}

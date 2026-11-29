@@ -1,0 +1,130 @@
+{
+  "id": "scalar_ref_string_state",
+  "description": "Typed scalar fieldref with explicit presence: string state",
+  "family": "data_contract",
+  "rule": "title: scalar refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref': B}, condition: sel}\n",
+  "schema": {
+    "A": "Nullable(String)",
+    "B": "Nullable(String)",
+    "A_state": "UInt8",
+    "B_state": "UInt8"
+  },
+  "events": [
+    {
+      "a": null,
+      "b": null,
+      "id": 0,
+      "t": 0
+    },
+    {
+      "a": "Ä",
+      "b": "ä",
+      "id": 1,
+      "t": 1
+    },
+    {
+      "a": "x",
+      "b": "X",
+      "id": 2,
+      "t": 2
+    },
+    {
+      "a": "",
+      "b": "",
+      "id": 3,
+      "t": 3
+    },
+    {
+      "a": "abc",
+      "b": "abd",
+      "id": 4,
+      "t": 4
+    },
+    {
+      "a": "same",
+      "b": "same",
+      "id": 5,
+      "t": 5
+    },
+    {
+      "id": 6,
+      "t": 6
+    },
+    {
+      "a": null,
+      "id": 7,
+      "t": 7
+    },
+    {
+      "b": null,
+      "id": 8,
+      "t": 8
+    }
+  ],
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 5
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 5
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "refs",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "string",
+        "nullable": true,
+        "optional": true,
+        "state_column": "A_state"
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "string",
+        "nullable": true,
+        "optional": true,
+        "state_column": "B_state"
+      }
+    }
+  }
+}

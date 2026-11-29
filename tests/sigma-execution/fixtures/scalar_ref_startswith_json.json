@@ -1,0 +1,86 @@
+{
+  "id": "scalar_ref_startswith_json",
+  "description": "Typed scalar fieldref with explicit presence: mixed json",
+  "family": "data_contract",
+  "rule": "title: scalar refs\nlogsource: {category: test}\ndetection: {sel: {'A|fieldref|startswith': B}, condition: sel}\n",
+  "schema": {
+    "data": "String"
+  },
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": null,
+      "b": null
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": 123.5,
+      "b": "23."
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": -12.5,
+      "b": "-12"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": 0.125,
+      "b": "125"
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "a": null
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "b": null
+    }
+  ],
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 2
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "refs",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "A": {
+        "path": [
+          "a"
+        ],
+        "column": "A",
+        "type": "float64",
+        "nullable": true,
+        "optional": true
+      },
+      "B": {
+        "path": [
+          "b"
+        ],
+        "column": "B",
+        "type": "string",
+        "nullable": true,
+        "optional": true
+      }
+    },
+    "json_string_column": "data"
+  }
+}

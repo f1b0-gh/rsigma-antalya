@@ -1,0 +1,29 @@
+title: Encoded PowerShell Quality Fixture
+id: 1378e7e3-18c7-45b5-93c7-ebcae633b64b
+status: test
+description: Synthetic rule used to exercise the rule quality pipeline.
+author: RSigma Antalya contributors
+date: 2026-11-27
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection:
+        CommandLine|contains: 'powershell -enc'
+    condition: selection
+falsepositives:
+    - Administrative automation
+level: medium
+tags:
+    - attack.execution
+    - attack.t1059.001
+custom_attributes:
+    rsigma.exemplars:
+        - name: encoded command
+          expect: match
+          event:
+              CommandLine: powershell -enc QQA=
+        - name: benign process
+          expect: no-match
+          event:
+              CommandLine: notepad.exe

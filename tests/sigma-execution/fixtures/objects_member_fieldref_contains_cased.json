@@ -1,0 +1,103 @@
+{
+  "id": "objects_member_fieldref_contains_cased",
+  "description": "Scoped left member compares with the event root",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      x|fieldref|contains|cased: other\n  condition: sel\n",
+  "events": [
+    {
+      "items": [
+        {
+          "x": "PreNeedleEnd"
+        }
+      ],
+      "other": "needle",
+      "id": 0,
+      "t": 100
+    },
+    {
+      "items": [
+        {
+          "x": "needleEnding"
+        }
+      ],
+      "other": "needle",
+      "id": 1,
+      "t": 101
+    },
+    {
+      "items": [
+        {
+          "x": "prefixneedle"
+        }
+      ],
+      "other": "needle",
+      "id": 2,
+      "t": 102
+    },
+    {
+      "items": [
+        {
+          "x": "no match",
+          "other": "no match"
+        }
+      ],
+      "other": "needle",
+      "id": 3,
+      "t": 103
+    },
+    {
+      "items": [
+        {
+          "x": null
+        }
+      ],
+      "other": null,
+      "id": 4,
+      "t": 104
+    },
+    {
+      "items": [
+        {
+          "x": 12345
+        }
+      ],
+      "other": 234,
+      "id": 5,
+      "t": 105
+    },
+    {
+      "items": [
+        {}
+      ],
+      "other": "",
+      "id": 6,
+      "t": 106
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 5
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 5
+    }
+  ]
+}

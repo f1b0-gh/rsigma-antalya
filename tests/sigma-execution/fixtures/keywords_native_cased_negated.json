@@ -1,0 +1,68 @@
+{
+  "id": "keywords_native_cased_negated",
+  "description": "Declared native fields: Explicit case-sensitive keyword modifiers preserve original event text",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {'|cased|neq': K}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "K"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "a": "k"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": "K"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "a": "xKx"
+    }
+  ],
+  "schema": {
+    "physical_a": "Nullable(String)"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1
+    },
+    {
+      "id": 2
+    }
+  ],
+  "data_contract": {
+    "version": 1,
+    "dataset": "native_keywords",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "a": {
+        "path": [
+          "a"
+        ],
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "column": "physical_a"
+      }
+    }
+  }
+}

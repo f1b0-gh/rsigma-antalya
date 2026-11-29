@@ -1,0 +1,46 @@
+{
+  "description": "Preserve logical groups and occurrence multiplicity through correlation chains",
+  "family": "event_count",
+  "schema": {
+    "E": "String",
+    "SourceUser": "String",
+    "TargetUser": "String",
+    "SourceHost": "String",
+    "TargetHost": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 100,
+  "select": "User, event_count AS value",
+  "filter": "1",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "x",
+      "SourceUser": "alice",
+      "TargetUser": "alice",
+      "SourceHost": "x",
+      "TargetHost": "y"
+    }
+  ],
+  "id": "chained_groups_merged_occurrences",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: [a, x]}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: [b, x]}, condition: s}\n---\ntitle: middle\nname: middle\ncorrelation:\n  type: event_count\n  rules: [a,b]\n  group-by: [Host,User]\n  aliases:\n    Host: {a: SourceHost, b: TargetHost}\n    User: {a: SourceUser, b: TargetUser}\n  timespan: 10s\n  condition: {gte: 1}\n---\ntitle: bridge\nname: bridge\ncorrelation:\n  type: event_count\n  rules: [middle]\n  group-by: [User]\n  timespan: 10s\n  condition: {eq: 2}\n---\ntitle: root\nname: root\nid: 33333333-3333-4333-8333-333333333333\ncorrelation: {type: event_count, rules: [bridge], group-by: [User], timespan: 10s, condition: {gte: 1}}\n",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 1
+    }
+  ]
+}

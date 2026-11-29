@@ -1,0 +1,30 @@
+{
+  "description": "Preserve detector declaration order for transient negated temporal conditions",
+  "family": "event_count",
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 100,
+  "select": "User, event_count AS value",
+  "filter": "1",
+  "id": "chained_order_empty_match",
+  "rule": "title: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: x}, condition: s}\n---\ntitle: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: x}, condition: s}\n---\ntitle: middle\nname: middle\ncorrelation: {type: temporal, window: sliding, rules: [a, b], group-by: [User], timespan: 10s, condition: 'a and not b'}\n---\ntitle: root\nname: root\nid: 33333333-3333-4333-8333-333333333333\ncorrelation: {type: event_count, rules: [middle], group-by: [User], timespan: 10s, condition: {gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "x",
+      "User": "alice"
+    }
+  ],
+  "expected": [],
+  "expected_eval": []
+}

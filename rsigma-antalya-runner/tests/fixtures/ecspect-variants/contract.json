@@ -1,0 +1,29 @@
+{
+  "version": 3,
+  "dataset": "identity.events",
+  "tagged_json_column": "payload",
+  "logsource": {
+    "category": "test"
+  },
+  "fields": {
+    "Value": {
+      "path": [
+        "compact"
+      ],
+      "type": "union",
+      "optional": true,
+      "nullable": true,
+      "alternatives": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "bool"
+        },
+        {
+          "type": "number"
+        }
+      ]
+    }
+  }
+}

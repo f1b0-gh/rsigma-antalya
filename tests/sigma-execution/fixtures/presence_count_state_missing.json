@@ -1,0 +1,81 @@
+{
+  "id": "presence_count_state_missing",
+  "description": "Missing values do not count; explicit null follows evaluator distinct-key semantics",
+  "family": "data_contract",
+  "data_contract": {
+    "version": 2,
+    "dataset": "presence",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string",
+        "optional": false
+      },
+      "User": {
+        "path": [
+          "user"
+        ],
+        "column": "User",
+        "type": "string",
+        "optional": false
+      },
+      "V": {
+        "path": [
+          "v"
+        ],
+        "column": "V",
+        "type": "string",
+        "optional": true,
+        "nullable": true,
+        "state_column": "V_state"
+      }
+    }
+  },
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: count\ncorrelation:\n  type: value_count\n  rules: [hit]\n  group-by: [User]\n  timespan: 10s\n  condition: {field: V, gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "e": "match",
+      "user": "alice"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "e": "match",
+      "user": "alice",
+      "v": "a"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String",
+    "V": "Nullable(String)",
+    "V_state": "UInt8"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "as_of": 1,
+  "evaluation": "last",
+  "target": "count",
+  "select": "User, value_count AS value",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 1
+    }
+  ]
+}

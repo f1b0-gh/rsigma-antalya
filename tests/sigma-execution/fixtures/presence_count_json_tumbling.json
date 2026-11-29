@@ -1,0 +1,99 @@
+{
+  "id": "presence_count_json_tumbling",
+  "description": "Missing values do not count; explicit null follows evaluator distinct-key semantics",
+  "family": "data_contract",
+  "data_contract": {
+    "version": 2,
+    "dataset": "presence",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "E": {
+        "path": [
+          "e"
+        ],
+        "column": "E",
+        "type": "string",
+        "optional": false
+      },
+      "User": {
+        "path": [
+          "user"
+        ],
+        "column": "User",
+        "type": "string",
+        "optional": false
+      },
+      "V": {
+        "path": [
+          "v"
+        ],
+        "column": "V",
+        "type": "string",
+        "optional": true,
+        "nullable": true
+      }
+    },
+    "json_string_column": "data"
+  },
+  "rule": "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: count\ncorrelation:\n  type: value_count\n  rules: [hit]\n  group-by: [User]\n  window: tumbling\n  timespan: 10s\n  condition: {field: V, gte: 1}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "e": "match",
+      "user": "alice"
+    },
+    {
+      "v": null,
+      "id": 1,
+      "t": 1,
+      "e": "match",
+      "user": "alice"
+    },
+    {
+      "v": "null",
+      "id": 2,
+      "t": 2,
+      "e": "match",
+      "user": "alice"
+    },
+    {
+      "v": "",
+      "id": 3,
+      "t": 3,
+      "e": "match",
+      "user": "alice"
+    },
+    {
+      "v": "a",
+      "id": 4,
+      "t": 4,
+      "e": "match",
+      "user": "alice"
+    }
+  ],
+  "schema": {
+    "data": "String"
+  },
+  "profiles": [
+    "json_string"
+  ],
+  "as_of": 4,
+  "evaluation": "last",
+  "target": "count",
+  "select": "User, value_count AS value",
+  "expected": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 3
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "id": "detection_fieldref",
+  "description": "detection fieldref",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E|fieldref: Other}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "a",
+      "Other": "a"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "a",
+      "Other": "b"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "a",
+      "Other": null
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)",
+    "Other": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ]
+}

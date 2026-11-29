@@ -1,0 +1,47 @@
+{
+  "id": "detection_contains",
+  "description": "detection contains",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E|contains: \"attack\"}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "ATTACK"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "xattacky"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "safe"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    }
+  ]
+}

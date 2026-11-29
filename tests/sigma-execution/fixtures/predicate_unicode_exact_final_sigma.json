@@ -1,0 +1,92 @@
+{
+  "id": "predicate_unicode_exact_final_sigma",
+  "description": "Field matching distinguishes Unicode lowercase from wildcard regex folding",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E: \"ος\"}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "Σ"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "σ"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "ς"
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "ΟΣ"
+    },
+    {
+      "id": 4,
+      "t": 104,
+      "E": "ΟΣΑ"
+    },
+    {
+      "id": 5,
+      "t": 105,
+      "E": "ΟΣ'"
+    },
+    {
+      "id": 6,
+      "t": 106,
+      "E": "Ο'Σ"
+    },
+    {
+      "id": 7,
+      "t": 107,
+      "E": "ΣΣ"
+    },
+    {
+      "id": 8,
+      "t": 108,
+      "E": "AΣ́"
+    },
+    {
+      "id": 9,
+      "t": 109,
+      "E": "AΣ́A"
+    },
+    {
+      "id": 10,
+      "t": 110,
+      "E": "ος"
+    },
+    {
+      "id": 11,
+      "t": 111,
+      "E": "οσ"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 3
+    },
+    {
+      "id": 10
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 3
+    },
+    {
+      "id": 10
+    }
+  ]
+}

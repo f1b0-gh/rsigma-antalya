@@ -1,0 +1,45 @@
+{
+  "id": "keywords_text_escape",
+  "description": "Whole-event keywords visit individual string and numeric leaves, excluding keys, booleans and null",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: ['C:\\x \"雪\"']\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "a": "C:\\x \"雪\""
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "C:\\x \"雪\"": "no"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "a": [
+        "C:\\x \"雪\""
+      ]
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    }
+  ]
+}

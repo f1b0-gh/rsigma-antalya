@@ -1,0 +1,40 @@
+{
+  "description": "Preserve child emission order through a second propagation wave",
+  "family": "event_count",
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "last",
+  "target": "root",
+  "as_of": 100,
+  "select": "User, event_count AS value",
+  "filter": "1",
+  "id": "chained_order_nested_emissions",
+  "rule": "title: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: x}, condition: s}\n---\ntitle: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: x}, condition: s}\n---\ntitle: ca\nname: ca\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {gte: 1}}\n---\ntitle: cb\nname: cb\ncorrelation: {type: event_count, rules: [b], group-by: [User], timespan: 10s, condition: {gte: 1}}\n---\ntitle: middle\nname: middle\ncorrelation: {type: temporal, rules: [ca,cb], group-by: [User], timespan: 10s, condition: \"cb and not ca\"}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [middle], group-by: [User], timespan: 10s, condition: {gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "x",
+      "User": "alice"
+    }
+  ],
+  "expected": [
+    {
+      "User": "alice",
+      "value": 1
+    }
+  ],
+  "expected_eval": [
+    {
+      "User": "alice",
+      "value": 1
+    }
+  ]
+}

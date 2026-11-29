@@ -1,0 +1,19 @@
+{
+  "format": "ecspect-native-typed-v1",
+  "sdk_original_file_admission": true,
+  "sdk_roundtrip_rows": 4,
+  "files": {
+    "generate.rs": "65be77575ce44223b9440e58791be69b13dd5c1e1b0692a9c6459f7c7f85bb03",
+    "events.jsonl": "7ac756cb70b6201d819c7f9b2ffe09a37ecadc2179d03adbed59a69c1b84c9e5",
+    "descriptor.sha256": "51176606bce68cb74bea4659b1d512eb203e3ab04b24fa5020a2737b2bd0b38a",
+    "native.parquet": "e81e04e2ca3cbb7eeb0c8a8075ddcca3e8e94a10abe1a6276d75bfe3ce9f6819",
+    "descriptor.json": "9addc1919492267b87086d2852cf78e102e6a410f3ee6239bdf68dc3cb7172ae",
+    "catalogue/release.ncl": "6887e489ef5fc4e3401bdc0b1e76fc884f738428303573b80d5bade261861806",
+    "catalogue/manifest.ncl": "899889c5e3601684b90eebe81dd51b0fdfa329eb3a3024cc3edcea0f76059b28",
+    "catalogue/record.ncl": "2ee92343c4e4f96a764b65043bdeaea8aa6141d4972437933b9b479b78598f9f",
+    "catalogue/config.ncl": "76a15129ab3f423caf4dfc0aaa71c7c71930eba0b0879bb89ae19578206aabb3",
+    "append.parquet": "7774ac2b614c7f0a3260c62197a5666c09d77e86b9e273f0d425a6ec3a5ead34",
+    "append.jsonl": "df39f13cb24574ca8cb5eb78520074ab8dd69c7e531f27a7d4e76ccbcf0170b2"
+  },
+  "sdk_append_roundtrip_rows": 1
+}

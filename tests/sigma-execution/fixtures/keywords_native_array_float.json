@@ -1,0 +1,90 @@
+{
+  "id": "keywords_native_array_float",
+  "description": "Native keyword leaves retain their declared types and field states",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: [\"-0.0\"]\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "v": [
+        -0.0,
+        1.0
+      ]
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "v": [
+        0.0,
+        1.0
+      ]
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "v": []
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "v": null
+    },
+    {
+      "id": 4,
+      "t": 4
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "v": [
+        null,
+        -0.0
+      ]
+    }
+  ],
+  "schema": {
+    "physical_v": "Array(Nullable(Float64))",
+    "v_state": "UInt8"
+  },
+  "profiles": [
+    "columns"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 5
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 5
+    }
+  ],
+  "data_contract": {
+    "version": 2,
+    "dataset": "native_keywords",
+    "logsource": {
+      "category": "test"
+    },
+    "fields": {
+      "Value": {
+        "path": [
+          "v"
+        ],
+        "column": "physical_v",
+        "type": "float64",
+        "optional": true,
+        "nullable": true,
+        "array": true,
+        "element_nullable": true,
+        "state_column": "v_state"
+      }
+    }
+  }
+}

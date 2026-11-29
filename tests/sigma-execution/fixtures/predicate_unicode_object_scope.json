@@ -1,0 +1,160 @@
+{
+  "id": "predicate_unicode_object_scope",
+  "description": "Field matching distinguishes Unicode lowercase from wildcard regex folding",
+  "family": "detection",
+  "rule": "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel: {\"items[any]\": {\"x|contains\": \"σ\"}}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "items": [
+        {
+          "x": "Σ"
+        }
+      ]
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "items": [
+        {
+          "x": "σ"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "items": [
+        {
+          "x": "ς"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "items": [
+        {
+          "x": "ΟΣ"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "t": 104,
+      "items": [
+        {
+          "x": "ΟΣΑ"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "t": 105,
+      "items": [
+        {
+          "x": "ΟΣ'"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "t": 106,
+      "items": [
+        {
+          "x": "Ο'Σ"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "t": 107,
+      "items": [
+        {
+          "x": "ΣΣ"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "t": 108,
+      "items": [
+        {
+          "x": "AΣ́"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "t": 109,
+      "items": [
+        {
+          "x": "AΣ́A"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "t": 110,
+      "items": [
+        {
+          "x": "ος"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "t": 111,
+      "items": [
+        {
+          "x": "οσ"
+        }
+      ]
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 4
+    },
+    {
+      "id": 7
+    },
+    {
+      "id": 9
+    },
+    {
+      "id": 11
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 1
+    },
+    {
+      "id": 4
+    },
+    {
+      "id": 7
+    },
+    {
+      "id": 9
+    },
+    {
+      "id": 11
+    }
+  ]
+}

@@ -1,0 +1,118 @@
+{
+  "id": "structured_fieldref_dotted",
+  "description": "Field path selection preserves literal shadowing and exact container element types",
+  "family": "fieldref",
+  "rule": "title: paths\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    outer.V|fieldref|cased: W\n  condition: sel\n",
+  "events": [
+    {
+      "outer": {
+        "V": [
+          1
+        ]
+      },
+      "W": [
+        1
+      ],
+      "id": 0,
+      "t": 0
+    },
+    {
+      "outer": {
+        "V": [
+          1.0
+        ]
+      },
+      "W": [
+        1
+      ],
+      "id": 1,
+      "t": 1
+    },
+    {
+      "outer": {
+        "V": [
+          1
+        ]
+      },
+      "outer.V": [],
+      "W": [],
+      "id": 2,
+      "t": 2
+    },
+    {
+      "outer": {
+        "V": [
+          1
+        ]
+      },
+      "outer.V": null,
+      "W": null,
+      "id": 3,
+      "t": 3
+    },
+    {
+      "outer": {
+        "V": [
+          1
+        ]
+      },
+      "outer.V": [],
+      "W": [
+        1
+      ],
+      "id": 4,
+      "t": 4
+    },
+    {
+      "W": [],
+      "id": 5,
+      "t": 5
+    },
+    {
+      "outer": {},
+      "W": null,
+      "id": 6,
+      "t": 6
+    },
+    {
+      "outer": {
+        "V": null
+      },
+      "W": null,
+      "id": 7,
+      "t": 7
+    }
+  ],
+  "schema": {},
+  "profiles": [
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 7
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    },
+    {
+      "id": 2
+    },
+    {
+      "id": 3
+    },
+    {
+      "id": 7
+    }
+  ]
+}

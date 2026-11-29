@@ -1,0 +1,41 @@
+{
+  "id": "detection_cased",
+  "description": "detection cased",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E|cased: \"Attack\"}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100,
+      "E": "Attack"
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": "attack"
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": "ATTACK"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 0
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 0
+    }
+  ]
+}

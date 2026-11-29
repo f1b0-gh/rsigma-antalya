@@ -1,0 +1,45 @@
+{
+  "id": "detection_empty",
+  "description": "detection empty",
+  "family": "detection",
+  "rule": "title: detection\nlogsource: {category: test}\ndetection:\n  sel: {E: \"\"}\n  condition: sel\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 100
+    },
+    {
+      "id": 1,
+      "t": 101,
+      "E": null
+    },
+    {
+      "id": 2,
+      "t": 102,
+      "E": ""
+    },
+    {
+      "id": 3,
+      "t": 103,
+      "E": "a"
+    }
+  ],
+  "schema": {
+    "E": "Nullable(String)"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "expected": [
+    {
+      "id": 2
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 2
+    }
+  ]
+}

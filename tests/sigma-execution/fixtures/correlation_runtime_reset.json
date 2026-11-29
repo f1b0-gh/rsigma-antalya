@@ -1,0 +1,92 @@
+{
+  "id": "correlation_runtime_reset",
+  "description": "Child runtime reset preserves per-group alert/reset ordering",
+  "family": "event_count",
+  "rule": "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\nrsigma.action: reset\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {gte: 2}}\n---\ntitle: corr\nrsigma.action: alert\nrsigma.suppress: 0s\ncorrelation: {type: event_count, rules: [child], group-by: [User], timespan: 10s, window: sliding, condition: {gte: 1}}\n",
+  "events": [
+    {
+      "id": 0,
+      "t": 0,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 1,
+      "t": 1,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 2,
+      "t": 2,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 3,
+      "t": 3,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 4,
+      "t": 4,
+      "E": "a",
+      "User": "alice"
+    },
+    {
+      "id": 5,
+      "t": 5,
+      "E": "a",
+      "User": "alice"
+    }
+  ],
+  "schema": {
+    "E": "String",
+    "User": "String"
+  },
+  "profiles": [
+    "columns",
+    "json",
+    "json_string"
+  ],
+  "evaluation": "trace",
+  "target": "corr",
+  "as_of": 5,
+  "format": "correlation_events",
+  "select": "toUInt32(correlation_event_id) AS id, User, correlation_value AS value",
+  "expected": [
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 5,
+      "User": "alice",
+      "value": 3
+    }
+  ],
+  "expected_eval": [
+    {
+      "id": 1,
+      "User": "alice",
+      "value": 1
+    },
+    {
+      "id": 3,
+      "User": "alice",
+      "value": 2
+    },
+    {
+      "id": 5,
+      "User": "alice",
+      "value": 3
+    }
+  ]
+}
