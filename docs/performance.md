@@ -18,7 +18,7 @@ For the distinct timings, the same Sigma rule selects 500,000 unique integer eve
 
 Two fresh SOCathlon hosts ran Antalya 26.6.8.20004 and Elasticsearch 9.5.6 with two CPUs and 4 GiB per engine. Each route ran two warmups and twelve measured queries in rotating order. The table gives median client milliseconds in session A / B, including HTTP, decoding and result shaping. Data preparation and index builds are outside the timer. [CI run and raw samples](https://github.com/f1b0-gh/socathlon/actions/runs/46283182256)
 
-| Workload | Ordinary RSigma | Indexed RSigma | Lucene |
+| Workload | Antalya baseline | Antalya with optimization | Lucene |
 |---|---:|---:|---:|
 | Scalar substring count on hot data | 8.16 / 7.81 | 4.59 / 3.97 | 6.27 / 5.62 |
 | Ordered URL occurrences on direct Iceberg | 53.29 / 52.68 | 34.72 / 29.90 | 56.87 / 56.88 |
@@ -28,7 +28,7 @@ Two fresh SOCathlon hosts ran Antalya 26.6.8.20004 and Elasticsearch 9.5.6 with 
 
 **Selective URL.** The Iceberg scan, the libwildcard file guard and the generated pySigma Lucene query returned the same 144 ordered occurrence/event-ID pairs from one million events. Each of three files contributed 48 matches: one indexed ASCII file, one containing `ATTACK` that failed the ASCII coverage check, and one deliberately omitted from the index build. The guard cut reads from eight files and 128 row groups to three files and 48 groups. Including the planner call, it beat the scan in all 24 pairs. The producer checked seven files and indexed six. The build took 0.665 s on each host and used 702 bytes plus a 482 / 492-byte coverage record. Elasticsearch used a lowercase-normalized `keyword` URL, with the same Paris site and half-open time scope. That mapping and the distribution of matches across files matter to this comparison.
 
-**Scoped regex.** A 49-hour window contained nine matching logical events across overlapping hot and archived data. The exact RE2 query, the candidate trigram prefilter followed by RE2, and a native Lucene regexp agreed on all ten source occurrences before deduplication. The additional hot prefilter for `/v1` or `/v2` reduced hot marks from 17 to four. Both SQL routes still read three archive files and 184 row groups. The prefilter was faster in only 1/12 and 3/12 pairs, with paired median penalties of 1.90 and 1.23 ms. Keep the ordinary exact query for this workload. Lucene searched one resident keyword index containing both tiers and deduplicated the response on the client. [Queries and fixture](https://github.com/f1b0-gh/socathlon/blob/889d4a88555d3327c3a49406eaaf7b794d2ca5b9/experiments/search_regex.py)
+**Scoped regex.** This engine control uses handwritten ClickHouse SQL and a native Elasticsearch regexp. A 49-hour window contained nine matching logical events across overlapping hot and archived data. The exact RE2 query, the candidate trigram prefilter followed by RE2, and a native Lucene regexp agreed on all ten source occurrences before deduplication. The additional hot prefilter for `/v1` or `/v2` reduced hot marks from 17 to four. Both SQL routes still read three archive files and 184 row groups. The prefilter was faster in only 1/12 and 3/12 pairs, with paired median penalties of 1.90 and 1.23 ms. Keep the ordinary exact query for this workload. Lucene searched one resident keyword index containing both tiers and deduplicated the response on the client. [Queries and fixture](https://github.com/f1b0-gh/socathlon/blob/889d4a88555d3327c3a49406eaaf7b794d2ca5b9/experiments/search_regex.py)
 
 ## Matched hot, Iceberg and Elasticsearch
 

@@ -33,15 +33,15 @@ rsigma backend convert rsigma-data/examples/rule.yml -t clickhouse
 
 Median query time in milliseconds across two hosted sessions. The single-tier workloads use one million events.
 
-| Workload | Rsigma hot (clickhouse) | Rsigma cold (iceberg) | Rsigma hot + cold | pySigma hot | pySigma ES\|QL | Elasticsearch Lucene |
+| Workload | Rsigma hot (clickhouse) | Rsigma cold (iceberg) | Antalya hot + cold | pySigma hot | pySigma ES\|QL | Elasticsearch Lucene |
 |---|---:|---:|---:|---:|---:|---:|
 | Substring count (500,000 matches) | scan 7.81–8.16 · count projection 3.97–4.59 | 13.54–15.20 | not measured | 20.45–25.30 | 14.70–15.83 | 5.62–6.27 |
 | URL substring (144 occurrences) | not measured | scan 52.68–53.29 · indexed 29.90–34.72 | not measured | not measured | not measured | 56.87–56.88 |
-| Scoped regex (49 hours, 9 events) | not measured | not measured | exact 17.38–17.59 · prefilter + exact 18.82–19.20 | not measured | not measured | native 9.82–10.42 |
+| Native regex (49 hours, 9 events) | not measured | not measured | exact 17.38–17.59 · prefilter + exact 18.82–19.20 | not measured | not measured | native 9.82–10.42 |
 | Event count by group | 27.21–27.59 | 29.48–30.54 | not measured | unsupported | 53.10–58.62 | unsupported |
 | Distinct scan (500,000 values in one group) | exact 44.83–53.81 · approx 46.90–47.58 | exact 53.98–55.64 · approx 51.88–54.26 | not measured | unsupported | exact unsupported · approx 45.68–48.29 | unsupported |
 
-[Full results and CI runs](docs/performance.md#hosted-readme-benchmarks) · [Methodology](docs/performance.md#matched-hot-iceberg-and-elasticsearch) · [Previous comparison](https://github.com/f1b0-gh/rsigma-antalya/blob/b4306ad219576eca57cc792d6ca7d4653232a1f2/README.md#performance-comparison)
+[Full results and CI runs](docs/performance.md#hosted-readme-benchmarks) · [Hosted search methodology](https://github.com/f1b0-gh/socathlon/blob/main/docs/search-comparison.md) · [Previous comparison](https://github.com/f1b0-gh/rsigma-antalya/blob/b4306ad219576eca57cc792d6ca7d4653232a1f2/README.md#performance-comparison)
 
 ## How it integrates
 
