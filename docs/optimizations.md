@@ -25,7 +25,7 @@ share a scan with complete contributions. [Snapshot eligibility](iceberg-read-pi
 
 ## Distinct cardinality policy
 
-`distinct_mode=hll` is the default for `value_count`. ClickHouse
+Approximate counting (`distinct_mode=hll`) is the default for `value_count`. ClickHouse
 `uniqCombined64(17)` uses an array, hash table and then HyperLogLog with 64-bit
 hashes. `distinct_mode=exact` selects `uniqExact`. Ordinary event counts and
 temporal rule-identity counts stay exact. Both modes apply the same key
@@ -59,6 +59,24 @@ For one million unique values, tracked query memory fell from 48.55 MB to
 and estimator. The matched storage fixture has at most two selected values
 per group. Its ES|QL `COUNT_DISTINCT` route uses HyperLogLog++ and qualifies only
 for the approximate comparison. [Matched results](performance.md#matched-hot-iceberg-and-elasticsearch)
+
+### Aggregate projections on hot tables
+
+For a single-source tumbling `value_count` without contribution evidence, a qualified non-null integer or Bool field can use a MergeTree aggregate projection. The result is a bucket, grouping key and distinct count. The host creates the projection on its hot table. Keep the columns used by the detection, the time filter and the grouping in the projection, and include the aggregate for each distinct mode the host serves.
+
+For the benchmark rule that filters on `E`, groups by `User` and counts distinct `Value` integers, both modes can use the following projection.
+
+```sql
+ALTER TABLE events ADD PROJECTION p_distinct
+(
+    SELECT `@timestamp`, E, User,
+           uniqCombined64(17)(Value), uniqExact(Value), count()
+    GROUP BY `@timestamp`, E, User
+);
+ALTER TABLE events MATERIALIZE PROJECTION p_distinct;
+```
+
+New inserts maintain the projection. Materialization builds it for existing parts. Check `system.query_log.projections` and `read_rows` for the generated query with `optimize_use_projections=1`. The benefit depends on repetition of the full projection key, including the timestamp. A high-resolution event stream with few repeated keys can read almost as many rows as the base table. The published cross-engine benchmark measures ordinary scans with projections disabled. [ClickHouse projections](https://clickhouse.com/docs/data-modeling/projections)
 
 ## What the measurements establish
 

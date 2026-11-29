@@ -4498,10 +4498,10 @@ index 0000000000000000000000000000000000000000..48fbe9aba5ada04ef5f8d17e00344ee1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c7f0e30702952d706876a2ef098926a710c02e70
+index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d36e280b0
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1718 @@
+@@ -0,0 +1,1713 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -4908,14 +4908,9 @@ index 0000000000000000000000000000000000000000..c7f0e30702952d706876a2ef098926a7
 +                _ => self.temporal_sliding(rule, &ctx, &matched, &having),
 +            }
 +        } else {
-+            let native_value = if input.is_none() && window != WindowMode::Session {
-+                self.native_distinct_value(rule)?
-+            } else {
-+                None
-+            };
 +            let source = match input {
 +                Some(sql) => format!("WITH combined_events AS ({sql}) "),
-+                None => self.combined_events(rule, pipeline_state, native_value.as_deref())?,
++                None => self.direct_aggregate_source(rule, pipeline_state, window)?,
 +            };
 +            let (agg, alias) = self.aggregate(rule)?;
 +            let numeric = matches!(
@@ -7958,15 +7953,56 @@ index 0000000000000000000000000000000000000000..ba5df11999830b41864ae0ea2b7429c0
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/distinct.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/distinct.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c75a3df1ad76a58686049e8535f461c313aa7d19
+index 0000000000000000000000000000000000000000..3375da4a493655f49e7b69fa098a5c5d764352d9
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/distinct.rs
-@@ -0,0 +1,52 @@
-+//! Exact native keys for qualified, direct single-field cardinality.
+@@ -0,0 +1,94 @@
++//! Native keys for qualified, direct single-field cardinality.
 +use super::*;
 +
 +impl ClickHouseBackend {
++    pub(super) fn direct_aggregate_source(
++        &self,
++        rule: &CorrelationRule,
++        state: &PipelineState,
++        window: WindowMode,
++    ) -> Result<String> {
++        let key = match window {
++            WindowMode::Session => None,
++            _ => self.native_distinct_key(rule)?,
++        };
++        let Some((column, ty)) = key else {
++            return self.combined_events(rule, state, None);
++        };
++        if window == WindowMode::Tumbling
++            && rule.rules.len() == 1
++            && self.correlation_evidence_limit.is_none()
++        {
++            // A CAST around the aggregate key prevents MergeTree from matching
++            // a projection on the physical column, even for a no-op CAST.
++            let rows = self.normalized_events_with_originals(
++                rule,
++                state,
++                &[],
++                false,
++                false,
++                Some(&column),
++            )?;
++            return Ok(format!(
++                "WITH combined_events AS ({rows} AND throwIf(toTypeName(__rsigma_value_0) != {ty}, \
++                 'RSigma: scalar source schema changed') = 0) "
++            ));
++        }
++        self.combined_events(rule, state, Some(&checked_value(&column, &ty)))
++    }
++
 +    pub(super) fn native_distinct_value(&self, rule: &CorrelationRule) -> Result<Option<String>> {
++        Ok(self
++            .native_distinct_key(rule)?
++            .map(|(column, ty)| checked_value(&column, &ty)))
++    }
++
++    fn native_distinct_key(&self, rule: &CorrelationRule) -> Result<Option<(String, String)>> {
 +        if rule.correlation_type != CorrelationType::ValueCount {
 +            return Ok(None);
 +        }
@@ -8002,17 +8038,18 @@ index 0000000000000000000000000000000000000000..c75a3df1ad76a58686049e8535f461c3
 +            return Ok(None);
 +        }
 +        let value = self.state_value(field, Some("__rsigma_source"))?;
-+        let expected = str_literal(expected);
-+        let matches = format!("toTypeName({value}) = {expected}");
-+        let target = format!("if({matches}, {expected}, 'String')");
-+        // Valid inputs fold to the native column. On drift both branches have
-+        // String type (even for Array/Tuple inputs), so the explicit refusal
-+        // wins before the outer cast fixes the type shared by UNION arms.
-+        Ok(Some(format!(
-+            "CAST(if({matches}, CAST({value}, {target}), CAST(throwIf(NOT ({matches}), \
-+             'RSigma: scalar source schema changed'), {target})), {expected})"
-+        )))
++        Ok(Some((value, str_literal(expected))))
 +    }
++}
++
++fn checked_value(value: &str, expected: &str) -> String {
++    let matches = format!("toTypeName({value}) = {expected}");
++    let target = format!("if({matches}, {expected}, 'String')");
++    // UNION arms need a common native output type even when the source drifts.
++    format!(
++        "CAST(if({matches}, CAST({value}, {target}), CAST(throwIf(NOT ({matches}), \
++         'RSigma: scalar source schema changed'), {target})), {expected})"
++    )
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/shared.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared.rs
 new file mode 100644
@@ -22691,10 +22728,10 @@ index 0000000000000000000000000000000000000000..edc529527e8f78061aa5270a2480f4ad
 +}
 diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/distinct_native.rs b/crates/rsigma-convert/tests/clickhouse_regressions/distinct_native.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1c0efe1de0eca84e511ddfc36917cdf926cf7b0e
+index 0000000000000000000000000000000000000000..2a64fe4c774d6d969c20d07e95f0d032ba2af435
 --- /dev/null
 +++ b/crates/rsigma-convert/tests/clickhouse_regressions/distinct_native.rs
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,308 @@
 +use super::*;
 +use std::collections::BTreeMap;
 +
@@ -22748,6 +22785,50 @@ index 0000000000000000000000000000000000000000..1c0efe1de0eca84e511ddfc36917cdf9
 +        .and_then(|q| q.queries.first())
 +        .cloned()
 +        .ok_or(TestError::Missing("distinct SQL"))
++}
++
++#[test]
++fn grouped_native_distinct_preserves_the_physical_projection_key() -> TestResult<()> {
++    for mode in ["hll", "exact"] {
++        let sql = query(
++            &rule("tumbling", "Value"),
++            Some("Int64"),
++            "default",
++            &[("distinct_mode", mode)],
++        )?;
++        assert!(
++            sql.contains("__rsigma_source.`Value` AS __rsigma_value_0"),
++            "{sql}"
++        );
++        assert!(
++            sql.contains("throwIf(toTypeName(__rsigma_value_0) != 'Int64'"),
++            "{sql}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn tumbling_distinct_uses_the_matching_aggregate_projection() -> TestResult<()> {
++    let setup = "CREATE TABLE events (id UInt64, timestamp DateTime64(6,'UTC'), E String, User String, Value Int64, \
++                 PROJECTION p_distinct (SELECT timestamp,E,User,uniqCombined64(17)(Value),uniqExact(Value),count() GROUP BY timestamp,E,User)) \
++                 ENGINE=MergeTree ORDER BY id; \
++                 INSERT INTO events SELECT number,toDateTime64(100,6),'a','g',toInt64(number%2) FROM numbers(131072); \
++                 SET optimize_use_projections=1,force_optimize_projection_name='p_distinct';";
++    for mode in ["hll", "exact"] {
++        let sql = query(
++            &rule("tumbling", "Value"),
++            Some("Int64"),
++            "default",
++            &[("distinct_mode", mode)],
++        )?;
++        assert_eq!(
++            execute(&format!("{setup} SELECT User,value_count FROM ({sql});"))?,
++            "g\t2\n",
++        );
++    }
++    Ok(())
 +}
 +
 +#[test]
