@@ -598,9 +598,7 @@ fn qualify_output(
                 let mut recorded = backend.clone();
                 recorded.timestamp_field = column.clone();
                 if recorded
-                    .validate_correlation_timestamp(
-                        columns.iter().map(|(k, v)| (k.as_str(), v.as_str())),
-                    )
+                    .validate_clock_candidate(columns.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                     .is_err()
                 {
                     rule.issue("timestamp_fallback_schema", Some(column));

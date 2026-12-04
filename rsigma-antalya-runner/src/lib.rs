@@ -138,6 +138,7 @@ pub struct PreparedSelect {
     query_id: String,
     rule_id: String,
     evaluation_time_micros: i64,
+    evaluation_time_nanos: Option<i64>,
     source: Option<Arc<source::SourceBinding>>,
     profile: Option<alerts::HitProfile>,
     settings: Arc<BTreeMap<String, String>>,
@@ -156,6 +157,7 @@ pub struct ApprovedSelect {
     endpoint: Endpoint,
     rule_id: String,
     evaluation_time_micros: i64,
+    evaluation_time_nanos: Option<i64>,
     source: Option<Arc<source::SourceBinding>>,
     profile: Option<alerts::HitProfile>,
     fingerprint: [u8; 32],
@@ -191,6 +193,9 @@ impl ApprovedSelect {
     }
     pub fn evaluation_time_micros(&self) -> i64 {
         self.evaluation_time_micros
+    }
+    pub fn evaluation_time_nanos(&self) -> Option<i64> {
+        self.evaluation_time_nanos
     }
     pub fn fingerprint(&self) -> &[u8; 32] {
         &self.fingerprint
@@ -284,7 +289,12 @@ impl PreparedSelect {
             hash.update(value);
             Ok(())
         }
-        hash.update(b"rsigma-approved-select-v2");
+        if let Some(nanos) = self.evaluation_time_nanos {
+            hash.update(b"rsigma-approved-select-nanos-v1");
+            hash.update(nanos.to_be_bytes());
+        } else {
+            hash.update(b"rsigma-approved-select-v2");
+        }
         hash.update(self.evaluation_time_micros.to_be_bytes());
         field(&mut hash, self.rule_id.as_bytes())?;
         field(&mut hash, self.sql.as_bytes())?;
@@ -375,6 +385,7 @@ impl PreparedSelect {
             source: self.source,
             profile: self.profile,
             evaluation_time_micros: self.evaluation_time_micros,
+            evaluation_time_nanos: self.evaluation_time_nanos,
             fingerprint,
             rule_id: self.rule_id,
             request: AuthorizedRequest::new(query, endpoint, Format::ArrowStream, authorization)?,
@@ -463,7 +474,9 @@ pub fn prepare_with_output(
     };
     backend.validate_options()?;
     let evaluation_time_micros = backend
-        .as_of_unix_micros
+        .as_of_unix_nanos
+        .map(|v| v.div_euclid(1000))
+        .or(backend.as_of_unix_micros)
         .ok_or(Error::MissingEvaluationTime)?;
     if backend.event_id_field.as_deref().is_none_or(str::is_empty) {
         return Err(Error::MissingEventIdentity);
@@ -628,6 +641,7 @@ pub fn prepare_with_output(
             profile: None,
             parameters: Arc::new(BTreeMap::new()),
             evaluation_time_micros,
+            evaluation_time_nanos: backend.as_of_unix_nanos,
             sql,
             rule_id,
             query_id: uuid::Uuid::new_v4().to_string(),

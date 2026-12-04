@@ -127,7 +127,11 @@ fn prepare_qualified_scan_with_output(
         columns.insert(column.into(), "String".into());
     }
     backend.correlation_event_field = original_event_column.map(str::to_owned);
-    backend.as_of_unix_micros = Some(window.as_of_micros());
+    if window.is_nanoseconds() {
+        backend.as_of_unix_nanos = Some(window.as_of_ticks());
+    } else {
+        backend.as_of_unix_micros = Some(window.as_of_ticks());
+    }
     let qualified = match output {
         crate::CorrelationOutput::WindowAggregates => {
             rsigma_data::qualify(contract, collection, &columns, backend)?

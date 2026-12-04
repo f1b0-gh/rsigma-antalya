@@ -593,3 +593,51 @@ fn approximate_distinct_qualification_keeps_supported_contracts() -> Result<(), 
     );
     Ok(())
 }
+
+#[test]
+fn approval_binds_submicrosecond_cutoffs_even_with_identical_detection_sql() -> Result<(), TestError>
+{
+    let rules = rsigma_parser::parse_sigma_yaml(RULE)?;
+    let approved = |cutoff| -> Result<_, TestError> {
+        let mut b = backend();
+        b.as_of_unix_micros = None;
+        b.as_of_unix_nanos = Some(cutoff);
+        let draft = prepare(&rules, b, BTreeMap::new())?
+            .pop()
+            .ok_or(TestError::Missing)?;
+        Ok(draft.authorize(
+            Endpoint::parse("http://127.0.0.1:8123")?,
+            AuthorizationContext {
+                receipt_id: "receipt".into(),
+                expected_principal: "reader".into(),
+            },
+        )?)
+    };
+    let a = approved(-2)?;
+    let b = approved(-1)?;
+    assert_eq!(a.evaluation_time_micros(), b.evaluation_time_micros());
+    assert_eq!(a.evaluation_time_nanos(), Some(-2));
+    assert_ne!(a.fingerprint(), b.fingerprint());
+    assert_eq!(a.fingerprint(), approved(-2)?.fingerprint());
+    Ok(())
+}
+
+#[test]
+fn nanosecond_plans_require_an_exact_event_clock_but_allow_coarser_fallbacks() {
+    let mut backend = ClickHouseBackend::new();
+    backend.as_of_unix_nanos = Some(0);
+    backend.timestamp_field = "ts".into();
+    for ty in ["DateTime", "DateTime64(6, 'UTC')"] {
+        assert!(
+            backend
+                .validate_correlation_timestamp([("ts", ty)])
+                .is_err()
+        );
+        assert!(backend.validate_clock_candidate([("ts", ty)]).is_ok());
+    }
+    assert!(
+        backend
+            .validate_correlation_timestamp([("ts", "DateTime64(9, 'UTC')")])
+            .is_ok()
+    );
+}

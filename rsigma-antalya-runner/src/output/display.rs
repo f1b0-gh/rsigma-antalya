@@ -19,6 +19,8 @@ const MAX_ENTRIES: usize = 1_000_000;
 #[derive(Debug, Serialize)]
 pub struct DisplayReference<'a> {
     pub timestamp_micros: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_nanos: Option<i64>,
     pub id: Option<&'a str>,
 }
 /// Display-only originals; this is never a substitute for contribution evidence.
@@ -113,10 +115,19 @@ fn account(bytes: &mut usize, amount: usize) -> Result<(), OutputError> {
     }
     Ok(())
 }
+#[cfg(test)]
 pub(super) fn read<'a>(
     batch: &'a RecordBatch,
     row: usize,
     policy: CorrelationDisplayPolicy,
+) -> Result<Option<CorrelationDisplay<'a>>, OutputError> {
+    read_unit(batch, row, policy, false)
+}
+pub(super) fn read_unit<'a>(
+    batch: &'a RecordBatch,
+    row: usize,
+    policy: CorrelationDisplayPolicy,
+    nanos: bool,
 ) -> Result<Option<CorrelationDisplay<'a>>, OutputError> {
     let Some(index) = validate(&batch.schema(), policy.mode)? else {
         return Ok(None);
@@ -177,7 +188,12 @@ pub(super) fn read<'a>(
                 // Worst-case JSON escaping, plus timestamp and object framing.
                 account(&mut bytes, id.map_or(0, |v| v.len() * 6) + 96)?;
                 events.push(DisplayReference {
-                    timestamp_micros: timestamp.value(i),
+                    timestamp_micros: if nanos {
+                        timestamp.value(i).div_euclid(1000)
+                    } else {
+                        timestamp.value(i)
+                    },
+                    timestamp_nanos: nanos.then(|| timestamp.value(i)),
                     id,
                 });
             }

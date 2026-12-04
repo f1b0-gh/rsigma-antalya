@@ -5,7 +5,7 @@ use crate::{
     execution::VerifiedResult,
 };
 use antalya_rs::RecoveryReceipt;
-use arrow_array::{Array, Float64Array, RecordBatch, TimestampMicrosecondArray, UInt64Array};
+use arrow_array::{Array, Float64Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use rsigma_parser::CorrelationType;
 pub(super) mod batch;
@@ -38,7 +38,9 @@ impl MatchRun {
         if let Some(metric) = self.metric {
             let schema = result.schema().ok_or(AlertError::MissingSchema)?;
             match self.output {
-                crate::CorrelationOutput::WindowAggregates => validate_metric(schema, metric)?,
+                crate::CorrelationOutput::WindowAggregates => {
+                    validate_metric(schema, metric, self.scope.is_nanoseconds())?
+                }
                 crate::CorrelationOutput::Events => {
                     event_metric_index(schema)?;
                 }
@@ -88,9 +90,12 @@ impl<'a> OccurrenceCursor<'a> {
             .run
             .metric
             .map(|metric| match self.run.output {
-                crate::CorrelationOutput::WindowAggregates => {
-                    read_aggregate(record.batch, record.row, metric)
-                }
+                crate::CorrelationOutput::WindowAggregates => read_aggregate(
+                    record.batch,
+                    record.row,
+                    metric,
+                    self.run.scope.is_nanoseconds(),
+                ),
                 crate::CorrelationOutput::Events => {
                     read_event_aggregate(record.batch, record.row, metric)
                 }
@@ -101,7 +106,12 @@ impl<'a> OccurrenceCursor<'a> {
             .metric
             .map(|_| Contributions::read(record.batch, record.row))
             .transpose()?;
-        let display = super::display::read(record.batch, record.row, self.run.display)?;
+        let display = super::display::read_unit(
+            record.batch,
+            record.row,
+            self.run.display,
+            self.run.scope.is_nanoseconds(),
+        )?;
         self.matches = self.matches.checked_add(1).ok_or(OutputError::Limit)?;
         Ok(Some(OccurrenceDraft {
             run: self.run,
@@ -167,8 +177,13 @@ impl<'a> OccurrenceDraft<'a> {
     /// Exact contribution content borrowed from the verified correlation row.
     /// Detection occurrences instead reference their original retained event.
     pub fn contribution_manifest(&self) -> Option<ContributionManifest<'a>> {
-        self.contributions
-            .map(|events| ContributionManifest::new(self.evidence_scope(), events))
+        self.contributions.map(|events| {
+            ContributionManifest::with_unit(
+                self.evidence_scope(),
+                events,
+                self.hit.event_time_nanos.is_some(),
+            )
+        })
     }
     /// Checks scope, kind and, for correlations, the digest, length and event
     /// count of the exact contribution manifest. The LO host must authenticate
@@ -197,7 +212,7 @@ impl<'a> OccurrenceDraft<'a> {
             }
         }
         Ok(MatchEnvelope {
-            version: 1,
+            version: self.hit.version,
             occurrence: self.id,
             scope: &self.run.scope,
             dataset: &self.run.dataset,
@@ -205,6 +220,7 @@ impl<'a> OccurrenceDraft<'a> {
             rule_bundle_digest: &self.run.rule_bundle_digest,
             contracts: self.run.contracts,
             event_time_micros: self.hit.event_time_micros,
+            event_time_nanos: self.hit.event_time_nanos,
             identity: self.hit.identity,
             aggregate: self.aggregate,
             display: self.display,
@@ -274,6 +290,8 @@ pub struct MatchEnvelope<'a> {
     rule_bundle_digest: &'a [u8; 32],
     contracts: Option<ContractBinding>,
     event_time_micros: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event_time_nanos: Option<i64>,
     identity: HitIdentity,
     aggregate: Option<Aggregate>,
     evidence: EvidenceRef<'a>,
@@ -301,6 +319,10 @@ struct Aggregate {
     first_seen_micros: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_seen_micros: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_seen_nanos: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_seen_nanos: Option<i64>,
 }
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -355,13 +377,17 @@ fn temporal(metric: CorrelationType) -> bool {
         CorrelationType::Temporal | CorrelationType::TemporalOrdered
     )
 }
-fn validate_metric(schema: &Schema, metric: CorrelationType) -> Result<(), OutputError> {
+fn validate_metric(
+    schema: &Schema,
+    metric: CorrelationType,
+    nanos: bool,
+) -> Result<(), OutputError> {
     metric_index(schema, metric)?;
     if temporal(metric) {
         for name in ["first_seen", "last_seen"] {
             if !matches!(
                 unique_field(schema, name)?.1.data_type(),
-                DataType::Timestamp(TimeUnit::Microsecond, Some(_))
+                DataType::Timestamp(unit, Some(_)) if *unit == if nanos {TimeUnit::Nanosecond} else {TimeUnit::Microsecond}
             ) {
                 return Err(AlertError::FieldType.into());
             }
@@ -369,27 +395,13 @@ fn validate_metric(schema: &Schema, metric: CorrelationType) -> Result<(), Outpu
     }
     Ok(())
 }
-fn timestamp(batch: &RecordBatch, row: usize, name: &str) -> Result<i64, OutputError> {
-    let index = unique_field(&batch.schema(), name)?.0;
-    let column = batch.columns().get(index).ok_or(AlertError::MissingField)?;
-    if row >= column.len() {
-        return Err(AlertError::Bounds.into());
-    }
-    if column.is_null(row) {
-        return Err(AlertError::NullField.into());
-    }
-    Ok(column
-        .as_any()
-        .downcast_ref::<TimestampMicrosecondArray>()
-        .ok_or(AlertError::FieldType)?
-        .value(row))
-}
 fn read_aggregate(
     batch: &RecordBatch,
     row: usize,
     metric: CorrelationType,
+    nanos: bool,
 ) -> Result<Aggregate, OutputError> {
-    validate_metric(&batch.schema(), metric)?;
+    validate_metric(&batch.schema(), metric, nanos)?;
     let index = metric_index(&batch.schema(), metric)?;
     let column = batch.columns().get(index).ok_or(AlertError::MissingField)?;
     if row >= column.len() {
@@ -416,9 +428,9 @@ fn read_aggregate(
             Number::Scalar(value)
         }
     };
-    let (first_seen_micros, last_seen_micros) = if temporal(metric) {
-        let first = timestamp(batch, row, "first_seen")?;
-        let last = timestamp(batch, row, "last_seen")?;
+    let (first_seen, last_seen) = if temporal(metric) {
+        let first = crate::alerts::timestamp(batch, "first_seen", row, nanos)?;
+        let last = crate::alerts::timestamp(batch, "last_seen", row, nanos)?;
         if first > last {
             return Err(OutputError::Aggregate);
         }
@@ -429,8 +441,10 @@ fn read_aggregate(
     Ok(Aggregate {
         kind: metric,
         value,
-        first_seen_micros,
-        last_seen_micros,
+        first_seen_micros: first_seen.map(|t| if nanos { t.div_euclid(1000) } else { t }),
+        last_seen_micros: last_seen.map(|t| if nanos { t.div_euclid(1000) } else { t }),
+        first_seen_nanos: first_seen.filter(|_| nanos),
+        last_seen_nanos: last_seen.filter(|_| nanos),
     })
 }
 
@@ -473,5 +487,7 @@ fn read_event_aggregate(
         value,
         first_seen_micros: None,
         last_seen_micros: None,
+        first_seen_nanos: None,
+        last_seen_nanos: None,
     })
 }

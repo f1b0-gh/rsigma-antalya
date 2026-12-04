@@ -238,9 +238,17 @@ impl ContributionDigest {
     }
 }
 impl<'a> ContributionManifest<'a> {
+    #[cfg(test)]
     pub(super) fn new(scope: EvidenceScope<'a>, events: Contributions<'a>) -> Self {
+        Self::with_unit(scope, events, false)
+    }
+    pub(super) fn with_unit(
+        scope: EvidenceScope<'a>,
+        events: Contributions<'a>,
+        nanos: bool,
+    ) -> Self {
         Self {
-            version: 1,
+            version: if nanos { 2 } else { 1 },
             scope,
             events,
         }

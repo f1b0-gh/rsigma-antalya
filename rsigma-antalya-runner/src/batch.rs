@@ -75,6 +75,11 @@ impl DetectionPlan {
     fn source<'a>(&self, sql: &'a str) -> Result<&'a str, BatchError> {
         sql.get(..self.source_end).ok_or(BatchError::Unsupported)
     }
+    fn emit_filter<'a>(&self, sql: &'a str) -> Result<&'a str, BatchError> {
+        sql.get(self.predicate_end..)
+            .and_then(|tail| tail.strip_prefix(')'))
+            .ok_or(BatchError::Unsupported)
+    }
     fn predicate<'a>(&self, sql: &'a str) -> Result<&'a str, BatchError> {
         sql.get(self.predicate_start..self.predicate_end)
             .ok_or(BatchError::Unsupported)
@@ -153,6 +158,7 @@ impl PreparedDetectionBatch {
             .as_ref()
             .ok_or(BatchError::Unsupported)?;
         let prefix = plan.source(&first.sql)?;
+        let emit_filter = plan.emit_filter(&first.sql)?;
         let mut limit = limits.max_query_bytes;
         for draft in &drafts {
             if draft.rule_id.is_empty()
@@ -181,11 +187,13 @@ impl PreparedDetectionBatch {
                 || current.window != source.window
                 || current.tenant != source.tenant
                 || draft.evaluation_time_micros != first.evaluation_time_micros
+                || draft.evaluation_time_nanos != first.evaluation_time_nanos
                 || draft.parameters != first.parameters
                 || draft.settings != first.settings
                 || draft.database != first.database
                 || draft.profile != first.profile
                 || fragment.source(&draft.sql)? != prefix
+                || fragment.emit_filter(&draft.sql)? != emit_filter
                 || !same_deployment_scope
                 || draft.registry != first.registry
             {
@@ -222,6 +230,7 @@ impl PreparedDetectionBatch {
             append(&mut sql, "), 0))", limit)?;
         }
         append(&mut sql, "]) AS __rsigma_batch_hit", limit)?;
+        append(&mut sql, emit_filter, limit)?;
         Self::assemble(drafts, sql)
     }
     fn assemble(mut drafts: Vec<PreparedSelect>, sql: String) -> Result<Self, BatchError> {

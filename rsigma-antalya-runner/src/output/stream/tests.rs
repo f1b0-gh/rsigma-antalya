@@ -1,5 +1,6 @@
 use super::*;
 use arrow_array::ArrayRef;
+use arrow_array::{TimestampMicrosecondArray, TimestampNanosecondArray};
 
 #[derive(Debug, thiserror::Error)]
 enum TestError {
@@ -18,10 +19,15 @@ fn aggregate_numbers_preserve_integer_precision_and_refuse_null() -> Result<(), 
         "event_count",
         Arc::new(UInt64Array::from(vec![large])) as ArrayRef,
     )])?;
-    let json = serde_json::to_value(read_aggregate(&batch, 0, CorrelationType::EventCount)?)?;
+    let json = serde_json::to_value(read_aggregate(
+        &batch,
+        0,
+        CorrelationType::EventCount,
+        false,
+    )?)?;
     assert_eq!(json["value"].as_u64(), Some(large));
     assert!(matches!(
-        read_aggregate(&batch, 1, CorrelationType::EventCount),
+        read_aggregate(&batch, 1, CorrelationType::EventCount, false),
         Err(OutputError::Hit(AlertError::Bounds))
     ));
     let batch = RecordBatch::try_from_iter(vec![(
@@ -29,7 +35,7 @@ fn aggregate_numbers_preserve_integer_precision_and_refuse_null() -> Result<(), 
         Arc::new(Float64Array::from(vec![None])) as ArrayRef,
     )])?;
     assert!(matches!(
-        read_aggregate(&batch, 0, CorrelationType::ValueSum),
+        read_aggregate(&batch, 0, CorrelationType::ValueSum, false),
         Err(OutputError::Hit(AlertError::NullField))
     ));
     Ok(())
@@ -46,7 +52,7 @@ fn aggregate_nonfinite_numbers_have_explicit_json_values() -> Result<(), TestErr
             "value_sum",
             Arc::new(Float64Array::from(vec![value])) as ArrayRef,
         )])?;
-        let aggregate = read_aggregate(&batch, 0, CorrelationType::ValueSum)?;
+        let aggregate = read_aggregate(&batch, 0, CorrelationType::ValueSum, false)?;
         let json = serde_json::to_value(aggregate)?;
         assert_eq!(json["value"], encoded);
     }
@@ -70,7 +76,7 @@ fn temporal_summary_requires_both_ordered_timestamp_bounds() -> Result<(), TestE
         ),
     ])?;
     assert!(matches!(
-        read_aggregate(&batch, 0, CorrelationType::Temporal),
+        read_aggregate(&batch, 0, CorrelationType::Temporal, false),
         Err(OutputError::Aggregate)
     ));
     let missing = RecordBatch::try_from_iter(vec![(
@@ -78,7 +84,7 @@ fn temporal_summary_requires_both_ordered_timestamp_bounds() -> Result<(), TestE
         Arc::new(UInt64Array::from(vec![2])) as ArrayRef,
     )])?;
     assert!(matches!(
-        validate_metric(&missing.schema(), CorrelationType::TemporalOrdered),
+        validate_metric(&missing.schema(), CorrelationType::TemporalOrdered, false),
         Err(OutputError::Hit(AlertError::MissingField))
     ));
     Ok(())
@@ -105,5 +111,33 @@ fn event_aggregates_decode_all_kinds_without_inventing_temporal_bounds() -> Resu
         assert!(value.get("first_seen_micros").is_none());
         assert!(value.get("last_seen_micros").is_none());
     }
+    Ok(())
+}
+
+#[test]
+fn temporal_summary_preserves_adjacent_nanoseconds() -> Result<(), TestError> {
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "distinct_rules",
+            Arc::new(UInt64Array::from(vec![2])) as ArrayRef,
+        ),
+        (
+            "first_seen",
+            Arc::new(TimestampNanosecondArray::from(vec![-2]).with_timezone("UTC")) as ArrayRef,
+        ),
+        (
+            "last_seen",
+            Arc::new(TimestampNanosecondArray::from(vec![-1]).with_timezone("UTC")) as ArrayRef,
+        ),
+    ])?;
+    let value = serde_json::to_value(read_aggregate(
+        &batch,
+        0,
+        CorrelationType::TemporalOrdered,
+        true,
+    )?)?;
+    assert_eq!(value["first_seen_nanos"], -2);
+    assert_eq!(value["last_seen_nanos"], -1);
+    assert_eq!(value["last_seen_micros"], -1);
     Ok(())
 }

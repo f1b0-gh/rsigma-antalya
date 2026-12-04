@@ -223,7 +223,9 @@ impl SnapshotPlan {
         let url = catalog_url(metadata_url)?;
         Self::checked(
             Saved {
-                version: if window.session_history_origin().is_some() {
+                version: if window.is_nanoseconds() {
+                    3
+                } else if window.session_history_origin().is_some() {
                     2
                 } else {
                     1
@@ -231,9 +233,9 @@ impl SnapshotPlan {
                 logical_run,
                 tenant: copy(deployment.tenant())?,
                 revision: copy(deployment.revision())?,
-                from: window.from_micros(),
-                to: window.to_micros(),
-                history: window.history_micros(),
+                from: window.from_ticks(),
+                to: window.to_ticks(),
+                history: window.history_ticks(),
                 session_history: window.session_history_origin(),
                 input: input.0,
                 catalog_url: copy(url.as_str())?,
@@ -250,7 +252,7 @@ impl SnapshotPlan {
     ) -> Result<Self, RetentionError> {
         if !matches!(
             (saved.version, saved.session_history.is_some()),
-            (1, false) | (2, true)
+            (1, false) | (2, true) | (3, _)
         ) || saved.logical_run.is_nil()
             || saved.tag_uuid.is_nil()
         {
@@ -266,12 +268,16 @@ impl SnapshotPlan {
         if catalog_url(&saved.catalog_url)?.as_str() != saved.catalog_url {
             return Err(RetentionError::Input);
         }
-        deployment.validate_window(match saved.session_history {
+        let mut window = match saved.session_history {
             Some(origin) => {
                 ScanWindow::with_session_history(saved.from, saved.to, saved.history, origin)?
             }
             None => ScanWindow::new(saved.from, saved.to, saved.history)?,
-        })?;
+        };
+        if saved.version == 3 {
+            window = window.into_nanos();
+        }
+        deployment.validate_window(window)?;
         let tag = format!("rsigma_{}", saved.tag_uuid.simple());
         let plan = Self { saved, tag };
         plan.encode()?;

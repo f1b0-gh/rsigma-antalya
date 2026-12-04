@@ -172,3 +172,26 @@ fn session_history_is_explicit_stable_across_intervals_and_replay() -> Result<()
     );
     Ok(())
 }
+
+#[test]
+fn forward_and_replay_bind_the_same_exact_nanosecond_window() -> Result<(), TestError> {
+    let rules = parse_sigma_yaml(RULE)?;
+    let schedule = Schedule::new(-1, 1, 0, 3, &rules)?;
+    let forward = schedule
+        .due_nanos(-1000, 123)?
+        .next()
+        .ok_or(TestError::Missing)??;
+    let replay = schedule
+        .backfill_nanos(-1000, 0, 0)?
+        .next()
+        .ok_or(TestError::Missing)??;
+    assert!(forward.window().is_nanoseconds());
+    assert_eq!(forward.window().as_of_ticks(), -1);
+    assert!(forward.window() == replay.window());
+    assert!(replay.is_backfill());
+    assert!(matches!(
+        schedule.backfill_nanos(-999, 0, 0),
+        Err(ScheduleError::Unaligned)
+    ));
+    Ok(())
+}

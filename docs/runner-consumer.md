@@ -85,7 +85,11 @@ result has zero matches. An unfinished or failed cursor cannot complete.
 Persist output envelopes, contribution evidence and each required completion
 before advancing host progress.
 
-`MatchEnvelope` and `OutputCompletion` use version 1. `RunDescriptor` uses
+`MatchEnvelope` uses version 1 for microsecond observations and version 2
+for nanosecond observations. Version 2 preserves the signed source instant in
+`event_time_nanos` and the floor in `event_time_micros`. Its contribution
+manifest also uses version 2, with signed nanoseconds in each event timestamp.
+`OutputCompletion` uses version 1. `RunDescriptor` uses
 version 1 for ordinary exact results, 2 for estimates and exact confirmations,
 and 3 for governed runs. Decode each record under its own schema.
 
@@ -140,3 +144,22 @@ the executable `PreparedSelect` in a `SqlTask`. Authorization yields an approved
 query and a `SqlResultBinding` for decoding against the original receipt.
 Qualify the installed consumer and its publication/recovery path with their own
 sources and fixtures. [Continuous host](continuous-host.md)
+
+
+## Scanning UTC nanosecond Iceberg data
+
+The REST catalogue verifier accepts Iceberg table formats 2 and 3. Both require
+the expected table UUID, the retained snapshot, and the original route. Select
+the clock from the physical schema. For a nanosecond event column, declare
+`DateTime64(9, 'UTC')` and use `ScanWindow::new_nanos(from, to, history)`.
+All three arguments use signed Unix nanosecond ticks. The emitted interval is
+half-open. A retained window records `unit: "nanoseconds"` and the exact cutoff.
+Use `Schedule::due_nanos` for forward work and `backfill_nanos` for replay.
+The deployment cadence and lateness configuration retain their microsecond units.
+
+The cold scan compares signed ticks from `toUnixTimestamp64Nano(ts)`. In Antalya
+26.8.34.20001 a native DateTime64 predicate on an hour-partitioned Iceberg v3
+table can incorrectly prune the row at −1 ns. The interoperability regression in
+`tests/sources/nanoseconds.rs` checks the epoch boundary, adjacent events and
+their correlation contributions against the pinned snapshot. The hot-copy
+adapter currently admits microsecond columns.

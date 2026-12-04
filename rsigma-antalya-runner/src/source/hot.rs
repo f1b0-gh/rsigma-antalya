@@ -257,6 +257,11 @@ impl HotCopyPlan {
         endpoint: &str,
         input: HotCopyInput,
     ) -> Result<Self, HotCopyError> {
+        // HotCopyInput admits only microsecond clocks; its CTAS predicate and
+        // persisted plan share that unit.
+        if window.is_nanoseconds() {
+            return Err(HotCopyError::Mismatch);
+        }
         if endpoint.len() > 4096 {
             return Err(HotCopyError::Limit);
         }

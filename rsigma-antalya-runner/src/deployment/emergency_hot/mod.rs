@@ -274,7 +274,10 @@ impl Deployment {
         if self.tenant() != coverage.stream.tenant {
             return Err(Error::TenantMismatch);
         }
-        if coverage.from_us > window.scan_from_micros() || coverage.to_us < window.to_micros() {
+        if window.is_nanoseconds()
+            || coverage.from_us > window.scan_from_micros()
+            || coverage.to_us < window.to_micros()
+        {
             return Err(Error::Coverage);
         }
         // The registry's trusted Normalizr site column cannot be inferred from raw JSON.

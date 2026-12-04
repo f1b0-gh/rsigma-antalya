@@ -88,8 +88,36 @@ impl fmt::Debug for SourceError {
         fmt::Display::fmt(self, f)
     }
 }
+#[derive(Clone, Copy, Serialize, serde::Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TimeUnit {
+    #[default]
+    Microseconds,
+    Nanoseconds,
+}
+impl TimeUnit {
+    pub(crate) fn is_micros(&self) -> bool {
+        *self == Self::Microseconds
+    }
+    pub(crate) fn micros(self, ticks: i64) -> i64 {
+        if self.is_micros() {
+            ticks
+        } else {
+            ticks.div_euclid(1000)
+        }
+    }
+    fn per_second(self) -> u64 {
+        if self.is_micros() {
+            1_000_000
+        } else {
+            1_000_000_000
+        }
+    }
+}
 #[derive(Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct ScanWindow {
+    #[serde(skip_serializing_if = "TimeUnit::is_micros")]
+    unit: TimeUnit,
     from: i64,
     to: i64,
     scan_from: i64,
@@ -104,6 +132,7 @@ impl ScanWindow {
             return Err(SourceError::Bounds);
         }
         Ok(Self {
+            unit: TimeUnit::Microseconds,
             from,
             to,
             history,
@@ -111,6 +140,34 @@ impl ScanWindow {
             scan_from: from.checked_sub(history).ok_or(SourceError::Bounds)?,
             as_of: to.checked_sub(1).ok_or(SourceError::Bounds)?,
         })
+    }
+    /// All five interval and history values use Unix nanosecond ticks.
+    pub fn new_nanos(from: i64, to: i64, history: i64) -> Result<Self, SourceError> {
+        Ok(Self {
+            unit: TimeUnit::Nanoseconds,
+            ..Self::new(from, to, history)?
+        })
+    }
+    pub(crate) fn into_nanos(self) -> Self {
+        Self {
+            unit: TimeUnit::Nanoseconds,
+            ..self
+        }
+    }
+    pub fn is_nanoseconds(&self) -> bool {
+        self.unit == TimeUnit::Nanoseconds
+    }
+    pub fn from_ticks(&self) -> i64 {
+        self.from
+    }
+    pub fn to_ticks(&self) -> i64 {
+        self.to
+    }
+    pub fn scan_from_ticks(&self) -> i64 {
+        self.scan_from
+    }
+    pub fn as_of_ticks(&self) -> i64 {
+        self.as_of
     }
     pub fn with_session_history(
         from: i64,
@@ -126,23 +183,36 @@ impl ScanWindow {
         window.session_history = Some(origin);
         Ok(window)
     }
-    pub(crate) fn history_micros(&self) -> i64 {
+    pub fn with_session_history_nanos(
+        from: i64,
+        to: i64,
+        history: i64,
+        origin: i64,
+    ) -> Result<Self, SourceError> {
+        Ok(Self::with_session_history(from, to, history, origin)?.into_nanos())
+    }
+    pub(crate) fn history_ticks(&self) -> i64 {
         self.history
     }
     pub(crate) fn session_history_origin(&self) -> Option<i64> {
         self.session_history
     }
     pub fn scan_from_micros(&self) -> i64 {
-        self.scan_from
+        self.unit.micros(self.scan_from)
+    }
+    pub(crate) fn as_of_nanos(&self) -> Option<i64> {
+        self.is_nanoseconds().then_some(self.as_of)
     }
     pub fn as_of_micros(&self) -> i64 {
-        self.as_of
+        self.unit.micros(self.as_of)
     }
     pub fn from_micros(&self) -> i64 {
-        self.from
+        self.unit.micros(self.from)
     }
+    /// Exclusive upper endpoint of the enclosing microsecond interval.
     pub fn to_micros(&self) -> i64 {
-        self.to
+        self.unit.micros(self.to)
+            + i64::from(self.is_nanoseconds() && self.to.rem_euclid(1000) != 0)
     }
 }
 #[derive(Clone, Serialize, serde::Deserialize)]
@@ -176,6 +246,7 @@ enum Scalar {
     UInt,
     Float,
     Time,
+    TimeNanos,
     Json,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -248,14 +319,15 @@ impl LogicalType {
                     .next()
                     .ok_or(SourceError::ColumnType)?
                     .trim();
-                if !matches!(precision, "0" | "1" | "2" | "3" | "4" | "5" | "6") {
-                    return Err(SourceError::ColumnType);
+                match precision {
+                    "0" | "1" | "2" | "3" | "4" | "5" | "6" => Scalar::Time,
+                    "9" => Scalar::TimeNanos,
+                    _ => return Err(SourceError::ColumnType),
                 }
-                Scalar::Time
             }
             _ => return Err(SourceError::ColumnType),
         };
-        if array && scalar == Scalar::Time {
+        if array && matches!(scalar, Scalar::Time | Scalar::TimeNanos) {
             return Err(SourceError::ColumnType);
         }
         Ok(Self { scalar, array })
@@ -268,6 +340,7 @@ impl LogicalType {
             Scalar::UInt => "UInt64",
             Scalar::Float => "Float64",
             Scalar::Time => "DateTime64(6, 'UTC')",
+            Scalar::TimeNanos => "DateTime64(9, 'UTC')",
             Scalar::Json => "JSON",
         };
         if self.array {
@@ -437,7 +510,7 @@ pub struct SourceManifest {
 }
 impl SourceManifest {
     /// Choose missing-clock behavior for rule metadata extraction. Recorded
-    /// processing clocks must be nonnullable DateTime/DateTime64 (precision<=6)
+    /// processing clocks must be nonnullable and use a supported DateTime precision
     /// in every retained source. A restored clock policy cannot be relabelled.
     pub fn with_timestamp_fallback(
         mut self,
@@ -456,7 +529,12 @@ impl SourceManifest {
             backend.timestamp_field = field.clone();
             for source in &self.sources {
                 let columns = source.query_columns()?;
-                backend.validate_correlation_timestamp(
+                backend.as_of_unix_nanos = source
+                    .logical
+                    .get(&self.timestamp)
+                    .filter(|ty| ty.scalar == Scalar::TimeNanos)
+                    .map(|_| 0);
+                backend.validate_clock_candidate(
                     columns.iter().map(|(n, t)| (n.as_str(), t.as_str())),
                 )?;
             }
@@ -591,10 +669,18 @@ impl SourceManifest {
                 return Err(SourceError::Schema);
             }
         }
+        let clock = first
+            .logical
+            .get(&timestamp)
+            .ok_or(SourceError::Schema)?
+            .scalar;
+        if !matches!(clock, Scalar::Time | Scalar::TimeNanos) {
+            return Err(SourceError::Schema);
+        }
         for (name, scalar) in [
             (&event_id, Scalar::Text),
             (&tenant_field, Scalar::Text),
-            (&timestamp, Scalar::Time),
+            (&timestamp, clock),
         ] {
             if first.logical.get(name)
                 != Some(&LogicalType {
@@ -895,6 +981,19 @@ impl SourceManifest {
         identity_proof: Option<&identity::SnapshotIdentityProof>,
         file_guard: Option<&str>,
     ) -> Result<String, SourceError> {
+        let nanos = backend.as_of_unix_nanos.is_some();
+        let from_ticks = if nanos {
+            "fromUnixTimestamp64Nano"
+        } else {
+            "fromUnixTimestamp64Micro"
+        };
+        let to_ticks = if nanos {
+            "toUnixTimestamp64Nano"
+        } else {
+            "toUnixTimestamp64Micro"
+        };
+        let digits = if nanos { 9 } else { 6 };
+        let per_second = if nanos { 1_000_000_000 } else { 1_000_000 };
         let payload = backend.json_string_field.as_deref();
         let clock_fields = backend
             .timestamp_clock
@@ -975,7 +1074,9 @@ impl SourceManifest {
                     }
                     // A contract qualifies physical metadata. Validate that type
                     // before casts can conceal drift, including empty arrays.
+                    let expected = expected.or_else(|| (ty.scalar == Scalar::TimeNanos).then(|| source.query_type(name)).flatten());
                     let value = match expected {
+                        Some(ty) if nanos => format!("arrayElement([{column}], 1 + throwIf(replaceAll(toTypeName({column}), ' ', '') != replaceAll({}, ' ', ''), 'RSigma: qualified column type mismatch'))", str_literal(ty)),
                         Some(ty) => format!("tupleElement(({column}, throwIf(replaceAll(toTypeName({column}), ' ', '') != replaceAll({}, ' ', ''), 'RSigma: qualified column type mismatch')), 1)", str_literal(ty)),
                         None => column.clone(),
                     };
@@ -985,19 +1086,26 @@ impl SourceManifest {
                 .collect::<Result<Vec<_>, SourceError>>()?;
             let time_filter = if backend.timestamp_clock.is_some() {
                 String::new()
+            } else if nanos {
+                // A native DateTime64 bound can incorrectly prune the hour before
+                // the epoch in Antalya. Evaluate signed ticks on the snapshot.
+                let timestamp = quote_ident(&self.timestamp)?;
+                format!(
+                    " AND toUnixTimestamp64Nano({timestamp}) >= {{rsigma_scan_from:Int64}} AND toUnixTimestamp64Nano({timestamp}) <= {{rsigma_as_of:Int64}}"
+                )
             } else if source.projection.is_none() {
                 // Keep the admitted native timestamp visible to Iceberg/Parquet
                 // range pruning. Cast the bound, not each row. The SELECT still
                 // normalizes values and preflight still checks physical types.
                 // Derived ECSpect timestamps retain their validation expression.
                 format!(
-                    " AND {} >= fromUnixTimestamp64Micro({{rsigma_scan_from:Int64}}) AND {} <= fromUnixTimestamp64Micro({{rsigma_as_of:Int64}})",
+                    " AND {} >= {from_ticks}({{rsigma_scan_from:Int64}}) AND {} <= {from_ticks}({{rsigma_as_of:Int64}})",
                     quote_ident(&self.timestamp)?,
                     quote_ident(&self.timestamp)?
                 )
             } else {
                 format!(
-                    " AND toUnixTimestamp64Micro(toDateTime64({},6,'UTC')) >= {{rsigma_scan_from:Int64}} AND toUnixTimestamp64Micro(toDateTime64({},6,'UTC')) <= {{rsigma_as_of:Int64}}",
+                    " AND {to_ticks}(toDateTime64({},{digits},'UTC')) >= {{rsigma_scan_from:Int64}} AND {to_ticks}(toDateTime64({},{digits},'UTC')) <= {{rsigma_as_of:Int64}}",
                     quote_ident(&self.timestamp)?,
                     quote_ident(&self.timestamp)?
                 )
@@ -1050,9 +1158,15 @@ impl SourceManifest {
             let seconds = reader.timestamp_clock_seconds(clock, None)?;
             let original = names.join(", ");
             names.push(column.clone());
-            format!(
-                "SELECT {original},fromUnixTimestamp64Micro(assumeNotNull(__rsigma_extracted_seconds)*toInt64(1000000)) AS {column} FROM (SELECT *,{seconds} AS __rsigma_extracted_seconds FROM ({raw})) WHERE isNotNull(__rsigma_extracted_seconds) AND __rsigma_extracted_seconds*toInt64(1000000) >= {{rsigma_scan_from:Int64}} AND __rsigma_extracted_seconds*toInt64(1000000) <= {{rsigma_as_of:Int64}}"
-            )
+            if !nanos {
+                format!(
+                    "SELECT {original},fromUnixTimestamp64Micro(assumeNotNull(__rsigma_extracted_seconds)*toInt64(1000000)) AS {column} FROM (SELECT *,{seconds} AS __rsigma_extracted_seconds FROM ({raw})) WHERE isNotNull(__rsigma_extracted_seconds) AND __rsigma_extracted_seconds*toInt64(1000000) >= {{rsigma_scan_from:Int64}} AND __rsigma_extracted_seconds*toInt64(1000000) <= {{rsigma_as_of:Int64}}"
+                )
+            } else {
+                format!(
+                    "SELECT {original},{from_ticks}(accurateCast(toInt128(assumeNotNull(__rsigma_extracted_seconds))*{per_second},'Int64')) AS {column} FROM (SELECT *,{seconds} AS __rsigma_extracted_seconds FROM ({raw})) WHERE isNotNull(__rsigma_extracted_seconds) AND toInt128(__rsigma_extracted_seconds)*{per_second} >= {{rsigma_scan_from:Int64}} AND toInt128(__rsigma_extracted_seconds)*{per_second} <= {{rsigma_as_of:Int64}}"
+                )
+            }
         } else {
             raw
         };
@@ -1079,6 +1193,7 @@ impl SourceManifest {
                                     | Scalar::Int
                                     | Scalar::UInt
                                     | Scalar::Time
+                                    | Scalar::TimeNanos
                             )
                     })
             });
@@ -1175,6 +1290,14 @@ pub(crate) fn prepare_scan_backend_with_output(
     mut backend: ClickHouseBackend,
     output: crate::CorrelationOutput,
 ) -> Result<Vec<PreparedSelect>, SourceError> {
+    let physical = source.sources.first().ok_or(SourceError::Schema)?;
+    let ns_clock = physical
+        .logical
+        .get(&source.timestamp)
+        .is_some_and(|ty| ty.scalar == Scalar::TimeNanos);
+    if window.is_nanoseconds() != ns_clock {
+        return Err(SourceError::ColumnType);
+    }
     if let Some(column) = &backend.correlation_event_field {
         source.validate_original_column(column)?;
     }
@@ -1231,12 +1354,12 @@ pub(crate) fn prepare_scan_backend_with_output(
         for group in &correlation.group_by {
             identifier(group)?;
         }
-        let micros = correlation
+        let ticks = correlation
             .timespan
             .seconds
-            .checked_mul(1_000_000)
+            .checked_mul(window.unit.per_second())
             .ok_or(SourceError::Bounds)?;
-        let history = i64::try_from(micros).map_err(|_| SourceError::Bounds)?;
+        let history = i64::try_from(ticks).map_err(|_| SourceError::Bounds)?;
         if !events
             && correlation.window == WindowMode::Tumbling
             && (history <= 0
@@ -1283,6 +1406,17 @@ pub(crate) fn prepare_scan_backend_with_output(
                     .query_columns()?,
             );
         }
+        // A JSON logical clock still falls back to a real typed column. Carry
+        // its precision even when the JSON contract has no flat-field schema.
+        if window.is_nanoseconds()
+            && let TimestampFallback::Recorded(field) = &source.clock_fallback
+        {
+            let ty = physical.query_type(field).ok_or(SourceError::Schema)?;
+            backend
+                .timestamp_schema
+                .get_or_insert_with(BTreeMap::new)
+                .insert(field.clone(), ty.to_owned());
+        }
         backend.timestamp_clock_column = Some("__rsigma_effective_timestamp".into());
     }
     backend.table = "__rsigma_input".into();
@@ -1291,7 +1425,12 @@ pub(crate) fn prepare_scan_backend_with_output(
     // A correlation is publishable only with its complete bounded input set.
     // The SQL rejects larger sets instead of emitting a truncated proof.
     backend.correlation_evidence_limit = Some(4096);
-    backend.as_of_unix_micros = Some(window.as_of);
+    if window.is_nanoseconds() {
+        backend.as_of_unix_micros = None;
+        backend.as_of_unix_nanos = Some(window.as_of);
+    } else {
+        backend.as_of_unix_micros = Some(window.as_of);
+    }
     backend.session_history_start = window.session_history;
     let schema = &source.sources.first().ok_or(SourceError::Schema)?.logical;
     backend.array_fields = schema
@@ -1397,6 +1536,21 @@ pub(crate) fn prepare_scan_backend_with_output(
     // Retain its settings and scalar proofs without decoding the envelope twice.
     backend.use_decoded_tagged_json()?;
     let mut prepared = crate::prepare_with_output(collection, backend, settings, limits, output)?;
+    let read_clock = if window.is_nanoseconds() {
+        "toUnixTimestamp64Nano"
+    } else {
+        "toUnixTimestamp64Micro"
+    };
+    // Correlations need the left history margin. A sibling detection emits
+    // only this interval after canonicalization has checked conflicting IDs.
+    let detection_suffix = if window.is_nanoseconds() && window.scan_from < window.from {
+        format!(
+            ") WHERE toUnixTimestamp64Nano({}) >= {{rsigma_emit_from:Int64}}",
+            quote_ident(&source.timestamp)?
+        )
+    } else {
+        ")".to_owned()
+    };
     let mut total = 0_usize;
     for draft in &mut prepared {
         let correlation = collection
@@ -1409,30 +1563,45 @@ pub(crate) fn prepare_scan_backend_with_output(
                 .as_ref()
                 .map(|g| g.seconds)
                 .unwrap_or(rule.timespan.seconds);
-            let gap = i64::try_from(gap.checked_mul(1_000_000).ok_or(SourceError::Bounds)?)
-                .map_err(|_| SourceError::Bounds)?;
-            let span = i64::try_from(
-                rule.timespan
-                    .seconds
-                    .checked_mul(1_000_000)
+            let gap = i64::try_from(
+                gap.checked_mul(window.unit.per_second())
                     .ok_or(SourceError::Bounds)?,
             )
             .map_err(|_| SourceError::Bounds)?;
-            // Inclusive session boundaries close on the next representable microsecond.
+            let span = i64::try_from(
+                rule.timespan
+                    .seconds
+                    .checked_mul(window.unit.per_second())
+                    .ok_or(SourceError::Bounds)?,
+            )
+            .map_err(|_| SourceError::Bounds)?;
+            // Inclusive session boundaries close on the next representable tick.
             // Empty accumulator epochs have no anchors and cannot be finalized.
             // Use safe operands even when the engine evaluates before filtering;
             // the outer predicate excludes these rows, never publishes zero dates.
+            // A session closing past i64::MAX remains open at every admitted cutoff.
+            let close_cast = if window.is_nanoseconds() {
+                "accurateCastOrNull"
+            } else {
+                "accurateCast"
+            };
             draft.sql = format!(
-                "SELECT *, accurateCast(least(toInt128(ifNull(toUnixTimestamp64Micro(last_seen), toInt64(0))) + {gap}, toInt128(ifNull(toUnixTimestamp64Micro(first_seen), toInt64(0))) + {span}) + 1, 'Int64') AS __rsigma_session_closed FROM ({})",
+                "SELECT *, {close_cast}(least(toInt128(ifNull({read_clock}(last_seen), toInt64(0))) + {gap}, toInt128(ifNull({read_clock}(first_seen), toInt64(0))) + {span}) + 1, 'Int64') AS __rsigma_session_closed FROM ({})",
                 draft.sql
             );
         }
         let suffix = if events && correlation.is_some() {
-            ") WHERE toUnixTimestamp64Micro(correlation_timestamp) >= {rsigma_emit_from:Int64} AND toUnixTimestamp64Micro(correlation_timestamp) <= {rsigma_as_of:Int64}"
+            if window.is_nanoseconds() {
+                ") WHERE toUnixTimestamp64Nano(correlation_timestamp) >= {rsigma_emit_from:Int64} AND toUnixTimestamp64Nano(correlation_timestamp) <= {rsigma_as_of:Int64}"
+            } else {
+                ") WHERE toUnixTimestamp64Micro(correlation_timestamp) >= {rsigma_emit_from:Int64} AND toUnixTimestamp64Micro(correlation_timestamp) <= {rsigma_as_of:Int64}"
+            }
         } else if correlation.is_some_and(|r| r.window == WindowMode::Session) {
             ") WHERE isNotNull(first_seen) AND isNotNull(last_seen) AND __rsigma_session_closed >= {rsigma_emit_from:Int64} AND __rsigma_session_closed <= {rsigma_as_of:Int64}"
         } else if correlation.is_some_and(|r| r.window == WindowMode::Tumbling) {
             ") WHERE correlation_bucket >= {rsigma_emit_from:Int64} AND correlation_bucket <= {rsigma_as_of:Int64}"
+        } else if correlation.is_none() {
+            detection_suffix.as_str()
         } else {
             ")"
         };

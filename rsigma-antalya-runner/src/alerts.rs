@@ -3,7 +3,7 @@
 use crate::execution::VerifiedResult;
 use arrow_array::{
     Array, BinaryArray, FixedSizeBinaryArray, Int64Array, LargeStringArray, RecordBatch,
-    StringArray, TimestampMicrosecondArray,
+    StringArray, TimestampMicrosecondArray, TimestampNanosecondArray,
 };
 use arrow_schema::{DataType, Schema, TimeUnit};
 use serde::Serialize;
@@ -65,6 +65,10 @@ pub struct HitScope {
     run_id: String,
     emit_from_micros: i64,
     emit_to_micros: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    emit_from_nanos: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    emit_to_nanos: Option<i64>,
 }
 impl HitScope {
     pub fn new(
@@ -93,7 +97,37 @@ impl HitScope {
             run_id,
             emit_from_micros,
             emit_to_micros,
+            emit_from_nanos: None,
+            emit_to_nanos: None,
         })
+    }
+    pub fn new_nanos(
+        tenant: String,
+        rule_id: String,
+        revision: String,
+        source: String,
+        run_id: String,
+        from: i64,
+        to: i64,
+    ) -> Result<Self, AlertError> {
+        if from >= to {
+            return Err(AlertError::InvalidScope);
+        }
+        let mut scope = Self::new(
+            tenant,
+            rule_id,
+            revision,
+            source,
+            run_id,
+            from.div_euclid(1000),
+            to.div_euclid(1000) + i64::from(to.rem_euclid(1000) != 0),
+        )?;
+        scope.emit_from_nanos = Some(from);
+        scope.emit_to_nanos = Some(to);
+        Ok(scope)
+    }
+    pub fn is_nanoseconds(&self) -> bool {
+        self.emit_from_nanos.is_some()
     }
     pub fn emit_from_micros(&self) -> i64 {
         self.emit_from_micros
@@ -202,6 +236,8 @@ pub struct HitEnvelope<'a> {
     pub key: [u8; 32],
     pub scope: &'a HitScope,
     pub event_time_micros: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_time_nanos: Option<i64>,
     pub identity: HitIdentity,
 }
 #[derive(Serialize)]
@@ -233,6 +269,54 @@ pub enum CorrelationAnchor {
         event_id: String,
         detection: String,
     },
+    SessionNanos {
+        start_nanos: i64,
+        closed_nanos: i64,
+    },
+    EvaluationNanos {
+        as_of_nanos: i64,
+    },
+    BucketNanos {
+        start_nanos: i64,
+    },
+    EventNanos {
+        time_nanos: i64,
+        event_id: String,
+        detection: String,
+    },
+}
+impl CorrelationAnchor {
+    /// Domain tags 0–3 are retained microsecond identities. Tags 4–7 encode
+    /// signed nanoseconds. Both occurrence and alert keys use these same bytes.
+    pub(crate) fn hash_identity(&self, hash: &mut Sha256) -> Result<(), AlertError> {
+        let (tag, tick) = match *self {
+            Self::Evaluation { as_of_micros } => (0, as_of_micros),
+            Self::Bucket { start_micros } => (1, start_micros),
+            Self::Event { time_micros, .. } => (2, time_micros),
+            Self::Session { start_micros, .. } => (3, start_micros),
+            Self::EvaluationNanos { as_of_nanos } => (4, as_of_nanos),
+            Self::BucketNanos { start_nanos } => (5, start_nanos),
+            Self::EventNanos { time_nanos, .. } => (6, time_nanos),
+            Self::SessionNanos { start_nanos, .. } => (7, start_nanos),
+        };
+        hash.update([tag]);
+        hash.update(tick.to_be_bytes());
+        if let Self::Event {
+            event_id,
+            detection,
+            ..
+        }
+        | Self::EventNanos {
+            event_id,
+            detection,
+            ..
+        } = self
+        {
+            frame(hash, event_id.as_bytes())?;
+            frame(hash, detection.as_bytes())?;
+        }
+        Ok(())
+    }
 }
 impl fmt::Debug for HitEnvelope<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -266,7 +350,11 @@ pub fn decode_verified<'a>(
     if result.rule_id() != scope.rule_id {
         return Err(AlertError::RuleMismatch);
     }
-    validate_schema(result.schema().ok_or(AlertError::MissingSchema)?, profile)?;
+    validate_schema_unit(
+        result.schema().ok_or(AlertError::MissingSchema)?,
+        profile,
+        scope.is_nanoseconds(),
+    )?;
     Ok(HitCursor {
         result,
         profile,
@@ -335,17 +423,25 @@ fn identity_field(schema: &Schema, name: &str) -> Result<(), AlertError> {
         Err(AlertError::FieldType)
     }
 }
-fn time_field(schema: &Schema, name: &str) -> Result<(), AlertError> {
+fn time_field(schema: &Schema, name: &str, nanos: bool) -> Result<(), AlertError> {
     if matches!(
         field(schema, name)?.data_type(),
-        DataType::Timestamp(TimeUnit::Microsecond, Some(_))
+        DataType::Timestamp(unit, Some(_)) if *unit == if nanos {TimeUnit::Nanosecond} else {TimeUnit::Microsecond}
     ) {
         Ok(())
     } else {
         Err(AlertError::FieldType)
     }
 }
+#[cfg(test)]
 pub(crate) fn validate_schema(schema: &Schema, profile: &HitProfile) -> Result<(), AlertError> {
+    validate_schema_unit(schema, profile, false)
+}
+pub(crate) fn validate_schema_unit(
+    schema: &Schema,
+    profile: &HitProfile,
+    nanos: bool,
+) -> Result<(), AlertError> {
     profile.validate()?;
     match profile {
         HitProfile::Detection {
@@ -353,7 +449,7 @@ pub(crate) fn validate_schema(schema: &Schema, profile: &HitProfile) -> Result<(
             timestamp,
         } => {
             identity_field(schema, event_id)?;
-            time_field(schema, timestamp)?;
+            time_field(schema, timestamp, nanos)?;
         }
         HitProfile::Correlation { groups, anchor } => {
             if groups.len() > MAX_GROUPS {
@@ -370,7 +466,7 @@ pub(crate) fn validate_schema(schema: &Schema, profile: &HitProfile) -> Result<(
             match anchor {
                 HitAnchor::Evaluation => {}
                 HitAnchor::Session { start, closed } => {
-                    time_field(schema, start)?;
+                    time_field(schema, start, nanos)?;
                     if field(schema, closed)?.data_type() != &DataType::Int64 {
                         return Err(AlertError::FieldType);
                     }
@@ -385,7 +481,7 @@ pub(crate) fn validate_schema(schema: &Schema, profile: &HitProfile) -> Result<(
                     event_id,
                     detection,
                 } => {
-                    time_field(schema, timestamp)?;
+                    time_field(schema, timestamp, nanos)?;
                     identity_field(schema, event_id)?;
                     if !text_type(field(schema, detection)?.data_type()) {
                         return Err(AlertError::FieldType);
@@ -443,7 +539,19 @@ fn identity(
     }
     Ok(value.to_owned())
 }
-fn timestamp(batch: &RecordBatch, name: &str, row: usize) -> Result<i64, AlertError> {
+pub(crate) fn timestamp(
+    batch: &RecordBatch,
+    name: &str,
+    row: usize,
+    nanos: bool,
+) -> Result<i64, AlertError> {
+    if nanos {
+        return Ok(array(batch, name, row)?
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .ok_or(AlertError::FieldType)?
+            .value(row));
+    }
     Ok(array(batch, name, row)?
         .as_any()
         .downcast_ref::<TimestampMicrosecondArray>()
@@ -478,30 +586,7 @@ fn alert_key(scope: &HitScope, identity: &HitIdentity) -> Result<[u8; 32], Alert
                 frame(&mut hash, key.as_bytes())?;
                 frame(&mut hash, value.as_bytes())?;
             }
-            match anchor {
-                CorrelationAnchor::Session { start_micros, .. } => {
-                    hash.update([3]);
-                    hash.update(start_micros.to_be_bytes());
-                }
-                CorrelationAnchor::Evaluation { as_of_micros } => {
-                    hash.update([0]);
-                    hash.update(as_of_micros.to_be_bytes());
-                }
-                CorrelationAnchor::Bucket { start_micros } => {
-                    hash.update([1]);
-                    hash.update(start_micros.to_be_bytes());
-                }
-                CorrelationAnchor::Event {
-                    time_micros,
-                    event_id,
-                    detection,
-                } => {
-                    hash.update([2]);
-                    hash.update(time_micros.to_be_bytes());
-                    frame(&mut hash, event_id.as_bytes())?;
-                    frame(&mut hash, detection.as_bytes())?;
-                }
-            }
+            anchor.hash_identity(&mut hash)?;
         }
     }
     Ok(hash.finalize().into())
@@ -512,11 +597,14 @@ pub(crate) fn decode_row<'a>(
     profile: &HitProfile,
     scope: &'a HitScope,
 ) -> Result<Option<HitEnvelope<'a>>, AlertError> {
-    validate_schema(&batch.schema(), profile)?;
+    let nanos = scope.is_nanoseconds();
+    validate_schema_unit(&batch.schema(), profile, nanos)?;
+    let from = scope.emit_from_nanos.unwrap_or(scope.emit_from_micros);
+    let to = scope.emit_to_nanos.unwrap_or(scope.emit_to_micros);
     if row >= batch.num_rows() {
         return Err(AlertError::Bounds);
     }
-    let (identity, event_time_micros, filter_time) = match profile {
+    let (identity, ticks, filter_time) = match profile {
         HitProfile::Detection {
             event_id,
             timestamp: column,
@@ -524,7 +612,7 @@ pub(crate) fn decode_row<'a>(
             HitIdentity::Detection {
                 event_id: identity(batch, event_id, row, MAX_EVENT_ID_BYTES)?,
             },
-            timestamp(batch, column, row)?,
+            timestamp(batch, column, row, nanos)?,
             true,
         ),
         HitProfile::Correlation { groups, anchor } => {
@@ -543,18 +631,19 @@ pub(crate) fn decode_row<'a>(
             }
             let (anchor, time, filter) = match anchor {
                 HitAnchor::Evaluation => {
-                    let time = scope
-                        .emit_to_micros
-                        .checked_sub(1)
-                        .ok_or(AlertError::InvalidScope)?;
+                    let time = to.checked_sub(1).ok_or(AlertError::InvalidScope)?;
                     (
-                        CorrelationAnchor::Evaluation { as_of_micros: time },
+                        if nanos {
+                            CorrelationAnchor::EvaluationNanos { as_of_nanos: time }
+                        } else {
+                            CorrelationAnchor::Evaluation { as_of_micros: time }
+                        },
                         time,
                         false,
                     )
                 }
                 HitAnchor::Session { start, closed } => {
-                    let start_micros = timestamp(batch, start, row)?;
+                    let start_micros = timestamp(batch, start, row, nanos)?;
                     let closed_micros = array(batch, closed, row)?
                         .as_any()
                         .downcast_ref::<Int64Array>()
@@ -564,9 +653,16 @@ pub(crate) fn decode_row<'a>(
                         return Err(AlertError::InvalidScope);
                     }
                     (
-                        CorrelationAnchor::Session {
-                            start_micros,
-                            closed_micros,
+                        if nanos {
+                            CorrelationAnchor::SessionNanos {
+                                start_nanos: start_micros,
+                                closed_nanos: closed_micros,
+                            }
+                        } else {
+                            CorrelationAnchor::Session {
+                                start_micros,
+                                closed_micros,
+                            }
                         },
                         closed_micros,
                         true,
@@ -579,7 +675,11 @@ pub(crate) fn decode_row<'a>(
                         .ok_or(AlertError::FieldType)?
                         .value(row);
                     (
-                        CorrelationAnchor::Bucket { start_micros: time },
+                        if nanos {
+                            CorrelationAnchor::BucketNanos { start_nanos: time }
+                        } else {
+                            CorrelationAnchor::Bucket { start_micros: time }
+                        },
                         time,
                         false,
                     )
@@ -589,12 +689,22 @@ pub(crate) fn decode_row<'a>(
                     event_id,
                     detection,
                 } => {
-                    let time = timestamp(batch, column, row)?;
+                    let time = timestamp(batch, column, row, nanos)?;
+                    let event_id = identity(batch, event_id, row, MAX_EVENT_ID_BYTES)?;
+                    let detection = identity(batch, detection, row, MAX_DETECTION_NAME_BYTES)?;
                     (
-                        CorrelationAnchor::Event {
-                            time_micros: time,
-                            event_id: identity(batch, event_id, row, MAX_EVENT_ID_BYTES)?,
-                            detection: identity(batch, detection, row, MAX_DETECTION_NAME_BYTES)?,
+                        if nanos {
+                            CorrelationAnchor::EventNanos {
+                                time_nanos: time,
+                                event_id,
+                                detection,
+                            }
+                        } else {
+                            CorrelationAnchor::Event {
+                                time_micros: time,
+                                event_id,
+                                detection,
+                            }
                         },
                         time,
                         true,
@@ -611,15 +721,16 @@ pub(crate) fn decode_row<'a>(
             )
         }
     };
-    if filter_time && !(scope.emit_from_micros..scope.emit_to_micros).contains(&event_time_micros) {
+    if filter_time && !(from..to).contains(&ticks) {
         return Ok(None);
     }
     let key = alert_key(scope, &identity)?;
     Ok(Some(HitEnvelope {
-        version: 1,
+        version: if nanos { 2 } else { 1 },
         key,
         scope,
-        event_time_micros,
+        event_time_micros: if nanos { ticks.div_euclid(1000) } else { ticks },
+        event_time_nanos: nanos.then_some(ticks),
         identity,
     }))
 }
@@ -629,6 +740,7 @@ mod tests {
     use super::*;
     use arrow_array::{
         ArrayRef, FixedSizeBinaryArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+        TimestampNanosecondArray,
     };
     use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use std::{collections::HashMap, sync::Arc};
@@ -675,6 +787,45 @@ mod tests {
                 Arc::new(TimestampMicrosecondArray::from(vec![50]).with_timezone("UTC")),
             ],
         )?)
+    }
+    #[test]
+    fn nanosecond_scope_excludes_its_upper_bound_and_floors_before_epoch() -> Result<(), TestError>
+    {
+        let scope = HitScope::new_nanos(
+            "team-a".into(),
+            "rule-1".into(),
+            "revision-1".into(),
+            "snapshot".into(),
+            "run".into(),
+            -1,
+            0,
+        )?;
+        let profile = HitProfile::Detection {
+            event_id: "event_id".into(),
+            timestamp: "ts".into(),
+        };
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "event_id",
+                Arc::new(StringArray::from(vec!["before", "epoch"])) as ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(TimestampNanosecondArray::from(vec![-1, 0]).with_timezone("UTC"))
+                    as ArrayRef,
+            ),
+        ])?;
+        let hit = decode_row(&batch, 0, &profile, &scope)?.ok_or(TestError::Missing)?;
+        assert_eq!(
+            (hit.version, hit.event_time_micros, hit.event_time_nanos),
+            (2, -1, Some(-1))
+        );
+        assert!(decode_row(&batch, 1, &profile, &scope)?.is_none());
+        assert!(matches!(
+            decode_row(&detection()?, 0, &profile, &scope),
+            Err(AlertError::FieldType)
+        ));
+        Ok(())
     }
     #[test]
     fn ecspect_identity_decodes_with_a_bounded_utf8_byte_limit() -> Result<(), TestError> {
