@@ -19,6 +19,8 @@ mod pruning;
 #[derive(Debug, thiserror::Error)]
 enum TestError {
     #[error(transparent)]
+    Batch(#[from] rsigma_antalya_runner::batch::BatchError),
+    #[error(transparent)]
     Projection(#[from] rsigma_antalya_runner::source::ecspect::ProjectionError),
     #[error(transparent)]
     Source(#[from] SourceError),
@@ -493,3 +495,6 @@ fn event_scan_requires_origin_and_binds_dispatch_with_frozen_sources() -> Result
     );
     Ok(())
 }
+
+#[path = "sources/nanoseconds.rs"]
+mod nanoseconds;

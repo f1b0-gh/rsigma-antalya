@@ -331,7 +331,7 @@ struct Snapshot {
     id: i64,
 }
 
-/// Validate UUID and snapshot retention in a bounded Iceberg v2 REST document.
+/// Validate UUID and snapshot retention in a bounded Iceberg v2 or v3 REST document.
 /// Known duplicate fields are rejected by the typed deserializer. This does not
 /// verify object bytes, schema evolution or that the host configured the right route.
 pub fn validate_snapshot(
@@ -364,7 +364,7 @@ fn decode_metadata(bytes: &[u8]) -> Result<Metadata, CatalogError> {
     Ok(document.metadata)
 }
 fn check_metadata(metadata: &Metadata, uuid: uuid::Uuid) -> Result<(), CatalogError> {
-    if metadata.version != 2 || metadata.uuid.is_nil() || uuid.is_nil() {
+    if !matches!(metadata.version, 2 | 3) || metadata.uuid.is_nil() || uuid.is_nil() {
         return Err(CatalogError::Metadata);
     }
     if metadata.uuid != uuid {

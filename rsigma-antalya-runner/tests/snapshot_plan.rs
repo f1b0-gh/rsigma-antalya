@@ -344,3 +344,25 @@ fn session_history_survives_retained_plan_restore() -> Result<(), Error> {
     assert_eq!(saved["version"], 2);
     Ok(())
 }
+
+#[test]
+fn retained_nanosecond_plan_replays_the_same_tag_and_interval() -> Result<(), Error> {
+    let deployment = deployment("tenant-a")?;
+    let run = Uuid::from_u128(2);
+    let original = SnapshotPlan::new_for_route(
+        &deployment,
+        run,
+        ScanWindow::new_nanos(20_000, 30_000, 0)?,
+        "http://127.0.0.1:1/v1/namespaces/security/tables/events",
+        SnapshotInput::new("ice", "security.events", Uuid::from_u128(1), 42)?,
+    )?;
+    let bytes = original.encode()?;
+    let saved: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(saved["version"], 3);
+    assert_eq!(saved["from"], 20_000);
+    assert_eq!(saved["to"], 30_000);
+    let restored = SnapshotPlan::restore(&bytes, Sha256::digest(&bytes).into(), &deployment, run)?;
+    assert_eq!(original.tag(), restored.tag());
+    assert_eq!(original.encode()?, restored.encode()?);
+    Ok(())
+}

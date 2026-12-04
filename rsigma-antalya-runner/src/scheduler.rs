@@ -221,8 +221,37 @@ impl Schedule {
         }
         Ok(self.page(from, to, true))
     }
+    /// Determine due work on the deployment cadence with a signed nanosecond clock.
+    pub fn due_nanos(&self, committed: i64, observed_at: i64) -> Result<PlanPage, ScheduleError> {
+        let mut page = self.nanosecond_schedule()?.due(committed, observed_at)?;
+        page.nanos = true;
+        Ok(page)
+    }
+    /// Replay nanosecond observations on this deployment's original cadence.
+    pub fn backfill_nanos(
+        &self,
+        from: i64,
+        to: i64,
+        committed: i64,
+    ) -> Result<PlanPage, ScheduleError> {
+        let mut page = self.nanosecond_schedule()?.backfill(from, to, committed)?;
+        page.nanos = true;
+        Ok(page)
+    }
+    fn nanosecond_schedule(&self) -> Result<Self, ScheduleError> {
+        let scale = |t: i64| t.checked_mul(1000).ok_or(ScheduleError::Bounds);
+        Ok(Self {
+            origin: scale(self.origin)?,
+            cadence: scale(self.cadence)?,
+            lateness: scale(self.lateness)?,
+            history: scale(self.history)?,
+            session_history: self.session_history.map(scale).transpose()?,
+            page_limit: self.page_limit,
+        })
+    }
     fn page(&self, from: i64, to: i64, backfill: bool) -> PlanPage {
         PlanPage {
+            nanos: false,
             next_from: from,
             to,
             cadence: self.cadence,
@@ -237,6 +266,7 @@ impl Schedule {
 
 /// Constant-size planning state, independent of the length of the backlog.
 pub struct PlanPage {
+    nanos: bool,
     next_from: i64,
     to: i64,
     cadence: i64,
@@ -264,12 +294,15 @@ impl Iterator for PlanPage {
                 .next_from
                 .checked_add(self.cadence)
                 .ok_or(ScheduleError::Bounds)?;
-            let window = match self.session_history {
+            let mut window = match self.session_history {
                 Some(origin) => {
                     ScanWindow::with_session_history(self.next_from, end, self.history, origin)?
                 }
                 None => ScanWindow::new(self.next_from, end, self.history)?,
             };
+            if self.nanos {
+                window = window.into_nanos();
+            }
             self.next_from = end;
             self.remaining = self.remaining.checked_sub(1).ok_or(ScheduleError::Bounds)?;
             Ok(ScheduledInterval {

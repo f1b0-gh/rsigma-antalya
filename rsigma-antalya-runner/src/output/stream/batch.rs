@@ -28,9 +28,9 @@ impl BatchMatchRun {
             return Err(AlertError::FieldType.into());
         }
         for member in &self.members {
-            alerts::validate_schema(schema, &member.profile)?;
+            alerts::validate_schema_unit(schema, &member.profile, member.scope.is_nanoseconds())?;
             if let Some(metric) = member.metric {
-                validate_metric(schema, metric)?;
+                validate_metric(schema, metric, member.scope.is_nanoseconds())?;
                 Contributions::validate_schema(schema)?;
             }
             super::super::display::validate(schema, member.display.mode)?;
@@ -108,7 +108,7 @@ impl<'a> BatchOccurrenceCursor<'a> {
                 let id = run.occurrence_id(&hit.identity)?;
                 let aggregate = run
                     .metric
-                    .map(|metric| read_aggregate(batch, row, metric))
+                    .map(|metric| read_aggregate(batch, row, metric, run.scope.is_nanoseconds()))
                     .transpose()?;
                 let contributions = run
                     .metric

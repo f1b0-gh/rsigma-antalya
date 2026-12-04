@@ -128,6 +128,7 @@ fn compatible(a: &PreparedSelect, b: &PreparedSelect) -> bool {
         && sa.window == sb.window
         && sa.tenant == sb.tenant
         && a.evaluation_time_micros == b.evaluation_time_micros
+        && a.evaluation_time_nanos == b.evaluation_time_nanos
         && a.parameters == b.parameters
         && a.settings == b.settings
         && a.database == b.database

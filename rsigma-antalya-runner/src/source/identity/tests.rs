@@ -25,7 +25,7 @@ fn binds_the_reader_schema_tenant_and_complete_pin() -> Result<(), PlanningTestE
         ])
     };
     let endpoint = Endpoint::parse("http://test.example:8123/proxy/")?;
-    let source = |tenant: &str, extra_type: &str| {
+    let source = |tenant: &str, extra_type: &str, timestamp: &str| {
         SourceManifest::new(
             "events".into(),
             tenant.into(),
@@ -42,7 +42,7 @@ fn binds_the_reader_schema_tenant_and_complete_pin() -> Result<(), PlanningTestE
                 [
                     ("tenant", "String"),
                     ("event_id", "String"),
-                    ("ts", "DateTime64(6,'UTC')"),
+                    ("ts", timestamp),
                     ("E", "String"),
                     ("User", "String"),
                     ("Value", extra_type),
@@ -53,7 +53,11 @@ fn binds_the_reader_schema_tenant_and_complete_pin() -> Result<(), PlanningTestE
             )?],
         )
     };
-    let eligible = source("a", "Int64")?;
+    let micros = |tenant: &str, extra_type: &str| source(tenant, extra_type, "DateTime64(6,'UTC')");
+    let eligible = micros("a", "Int64")?;
+    let nanosecond = source("a", "Int64", "DateTime64(9,'UTC')")?;
+    assert!(candidate(&nanosecond).is_some());
+    assert_ne!(source_digest(&eligible)?, source_digest(&nanosecond)?);
     let original = pin()?;
     let catalog = make_catalog(original.clone(), url, "original")?;
     let proof = SnapshotIdentityProof {
@@ -75,8 +79,8 @@ fn binds_the_reader_schema_tenant_and_complete_pin() -> Result<(), PlanningTestE
         protection: Arc::new(FixtureFence(original.clone())),
     };
     assert!(proof.matches_source(&eligible, &endpoint, "reader", &catalog));
-    assert!(!proof.matches_manifest(&source("other", "Int64")?));
-    assert!(!proof.matches_manifest(&source("a", "Nullable(Int64)")?));
+    assert!(!proof.matches_manifest(&micros("other", "Int64")?));
+    assert!(!proof.matches_manifest(&micros("a", "Nullable(Int64)")?));
     assert!(!proof.matches_authority(&endpoint, "issuer"));
     assert!(!proof.matches_authority(
         &Endpoint::parse("http://test.example:8123/other/")?,
@@ -89,7 +93,7 @@ fn binds_the_reader_schema_tenant_and_complete_pin() -> Result<(), PlanningTestE
         "http://different/table",
         "original"
     )?));
-    assert!(candidate(&source("a", "Array(String)")?).is_none());
+    assert!(candidate(&micros("a", "Array(String)")?).is_none());
     check_proof_replay(eligible, Arc::new(proof))?;
     Ok(())
 }

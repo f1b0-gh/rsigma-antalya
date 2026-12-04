@@ -15,6 +15,30 @@ enum TestError {
 }
 
 #[test]
+fn v3_requires_the_original_table_and_a_retained_snapshot() -> Result<(), CatalogError> {
+    let table = uuid::Uuid::from_u128(42);
+    let response = |version| {
+        format!(
+            r#"{{"metadata":{{"format-version":{version},"table-uuid":"{table}","snapshots":[{{"snapshot-id":123}}]}}}}"#
+        )
+    };
+    let body = response(3);
+    validate_snapshot(body.as_bytes(), table, 123)?;
+    assert!(matches!(
+        validate_snapshot(body.as_bytes(), table, 124),
+        Err(CatalogError::SnapshotUnavailable)
+    ));
+    assert!(matches!(
+        validate_snapshot(body.as_bytes(), uuid::Uuid::from_u128(43), 123),
+        Err(CatalogError::TableChanged)
+    ));
+    for version in [1, 4] {
+        assert!(validate_snapshot(response(version).as_bytes(), table, 123).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn catalog_identity_snapshot_availability_and_ambiguity_are_checked() -> Result<(), CatalogError> {
     let id = uuid::Uuid::from_u128(1);
     let body = format!(

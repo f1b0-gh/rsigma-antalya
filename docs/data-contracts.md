@@ -15,6 +15,10 @@ cargo run --locked --manifest-path rsigma-data/Cargo.toml -- project \
   rsigma-data/examples/contract.json rsigma-data/examples/events.jsonl
 ```
 
+For correlation qualification, a physical `timestamp` column of type
+`DateTime64(9)` selects the nanosecond clock. Lower supported precisions use
+the microsecond clock.
+
 `qualify` writes a JSON report: exit 0 means compatible with the checked schema
 and backend conversion profile; exit 2 means incompatible; exit 1 means invalid
 input or a processing failure. `project` writes canonical JSON lines, preserving

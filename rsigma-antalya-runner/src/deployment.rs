@@ -539,11 +539,14 @@ impl Deployment {
         Ok(draft)
     }
     pub(crate) fn validate_window(&self, window: ScanWindow) -> Result<(), DeploymentError> {
-        let expected = self
-            .schedule
-            .backfill(window.from_micros(), window.to_micros(), window.to_micros())?
-            .next()
-            .ok_or(DeploymentError::Mismatch)??;
+        let from = window.from_ticks();
+        let to = window.to_ticks();
+        let mut page = if window.is_nanoseconds() {
+            self.schedule.backfill_nanos(from, to, to)?
+        } else {
+            self.schedule.backfill(from, to, to)?
+        };
+        let expected = page.next().ok_or(DeploymentError::Mismatch)??;
         if expected.window() != window {
             return Err(DeploymentError::Mismatch);
         }
@@ -636,6 +639,7 @@ impl Deployment {
         let mut draft = self.prepare_mode(source, interval, DistinctMode::Exact, None)?;
         if draft.source_id() != physical.source_id()
             || draft.evaluation_time_micros != physical.evaluation_time_micros()
+            || draft.evaluation_time_nanos != physical.evaluation_time_nanos()
         {
             return Err(DeploymentError::ConfirmationContext);
         }
@@ -672,6 +676,7 @@ impl Deployment {
         )?;
         if draft.source_id() != estimated.source_id()
             || draft.evaluation_time_micros != estimated.evaluation_time_micros()
+            || draft.evaluation_time_nanos != estimated.evaluation_time_nanos()
         {
             return Err(DeploymentError::ConfirmationContext);
         }

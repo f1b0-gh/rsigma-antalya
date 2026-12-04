@@ -50,6 +50,8 @@ struct Physical<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Window {
+    #[serde(default)]
+    unit: super::TimeUnit,
     from: i64,
     to: i64,
     history: i64,
@@ -237,10 +239,11 @@ impl SourceManifest {
             _ => return Err(SourceError::Manifest),
         }
         let w = saved.window;
-        let window = match w.session_history {
+        let mut window = match w.session_history {
             Some(origin) => ScanWindow::with_session_history(w.from, w.to, w.history, origin)?,
             None => ScanWindow::new(w.from, w.to, w.history)?,
         };
+        window.unit = w.unit;
         if window.scan_from != w.scan_from || window.as_of != w.as_of {
             return Err(SourceError::Manifest);
         }

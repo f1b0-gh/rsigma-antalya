@@ -129,6 +129,31 @@ fn command_reports_compatible_and_incompatible_schemas_with_distinct_exit_codes(
         let v: serde_json::Value = serde_json::from_slice(&o.stdout)?;
         assert_eq!(v["rules"][0]["compatible"], exit == 0);
     }
+    fs::write(
+        p.join("rules.yml"),
+        "title: x\nname: base\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: count\ncorrelation: {type: event_count, rules: [base], group-by: [E], timespan: 1s, condition: {gte: 2}}\n",
+    )?;
+    for (precision, exit) in [(6, 0), (9, 0), (8, 2)] {
+        fs::write(
+            p.join("schema.json"),
+            format!(
+                r#"{{"e":"String","timestamp":"DateTime64({precision}, 'UTC')","event_id":"String"}}"#
+            ),
+        )?;
+        let report = Command::new(env!("CARGO_BIN_EXE_rsigma-data"))
+            .arg("qualify")
+            .arg(p.join("contract.json"))
+            .arg(p.join("rules.yml"))
+            .arg(p.join("schema.json"))
+            .output()?;
+        assert_eq!(
+            report.status.code(),
+            Some(exit),
+            "{}",
+            String::from_utf8_lossy(&report.stdout)
+        );
+    }
+    fs::remove_dir_all(p)?;
     Ok(())
 }
 #[test]

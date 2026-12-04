@@ -121,6 +121,7 @@ impl BatchMatchRun {
             source_manifest: &self.source.manifest,
             window: self.source.window,
             evaluation_time_micros: self.source.window.as_of_micros(),
+            evaluation_time_nanos: self.source.window.as_of_nanos(),
             members: MemberDescriptors(&self.members),
         }
     }
@@ -138,6 +139,8 @@ pub struct BatchRunDescriptor<'a> {
     source_manifest: &'a serde_json::Value,
     window: ScanWindow,
     evaluation_time_micros: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evaluation_time_nanos: Option<i64>,
     members: MemberDescriptors<'a>,
 }
 struct MemberDescriptors<'a>(&'a [MatchRun]);

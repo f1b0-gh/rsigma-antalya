@@ -3698,10 +3698,10 @@ index 0000000000000000000000000000000000000000..132e482c89f0d3d1440fb94eb745ef96
 +pub const DISTINCT_ESTIMATE_WARNING: &str = "RSigma: estimated distinct cardinality (uniqCombined64(17)); thresholds and dependent correlations require full exact replay for confirmation";
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/clock.rs b/crates/rsigma-convert/src/backends/clickhouse/clock.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..41a893e077959ef7f02c25385de0c574d253539c
+index 0000000000000000000000000000000000000000..57f22bb5d34ce71ab051e2c837bf23b69cba7acf
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/clock.rs
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,246 @@
 +//! Scalar event-clock extraction matching the pinned RSigma/chrono reader.
 +use super::{ClickHouseBackend, CorrelationError, scalar, str_literal};
 +use crate::error::Result;
@@ -3744,6 +3744,42 @@ index 0000000000000000000000000000000000000000..41a893e077959ef7f02c25385de0c574
 +    format!(
 +        "if({supported}, CAST({field}, {target}), CAST(throwIf(NOT ({supported}), 'RSigma: timestamp requires DateTime or DateTime64 precision at most 6'), {target}))"
 +    )
++}
++
++fn nanos_type(ty: &str) -> bool {
++    ty.trim_start_matches("Nullable(")
++        .strip_prefix("DateTime64(")
++        .and_then(|scale| scale.split([',', ')']).next())
++        == Some("9")
++}
++
++pub(super) fn physical_nanos(value: &str, nullable: bool) -> String {
++    let actual = format!("toTypeName({value})");
++    let nullable_guard = if nullable {
++        format!(
++            " OR startsWith({actual}, 'Nullable(DateTime64(9,') OR {actual} = 'Nullable(DateTime64(9))'"
++        )
++    } else {
++        String::new()
++    };
++    let guard = format!(
++        "startsWith({actual}, 'DateTime64(9,') OR {actual} = 'DateTime64(9)'{nullable_guard}"
++    );
++    format!(
++        "arrayElement([{value}], 1 + throwIf(NOT ({guard}), 'RSigma: expected DateTime64 precision 9'))"
++    )
++}
++
++fn physical_seconds(value: &str, ty: &str, nullable: bool) -> String {
++    if nanos_type(ty) {
++        let ticks = format!("toUnixTimestamp64Nano({})", physical_nanos(value, nullable));
++        floor_div(&ticks, 1_000_000_000)
++    } else {
++        bounded_seconds(&format!(
++            "toUnixTimestamp64Micro({})",
++            physical_time(value, nullable)
++        ))
++    }
 +}
 +
 +fn bounded_seconds(micros: &str) -> String {
@@ -3793,17 +3829,16 @@ index 0000000000000000000000000000000000000000..41a893e077959ef7f02c25385de0c574
 +            literal.literal_select_fields = true;
 +            literal.state_value(field, source_alias)?
 +        };
-+        if !self.has_json_storage()
-+            && self
-+                .timestamp_schema
-+                .as_ref()
-+                .and_then(|schema| schema.get(field))
-+                .is_some_and(|ty| ty.trim_start_matches("Nullable(").starts_with("DateTime"))
++        if let Some(ty) = self
++            .timestamp_schema
++            .as_ref()
++            .and_then(|schema| schema.get(field))
++            .filter(|ty| {
++                !self.has_json_storage()
++                    && ty.trim_start_matches("Nullable(").starts_with("DateTime")
++            })
 +        {
-+            return Ok(bounded_seconds(&format!(
-+                "toUnixTimestamp64Micro({})",
-+                physical_time(&value, true)
-+            )));
++            return Ok(physical_seconds(&value, ty, true));
 +        }
 +        Ok(seconds(&scalar::dynamic(&value)))
 +    }
@@ -3915,12 +3950,12 @@ index 0000000000000000000000000000000000000000..41a893e077959ef7f02c25385de0c574
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/clock/flat.rs b/crates/rsigma-convert/src/backends/clickhouse/clock/flat.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..fd7fce0dd2481391e6d2526d983fa9deb753741a
+index 0000000000000000000000000000000000000000..509e28dcb439f30876d55de593410b1d6cec9370
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/clock/flat.rs
-@@ -0,0 +1,275 @@
+@@ -0,0 +1,272 @@
 +//! Exact-key-first timestamp reads from retained flat scalar/array columns.
-+use super::{ClickHouseBackend, CorrelationError, bounded_seconds, physical_time, scalar, seconds};
++use super::{ClickHouseBackend, CorrelationError, physical_seconds, scalar, seconds};
 +use crate::error::Result;
 +use rsigma_parser::fieldpath::{first_unescaped, unescape_brackets};
 +use std::collections::{BTreeMap, BTreeSet};
@@ -3989,11 +4024,8 @@ index 0000000000000000000000000000000000000000..fd7fce0dd2481391e6d2526d983fa9de
 +        if inner.starts_with("DateTime") {
 +            let mut validation = backend.clone();
 +            validation.timestamp_field = field.into();
-+            validation.validate_correlation_timestamp([(field, inner)])?;
-+            return Ok(bounded_seconds(&format!(
-+                "toUnixTimestamp64Micro({})",
-+                physical_time(value, true)
-+            )));
++            validation.validate_clock_candidate([(field, inner)])?;
++            return Ok(physical_seconds(value, inner, true));
 +        }
 +        return Ok(seconds(&scalar::dynamic(value)));
 +    };
@@ -4196,10 +4228,10 @@ index 0000000000000000000000000000000000000000..fd7fce0dd2481391e6d2526d983fa9de
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/clock/policy.rs b/crates/rsigma-convert/src/backends/clickhouse/clock/policy.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..48fbe9aba5ada04ef5f8d17e00344ee112386892
+index 0000000000000000000000000000000000000000..176c5d0f4743c35e72eb530410d2809baafa1d0b
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/clock/policy.rs
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,335 @@
 +//! Collection-wide timestamp priority and reproducible missing-clock policies.
 +use super::{ClickHouseBackend, END_SECONDS, MIN_SECONDS, bind, floor_div, physical_time};
 +use crate::backends::clickhouse::{CorrelationError, quote_ident, quote_literal_ident};
@@ -4439,7 +4471,7 @@ index 0000000000000000000000000000000000000000..48fbe9aba5ada04ef5f8d17e00344ee1
 +                if ty.starts_with("DateTime") {
 +                    let mut backend = self.clone();
 +                    backend.timestamp_field = field.clone();
-+                    backend.validate_correlation_timestamp([(field.as_str(), ty)])?;
++                    backend.validate_clock_candidate([(field.as_str(), ty)])?;
 +                }
 +            }
 +        }
@@ -4485,9 +4517,19 @@ index 0000000000000000000000000000000000000000..48fbe9aba5ada04ef5f8d17e00344ee1
 +            candidates.push("CAST(NULL,'Nullable(Int64)')".into());
 +            format!("coalesce({})", candidates.join(","))
 +        };
-+        let micros = match clock.fallback() {
++        let seconds = match clock.fallback() {
 +            TimestampFallback::Skip => return Ok(preferred),
-+            TimestampFallback::Evaluation => format!("toInt64({})", self.evaluation_time_expr()),
++            TimestampFallback::Evaluation => {
++                let cutoff = self.evaluation_time_expr();
++                floor_div(
++                    &format!("toInt64({cutoff})"),
++                    if self.as_of_unix_nanos.is_some() {
++                        1_000_000_000
++                    } else {
++                        1_000_000
++                    },
++                )
++            }
 +            TimestampFallback::Recorded(field) => {
 +                let prefix = source_alias
 +                    .map(quote_ident)
@@ -4495,10 +4537,27 @@ index 0000000000000000000000000000000000000000..48fbe9aba5ada04ef5f8d17e00344ee1
 +                    .map(|s| format!("{s}."))
 +                    .unwrap_or_default();
 +                let column = format!("{prefix}{}", quote_literal_ident(field)?);
-+                format!("toUnixTimestamp64Micro({})", physical_time(&column, false))
++                if self
++                    .timestamp_schema
++                    .as_ref()
++                    .and_then(|schema| schema.get(field))
++                    .is_some_and(|ty| super::nanos_type(ty))
++                {
++                    floor_div(
++                        &format!(
++                            "toUnixTimestamp64Nano({})",
++                            super::physical_nanos(&column, false)
++                        ),
++                        1_000_000_000,
++                    )
++                } else {
++                    floor_div(
++                        &format!("toUnixTimestamp64Micro({})", physical_time(&column, false)),
++                        1_000_000,
++                    )
++                }
 +            }
 +        };
-+        let seconds = floor_div(&micros, 1_000_000);
 +        let inputs = format!("tuple({preferred},{seconds})");
 +        let preferred = "tupleElement(__clock_inputs,1)";
 +        let fallback = "tupleElement(__clock_inputs,2)";
@@ -4510,10 +4569,10 @@ index 0000000000000000000000000000000000000000..48fbe9aba5ada04ef5f8d17e00344ee1
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d36e280b0
+index 0000000000000000000000000000000000000000..4e54a001d5db140fe0f6715611a5843655174c90
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
-@@ -0,0 +1,1713 @@
+@@ -0,0 +1,1755 @@
 +//! Correlation rules for the ClickHouse backend.
 +//!
 +//! The query shapes follow the PostgreSQL backend (same window methods,
@@ -4645,9 +4704,9 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +        "session timespan splitting is unsupported by this SQL strategy; allow_approximate_session=true explicitly opts into dropping oversized sessions"
 +    )]
 +    SessionCapUnsupported,
-+    #[error("correlation duration {seconds}s overflows microsecond scaling")]
++    #[error("correlation duration {seconds}s overflows the selected clock scale")]
 +    DurationOverflow { seconds: u64 },
-+    #[error("correlation duration {seconds}s exceeds the signed microsecond range")]
++    #[error("correlation duration {seconds}s exceeds the signed clock range")]
 +    DurationRange {
 +        seconds: u64,
 +        #[source]
@@ -4656,7 +4715,7 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +    #[error("correlation timestamp field {field} is missing from source metadata")]
 +    MissingTimestamp { field: String },
 +    #[error(
-+        "correlation timestamp field {field} has unsupported type {actual}; use DateTime or DateTime64 precision at most 6"
++        "correlation timestamp field {field} has unsupported type {actual}; use a DateTime precision supported by the evaluation clock"
 +    )]
 +    TimestampType { field: String, actual: String },
 +    #[error("{kind:?} correlation requires condition.field")]
@@ -4671,6 +4730,7 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +/// The parts of a correlation query that depend on the rule, shared by the
 +/// window strategies.
 +struct Ctx {
++    scale: super::TimeScale,
 +    chained: bool,
 +    session_history_start: Option<i64>,
 +    ts: String,
@@ -4685,14 +4745,15 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +/// A bounded aggregate state plus complete-row count prevents silent truncation.
 +/// The same event may match distinct detections; duplicate detection/event pairs
 +/// cannot represent distinct logical input occurrences in this evidence profile.
-+fn contribution_select(limit: Option<u32>) -> String {
++fn contribution_select(limit: Option<u32>, scale: super::TimeScale) -> String {
++    let to_ticks = scale.read;
 +    let Some(limit) = limit else {
 +        return String::new();
 +    };
 +    // validate_options already established 1..=16384 before constructing Ctx.
 +    let captured = limit + 1;
 +    let entries = format!(
-+        "groupArray({captured})((rule_name, assumeNotNull(__rsigma_event_id), toUnixTimestamp64Micro(__rsigma_timestamp)))"
++        "groupArray({captured})((rule_name, assumeNotNull(__rsigma_event_id), {to_ticks}(__rsigma_timestamp)))"
 +    );
 +    format!(
 +        ", if(throwIf(count() > {limit} OR countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR length(rule_name) NOT BETWEEN 1 AND 256) > 0 OR length(arrayDistinct(arrayMap(x -> (x.1, x.2), {entries}))) != length({entries}), 'RSigma: invalid contribution identities or contribution limit exceeded') = 0, CAST(arraySort({entries}) AS Array(Tuple(detection String, event_id String, timestamp Int64))), []) AS __rsigma_contributions"
@@ -4750,8 +4811,9 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +    }
 +
 +    fn recent(&self) -> String {
++        let to_ticks = self.scale.read;
 +        format!(
-+            "toInt128(toUnixTimestamp64Micro({ts})) >= toInt128({as_of}) - {window} AND toUnixTimestamp64Micro({ts}) <= {as_of}",
++            "toInt128({to_ticks}({ts})) >= toInt128({as_of}) - {window} AND {to_ticks}({ts}) <= {as_of}",
 +            ts = self.ts,
 +            as_of = self.as_of,
 +            window = self.window_micros
@@ -4759,10 +4821,11 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +    }
 +
 +    fn bucket(&self) -> String {
++        let to_ticks = self.scale.read;
 +        // Signed microsecond bucket identity avoids DateTime's pre-epoch clamp.
 +        // Widen before modulo/subtraction and reject an out-of-range result.
 +        format!(
-+            "accurateCast(toInt128(toUnixTimestamp64Micro({ts})) - positiveModulo(toInt128(toUnixTimestamp64Micro({ts})), toInt128({window})), 'Int64')",
++            "accurateCast(toInt128({to_ticks}({ts})) - positiveModulo(toInt128({to_ticks}({ts})), toInt128({window})), 'Int64')",
 +            ts = self.ts,
 +            window = self.window_micros
 +        )
@@ -4853,17 +4916,20 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +        if rule.timespan.seconds == 0 {
 +            return Err(CorrelationError::ZeroDuration.into());
 +        }
-+        let micros = rule.timespan.seconds.checked_mul(1_000_000).ok_or(
-+            CorrelationError::DurationOverflow {
++        let micros = rule
++            .timespan
++            .seconds
++            .checked_mul(self.time_scale().per_second)
++            .ok_or(CorrelationError::DurationOverflow {
 +                seconds: rule.timespan.seconds,
-+            },
-+        )?;
++            })?;
 +        let window_micros =
 +            i64::try_from(micros).map_err(|source| CorrelationError::DurationRange {
 +                seconds: rule.timespan.seconds,
 +                source,
 +            })?;
 +        let ctx = Ctx {
++            scale: self.time_scale(),
 +            chained: input.is_some(),
 +            session_history_start: self.session_history_start,
 +            contributions: if input.is_some() {
@@ -4873,7 +4939,7 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +                    self.value_fields(rule)?.len(),
 +                )
 +            } else {
-+                contribution_select(self.correlation_evidence_limit)
++                contribution_select(self.correlation_evidence_limit, self.time_scale())
 +            },
 +            ts: "__rsigma_timestamp".into(),
 +            window_secs: rule.timespan.seconds,
@@ -5186,15 +5252,28 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +            .collect()
 +    }
 +
-+    /// Validate the timestamp column in metadata from the authorized source.
-+    /// The execution host calls this in addition to the scalar/array profile.
-+    ///
-+    /// # Errors
-+    /// Returns a typed missing-column or unsupported-timestamp error. Nullable
-+    /// timestamps and precision above microseconds are outside this profile.
++    /// Validate the physical event clock against the selected query clock.
++    /// A nanosecond plan requires a non-nullable DateTime64(9) event column.
 +    pub fn validate_correlation_timestamp<'a>(
 +        &self,
 +        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
++    ) -> Result<()> {
++        self.validate_timestamp_precision(columns, self.as_of_unix_nanos.is_some())
++    }
++
++    /// Check a typed fallback or priority candidate. These columns are read
++    /// into whole seconds and may be coarser than the physical event clock.
++    pub fn validate_clock_candidate<'a>(
++        &self,
++        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
++    ) -> Result<()> {
++        self.validate_timestamp_precision(columns, false)
++    }
++
++    fn validate_timestamp_precision<'a>(
++        &self,
++        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
++        require_nanos: bool,
 +    ) -> Result<()> {
 +        let (_, actual) = columns
 +            .into_iter()
@@ -5202,13 +5281,16 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +            .ok_or_else(|| CorrelationError::MissingTimestamp {
 +                field: self.timestamp_field.clone(),
 +            })?;
-+        let supported = actual == "DateTime"
++        let scale = actual
++            .strip_prefix("DateTime64(")
++            .and_then(|s| s.strip_suffix(')'))
++            .and_then(|s| s.split(',').next())
++            .and_then(|p| p.parse::<u8>().ok());
++        let micros = actual == "DateTime"
 +            || actual.starts_with("DateTime(")
-+            || actual
-+                .strip_prefix("DateTime64(")
-+                .and_then(|s| s.strip_suffix(')'))
-+                .and_then(|s| s.split(',').next())
-+                .is_some_and(|scale| scale.parse::<u8>().is_ok_and(|scale| scale <= 6));
++            || scale.is_some_and(|p| p <= 6);
++        let supported =
++            (scale == Some(9) && self.as_of_unix_nanos.is_some()) || (!require_nanos && micros);
 +        if !supported {
 +            return Err(CorrelationError::TimestampType {
 +                field: self.timestamp_field.clone(),
@@ -5221,7 +5303,14 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +
 +    fn correlation_timestamp(&self) -> Result<String> {
 +        if self.timestamp_clock.is_some() && self.timestamp_clock_column.is_none() {
-+            return Ok("fromUnixTimestamp64Micro(assumeNotNull(__rsigma_clock_seconds) * toInt64(1000000))".into());
++            let scale = self.time_scale();
++            if self.as_of_unix_nanos.is_none() {
++                return Ok("fromUnixTimestamp64Micro(assumeNotNull(__rsigma_clock_seconds) * toInt64(1000000))".into());
++            }
++            return Ok(format!(
++                "{}(accurateCast(toInt128(assumeNotNull(__rsigma_clock_seconds)) * {}, 'Int64'))",
++                scale.write, scale.per_second
++            ));
 +        }
 +        let field = format!(
 +            "__rsigma_source.{}",
@@ -5230,6 +5319,9 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +                None => self.timestamp_expr()?,
 +            }
 +        );
++        if self.as_of_unix_nanos.is_some() {
++            return Ok(super::clock::physical_nanos(&field, false));
++        }
 +        Ok(super::clock::physical_time(&field, false))
 +    }
 +
@@ -5270,6 +5362,7 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +        display: bool,
 +        native_distinct_value: Option<&str>,
 +    ) -> Result<String> {
++        let to_ticks = self.time_scale().read;
 +        let fields = self.value_fields(rule)?;
 +        // ARRAY JOIN of one element establishes one admitted String per source
 +        // row. Repeating the full numeric parser for each projected key causes
@@ -5378,12 +5471,12 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +                } else {
 +                    String::new()
 +                };
-+                columns.push(format!("[(assumeNotNull(__rsigma_event_id),toUnixTimestamp64Micro(__rsigma_timestamp),tuple({values}){body})] AS __chain_origins"));
++                columns.push(format!("[(assumeNotNull(__rsigma_event_id),{to_ticks}(__rsigma_timestamp),tuple({values}){body})] AS __chain_origins"));
 +            }
 +            if evidence {
 +                // A detection referenced by its ID in one branch and name in
 +                // another still has one evidence identity across the graph.
-+                columns.push(format!("[({},assumeNotNull(__rsigma_event_id),toUnixTimestamp64Micro(__rsigma_timestamp))] AS __chain_evidence", str_literal(canonical)));
++                columns.push(format!("[({},assumeNotNull(__rsigma_event_id),{to_ticks}(__rsigma_timestamp))] AS __chain_evidence", str_literal(canonical)));
 +            }
 +            columns.push(format!("{} AS rule_name", str_literal(tag)));
 +            sql.push_str("SELECT * FROM (SELECT ");
@@ -5397,7 +5490,7 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +                ));
 +            }
 +            sql.push(')');
-+            sql.push_str(" WHERE toUnixTimestamp64Micro(__rsigma_timestamp) <= ");
++            sql.push_str(&format!(" WHERE {to_ticks}(__rsigma_timestamp) <= "));
 +            sql.push_str(&self.evaluation_time_expr());
 +            if self.timestamp_clock.is_some() && self.timestamp_clock_column.is_none() {
 +                sql.push_str(" AND isNotNull(__rsigma_clock_seconds)");
@@ -5746,6 +5839,8 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +/// timestamps before folding; original rows are joined back to retain every hit.
 +/// The boundary vector can grow quadratically while folding, hence the cap.
 +fn exact_session_ctes(ctx: &Ctx, src: &str, gap_secs: u64, guard: Option<&SessionInput>) -> String {
++    let to_ticks = ctx.scale.read;
++    let per_second = ctx.scale.per_second;
 +    let groups = ctx.group_exprs.join(", ");
 +    let prefix = if groups.is_empty() {
 +        String::new()
@@ -5776,12 +5871,12 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +        // Aggregate validity per timestamp before the bounded fold. All hits
 +        // at one instant share a state epoch, independent of their value type.
 +        let times = format!(
-+            "SELECT {prefix}arraySort(groupArray(4097)((toUnixTimestamp64Micro({ts}), __rsigma_tick_valid))) AS __rsigma_times FROM (SELECT {prefix}{ts}, max(__rsigma_session_valid) AS __rsigma_tick_valid FROM __rsigma_session_inputs GROUP BY {prefix}{ts}){gb}",
++            "SELECT {prefix}arraySort(groupArray(4097)(({to_ticks}({ts}), __rsigma_tick_valid))) AS __rsigma_times FROM (SELECT {prefix}{ts}, max(__rsigma_session_valid) AS __rsigma_tick_valid FROM __rsigma_session_inputs GROUP BY {prefix}{ts}){gb}",
 +            ts = ctx.ts,
 +            gb = group_by_clause(&ctx.group_exprs),
 +        );
 +        let reset = format!(
-+            "a.4 AND (toInt128(t.1) - toInt128(a.1) > toInt128({gap_secs}) * 1000000 OR toInt128(t.1) - toInt128(a.2) > {})",
++            "a.4 AND (toInt128(t.1) - toInt128(a.1) > toInt128({gap_secs}) * {per_second} OR toInt128(t.1) - toInt128(a.2) > {})",
 +            ctx.window_micros,
 +        );
 +        // (last retained hit, first retained hit, epoch starts, has state).
@@ -5792,13 +5887,13 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +        (inputs, times, "__rsigma_times[1].1", fold)
 +    } else {
 +        let reset = format!(
-+            "empty(a.3) OR toInt128(t) - toInt128(a.1) > toInt128({gap_secs}) * 1000000 OR toInt128(t) - toInt128(a.2) > {}",
++            "empty(a.3) OR toInt128(t) - toInt128(a.1) > toInt128({gap_secs}) * {per_second} OR toInt128(t) - toInt128(a.2) > {}",
 +            ctx.window_micros,
 +        );
 +        (
 +            format!("SELECT * FROM {src}"),
 +            format!(
-+                "SELECT {prefix}arraySort(groupUniqArray(4097)(toUnixTimestamp64Micro({ts}))) AS __rsigma_times FROM __rsigma_session_inputs{gb}",
++                "SELECT {prefix}arraySort(groupUniqArray(4097)({to_ticks}({ts}))) AS __rsigma_times FROM __rsigma_session_inputs{gb}",
 +                ts = ctx.ts,
 +                gb = group_by_clause(&ctx.group_exprs)
 +            ),
@@ -5808,12 +5903,12 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +            ),
 +        )
 +    };
-+    let history_guard = ctx.session_history_start.map(|origin| format!(" + throwIf(notEmpty(__rsigma_times) AND toInt128({first_time}) <= toInt128({origin}) + toInt128({gap_secs}) * 1000000, 'RSigma: incomplete session history; initial quiet gap required')")).unwrap_or_default();
++    let history_guard = ctx.session_history_start.map(|origin| format!(" + throwIf(notEmpty(__rsigma_times) AND toInt128({first_time}) <= toInt128({origin}) + toInt128({gap_secs}) * {per_second}, 'RSigma: incomplete session history; initial quiet gap required')")).unwrap_or_default();
 +    format!(
 +        "__rsigma_session_inputs AS ({inputs}), \
 +         __rsigma_session_times AS ({times}), \
 +         __rsigma_session_boundaries AS (SELECT {prefix}if(throwIf(length(__rsigma_times) > 4096, 'RSigma: session timestamp limit exceeded'){history_guard} = 0, {fold}, CAST([] AS Array(Int64))) AS __rsigma_starts FROM __rsigma_session_times), \
-+         sessions AS (SELECT s.*, arrayCount(t -> t <= toUnixTimestamp64Micro(s.{ts}), b.__rsigma_starts) AS session_id FROM __rsigma_session_inputs AS s {join})",
++         sessions AS (SELECT s.*, arrayCount(t -> t <= {to_ticks}(s.{ts}), b.__rsigma_starts) AS session_id FROM __rsigma_session_inputs AS s {join})",
 +        ts = ctx.ts,
 +    )
 +}
@@ -5865,7 +5960,7 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +    let group_columns = groups.join(", ");
 +    let entries = format!(
 +        "groupArrayIf(16385)({}, __rsigma_session_valid)",
-+        numeric_entry(ctx.chained)
++        numeric_entry(ctx.chained, ctx.scale)
 +    );
 +    let ambiguity = numeric_ambiguity(rule, ctx.chained);
 +    let values = numeric_values(rule, ctx.chained);
@@ -5892,11 +5987,16 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +
 +/// Chain occurrences include the evaluator dispatch wave and route. A physical
 +/// event can emit distinct child metrics without losing their relative order.
-+fn numeric_entry(chained: bool) -> &'static str {
++fn numeric_entry(chained: bool, scale: super::TimeScale) -> String {
++    let to_ticks = scale.read;
 +    if chained {
-+        "(toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, assumeNotNull(__rsigma_number), __chain_wave, __chain_order, __chain_occurrence, __chain_projection)"
++        format!(
++            "({to_ticks}(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, assumeNotNull(__rsigma_number), __chain_wave, __chain_order, __chain_occurrence, __chain_projection)"
++        )
 +    } else {
-+        "(toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, assumeNotNull(__rsigma_number))"
++        format!(
++            "({to_ticks}(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, assumeNotNull(__rsigma_number))"
++        )
 +    }
 +}
 +
@@ -5999,7 +6099,7 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +    let number = super::numeric::parse_float("__rsigma_value_0");
 +    let entries = format!(
 +        "groupArrayIf({}, isNotNull(__rsigma_number))",
-+        numeric_entry(ctx.chained)
++        numeric_entry(ctx.chained, ctx.scale)
 +    );
 +    let ambiguity = numeric_ambiguity(rule, ctx.chained);
 +    let values = numeric_values(rule, ctx.chained);
@@ -6046,11 +6146,13 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +
 +/// `marked` flags the first event of each session; `sessions` numbers them.
 +fn session_ctes(ctx: &Ctx, src: &str, gap_secs: u64) -> String {
++    let to_ticks = ctx.scale.read;
++    let per_second = ctx.scale.per_second;
 +    let ts = &ctx.ts;
 +    let partition = ctx.partition();
 +    format!(
 +        "marked AS (SELECT *, \
-+         if(row_number() OVER w = 1 OR toInt128(toUnixTimestamp64Micro({ts})) - toInt128(toUnixTimestamp64Micro(lagInFrame({ts}) OVER w)) > toInt128({gap_secs}) * 1000000, 1, 0) \
++         if(row_number() OVER w = 1 OR toInt128({to_ticks}({ts})) - toInt128({to_ticks}(lagInFrame({ts}) OVER w)) > toInt128({gap_secs}) * {per_second}, 1, 0) \
 +         AS is_new_session FROM {src} \
 +         WINDOW w AS ({partition}ORDER BY {ts} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)), \
 +         sessions AS (SELECT *, sum(is_new_session) OVER \
@@ -6060,8 +6162,9 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +}
 +
 +fn session_cap(ctx: &Ctx) -> String {
++    let to_ticks = ctx.scale.read;
 +    format!(
-+        " AND toInt128(toUnixTimestamp64Micro(max({ts}))) - toInt128(toUnixTimestamp64Micro(min({ts}))) <= {}",
++        " AND toInt128({to_ticks}(max({ts}))) - toInt128({to_ticks}(min({ts}))) <= {}",
 +        ctx.window_micros,
 +        ts = ctx.ts
 +    )
@@ -6119,6 +6222,7 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +    cond: &CorrelationCondition,
 +    has_identity: bool,
 +) -> Result<String> {
++    let to_ticks = ctx.scale.read;
 +    let filter = threshold(cond, "correlation_event_count")?;
 +    let mut peer_keys = ctx.group_exprs.clone();
 +    if has_identity {
@@ -6153,7 +6257,7 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +    // each row's entire trailing frame into an array.
 +    Ok(format!(
 +        "{source}, __rsigma_checked AS (SELECT *, count() OVER (PARTITION BY {peers}) AS __rsigma_peers FROM combined_events), \
-+         __rsigma_prefixes AS (SELECT *, toUInt8(1) AS __rsigma_key, toUnixTimestamp64Micro({ts}) AS __rsigma_time, \
++         __rsigma_prefixes AS (SELECT *, toUInt8(1) AS __rsigma_key, {to_ticks}({ts}) AS __rsigma_time, \
 +         {cutoff} AS __rsigma_cutoff, \
 +         if({guard} = 0, count() OVER ({partition}ORDER BY {ts}, __rsigma_event_id, rule_name ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), toUInt64(0)) AS __rsigma_prefix \
 +         FROM __rsigma_checked), __rsigma_history AS (SELECT {groups}__rsigma_time, toUInt8(1) AS __rsigma_key, max(__rsigma_prefix) AS __rsigma_before \
@@ -6165,10 +6269,7 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +        source = source.trim_end(),
 +        peers = peer_keys.join(", "),
 +        ts = ctx.ts,
-+        cutoff = sliding_cutoff(
-+            &format!("toUnixTimestamp64Micro({})", ctx.ts),
-+            ctx.window_micros
-+        ),
++        cutoff = sliding_cutoff(&format!("{to_ticks}({})", ctx.ts), ctx.window_micros),
 +        partition = ctx.partition(),
 +        group_select = ctx.group_select(),
 +    ))
@@ -6229,10 +6330,10 @@ index 0000000000000000000000000000000000000000..d0991be670ad573ba9d652592978f07d
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..822ab8bcd06a54364a784da2a423e9a3fa004c0d
+index 0000000000000000000000000000000000000000..d50e7cf2ef406319bee33556a81386ac96fb78d3
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
-@@ -0,0 +1,614 @@
+@@ -0,0 +1,630 @@
 +//! Bounded, deterministic count-alert replay for correlation dependencies.
 +//! Final root aggregates still use the ordinary ClickHouse window strategies.
 +use std::collections::{HashMap, HashSet};
@@ -6316,7 +6417,9 @@ index 0000000000000000000000000000000000000000..822ab8bcd06a54364a784da2a423e9a3
 +            }
 +            return self.convert_correlation(rule, format, state, warnings);
 +        }
-+        if self.as_of_unix_micros.is_none() || self.event_id_field.is_none() {
++        if (self.as_of_unix_micros.is_none() && self.as_of_unix_nanos.is_none())
++            || self.event_id_field.is_none()
++        {
 +            return Err(unsupported(
 +                "fixed evaluation time and event_id_field are required",
 +            ));
@@ -6375,7 +6478,7 @@ index 0000000000000000000000000000000000000000..822ab8bcd06a54364a784da2a423e9a3
 +            }
 +        }
 +        let rule = &normalized;
-+        validate_rule(rule)?;
++        validate_rule(rule, self.time_scale())?;
 +        let mut builder = Builder {
 +            backend: self,
 +            sources,
@@ -6445,19 +6548,19 @@ index 0000000000000000000000000000000000000000..822ab8bcd06a54364a784da2a423e9a3
 +    })
 +}
 +
-+fn validate_rule(rule: &CorrelationRule) -> Result<()> {
++fn validate_rule(rule: &CorrelationRule, scale: super::super::TimeScale) -> Result<()> {
 +    super::validate_group_labels(rule)?;
 +    super::chain_runtime::Runtime::parse(&rule.custom_attributes)?;
 +    if rule.timespan.seconds == 0 {
 +        return Err(CorrelationError::ZeroDuration.into());
 +    }
-+    micros(rule.timespan.seconds)?;
++    duration_ticks(rule.timespan.seconds, scale)?;
 +    Ok(())
 +}
 +
-+fn micros(seconds: u64) -> Result<i64> {
++fn duration_ticks(seconds: u64, scale: super::super::TimeScale) -> Result<i64> {
 +    let value = seconds
-+        .checked_mul(1_000_000)
++        .checked_mul(scale.per_second)
 +        .ok_or(CorrelationError::DurationOverflow { seconds })?;
 +    i64::try_from(value)
 +        .map_err(|source| CorrelationError::DurationRange { seconds, source }.into())
@@ -6477,6 +6580,7 @@ index 0000000000000000000000000000000000000000..822ab8bcd06a54364a784da2a423e9a3
 +
 +impl Builder<'_, '_> {
 +    fn input(&mut self, owner: &CorrelationRule, depth: usize) -> Result<String> {
++        let from_ticks = self.backend.time_scale().write;
 +        if owner.rules.is_empty() {
 +            return Err(CorrelationError::EmptyReferences.into());
 +        }
@@ -6711,7 +6815,13 @@ index 0000000000000000000000000000000000000000..822ab8bcd06a54364a784da2a423e9a3
 +                    normalized
 +                } else {
 +                    let value_count = self.backend.value_fields(owner)?.len();
-+                    let entries = guarded_entries(&normalized, &groups, value_count, &self.payload);
++                    let entries = guarded_entries(
++                        &normalized,
++                        &groups,
++                        value_count,
++                        &self.payload,
++                        self.backend.time_scale(),
++                    );
 +                    let values = (0..value_count)
 +                        .map(|i| format!(", __chain_hit.{} AS __rsigma_value_{i}", i + 3))
 +                        .collect::<String>();
@@ -6729,7 +6839,7 @@ index 0000000000000000000000000000000000000000..822ab8bcd06a54364a784da2a423e9a3
 +                        String::new()
 +                    };
 +                    format!(
-+                        "SELECT {prefix}fromUnixTimestamp64Micro(__chain_hit.1) AS __rsigma_timestamp, CAST(__chain_hit.2 AS Nullable(String)) AS __rsigma_event_id{values}{origins}{evidence} FROM ({entries}) ARRAY JOIN __chain_entries AS __chain_hit"
++                        "SELECT {prefix}{from_ticks}(__chain_hit.1) AS __rsigma_timestamp, CAST(__chain_hit.2 AS Nullable(String)) AS __rsigma_event_id{values}{origins}{evidence} FROM ({entries}) ARRAY JOIN __chain_entries AS __chain_hit"
 +                    )
 +                };
 +                let source = format!(
@@ -6772,7 +6882,7 @@ index 0000000000000000000000000000000000000000..822ab8bcd06a54364a784da2a423e9a3
 +        self.active.insert(index);
 +        let (rule, temporal_references) =
 +            resolve_references(&self.correlations[index], self.reference_catalog)?;
-+        validate_rule(&rule)?;
++        validate_rule(&rule, self.backend.time_scale())?;
 +        let input = self.input(&rule, depth)?;
 +        let groups = group_columns(&rule);
 +        let query = super::chain_replay::replay(
@@ -6820,7 +6930,14 @@ index 0000000000000000000000000000000000000000..822ab8bcd06a54364a784da2a423e9a3
 +
 +/// Bound retained state before sorting and reject ambiguous replay identities.
 +/// A fixed as_of filter has already been applied by detection normalization.
-+fn guarded_entries(input: &str, groups: &[String], value_count: usize, payload: &Layout) -> String {
++fn guarded_entries(
++    input: &str,
++    groups: &[String],
++    value_count: usize,
++    payload: &Layout,
++    scale: super::super::TimeScale,
++) -> String {
++    let to_ticks = scale.read;
 +    let values = (0..value_count)
 +        .map(|i| format!(", __rsigma_value_{i}"))
 +        .collect::<String>();
@@ -6838,7 +6955,7 @@ index 0000000000000000000000000000000000000000..822ab8bcd06a54364a784da2a423e9a3
 +        ""
 +    };
 +    let entries = format!(
-+        "groupArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''){values}{origins}{evidence}))"
++        "groupArray(4097)(({to_ticks}(__rsigma_timestamp), ifNull(__rsigma_event_id, ''){values}{origins}{evidence}))"
 +    );
 +    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024) > 0";
 +    format!(
@@ -6849,10 +6966,10 @@ index 0000000000000000000000000000000000000000..822ab8bcd06a54364a784da2a423e9a3
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_count.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_count.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..ec2d3f9093d0b433ad3c3cd0645a12e2779d007a
+index 0000000000000000000000000000000000000000..eab35696be1853adf725449ea21f06d2911e370f
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_count.rs
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,67 @@
 +//! Direct sliding counts without copying an ever-growing replay alert array.
 +use super::{quote_ident, sliding_cutoff, threshold};
 +use crate::error::Result;
@@ -6866,7 +6983,9 @@ index 0000000000000000000000000000000000000000..ec2d3f9093d0b433ad3c3cd0645a12e2
 +    guarded: &str,
 +    groups: &[String],
 +    window: i64,
++    scale: super::super::TimeScale,
 +) -> Result<String> {
++    let from_ticks = scale.write;
 +    let group_prefix = if groups.is_empty() {
 +        String::new()
 +    } else {
@@ -6903,7 +7022,7 @@ index 0000000000000000000000000000000000000000..ec2d3f9093d0b433ad3c3cd0645a12e2
 +    // rule name. The strict ASOF subtracts every event before the inclusive
 +    // cutoff, while the prefix includes only entries dispatched so far.
 +    Ok(format!(
-+        "SELECT {labels}fromUnixTimestamp64Micro(__rsigma_counted.__chain_entry.1) AS correlation_timestamp, \
++        "SELECT {labels}{from_ticks}(__rsigma_counted.__chain_entry.1) AS correlation_timestamp, \
 +         __rsigma_counted.__chain_entry.2 AS correlation_event_id, toFloat64(__rsigma_counted.__chain_count) AS correlation_value, \
 +         toUInt32(__rsigma_counted.__chain_entry.3 + 1) AS correlation_wave, arrayPushBack(__rsigma_counted.__chain_entry.9,toUInt32(0)) AS correlation_order, \
 +         toJSONString(tuple(correlation_wave,correlation_order)) AS correlation_dispatch FROM (\
@@ -7203,10 +7322,10 @@ index 0000000000000000000000000000000000000000..faff614dbe8afe806de05a76150e3c2d
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9bea136e286d8b3a35ca5c99d4747f82415e8b54
+index 0000000000000000000000000000000000000000..1e6b9b69d96417626f4b41a0067d267d7bad176b
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,479 @@
 +//! Replay intermediate count/distinct/numeric state before emitting child occurrences.
 +use super::chain_payload::Layout;
 +use super::{
@@ -7231,6 +7350,9 @@ index 0000000000000000000000000000000000000000..9bea136e286d8b3a35ca5c99d4747f82
 +    payload: &Layout,
 +    output: Output,
 +) -> Result<String> {
++    let to_ticks = backend.time_scale().read;
++    let from_ticks = backend.time_scale().write;
++    let per_second = backend.time_scale().per_second;
 +    let node = match output {
 +        Output::Child(node) => node,
 +        Output::Events { .. } => 0,
@@ -7336,7 +7458,7 @@ index 0000000000000000000000000000000000000000..9bea136e286d8b3a35ca5c99d4747f82
 +        )
 +    };
 +    let entries = format!(
-+        "groupArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), __chain_wave, rule_name, __chain_occurrence, ifNull({key}, ''), ifNull({number}, toFloat64(0)), toUInt8({valid}), __chain_order{extra}{evidence_input}))"
++        "groupArray(4097)(({to_ticks}(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), __chain_wave, rule_name, __chain_occurrence, ifNull({key}, ''), ifNull({number}, toFloat64(0)), toUInt8({valid}), __chain_order{extra}{evidence_input}))"
 +    );
 +    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024) > 0";
 +    // Every occurrence of a physical event shares its timestamp. Raw detection
@@ -7367,16 +7489,21 @@ index 0000000000000000000000000000000000000000..9bea136e286d8b3a35ca5c99d4747f82
 +    } else {
 +        "(e.1,e.2,e.3,e.9,e.4,e.5)"
 +    };
-+    let times = "length(groupUniqArray(4097)(ifNull(__rsigma_event_id, ''))) != length(groupUniqArray(4097)((toUnixTimestamp64Micro(__rsigma_timestamp), ifNull(__rsigma_event_id, ''))))";
++    let times = format!(
++        "length(groupUniqArray(4097)(ifNull(__rsigma_event_id, ''))) != length(groupUniqArray(4097)(({to_ticks}(__rsigma_timestamp), ifNull(__rsigma_event_id, ''))))"
++    );
 +    let guarded = format!(
 +        "SELECT {prefix}if(throwIf(count() > 4096 OR {invalid} OR {identities} OR {times} OR ({source_consistency}) OR ({original_consistency}), 'RSigma: chain input exceeds capacity or has invalid replay identity/time') = 0, arraySort(e -> {order}, {entries}), CAST([] AS Array({entry_type}))) AS __chain_entries FROM ({input}){}",
 +        group_by_clause(groups)
 +    );
-+    let window = i64::try_from(rule.timespan.seconds.checked_mul(1_000_000).ok_or(
-+        CorrelationError::DurationOverflow {
-+            seconds: rule.timespan.seconds,
-+        },
-+    )?)
++    let window = i64::try_from(
++        rule.timespan
++            .seconds
++            .checked_mul(backend.time_scale().per_second)
++            .ok_or(CorrelationError::DurationOverflow {
++                seconds: rule.timespan.seconds,
++            })?,
++    )
 +    .map_err(|source| CorrelationError::DurationRange {
 +        seconds: rule.timespan.seconds,
 +        source,
@@ -7389,7 +7516,7 @@ index 0000000000000000000000000000000000000000..9bea136e286d8b3a35ca5c99d4747f82
 +        && !payload.evidence
 +        && backend.direct_count_asof_compatible()
 +    {
-+        return super::chain_count::events(rule, &guarded, groups, window);
++        return super::chain_count::events(rule, &guarded, groups, window, backend.time_scale());
 +    }
 +    let empty = if payload.enabled() {
 +        format!(
@@ -7418,7 +7545,7 @@ index 0000000000000000000000000000000000000000..9bea136e286d8b3a35ca5c99d4747f82
 +        WindowMode::Session => {
 +            let gap = backend.session_gap(rule)?;
 +            format!(
-+                "if(empty(a.1) OR toInt128(e.1) - toInt128(a.1[-1].1) > toInt128({gap}) * 1000000 OR toInt128(e.1) - toInt128(a.1[1].1) > {window}, {empty}, a.1)"
++                "if(empty(a.1) OR toInt128(e.1) - toInt128(a.1[-1].1) > toInt128({gap}) * {per_second} OR toInt128(e.1) - toInt128(a.1[1].1) > {window}, {empty}, a.1)"
 +            )
 +        }
 +    };
@@ -7545,7 +7672,7 @@ index 0000000000000000000000000000000000000000..9bea136e286d8b3a35ca5c99d4747f82
 +    };
 +    let fold = if runtime.active() || direct_display {
 +        let admitted = if let Some(seconds) = runtime.suppress {
-+            let micros = i128::from(seconds) * 1_000_000;
++            let micros = i128::from(seconds) * i128::from(backend.time_scale().per_second);
 +            format!(
 +                "(isNull(a.3) OR toInt128(e.1) - toInt128(ifNull(a.3,e.1)) >= toInt128({micros}))"
 +            )
@@ -7627,7 +7754,7 @@ index 0000000000000000000000000000000000000000..9bea136e286d8b3a35ca5c99d4747f82
 +        // A root alert is observable at every dispatch. Only child propagation
 +        // below deduplicates a physical event/group/wave.
 +        return Ok(format!(
-+            "SELECT {labels}fromUnixTimestamp64Micro(__chain_alert.1) AS correlation_timestamp, __chain_alert.2 AS correlation_event_id, __chain_alert.3 AS correlation_value, __chain_alert.4 AS correlation_wave, __chain_alert.5 AS correlation_order, toJSONString(tuple(__chain_alert.4,__chain_alert.5)) AS correlation_dispatch{evidence}{displayed} FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having})"
++            "SELECT {labels}{from_ticks}(__chain_alert.1) AS correlation_timestamp, __chain_alert.2 AS correlation_event_id, __chain_alert.3 AS correlation_value, __chain_alert.4 AS correlation_wave, __chain_alert.5 AS correlation_order, toJSONString(tuple(__chain_alert.4,__chain_alert.5)) AS correlation_dispatch{evidence}{displayed} FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having})"
 +        ));
 +    }
 +    // Propagate once per emitted group, physical input and wave. Preserve the
@@ -7658,7 +7785,7 @@ index 0000000000000000000000000000000000000000..9bea136e286d8b3a35ca5c99d4747f82
 +        String::new()
 +    };
 +    Ok(format!(
-+        "SELECT {prefix}fromUnixTimestamp64Micro(__chain_alert.1) AS __rsigma_timestamp, CAST(__chain_alert.2 AS Nullable(String)) AS __rsigma_event_id, __chain_alert.4 AS __chain_wave, {occurrence} AS __chain_occurrence, min(__chain_alert.5) AS __chain_order, argMin(__chain_alert.3, __chain_alert.5) AS __chain_metric{origin_output}{evidence_output} FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having}){output_group_by}"
++        "SELECT {prefix}{from_ticks}(__chain_alert.1) AS __rsigma_timestamp, CAST(__chain_alert.2 AS Nullable(String)) AS __rsigma_event_id, __chain_alert.4 AS __chain_wave, {occurrence} AS __chain_occurrence, min(__chain_alert.5) AS __chain_order, argMin(__chain_alert.3, __chain_alert.5) AS __chain_metric{origin_output}{evidence_output} FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having}){output_group_by}"
 +    ))
 +}
 +fn numeric(rule: &CorrelationRule) -> String {
@@ -8065,10 +8192,10 @@ index 0000000000000000000000000000000000000000..3375da4a493655f49e7b69fa098a5c5d
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/shared.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..57bd0173fa9025528ea04e18810a0ca81b593381
+index 0000000000000000000000000000000000000000..e19021935dd7d864c38500e80b03417e8a551119
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared.rs
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,252 @@
 +//! Explicit experimental batching of aggregate-only fixed-window correlations.
 +use super::super::DistinctMode;
 +use super::*;
@@ -8155,7 +8282,7 @@ index 0000000000000000000000000000000000000000..57bd0173fa9025528ea04e18810a0ca8
 +            || self.timestamp_clock.is_some()
 +            || self.correlation_evidence_limit.is_some()
 +            || self.correlation_event_field.is_some()
-+            || self.as_of_unix_micros.is_none()
++            || (self.as_of_unix_micros.is_none() && self.as_of_unix_nanos.is_none())
 +            || !self.emit_required_settings
 +            || !detection.custom_attributes.is_empty()
 +        {
@@ -8262,7 +8389,7 @@ index 0000000000000000000000000000000000000000..57bd0173fa9025528ea04e18810a0ca8
 +        let micros = first
 +            .timespan
 +            .seconds
-+            .checked_mul(1_000_000)
++            .checked_mul(self.time_scale().per_second)
 +            .ok_or(CorrelationError::DurationOverflow {
 +                seconds: first.timespan.seconds,
 +            })
@@ -8274,6 +8401,7 @@ index 0000000000000000000000000000000000000000..57bd0173fa9025528ea04e18810a0ca8
 +            })
 +        })?;
 +        let ctx = Ctx {
++            scale: self.time_scale(),
 +            chained: false,
 +            session_history_start: None,
 +            contributions: String::new(),
@@ -8322,10 +8450,10 @@ index 0000000000000000000000000000000000000000..57bd0173fa9025528ea04e18810a0ca8
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/shared_evidence.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared_evidence.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..a4e22d77f7096f77adb36e6b480c6c44dadcf179
+index 0000000000000000000000000000000000000000..a7468f9c82b31c8d253828b9443fc9f5dd012b5b
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared_evidence.rs
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,227 @@
 +//! Structured plans for sharing the ordinary bounded-evidence tumbling path.
 +use super::*;
 +use crate::backend::Backend;
@@ -8445,7 +8573,7 @@ index 0000000000000000000000000000000000000000..a4e22d77f7096f77adb36e6b480c6c44
 +            || self.timestamp_clock.is_some()
 +            || self.correlation_evidence_limit.is_none()
 +            || self.correlation_event_field.is_some()
-+            || self.as_of_unix_micros.is_none()
++            || (self.as_of_unix_micros.is_none() && self.as_of_unix_nanos.is_none())
 +            || !detection.custom_attributes.is_empty()
 +            || !rule.custom_attributes.is_empty()
 +            || !rule.aliases.is_empty()
@@ -8481,17 +8609,20 @@ index 0000000000000000000000000000000000000000..a4e22d77f7096f77adb36e6b480c6c44
 +            serde_json::json!({reference: query}),
 +        );
 +        backend.convert_correlation(rule, "default", &state, &mut Vec::new())?;
-+        let micros = rule.timespan.seconds.checked_mul(1_000_000).ok_or(
-+            CorrelationError::DurationOverflow {
++        let micros = rule
++            .timespan
++            .seconds
++            .checked_mul(self.time_scale().per_second)
++            .ok_or(CorrelationError::DurationOverflow {
 +                seconds: rule.timespan.seconds,
-+            },
-+        )?;
++            })?;
 +        let window_micros =
 +            i64::try_from(micros).map_err(|source| CorrelationError::DurationRange {
 +                seconds: rule.timespan.seconds,
 +                source,
 +            })?;
 +        let ctx = Ctx {
++            scale: self.time_scale(),
 +            chained: false,
 +            session_history_start: None,
 +            ts: "__rsigma_timestamp".into(),
@@ -8509,7 +8640,10 @@ index 0000000000000000000000000000000000000000..a4e22d77f7096f77adb36e6b480c6c44
 +                .iter()
 +                .map(|g| quote_ident(g))
 +                .collect::<Result<_>>()?,
-+            contributions: contribution_select(backend.correlation_evidence_limit),
++            contributions: contribution_select(
++                backend.correlation_evidence_limit,
++                backend.time_scale(),
++            ),
 +        };
 +        let mut base = rule.clone();
 +        base.correlation_type = CorrelationType::EventCount;
@@ -10400,10 +10534,10 @@ index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fd
 +}
 diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..304ac5e0d90a50d8cb773f092e7bff061912e6ed
+index 0000000000000000000000000000000000000000..146d3b21a90be8ac6760a942d06e8543fafd7b98
 --- /dev/null
 +++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
-@@ -0,0 +1,2481 @@
+@@ -0,0 +1,2524 @@
 +//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
 +//! Antalya builds (Iceberg data lakes queried through swarm clusters).
 +//!
@@ -10440,6 +10574,25 @@ index 0000000000000000000000000000000000000000..304ac5e0d90a50d8cb773f092e7bff06
 +mod cardinality;
 +pub use cardinality::{DISTINCT_ESTIMATE_WARNING, DistinctMode, DistinctModeError};
 +mod clock;
++
++#[derive(Clone, Copy)]
++struct TimeScale {
++    read: &'static str,
++    write: &'static str,
++    per_second: u64,
++}
++impl TimeScale {
++    const MICROS: Self = Self {
++        read: "toUnixTimestamp64Micro",
++        write: "fromUnixTimestamp64Micro",
++        per_second: 1_000_000,
++    };
++    const NANOS: Self = Self {
++        read: "toUnixTimestamp64Nano",
++        write: "fromUnixTimestamp64Nano",
++        per_second: 1_000_000_000,
++    };
++}
 +mod scalar_schema;
 +pub use clock::{CorrelationClock, TimestampFallback};
 +mod correlation;
@@ -10910,7 +11063,9 @@ index 0000000000000000000000000000000000000000..304ac5e0d90a50d8cb773f092e7bff06
 +    EvidenceLimit(#[source] std::num::ParseIntError),
 +    #[error("correlation_evidence_limit must be between 1 and 16384")]
 +    EvidenceLimitRange,
-+    #[error("as_of_unix_micros must be a signed integer")]
++    #[error("choose one evaluation time unit")]
++    ConflictingTimeUnits,
++    #[error("evaluation time must be a signed integer")]
 +    EvaluationTime(#[source] std::num::ParseIntError),
 +    #[error("invalid session gap")]
 +    Gap(#[source] Box<SigmaParserError>),
@@ -11012,6 +11167,8 @@ index 0000000000000000000000000000000000000000..304ac5e0d90a50d8cb773f092e7bff06
 +    pub session_gap_secs: Option<u64>,
 +    /// Fixed event-time cutoff in signed Unix microseconds; None uses now64(6).
 +    pub as_of_unix_micros: Option<i64>,
++    /// Exact Unix nanosecond cutoff for DateTime64(9) scans and correlation results.
++    pub as_of_unix_nanos: Option<i64>,
 +    /// Explicit opt-in to the legacy session cap approximation.
 +    pub allow_approximate_session: bool,
 +    /// Cardinality policy for value_count, including dependencies.
@@ -11231,6 +11388,7 @@ index 0000000000000000000000000000000000000000..304ac5e0d90a50d8cb773f092e7bff06
 +            correlation_method: None,
 +            session_gap_secs: None,
 +            as_of_unix_micros: None,
++            as_of_unix_nanos: None,
 +            allow_approximate_session: false,
 +            distinct_mode: DistinctMode::default(),
 +            configuration_error: None,
@@ -11406,9 +11564,15 @@ index 0000000000000000000000000000000000000000..304ac5e0d90a50d8cb773f092e7bff06
 +                }
 +            }
 +        }
-+        if let Some(value) = options.get("as_of_unix_micros") {
++        for (option, target) in [
++            ("as_of_unix_micros", &mut backend.as_of_unix_micros),
++            ("as_of_unix_nanos", &mut backend.as_of_unix_nanos),
++        ] {
++            let Some(value) = options.get(option) else {
++                continue;
++            };
 +            match value.parse::<i64>() {
-+                Ok(value) => backend.as_of_unix_micros = Some(value),
++                Ok(value) => *target = Some(value),
 +                Err(source) => {
 +                    backend.configuration_error.get_or_insert_with(|| {
 +                        Arc::new(ConfigurationError::EvaluationTime(source))
@@ -11436,6 +11600,11 @@ index 0000000000000000000000000000000000000000..304ac5e0d90a50d8cb773f092e7bff06
 +    pub fn validate_options(&self) -> Result<()> {
 +        if let Some(error) = &self.configuration_error {
 +            return Err(ConvertError::ClickHouseConfiguration(Arc::clone(error)));
++        }
++        if self.as_of_unix_nanos.is_some() && self.as_of_unix_micros.is_some() {
++            return Err(ConvertError::ClickHouseConfiguration(Arc::new(
++                ConfigurationError::ConflictingTimeUnits,
++            )));
 +        }
 +        self.validate_clock_options()?;
 +        self.validate_states()?;
@@ -11603,8 +11772,16 @@ index 0000000000000000000000000000000000000000..304ac5e0d90a50d8cb773f092e7bff06
 +        Ok(clause)
 +    }
 +
++    fn time_scale(&self) -> TimeScale {
++        if self.as_of_unix_nanos.is_some() {
++            TimeScale::NANOS
++        } else {
++            TimeScale::MICROS
++        }
++    }
 +    pub(super) fn evaluation_time_expr(&self) -> String {
-+        self.as_of_unix_micros
++        self.as_of_unix_nanos
++            .or(self.as_of_unix_micros)
 +            .map(|value| value.to_string())
 +            .unwrap_or_else(|| "toUnixTimestamp64Micro(now64(6, 'UTC'))".into())
 +    }

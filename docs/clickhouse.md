@@ -438,12 +438,14 @@ matches, with optional original contributions and event display.
 
 ## Correlations
 
-A physical correlation clock must be non-nullable `DateTime` or `DateTime64`
-at precision six or below. `validate_correlation_timestamp` checks source
-metadata. A SQL guard detects type drift. The query converts to
-`DateTime64(6, 'UTC')` and uses signed epoch microseconds, including before 1970.
+With `as_of_unix_micros`, the physical correlation clock accepts non-nullable
+`DateTime` or `DateTime64` up to precision six. With `as_of_unix_nanos` the
+event clock requires non-nullable `DateTime64(9)` and the cutoff, windows and
+contribution timestamps use signed nanoseconds. Both clocks support pre-epoch
+instants. Configure one evaluation unit per query. The host checks metadata
+with `validate_correlation_timestamp` and the query guards against type drift.
 
-`rsigma.timestamp_field` selects a logical event clock. Process string
+`rsigma.timestamp_field` selects a logical event clock evaluated in whole seconds in both profiles. Process string
 declarations in collection order (detections, then correlations), prepending
 each new name to `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`,
 `eventTime`. Repeated names retain their position. Unreferenced declarations
@@ -582,7 +584,7 @@ identify one occurrence. A temporal selector counts distinct resolved rules.
 | Requirement | Bound or behavior |
 |---|---|
 | History and clocks | Fixed `as_of_unix_micros`, stable `event_id_field` and complete prior history. Future rows are excluded before validation. |
-| Identity | Unique detection/event pairs, nonempty IDs up to 1024 bytes, one signed microsecond timestamp per event ID within its group. Conflicting clocks, identities or projected payloads fail the scan. |
+| Identity | Unique detection/event pairs, nonempty IDs up to 1024 bytes, one signed timestamp in the query clock unit per event ID within its group. Conflicting clocks, identities or projected payloads fail the scan. |
 | Group inputs | At most 4096 hits per intermediate input group or directly referenced root detection group. |
 | Graph | At most ten correlation levels including the root and 64 intermediate nodes per root. Cycles, ambiguous references and conflicting aliases are refused. |
 | Windows | Sliding, tumbling or exact session at each node. `correlation_method` overrides every node. Approximate sessions and replay-collection `clickhouse.*` overrides are refused. |

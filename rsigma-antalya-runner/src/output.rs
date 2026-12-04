@@ -150,6 +150,7 @@ impl MatchRun {
             || binding.stream != deployment.stream()
             || source.tenant != deployment.tenant()
             || approved.evaluation_time_micros() != source.window.as_of_micros()
+            || approved.evaluation_time_nanos() != source.window.as_of_nanos()
         {
             return Err(OutputError::Context);
         }
@@ -165,14 +166,18 @@ impl MatchRun {
             batch_member,
             distinct_mode: approved.distinct_mode(),
             confirmation_of: approved.confirmation_of().copied(),
-            scope: HitScope::new(
+            scope: (if source.window.is_nanoseconds() {
+                HitScope::new_nanos
+            } else {
+                HitScope::new
+            })(
                 copy(deployment.tenant())?,
                 copy(deployment.rule_id())?,
                 copy(deployment.revision())?,
                 copy(&source.id)?,
                 copy(logical_run)?,
-                source.window.from_micros(),
-                source.window.to_micros(),
+                source.window.from_ticks(),
+                source.window.to_ticks(),
             )?,
             dataset: copy(dataset)?,
             source: Arc::clone(source),
@@ -223,6 +228,7 @@ impl MatchRun {
             source_manifest: &self.source.manifest,
             window: self.source.window,
             evaluation_time_micros: self.source.window.as_of_micros(),
+            evaluation_time_nanos: self.source.window.as_of_nanos(),
             contracts: self.contracts,
         }
     }
@@ -297,38 +303,41 @@ impl MatchRun {
                     frame(&mut hash, key.as_bytes())?;
                     frame(&mut hash, value.as_bytes())?;
                 }
+                let nanos = matches!(
+                    anchor,
+                    CorrelationAnchor::SessionNanos { .. }
+                        | CorrelationAnchor::EventNanos { .. }
+                        | CorrelationAnchor::BucketNanos { .. }
+                        | CorrelationAnchor::EvaluationNanos { .. }
+                );
+                if nanos != self.scope.is_nanoseconds() {
+                    return Err(OutputError::Identity);
+                }
                 match anchor {
                     CorrelationAnchor::Session {
-                        start_micros,
-                        closed_micros,
-                    } => {
-                        if closed_micros <= start_micros {
-                            return Err(OutputError::Identity);
-                        }
-                        hash.update([3]);
-                        hash.update(start_micros.to_be_bytes());
+                        start_micros: start,
+                        closed_micros: end,
                     }
-                    CorrelationAnchor::Evaluation { as_of_micros } => {
-                        hash.update([0]);
-                        hash.update(as_of_micros.to_be_bytes());
-                    }
-                    CorrelationAnchor::Bucket { start_micros } => {
-                        hash.update([1]);
-                        hash.update(start_micros.to_be_bytes());
-                    }
+                    | CorrelationAnchor::SessionNanos {
+                        start_nanos: start,
+                        closed_nanos: end,
+                    } if end <= start => return Err(OutputError::Identity),
                     CorrelationAnchor::Event {
-                        time_micros,
                         event_id,
                         detection,
+                        ..
+                    }
+                    | CorrelationAnchor::EventNanos {
+                        event_id,
+                        detection,
+                        ..
                     } => {
                         event_identity(event_id, crate::alerts::MAX_EVENT_ID_BYTES)?;
                         event_identity(detection, crate::alerts::MAX_DETECTION_NAME_BYTES)?;
-                        hash.update([2]);
-                        hash.update(time_micros.to_be_bytes());
-                        frame(&mut hash, event_id.as_bytes())?;
-                        frame(&mut hash, detection.as_bytes())?;
                     }
+                    _ => {}
                 }
+                anchor.hash_identity(&mut hash)?;
             }
         }
         Ok(OccurrenceId(hash.finalize().into()))
@@ -369,6 +378,8 @@ pub struct RunDescriptor<'a> {
     source_manifest: &'a serde_json::Value,
     window: ScanWindow,
     evaluation_time_micros: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evaluation_time_nanos: Option<i64>,
     contracts: Option<ContractBinding>,
 }
 fn label(value: &str) -> Result<(), OutputError> {

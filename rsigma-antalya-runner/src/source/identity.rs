@@ -297,8 +297,14 @@ fn candidate(source: &SourceManifest) -> Option<(&SourceSpec, Uuid, i64)> {
             return ty == "String";
         }
         if *name == source.timestamp {
-            return equivalent_types(ty, "DateTime64(6,'UTC')")
-                || equivalent_types(ty, "DateTime64(6)");
+            return [
+                "DateTime64(6,'UTC')",
+                "DateTime64(6)",
+                "DateTime64(9,'UTC')",
+                "DateTime64(9)",
+            ]
+            .iter()
+            .any(|expected| equivalent_types(ty, expected));
         }
         let scalar = ty
             .strip_prefix("Nullable(")

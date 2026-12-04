@@ -33,9 +33,22 @@ fn run() -> Result<i32, CliError> {
         "qualify" if args.len() == 4 => {
             let yaml = String::from_utf8(read(&args[2], 4 * 1024 * 1024)?)?;
             let rules = rsigma_parser::parse_sigma_yaml(&yaml)?;
-            let columns = serde_json::from_slice(&read(&args[3], 1024 * 1024)?)?;
+            let columns: std::collections::BTreeMap<String, String> =
+                serde_json::from_slice(&read(&args[3], 1024 * 1024)?)?;
             let mut backend = rsigma_convert::backends::clickhouse::ClickHouseBackend::new();
-            backend.as_of_unix_micros = Some(0);
+            // The qualification clock follows the event column in the supplied schema.
+            backend.as_of_unix_nanos = Some(0);
+            if backend
+                .validate_correlation_timestamp(
+                    columns
+                        .iter()
+                        .map(|(name, ty)| (name.as_str(), ty.as_str())),
+                )
+                .is_err()
+            {
+                backend.as_of_unix_nanos = None;
+                backend.as_of_unix_micros = Some(0);
+            }
             let result = rsigma_data::qualify(&contract, &rules, &columns, backend)?;
             (
                 serde_json::to_vec_pretty(result.report())?,
