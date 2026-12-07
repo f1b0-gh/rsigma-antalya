@@ -129,6 +129,7 @@ pub use rsigma_convert::backends::clickhouse::DistinctMode;
 pub struct PreparedSelect {
     registry: Option<Arc<registry::RegistryBinding>>,
     detection_plan: Option<batch::DetectionPlan>,
+    json_value_ranges: Vec<std::ops::Range<usize>>,
     correlation_plan: Option<batch::CorrelationPlan>,
     distinct_mode: DistinctMode,
     confirmation_of: Option<[u8; 32]>,
@@ -629,7 +630,19 @@ pub fn prepare_with_output(
         } else {
             None
         };
+        let json_value_ranges =
+            if backend.json_string_field.is_some() && sql.starts_with(batch::DETECTION_HEAD) {
+                collection
+                    .rules
+                    .iter()
+                    .find(|rule| rule.id.as_deref() == Some(&rule_id))
+                    .map(|rule| backend.shared_json_value_ranges(rule, output_mode.format(), &sql))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
         prepared.push(PreparedSelect {
+            json_value_ranges,
             registry: None,
             detection_plan: None,
             correlation_plan,
@@ -650,15 +663,21 @@ pub fn prepare_with_output(
         });
     }
     // Optional sharing metadata shares the preparation byte ceiling with SQL.
-    let retained = prepared
-        .iter()
-        .filter_map(|d| d.correlation_plan.as_ref())
-        .try_fold(total_sql_bytes, |n, p| {
-            n.checked_add(p.member.retained_bytes())
-        });
+    let retained = prepared.iter().try_fold(total_sql_bytes, |bytes, draft| {
+        let correlation_bytes = draft
+            .correlation_plan
+            .as_ref()
+            .map_or(0, |p| p.member.retained_bytes());
+        let range_bytes = std::mem::size_of::<std::ops::Range<usize>>()
+            .checked_mul(draft.json_value_ranges.capacity())?;
+        bytes
+            .checked_add(correlation_bytes)?
+            .checked_add(range_bytes)
+    });
     if retained.is_none_or(|n| n > limits.max_total_sql_bytes) {
         for draft in &mut prepared {
             draft.correlation_plan = None;
+            draft.json_value_ranges = Vec::new();
         }
     }
     Ok(prepared)

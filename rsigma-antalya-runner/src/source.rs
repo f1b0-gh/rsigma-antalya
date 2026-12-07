@@ -1640,7 +1640,11 @@ pub(crate) fn prepare_scan_backend_with_output(
         }
         let mut sql = String::with_capacity(size);
         if correlation.is_none() {
-            draft.detection_plan = crate::batch::DetectionPlan::capture(prefix, &draft.sql);
+            draft.detection_plan = crate::batch::DetectionPlan::capture(
+                prefix,
+                &draft.sql,
+                std::mem::take(&mut draft.json_value_ranges),
+            );
         }
         if let Some(plan) = &mut draft.correlation_plan {
             plan.capture(prefix.len(), draft.sql.len())?;
