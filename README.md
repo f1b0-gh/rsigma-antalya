@@ -4,6 +4,8 @@
 
 This integration lets teams run Sigma rules on [Altinity Antalya](https://docs.altinity.com/altinityantalya/). It extends [upstream RSigma](https://github.com/timescale/rsigma) with a native [ClickHouse SQL backend](docs/clickhouse.md). The [Rust runner](docs/runner.md) executes the generated queries on hot MergeTree tables and pinned Iceberg snapshots.
 
+The Antalya runner and `rsigma-data` are distributed as source. Prepare the locked upstream RSigma tree before building the runner. The [upstream lock](upstream.lock.json) identifies the upstream commit, patch SHA-256 and reconstructed tree. The [preparation procedure](docs/upstream.md) verifies those inputs. The performance table below records hosted runs of specific configurations.
+
 ## Supported features
 
 - Sigma detections and filters, including wildcards, regular expressions, CIDR ranges and mapped fields in nested objects or arrays.
