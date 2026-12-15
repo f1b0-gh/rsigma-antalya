@@ -14,4 +14,4 @@ log = { version = "=0.4.34", features = ["std"] }
 thiserror = "=2.0.21"
 
 [patch.crates-io]
-object_store = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "0a4fb090d9420ab3db8d9fe0ac2d01647b9230f4" }
+object_store = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
