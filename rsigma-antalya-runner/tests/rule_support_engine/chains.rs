@@ -4,7 +4,7 @@ use super::*;
 #[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
 fn qualified_chain_uses_emitted_group_aliases() -> Result<(), TestError> {
     let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
-        "../../../tests/sigma-execution/fixtures/chained_qualified_groups_flat.json"
+        "../fixtures/shared/chained_qualified_groups_flat.json"
     ))?;
     let contract = rsigma_data::Contract::from_json(&serde_json::to_vec(
         fixture
