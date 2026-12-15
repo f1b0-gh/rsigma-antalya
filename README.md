@@ -54,3 +54,5 @@ Query times in milliseconds, shown as the range of two hosted session medians.
 Detectr can triage findings before delivery. See [host integration](docs/continuous-host.md) and the [documentation index](docs/README.md).
 
 [Apache 2.0 license](LICENSE)
+
+[Rust crate reference](docs/rust-crates.md)
