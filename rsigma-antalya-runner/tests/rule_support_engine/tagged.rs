@@ -16,7 +16,7 @@ fn mapped_json_and_text_carriers_keep_contract_and_frozen_deduplication() -> Res
 
 fn mixed_carriers(mapped: bool) -> Result<(), TestError> {
     let contract = rsigma_data::Contract::from_json(include_bytes!(
-        "../../../rsigma-data/examples/native-contract.json"
+        "../fixtures/shared/native-contract.json"
     ))?;
     let specs = [false, true]
         .into_iter()
@@ -86,7 +86,7 @@ fn mixed_carriers(mapped: bool) -> Result<(), TestError> {
         prepared.queries[0].source_id()
     );
     let event = contract.project_json(
-        include_bytes!("../../../rsigma-data/examples/native-events.jsonl")
+        include_bytes!("../fixtures/shared/native-events.jsonl")
             .split(|b| *b == b'\n')
             .next()
             .ok_or(TestError::Missing("event"))?,
@@ -171,7 +171,7 @@ fn mixed_carriers(mapped: bool) -> Result<(), TestError> {
 #[ignore = "requires pinned engine via RSIGMA_CLICKHOUSE_LOCAL"]
 fn timestamp_clock_decodes_tagged_carriers_before_time_filter() -> Result<(), TestError> {
     let contract = rsigma_data::Contract::from_json(include_bytes!(
-        "../../../rsigma-data/examples/native-contract.json"
+        "../fixtures/shared/native-contract.json"
     ))?;
     let rules = rsigma_parser::parse_sigma_yaml(
         "title: hit\nname: hit\nid: 11111111-1111-4111-8111-111111111111\nrsigma.timestamp_field: S\nlogsource: {category: test}\ndetection: {s: {I: 1}, condition: s}\n---\ntitle: clock\nid: 22222222-2222-4222-8222-222222222222\ncorrelation: {type: event_count, rules: [hit], timespan: 10s, condition: {gte: 1}}",

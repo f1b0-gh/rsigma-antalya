@@ -111,7 +111,7 @@ async fn native_snapshots(mapped: bool, scalar: bool) -> Result<(), Error> {
     let hot_columns =
         table_columns_at(&client, &endpoint, "rsigma_ice_fixture", hot_table, None).await?;
     let contract = rsigma_data::Contract::from_json(include_bytes!(
-        "../../../rsigma-data/examples/native-contract.json"
+        "../fixtures/shared/native-contract.json"
     ))?;
     let selection = if scalar {
         "{S|startswith: '2026-11-25'}"
