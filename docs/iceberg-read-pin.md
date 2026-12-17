@@ -116,19 +116,11 @@ through the original Sigma predicate, tenant restriction and time bounds.
 
 ## Qualification
 
-From `rsigma-antalya-runner/`, use Docker and Python with PyIceberg 0.10,
-PyArrow and boto3. The live test compares complete findings and contribution
-evidence from ordinary and proof-backed scans.
-
-```sh
-cargo test --release --locked --no-default-features --test correlation_batch_live --no-run
-RSIGMA_CORRELATION_BENCH_ROWS=1000000 python3 ../../antalya-rs/scripts/fixture.py \
-  python3 ../experimental/sql-performance/runner_fixture_4g.py \
-  python3 scripts/iceberg_fixture.py \
-  python3 tests/correlation_batch_live/identity_fixture.py \
-  cargo test --release --locked --no-default-features --test correlation_batch_live \
-    -- --exact identity::verified_snapshot_identity --ignored --nocapture
-```
+Run `cargo test --locked --test read_pin` from `rsigma-antalya-runner/` for the
+offline checks. The live test compares complete findings and contribution
+evidence from ordinary and proof-backed scans. The [original 4 GiB fixture
+procedure](https://github.com/f1b0-gh/rsigma-antalya/blob/7ff0200b83593edd6926971161668bc70a2296e8/docs/iceberg-read-pin.md#qualification) uses the helper in
+that revision. Use a separate checkout of `7ff0200b` to reproduce it.
 
 For the guarded detection check, use the same fixture chain with
 `RSIGMA_ICEBERG_WILDCARD=1` and `RSIGMA_CORRELATION_BENCH_ROWS=1024`. Add
@@ -140,5 +132,5 @@ candidate file and an uncovered file containing Unicode.
 The runner's `read_pin` tests cover restoration, metadata history, schema drift
 and physical table replacement. The separate lab checks direct and REST reads,
 catalogue requests and file access, independently of LO dispatch and scheduling.
-[Read-pin lab](../experimental/sql-performance/run_iceberg_read_pin.py) ·
+[Read-pin lab](https://github.com/f1b0-gh/rsigma-antalya/blob/7ff0200b83593edd6926971161668bc70a2296e8/experimental/sql-performance/run_iceberg_read_pin.py) ·
 [Optimization inventory](iceberg-optim.md)

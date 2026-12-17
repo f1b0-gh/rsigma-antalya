@@ -1,5 +1,10 @@
 # Experimental SQL performance probes
 
+> **Historical procedure.** These commands use the [qualification sources at
+> `7ff0200b`](https://github.com/f1b0-gh/rsigma-antalya/tree/7ff0200b83593edd6926971161668bc70a2296e8/experimental/sql-performance). Run them in a separate
+> checkout of that revision using its dependency and setup instructions.
+> The current distribution omits this harness.
+
 Run these commands from the repository root on Linux with Docker. Prepare the
 patched upstream checkout and the pinned CPython 3.13 performance environment
 as described in the benchmark setup. Activate that environment for all Python
@@ -101,7 +106,7 @@ Restore the runner's pinned Antalya dependency before building runner test
 targets. To compare revisions, build the query exporter in each checkout and
 save the executable path Cargo prints. Set `BASELINE_EXPORTER` and
 `CURRENT_EXPORTER` to those two files. The exporter only produces SQL,
-settings and parameters. [Runner setup](../runner.md#setup)
+settings and parameters. [Runner setup](https://github.com/f1b0-gh/rsigma-antalya/blob/7ff0200b83593edd6926971161668bc70a2296e8/docs/runner.md#setup)
 
 ```sh
 cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml \
@@ -262,7 +267,7 @@ shared plans against an independent input oracle. It uses one million events in
 four Parquet files, three correlation rules and both hot and Iceberg sources.
 Build first, then set `CORRELATION_TEST` to the release executable path Cargo
 prints. The bearer and Iceberg fixture wrappers require the pinned Antalya
-sibling and the runner's Python fixture dependencies. [Runner setup](../runner.md#setup)
+sibling and the runner's Python fixture dependencies. [Runner setup](https://github.com/f1b0-gh/rsigma-antalya/blob/7ff0200b83593edd6926971161668bc70a2296e8/docs/runner.md#setup)
 
 ```sh
 cargo test --locked --release --manifest-path rsigma-antalya-runner/Cargo.toml \

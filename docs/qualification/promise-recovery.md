@@ -1,5 +1,10 @@
 # Experimental recovery comparison
 
+> **Historical procedure.** These commands use the [qualification sources at
+> `7ff0200b`](https://github.com/f1b0-gh/rsigma-antalya/tree/7ff0200b83593edd6926971161668bc70a2296e8/experimental/promise-recovery). Run them in a separate
+> checkout of that revision using its dependency and setup instructions.
+> The current distribution omits this harness.
+
 The fixtures stop processes after an input has been evaluated or a storage write
 has succeeded. They inspect what survived, then retry. The SQLite profile tests
 daemon checkpoints. The Promise profile journals original input and replays it
@@ -114,7 +119,7 @@ write. A pending task with a verified effect is
 Unknown contract versions or fields fail validation. Work/effect IDs hash ASCII
 JSON with sorted keys, compact separators and no NaNs. Separate content hashes
 cover exact object bytes. An attempt ID is outside the work and effect IDs.
-[Record definitions](../../experimental/promise-recovery/contracts.py)
+[Record definitions](https://github.com/f1b0-gh/rsigma-antalya/blob/7ff0200b83593edd6926971161668bc70a2296e8/experimental/promise-recovery/contracts.py)
 
 | Record | Bound fields |
 | --- | --- |

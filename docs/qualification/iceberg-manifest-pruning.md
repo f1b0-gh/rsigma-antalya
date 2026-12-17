@@ -1,11 +1,16 @@
 # Conservative manifest time-summary prototype
 
+> **Historical procedure.** These commands use the [qualification sources at
+> `7ff0200b`](https://github.com/f1b0-gh/rsigma-antalya/tree/7ff0200b83593edd6926971161668bc70a2296e8/experimental/iceberg-manifest-pruning). Run them in a separate
+> checkout of that revision using its dependency and setup instructions.
+> The current distribution omits this harness.
+
 The standalone C++20 predicate checks whether an Iceberg data manifest's
 inclusive partition bounds exclude a required half-open microsecond interval.
 It supports identity, hour and day transforms with signed floor division,
 including pre-epoch timestamps. The caller must bind the source field and
 partition spec to the pinned snapshot and derive a necessary time condition
-from the query. [Predicate](../../experimental/iceberg-manifest-pruning/TimeSummary.h)
+from the query. [Predicate](https://github.com/f1b0-gh/rsigma-antalya/blob/7ff0200b83593edd6926971161668bc70a2296e8/experimental/iceberg-manifest-pruning/TimeSummary.h)
 
 Missing or reversed bounds, nullable partitions, unsupported transforms,
 invalid intervals, unqualified bindings and delete manifests all retain the

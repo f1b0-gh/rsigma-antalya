@@ -23,7 +23,7 @@ cargo build --locked --manifest-path local/upstream/rsigma/Cargo.toml \
 cargo build --locked --manifest-path rsigma-antalya-runner/Cargo.toml \
   --example pipeline_query
 python3 -m unittest discover -s tests/pipeline-comparison -p 'test_*.py'
-python3 ../antalya-rs/scripts/fixture.py \
+python3 local/rsigma-dependencies/antalya-rs/scripts/fixture.py \
   python3 tests/pipeline-comparison/run.py \
   --normalizr /absolute/path/to/normalizr \
   --rsigma local/upstream/rsigma/target/debug/rsigma \
