@@ -1,0 +1,3536 @@
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..abed8a2238efb745ced53235a5d377d836dfdc0f
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text.rs
+@@ -0,0 +1,592 @@
++//! Read typed leaves from the logical JSON document. Native-incompatible numbers
++//! follow serde admission; traversed fragments protect lexemes with reversible tags.
++mod document;
++mod fieldref;
++pub(super) mod number;
++pub(super) mod path;
++mod structured;
++
++use super::{ClickHouseBackend, quote_ident, str_literal};
++use crate::{
++    backend::Backend,
++    error::{ConvertError, Result},
++    state::ConversionState,
++};
++use rsigma_ir::{IrDetection, IrDetectionItem};
++use rsigma_parser::{
++    ArrayQuantifier,
++    fieldpath::{first_unescaped, unescape_brackets},
++};
++
++#[derive(Clone)]
++pub(super) struct DecodedStringFields {
++    column: String,
++    fields: std::collections::HashSet<String>,
++}
++
++#[derive(Clone)]
++pub(super) struct Location {
++    document: String,
++    structured_document: String,
++    resolved: Option<(String, Vec<Op>)>,
++    level: usize,
++    path: Vec<String>,
++    active: String,
++    present: String,
++    guards: Vec<String>,
++}
++impl Location {
++    fn exact_raw(&self) -> String {
++        let encoded = path::encode(&self.document);
++        let root = if self.path.is_empty() {
++            encoded
++        } else {
++            format!("JSONExtractRaw({encoded}, {})", self.path.join(", "))
++        };
++        let value = match &self.resolved {
++            Some((field, ops)) => path::resolve(&root, field, ops, self.level > 0),
++            None => root,
++        };
++        path::decode(&value)
++    }
++    fn call(&self, function: &str, extra: Option<&str>) -> String {
++        if function == "JSONExtractRaw" && self.path.is_empty() {
++            return self.document.clone();
++        }
++        let mut args = vec![self.document.as_str()];
++        args.extend(self.path.iter().map(String::as_str));
++        args.extend(extra);
++        format!("{function}({})", args.join(", "))
++    }
++    fn kind(&self) -> String {
++        self.call("JSONType", None)
++    }
++    fn unique(&self) -> String {
++        let keys = self.call("JSONExtractKeys", None);
++        format!("length({keys}) = length(arrayDistinct({keys}))")
++    }
++    fn typed(&self) -> String {
++        // Dynamic inference is order-dependent: a Float64 in an earlier row
++        // can coerce later UInt64/Int64 values, losing their exact integer bits.
++        // Decode scalar types explicitly before putting them into Dynamic.
++        let mut selected = self.clone();
++        // Eager evaluation must not decode a whole inactive container once per
++        // member (quadratic work for the scalar alternative of an array scope).
++        if self.active != "true" {
++            selected.document = format!("if({}, {}, '{{}}')", self.active, self.document);
++        }
++        let document = selected.document.clone();
++        selected.document = "__rsigma_typed_document".into();
++        let kind = "__rsigma_typed_kind";
++        let unsigned = selected.call("JSONExtractUInt", None);
++        let typed = format!(
++            "multiIf({kind}='String',CAST({},'Dynamic'),{kind}='UInt64' AND {unsigned}>9223372036854775807,CAST({unsigned},'Dynamic'),{kind} IN ('Int64','UInt64'),CAST({},'Dynamic'),{kind}='Double',CAST({},'Dynamic'),{kind}='Bool',CAST({},'Dynamic'),{})",
++            selected.call("JSONExtractString", None),
++            selected.call("JSONExtractInt", None),
++            selected.call("JSONExtractFloat", None),
++            selected.call("JSONExtract", Some("'Bool'")),
++            selected.call("JSONExtract", Some("'Dynamic'")),
++        );
++        let typed = path::bind(kind, &selected.kind(), &typed);
++        format!(
++            "arrayElement(arrayMap(__rsigma_typed_document -> if({}, {typed}, CAST(NULL AS Dynamic)), [{document}]), 1)",
++            self.present,
++        )
++    }
++    fn scalar_values(&self, encoded: &str) -> String {
++        let mut leaf = self.clone();
++        leaf.document = "__rsigma_scalar_leaf".into();
++        leaf.path.clear();
++        leaf.present = "notEmpty(__rsigma_scalar_leaf)".into();
++        leaf.active = "true".into();
++        format!(
++            "arrayMap(__rsigma_scalar_leaf -> {}, {})",
++            leaf.typed(),
++            path::encoded_leaves(encoded)
++        )
++    }
++    fn child(&self, op: &Op) -> Self {
++        let mut child = self.clone();
++        match op {
++            Op::Key(key) => {
++                child.guards.push(format!(
++                    "({}) AND ({}) AND NOT ({})",
++                    self.active,
++                    self.present,
++                    self.unique()
++                ));
++                child.path.push(str_literal(key));
++                child.present = format!(
++                    "({}) AND {} = 'Object' AND {}",
++                    self.present,
++                    self.kind(),
++                    child.call("JSONHas", None)
++                );
++            }
++            Op::Index(index) => {
++                child.guards.push(format!(
++                    "({}) AND ({}) AND {} = 'Array' AND {} > 4096",
++                    self.active,
++                    self.present,
++                    self.kind(),
++                    self.call("JSONLength", None)
++                ));
++                let index = if !(-4096..4096).contains(index) {
++                    4097
++                } else if *index >= 0 {
++                    index + 1
++                } else {
++                    *index
++                };
++                child.path.push(index.to_string());
++                child.present = format!(
++                    "({}) AND {} = 'Array' AND {}",
++                    self.present,
++                    self.kind(),
++                    child.call("JSONHas", None)
++                );
++            }
++        }
++        child
++    }
++}
++
++fn guarded(locations: &[Location], expression: String) -> String {
++    let guards = locations
++        .iter()
++        .flat_map(|l| &l.guards)
++        .map(|g| format!("({g})"))
++        .collect::<Vec<_>>();
++    if guards.is_empty() {
++        expression
++    } else {
++        format!(
++            "tupleElement(({expression}, throwIf({}, 'RSigma: JSON path duplicate keys or array limit')), 1)",
++            guards.join(" OR ")
++        )
++    }
++}
++fn choose(
++    locations: &[Location],
++    mut read: impl FnMut(&Location) -> String,
++    fallback: &str,
++) -> String {
++    let mut selected = |location: &Location| {
++        if location.resolved.is_none() {
++            return read(location);
++        }
++        let alias = format!("__rsigma_resolved_value_{}", location.level);
++        let mut logical = location.clone();
++        logical.document = alias.clone();
++        logical.path.clear();
++        logical.resolved = None;
++        logical.present = format!("notEmpty({alias})");
++        logical.guards.clear();
++        path::bind(&alias, &location.exact_raw(), &read(&logical))
++    };
++    // Avoid a redundant conditional around captured lambda expressions. The
++    // engine can otherwise expand these graphs while resolving nested folds.
++    if let [location] = locations
++        && location.active == "true"
++    {
++        return guarded(locations, selected(location));
++    }
++    let mut arms = Vec::new();
++    for location in locations {
++        arms.push(location.active.clone());
++        arms.push(selected(location));
++    }
++    arms.push(fallback.into());
++    guarded(locations, format!("multiIf({})", arms.join(", ")))
++}
++
++impl ClickHouseBackend {
++    /// Continue conversion over a source that already executes this backend's
++    /// tagged decoder for every admitted row, before canonical deduplication.
++    /// The caller must retain that decoder and its guards in the input relation.
++    /// This transition does not qualify arbitrary logical JSON as tagged input.
++    ///
++    /// Retains decoder settings and required scalar String information while
++    /// avoiding a second envelope decode. Other fields keep generic matching.
++    ///
++    /// # Errors
++    /// Preserves typed configuration and setting-allocation failures.
++    pub fn use_decoded_tagged_json(&mut self) -> Result<()> {
++        self.validate_options()?;
++        let Some(schema) = &self.tagged_json else {
++            return Ok(());
++        };
++        let column = self
++            .json_string_field
++            .as_ref()
++            .ok_or(super::TaggedJsonError::Schema)?
++            .clone();
++        let fields = schema
++            .fields
++            .iter()
++            .filter(|(_, field)| {
++                field.kind == super::TaggedJsonKind::String
++                    && !field.array
++                    && !field.scalar_or_array
++                    && !field.optional
++                    && !field.nullable
++            })
++            .map(|(name, _)| name.clone())
++            .collect();
++        self.settings = self.take_query_settings()?;
++        self.decoded_json_strings = Some(DecodedStringFields { column, fields });
++        self.tagged_json = None;
++        self.tagged_json_storage = super::TaggedJsonStorage::Json;
++        Ok(())
++    }
++
++    pub(super) fn decoded_string(&self, field: &str) -> Result<Option<String>> {
++        let Some(proof) = &self.decoded_json_strings else {
++            return Ok(None);
++        };
++        if self.json_scope.is_some()
++            || self.keyword_scope
++            || self.tagged_json.is_some()
++            || self.json_field.is_some()
++            || self.json_string_field.as_ref() != Some(&proof.column)
++            || self.array_fields.contains(field)
++            || self.state_fields.contains_key(field)
++            || !proof.fields.contains(field)
++            || !matches!(parse_path(field)?.as_slice(), [Op::Key(key)] if key == field)
++        {
++            return Ok(None);
++        }
++        let key = str_literal(field);
++        self.bind_document(None, |_| {
++            // Defend against stale metadata while preserving the complete
++            // logical-document validator, including unselected numeric leaves.
++            Ok(format!(
++                "if(throwIf(JSONType(__rsigma_original, {key}) != 'String', 'RSigma: decoded tagged JSON String field mismatch') = 0, JSONExtractString(__rsigma_original, {key}), '')"
++            ))
++        })
++        .map(Some)
++    }
++
++    pub(super) fn has_json_storage(&self) -> bool {
++        self.json_field.is_some() || self.json_string_field.is_some()
++    }
++
++    pub(super) fn original_document(&self, source_alias: Option<&str>) -> Result<String> {
++        let column = self
++            .json_string_field
++            .as_ref()
++            .ok_or(ConvertError::UnsupportedArrayMatching)?;
++        let column = match source_alias {
++            Some(alias) => format!("{}.{}", quote_ident(alias)?, self.source_ident(column)?),
++            None => self.source_ident(column)?,
++        };
++        Ok(document::logical(&column))
++    }
++    pub(super) fn bind_document(
++        &self,
++        source_alias: Option<&str>,
++        read: impl FnOnce(&Self) -> Result<String>,
++    ) -> Result<String> {
++        self.bind_document_kind(source_alias, false, read)
++    }
++    /// Reuse an already admitted document without repeating numeric validation.
++    pub(super) fn with_json_document(&self, document: &str) -> Self {
++        let mut bound = self.clone();
++        bound.json_scope = Some(vec![Location {
++            document: document.into(),
++            structured_document: "__rsigma_structured_original".into(),
++            resolved: None,
++            level: 0,
++            path: vec![],
++            active: "true".into(),
++            present: "true".into(),
++            guards: vec![],
++        }]);
++        bound
++    }
++    fn bind_document_kind(
++        &self,
++        source_alias: Option<&str>,
++        structured: bool,
++        read: impl FnOnce(&Self) -> Result<String>,
++    ) -> Result<String> {
++        let bound = self.with_json_document("__rsigma_original");
++        let expression = read(&bound)?;
++        let expression = if structured {
++            format!(
++                "arrayElement(arrayMap(__rsigma_structured_original -> {expression}, [{}]), 1)",
++                structured::tagged_document()
++            )
++        } else {
++            expression
++        };
++        Ok(format!(
++            "arrayElement(arrayMap(__rsigma_original -> {expression}, [{}]), 1)",
++            self.original_document(source_alias)?
++        ))
++    }
++    fn locations(&self, field: &str, source_alias: Option<&str>) -> Result<Vec<Location>> {
++        let bases = match &self.json_scope {
++            Some(locations) => locations.clone(),
++            None => vec![Location {
++                document: self.original_document(source_alias)?,
++                structured_document: "__rsigma_structured_original".into(),
++                resolved: None,
++                level: 0,
++                path: vec![],
++                active: "true".into(),
++                present: "true".into(),
++                guards: vec![],
++            }],
++        };
++        if field.is_empty() && self.json_scope.is_some() {
++            return Ok(bases);
++        }
++        let ops = parse_path(field)?;
++        let simple = matches!(ops.as_slice(), [Op::Key(key)] if key == field);
++        let mut locations = Vec::new();
++        for base in bases {
++            if simple && base.level == 0 {
++                locations
++                    .push(base.child(ops.first().ok_or(ConvertError::UnsupportedArrayMatching)?));
++            } else {
++                let mut selected = base;
++                selected.resolved = Some((field.into(), ops.clone()));
++                locations.push(selected);
++            }
++        }
++        if locations.len() > 2048 {
++            return Err(ConvertError::UnsupportedArrayMatching);
++        }
++        Ok(locations)
++    }
++    pub(super) fn text_json_raw(&self, field: &str) -> Result<String> {
++        if self.json_scope.is_none() {
++            return self.bind_document(None, |bound| bound.text_json_raw(field));
++        }
++        let locations = self.locations(field, None)?;
++        Ok(choose(
++            &locations,
++            |l| format!("if({}, {}, '')", l.present, l.call("JSONExtractRaw", None)),
++            "''",
++        ))
++    }
++    pub(super) fn text_json_value(
++        &self,
++        field: &str,
++        source_alias: Option<&str>,
++    ) -> Result<String> {
++        if self.json_scope.is_none() {
++            return self.bind_document(source_alias, |bound| bound.text_json_value(field, None));
++        }
++        let locations = self.locations(field, source_alias)?;
++        Ok(choose(&locations, Location::typed, "CAST(NULL AS Dynamic)"))
++    }
++    /// A missing field contributes no distinct key; explicit null contributes
++    /// the evaluator's scalar key "null". Containers have no scalar text and
++    /// contribute no key. Bind the source before aliasing it.
++    pub(super) fn text_json_distinct_value(
++        &self,
++        field: &str,
++        source_alias: Option<&str>,
++    ) -> Result<String> {
++        if self.json_scope.is_none() {
++            return self.bind_document(source_alias, |bound| {
++                bound.text_json_distinct_value(field, None)
++            });
++        }
++        let raw = self.text_json_raw(field)?;
++        let value = self.text_json_value(field, source_alias)?;
++        let text = super::scalar::text("__rsigma_count_value", true);
++        Ok(format!(
++            "arrayElement(arrayMap((__rsigma_count_raw, __rsigma_count_value) -> if(empty(__rsigma_count_raw), NULL, if(__rsigma_count_raw = 'null', 'null', {text})), [{raw}], [{value}]), 1)"
++        ))
++    }
++    /// The original-document validator proves that the root is an object with
++    /// unique keys. A simple key can therefore be a function argument; indexed
++    /// and implicit array paths retain their existing resolution semantics.
++    pub(super) fn root_field_program(
++        &self,
++        field: &str,
++        transform: impl FnOnce(&str) -> String,
++    ) -> Result<Option<String>> {
++        if self.json_string_field.as_deref().is_none_or(|source| {
++            source
++                .split('.')
++                .any(|part| part == super::shared_json::ROOT_KEY)
++        }) || self.json_scope.is_some()
++            || self.json_scope_depth != 0
++            || self.keyword_scope
++            || self.tagged_json.is_some()
++            || !matches!(parse_path(field)?.as_slice(), [Op::Key(key)] if key == field)
++        {
++            return Ok(None);
++        }
++        let program = self.bind_document(None, |bound| {
++            let location = bound
++                .json_scope
++                .as_ref()
++                .and_then(|v| v.first())
++                .ok_or(ConvertError::UnsupportedArrayMatching)?;
++            let raw = format!(
++                "JSONExtractRaw({}, {})",
++                path::encode(&location.document),
++                super::shared_json::ROOT_KEY
++            );
++            Ok(transform(&location.scalar_values(&raw)))
++        })?;
++        Ok(Some(super::shared_json::field_program(&program, field)))
++    }
++    pub(super) fn text_json_values(&self, field: &str) -> Result<String> {
++        if self.json_scope.is_none() {
++            let expression = match self.root_field_program(field, str::to_owned)? {
++                Some(program) => program,
++                None => self.bind_document(None, |bound| bound.text_json_values(field))?,
++            };
++            return Ok(
++                if self.mark_root_json_values && self.json_scope_depth == 0 && !self.keyword_scope {
++                    format!("\0{expression}\0")
++                } else {
++                    expression
++                },
++            );
++        }
++        let locations = self.locations(field, None)?;
++        Ok(choose(
++            &locations,
++            |location| location.scalar_values(&path::encode(&location.exact_raw())),
++            "[CAST(NULL AS Dynamic)]",
++        ))
++    }
++    pub(super) fn text_json_array_match(
++        &self,
++        field: &str,
++        quantifier: ArrayQuantifier,
++        body: &IrDetection,
++        state: &mut ConversionState,
++    ) -> Result<String> {
++        if self.json_string_field.is_none() || self.json_scope_depth >= 10 {
++            return Err(ConvertError::UnsupportedArrayMatching);
++        }
++        // Bind the original document once. Scoped values retain numeric lexemes,
++        // and right-hand field references continue to use the root binding.
++        if self.json_scope.is_none() {
++            return self.bind_document_kind(
++                None,
++                structured::needs_structured_document(body),
++                |bound| bound.text_json_array_match(field, quantifier, body, state),
++            );
++        }
++        let inputs = self.locations(field, None)?;
++        let [input] = inputs.as_slice() else {
++            return Err(ConvertError::UnsupportedArrayMatching);
++        };
++        let source = format!("__rsigma_scope_source_{}", self.json_scope_depth);
++        let alias = format!("__rsigma_scoped_value_{}", self.json_scope_depth);
++        let needs_structured = structured::needs_structured_document(body);
++        let raw = input.exact_raw();
++        let structured_raw = if needs_structured {
++            let mut selected = input.clone();
++            selected.document = selected.structured_document.clone();
++            selected.exact_raw()
++        } else {
++            "''".into()
++        };
++        let members = |document: &str| {
++            let encoded = path::encode(document);
++            let items = format!(
++                "if(JSONType({document}) = 'Array', JSONExtractArrayRaw({encoded}), if(notEmpty({document}) AND JSONType({document}) != 'Null', [{encoded}], []))"
++            );
++            format!(
++                "arrayMap(__rsigma_scope_item -> {}, {items})",
++                path::decode("__rsigma_scope_item")
++            )
++        };
++        let ordinary = members(&format!("{source}.1"));
++        let values = if needs_structured {
++            format!("arrayZip({ordinary}, {})", members(&format!("{source}.2")))
++        } else {
++            format!("arrayMap(v -> (v, ''), {ordinary})")
++        };
++        let member = Location {
++            document: format!("{alias}.1"),
++            structured_document: format!("{alias}.2"),
++            resolved: None,
++            level: self.json_scope_depth + 1,
++            path: vec![],
++            active: "true".into(),
++            present: "true".into(),
++            guards: vec![],
++        };
++        let member_guard = member.unique();
++        let mut scoped = self.clone();
++        scoped.json_scope = Some(vec![member]);
++        scoped.json_scope_depth += 1;
++        let body = scoped.convert_ir_detection(body, state)?;
++        let verdict = format!(
++            "if(throwIf(NOT ({member_guard}), 'RSigma: duplicate object keys') = 0, ifNull(({body}), false), false)"
++        );
++        let collection = format!("__rsigma_members_{}", self.json_scope_depth);
++        let result = match quantifier {
++            ArrayQuantifier::Any => format!("arrayExists({alias} -> {verdict}, {collection})"),
++            ArrayQuantifier::All => {
++                format!("notEmpty({collection}) AND arrayAll({alias} -> {verdict}, {collection})")
++            }
++            ArrayQuantifier::AllOrEmpty => format!("arrayAll({alias} -> {verdict}, {collection})"),
++            ArrayQuantifier::None => format!("NOT arrayExists({alias} -> {verdict}, {collection})"),
++        };
++        let result = path::bind(&collection, &values, &result);
++        Ok(path::bind(
++            &source,
++            &format!("({raw}, {structured_raw})"),
++            &format!(
++                "if(throwIf(JSONType({source}.1) = 'Array' AND JSONLength({source}.1) > 4096, 'RSigma: JSON array exceeds 4096 members') = 0, {result}, false)"
++            ),
++        ))
++    }
++    pub(super) fn scoped_item(
++        &self,
++        item: &IrDetectionItem,
++        state: &mut ConversionState,
++    ) -> Result<String> {
++        let mut item = item.clone();
++        item.field = Some(String::new());
++        self.convert_ir_detection_item(&item, state)
++    }
++}
++#[derive(Clone)]
++enum Op {
++    Key(String),
++    Index(i64),
++}
++fn parse_path(field: &str) -> Result<Vec<Op>> {
++    if field.is_empty() || field.contains('\0') {
++        return Err(ConvertError::InvalidIdentifier(field.into()));
++    }
++    let mut ops = Vec::new();
++    for part in field.split('.') {
++        let parsed = first_unescaped(part, b'[').and_then(|start| {
++            let mut rest = &part[start..];
++            let mut indices = Vec::new();
++            while !rest.is_empty() {
++                rest = rest.strip_prefix('[')?;
++                let end = rest.find(']')?;
++                indices.push(rest[..end].parse::<i64>().ok()?);
++                rest = &rest[end + 1..];
++            }
++            Some((start, indices))
++        });
++        if let Some((start, indices)) = parsed {
++            if start > 0 {
++                ops.push(Op::Key(unescape_brackets(&part[..start]).into_owned()));
++            }
++            ops.extend(indices.into_iter().map(Op::Index));
++        } else {
++            ops.push(Op::Key(unescape_brackets(part).into_owned()));
++        }
++    }
++    if ops.len() > 32 {
++        return Err(ConvertError::UnsupportedArrayMatching);
++    }
++    Ok(ops)
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/document.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/document.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..42028de1768ccd41a3f8eac08a734095a4cb1023
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/document.rs
+@@ -0,0 +1,51 @@
++//! Normalize JSON documents only when native number admission differs from serde.
++//! The source column remains unchanged for display and evidence.
++use super::{number, path::bind, str_literal};
++
++pub(super) fn logical(column: &str) -> String {
++    // A fallback character preserves malformed input rather than dropping it.
++    // Quoted keys and numeric keys include their colon; numeric keys stay invalid.
++    let tokens = str_literal(
++        r#""(?:[^"\\]|\\.)*"(?:\s*:)?|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:\s*:)?|[ \t\r\n]+|[\s\S]"#,
++    );
++    let numeric = str_literal(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z");
++    let token = "__rsigma_json_token";
++    let promote = format!(
++        "match({token},{numeric}) AND NOT ({})",
++        number::native_integer(token)
++    );
++    // Eager conditional evaluation must not parse arbitrary keys/strings.
++    let promoted = number::roundtrip_float(&format!("if({promote},{token},'0')"));
++    let normalized = format!(
++        "if(__rsigma_json_fallback,arrayStringConcat(arrayMap({token} -> if({promote},{promoted},{token}),__rsigma_json_tokens)),__rsigma_json_document)"
++    );
++    let doc = "__rsigma_logical_document";
++    // Quoting value tokens validates syntax independently of numeric range.
++    // Without this witness, e.g. 1e1e2 could be normalized into valid 10.0e2.
++    let grammar = format!(
++        "arrayStringConcat(arrayMap({token} -> if(match({token},{numeric}),'\"\"',{token}),__rsigma_json_tokens))"
++    );
++    let guard = format!(
++        "(__rsigma_json_fallback AND (arrayStringConcat(__rsigma_json_tokens) != __rsigma_json_document OR NOT isValidJSON({grammar}))) OR NOT isValidJSON({doc}) OR JSONType({doc}) != 'Object' OR length(JSONExtractKeys({doc})) != length(arrayDistinct(JSONExtractKeys({doc})))"
++    );
++    let checked = format!(
++        "if(throwIf({guard},'RSigma: invalid JSON text document or duplicate keys') = 0,{doc},'')"
++    );
++    let result = bind(doc, &normalized, &checked);
++    let result = bind(
++        "__rsigma_json_tokens",
++        &format!("extractAll(if(__rsigma_json_fallback,__rsigma_json_document,''),{tokens})"),
++        &result,
++    );
++    let strings = str_literal(r#""(?:[^"\\]|\\.)*""#);
++    let negative_zero = str_literal(r"(?:^|[\[,:])\s*-0\s*(?:[,}\]]|$)");
++    let fallback = format!(
++        "NOT isValidJSON(__rsigma_json_document) OR match(replaceRegexpAll(__rsigma_json_document,{strings},'\"\"'),{negative_zero})"
++    );
++    let result = bind("__rsigma_json_fallback", &fallback, &result);
++    // Bound bytes before tokenization, including eagerly evaluated alternatives.
++    let bounded = format!(
++        "if(throwIf(toTypeName({column}) != 'String' OR length(ifNull({column},'')) > 1048576,'RSigma: JSON text requires bounded String storage') = 0,substring(ifNull({column},''),1,1048576),'')"
++    );
++    bind("__rsigma_json_document", &bounded, &result)
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..11465b4b3382405c7a77a1bc351b06d49eeec0da
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/fieldref.rs
+@@ -0,0 +1,59 @@
++//! Root or scoped left operand and an event-root right operand.
++use super::Location;
++use crate::{backends::clickhouse::ClickHouseBackend, error::Result};
++use rsigma_ir::IrStrOp;
++
++impl ClickHouseBackend {
++    pub(in crate::backends::clickhouse) fn text_field_ref(
++        &self,
++        left: &str,
++        right: &str,
++        op: IrStrOp,
++        case_insensitive: bool,
++    ) -> Result<String> {
++        if self.json_scope.is_none() {
++            return self.bind_document_kind(None, true, |bound| {
++                bound.text_field_ref(left, right, op, case_insensitive)
++            });
++        }
++        // All scopes retain this original document binding. Reset only the path
++        // for the right operand; parsing/validating the root once also avoids
++        // repeating whole-document guards at every structural tree node.
++        let mut root = self.clone();
++        root.json_scope = Some(vec![Location {
++            document: "__rsigma_original".into(),
++            structured_document: "__rsigma_structured_original".into(),
++            resolved: None,
++            level: 0,
++            path: vec![],
++            active: "true".into(),
++            present: "true".into(),
++            guards: vec![],
++        }]);
++        root.json_scope_depth = 0;
++        let left_value = self.text_json_value(left, None)?;
++        let right_value = root.text_json_value(right, None)?;
++        let left_raw = self.text_json_raw(left)?;
++        let right_raw = root.text_json_raw(right)?;
++        let a = "__rsigma_ref_left";
++        let b = "__rsigma_ref_right";
++        let compare = super::super::field_ref::compare(a, b, op, case_insensitive);
++        if op == IrStrOp::Exact {
++            let is_structured = format!(
++                "JSONType({left_raw}) IN ('Array', 'Object') OR JSONType({right_raw}) IN ('Array', 'Object')"
++            );
++            let structured = self.text_structured_equal(left, &root, right)?;
++            let scalar = format!(
++                "arrayElement(arrayMap(({a}, {b}) -> ifNull({compare}, false), [{left_value}], [{right_value}]), 1)"
++            );
++            return Ok(format!(
++                "ifNull(notEmpty({left_raw}) AND notEmpty({right_raw}) AND if({is_structured}, {structured}, {scalar}), false)"
++            ));
++        }
++
++        let array = self.text_array_string_ref(left, b, op, case_insensitive)?;
++        Ok(format!(
++            "arrayElement(arrayMap(({a}, {b}, __rsigma_ref_raw_left, __rsigma_ref_raw_right) -> ifNull(notEmpty(__rsigma_ref_raw_left) AND notEmpty(__rsigma_ref_raw_right) AND if(JSONType(__rsigma_ref_raw_left) = 'Array', {array}, {compare}), false), [{left_value}], [{right_value}], [{left_raw}], [{right_raw}]), 1)"
++        ))
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/number.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/number.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c44dc6d5b498338db79fafb810cb72af51111a8
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/number.rs
+@@ -0,0 +1,84 @@
++//! JSON numeric representation shared by logical-document admission and display IDs.
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]),1)")
++}
++/// Whether the token retains integer identity in serde_json's signed/unsigned range.
++pub(super) fn native_integer(value: &str) -> String {
++    format!(
++        "match({value},'^-?(0|[1-9][0-9]*)$') AND {value} != '-0' AND if(startsWith({value},'-'),length({value}) < 20 OR (length({value}) = 20 AND substring({value},2) <= '9223372036854775808'),length({value}) < 20 OR (length({value}) = 20 AND {value} <= '18446744073709551615'))"
++    )
++}
++
++/// Preserve Float64 bits and category while making a token native-JSON readable.
++/// Logical admission does not expose this intermediate spelling: scalar text
++/// and display IDs apply their own serde-compatible rendering. Avoid expanding
++/// that full renderer into every document read in a correlation chain.
++pub(super) fn roundtrip_float(raw: &str) -> String {
++    let text = "toString(ifNull(__rsigma_json_value,toFloat64(0)))";
++    let rendered = bind(
++        "__rsigma_json_float",
++        text,
++        "if(position(__rsigma_json_float,'.') > 0 OR position(__rsigma_json_float,'e') > 0,__rsigma_json_float,concat(__rsigma_json_float,'.0'))",
++    );
++    let checked = format!(
++        "if(throwIf(isNull(__rsigma_json_value) OR NOT isFinite(__rsigma_json_value),'RSigma: value is outside finite JSON numbers') = 0,{rendered},'')"
++    );
++    bind(
++        "__rsigma_json_value",
++        &super::super::numeric::parse_float(raw),
++        &checked,
++    )
++}
++
++/// serde_json's finite Float64 representation: shortest significand, scientific
++/// notation outside [-5,15], explicit fractional zero for integral floats.
++pub(in super::super) fn render_float(raw: &str) -> String {
++    let sign = "if(startsWith(__rsigma_json_float,'-'),'-','')";
++    let digits = "replaceAll(replaceAll(__rsigma_json_parts[1],'-',''),'.','')";
++    let leading =
++        "length(__rsigma_json_digits) - length(replaceRegexpOne(__rsigma_json_digits,'^0+',''))";
++    let unsigned = "replaceAll(__rsigma_json_parts[1],'-','')";
++    let point =
++        format!("if(position({unsigned},'.') = 0,length({unsigned}),position({unsigned},'.') - 1)");
++    let exponent = format!(
++        "toInt32({point}) + toInt32OrZero(__rsigma_json_parts[2]) - toInt32({leading}) - 1"
++    );
++    let significant = "replaceRegexpOne(replaceRegexpOne(__rsigma_json_digits,'^0+',''),'0+$','')";
++    let scientific = format!(
++        "concat({sign},substring(__rsigma_json_sig,1,1),if(length(__rsigma_json_sig)>1,concat('.',substring(__rsigma_json_sig,2)),''),'e',if(__rsigma_json_exponent>=0,'+',''),toString(__rsigma_json_exponent))"
++    );
++    let trailing = "toUInt32(least(309,greatest(0,__rsigma_json_exponent+1-toInt32(length(__rsigma_json_sig)))))";
++    let integral = format!("concat(__rsigma_json_sig,repeat('0',{trailing}),'.0')");
++    let fractional = "concat(substring(__rsigma_json_sig,1,greatest(1,__rsigma_json_exponent+1)),'.',substring(__rsigma_json_sig,greatest(1,__rsigma_json_exponent+2)))";
++    let below = "concat('0.',repeat('0',toUInt32(least(324,greatest(0,-__rsigma_json_exponent-1)))),__rsigma_json_sig)";
++    let fixed = format!(
++        "concat({sign},if(__rsigma_json_exponent<0,{below},if(length(__rsigma_json_sig)<=__rsigma_json_exponent+1,{integral},{fractional})))"
++    );
++    let rendered = format!(
++        "if(empty(__rsigma_json_sig),concat({sign},'0.0'),if(__rsigma_json_exponent < -5 OR __rsigma_json_exponent >= 16,{scientific},{fixed}))"
++    );
++    let rendered = bind(
++        "__rsigma_json_sig",
++        significant,
++        &bind("__rsigma_json_exponent", &exponent, &rendered),
++    );
++    let rendered = bind("__rsigma_json_digits", digits, &rendered);
++    let rendered = bind(
++        "__rsigma_json_parts",
++        "splitByChar('e',__rsigma_json_float)",
++        &rendered,
++    );
++    let rendered = bind(
++        "__rsigma_json_float",
++        "toString(ifNull(__rsigma_json_value,toFloat64(0)))",
++        &rendered,
++    );
++    let checked = format!(
++        "if(throwIf(isNull(__rsigma_json_value) OR NOT isFinite(__rsigma_json_value),'RSigma: value is outside finite JSON numbers') = 0,{rendered},'')"
++    );
++    bind(
++        "__rsigma_json_value",
++        &super::super::numeric::parse_float(raw),
++        &checked,
++    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/path.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/path.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c0f9a869c50675aeb751302352680334d9ef5a2
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/path.rs
+@@ -0,0 +1,160 @@
++//! Implicit array traversal over reversibly tagged JSON tokens. Raw extraction
++//! cannot normalize numbers because every numeric lexeme is carried as text.
++use super::{Op, str_literal};
++
++pub(in super::super) const TOKENS: &str = r#""(?:[^"\\]|\\.)*"(?:\s*:)?|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[{}\[\],:]"#;
++const STEPS: usize = 64;
++const NODES: usize = 65_536;
++
++pub(super) fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
++}
++
++pub(in super::super) fn encode(document: &str) -> String {
++    format!(
++        "arrayStringConcat(arrayMap(__rsigma_path_token -> multiIf(endsWith(__rsigma_path_token, ':'), __rsigma_path_token, startsWith(__rsigma_path_token, '\"'), concat('\"s', substring(__rsigma_path_token, 2)), match(__rsigma_path_token, '^[-0-9]'), concat('\"n', __rsigma_path_token, '\"'), __rsigma_path_token), extractAll({document}, {})))",
++        str_literal(TOKENS)
++    )
++}
++
++pub(super) fn decode(document: &str) -> String {
++    let token = "__rsigma_path_token";
++    let text = format!("JSONExtractString({token})");
++    format!(
++        "arrayStringConcat(arrayMap({token} -> multiIf(endsWith({token}, ':'), {token}, startsWith({token}, '\"'), if(startsWith({text}, 'n'), substring({text}, 2), toJSONString(substring({text}, 2))), {token}), extractAll({document}, {})))",
++        str_literal(TOKENS)
++    )
++}
++
++/// Both input and output use the reversible token encoding. An empty output is
++/// missing; explicit null and a terminal empty array remain JSON values.
++pub(super) fn resolve(document: &str, field: &str, ops: &[Op], first: bool) -> String {
++    let ops = ops
++        .iter()
++        .map(|op| match op {
++            Op::Key(key) => format!("(toUInt8(0), {}, toInt64(0))", str_literal(key)),
++            Op::Index(index) => {
++                let index = if !(-4096..4096).contains(index) {
++                    4097
++                } else if *index >= 0 {
++                    index + 1
++                } else {
++                    *index
++                };
++                format!("(toUInt8(1), '', toInt64({index}))")
++            }
++        })
++        .collect::<Vec<_>>()
++        .join(", ");
++    let field = str_literal(field);
++    let empty_front = "CAST([], 'Array(Tuple(String, UInt64, Array(UInt64)))')";
++    let empty_done = "CAST([], 'Array(Tuple(Array(UInt64), String))')";
++    let exact =
++        format!("JSONType(__rsigma_path_root) = 'Object' AND JSONHas(__rsigma_path_root, {field})");
++    let seed = format!(
++        "if({exact}, {empty_front}, [(__rsigma_path_root, toUInt64(0), CAST([], 'Array(UInt64)'))])"
++    );
++    let terminal = "__rsigma_cursor.2 >= length(__rsigma_path_ops)";
++    let object = "JSONType(__rsigma_cursor.1) = 'Object'";
++    let array = "JSONType(__rsigma_cursor.1) = 'Array'";
++    let keys = "JSONExtractKeys(__rsigma_cursor.1)";
++    let items = "JSONExtractArrayRaw(__rsigma_cursor.1)";
++    let children = format!(
++        "multiIf({terminal}, {empty_front}, __rsigma_op.1 = 0 AND {object} AND JSONHas(__rsigma_cursor.1, __rsigma_op.2), [(JSONExtractRaw(__rsigma_cursor.1, __rsigma_op.2), __rsigma_cursor.2 + toUInt64(1), __rsigma_cursor.3)], __rsigma_op.1 = 0 AND {array}, arrayMap((v, i) -> (v, __rsigma_cursor.2, arrayPushBack(__rsigma_cursor.3, toUInt64(i))), if(length({items}) > 4096, [], {items}), arrayEnumerate(if(length({items}) > 4096, [], {items}))), __rsigma_op.1 = 1 AND {array} AND JSONHas(__rsigma_cursor.1, __rsigma_op.3), [(JSONExtractRaw(__rsigma_cursor.1, __rsigma_op.3), __rsigma_cursor.2 + toUInt64(1), __rsigma_cursor.3)], {empty_front})"
++    );
++    let node = bind(
++        "__rsigma_op",
++        "arrayElement(__rsigma_path_ops, __rsigma_cursor.2 + 1)",
++        &format!(
++            "({children}, if({terminal}, [(__rsigma_cursor.3, __rsigma_cursor.1)], {empty_done}), toUInt8(({object} AND length({keys}) != length(arrayDistinct({keys}))) OR ({array} AND length({items}) > 4096)))"
++        ),
++    );
++    let evaluated = format!(
++        "arrayMap(__rsigma_cursor -> {node}, if(__rsigma_path_state.4 OR __rsigma_path_state.3 + length(__rsigma_path_state.1) > {NODES}, {empty_front}, __rsigma_path_state.1))"
++    );
++    let step = bind(
++        "__rsigma_path_nodes",
++        &evaluated,
++        "(arrayFlatten(arrayMap(n -> n.1, __rsigma_path_nodes)), arrayConcat(__rsigma_path_state.2, arrayFlatten(arrayMap(n -> n.2, __rsigma_path_nodes))), __rsigma_path_state.3 + length(__rsigma_path_state.1), toUInt8(__rsigma_path_state.4 OR arrayExists(n -> n.3, __rsigma_path_nodes)))",
++    );
++    // Each cursor either consumes an explicit path step or enters an array.
++    // Brackets inside strings can overestimate depth, which is safe.
++    let fold = format!(
++        "arrayFold((__rsigma_path_state, __rsigma_path_depth) -> {step}, range(if({exact}, toUInt64(0), least(toUInt64({STEPS}), length(__rsigma_path_ops) + countSubstrings(__rsigma_path_root, '[') + 1))), ({seed}, {empty_done}, toUInt64(0), toUInt8(0)))"
++    );
++    // Sorting array coordinates recovers depth-first encounter order, even when
++    // different branches require different numbers of implicit array steps.
++    let result = bind(
++        "__rsigma_path_hits",
++        "arrayMap(n -> n.2, arraySort(n -> n.1, __rsigma_path_result.2))",
++        if first {
++            "arrayElement(__rsigma_path_hits, 1)"
++        } else {
++            "multiIf(empty(__rsigma_path_hits), '', length(__rsigma_path_hits) = 1, arrayElement(__rsigma_path_hits, 1), concat('[', arrayStringConcat(__rsigma_path_hits, ','), ']'))"
++        },
++    );
++    let checked = format!(
++        "if(throwIf(notEmpty(__rsigma_path_result.1) OR __rsigma_path_result.3 > {NODES} OR __rsigma_path_result.4 OR (JSONType(__rsigma_path_root) = 'Object' AND length(JSONExtractKeys(__rsigma_path_root)) != length(arrayDistinct(JSONExtractKeys(__rsigma_path_root)))), 'RSigma: JSON path depth, nodes, duplicate keys or array limit') = 0, if({exact}, JSONExtractRaw(__rsigma_path_root, {field}), {result}), '')"
++    );
++    bind(
++        "__rsigma_path_root",
++        document,
++        &bind(
++            "__rsigma_path_ops",
++            &format!("[{ops}]"),
++            &bind("__rsigma_path_result", &fold, &checked),
++        ),
++    )
++}
++
++/// Scalar predicates recurse into arrays, unlike field equality or scoped
++/// quantifiers. Keep that flattening separate from path resolution.
++pub(super) fn encoded_leaves(encoded: &str) -> String {
++    let empty = "CAST([], 'Array(String)')";
++    let items = "JSONExtractArrayRaw(__rsigma_leaf_node)";
++    let array = "JSONType(__rsigma_leaf_node) = 'Array'";
++    let visited = format!(
++        "arrayMap(__rsigma_leaf_node -> (if({array}, if(length({items}) <= 4096, {items}, {empty}), {empty}), if({array}, {empty}, [__rsigma_leaf_node]), toUInt8({array} AND length({items}) > 4096)), if(__rsigma_leaf_state.4 OR __rsigma_leaf_state.3 + length(__rsigma_leaf_state.1) > {NODES}, {empty}, __rsigma_leaf_state.1))"
++    );
++    let step = bind(
++        "__rsigma_leaf_nodes",
++        &visited,
++        "(arrayFlatten(arrayMap(n -> n.1, __rsigma_leaf_nodes)), arrayConcat(__rsigma_leaf_state.2, arrayFlatten(arrayMap(n -> n.2, __rsigma_leaf_nodes))), __rsigma_leaf_state.3 + length(__rsigma_leaf_state.1), toUInt8(__rsigma_leaf_state.4 OR arrayExists(n -> n.3, __rsigma_leaf_nodes)))",
++    );
++    // Every nonterminal traversal enters a distinct array. The first
++    // iteration visits the root, including the missing-field representation.
++    let fold = format!(
++        "arrayFold((__rsigma_leaf_state, __rsigma_leaf_depth) -> {step}, range(least(toUInt64({STEPS}), countSubstrings(__rsigma_leaf_root, '[') + 1)), ([__rsigma_leaf_root], {empty}, toUInt64(0), toUInt8(0)))"
++    );
++    let result = format!(
++        "if(throwIf(notEmpty(__rsigma_leaf_result.1) OR __rsigma_leaf_result.3 > {NODES} OR __rsigma_leaf_result.4, 'RSigma: JSON scalar traversal depth, nodes or array limit') = 0, arrayMap(__rsigma_leaf -> {}, __rsigma_leaf_result.2), {empty})",
++        decode("__rsigma_leaf")
++    );
++    bind(
++        "__rsigma_leaf_root",
++        encoded,
++        &bind("__rsigma_leaf_result", &fold, &result),
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Op, encoded_leaves, resolve};
++
++    #[test]
++    fn scalar_frontiers_stop_at_the_document_bound() {
++        let sql = encoded_leaves("encoded_payload");
++        assert!(!sql.contains("range(64)"));
++        assert!(sql.contains("countSubstrings("));
++        assert!(sql.contains("RSigma: JSON scalar traversal depth, nodes or array limit"));
++    }
++
++    #[test]
++    fn path_bound_includes_explicit_steps_and_retains_depth_guard() {
++        let ops = vec![Op::Key("outer".into()), Op::Key("field".into())];
++        let sql = resolve("payload", "outer.field", &ops, false);
++        assert!(!sql.contains("range(64)"));
++        assert!(sql.contains("countSubstrings("));
++        assert!(sql.contains("RSigma: JSON path depth, nodes, duplicate keys or array limit"));
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs b/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..727a35440f6ef02954924e0a8984313750df0de8
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/json_text/structured.rs
+@@ -0,0 +1,204 @@
++//! Preserve scalar types before raw subtree extraction normalizes JSON numbers.
++//! Keys stay unchanged. Value strings and numbers receive disjoint tags; bools
++//! and null retain their JSON types. The compact walk then needs no dynamic
++//! variadic paths or copy of the full walk for every possible scoped location.
++use super::{ClickHouseBackend, choose, str_literal};
++use crate::error::Result;
++use rsigma_ir::{IrDetection, IrMatcher, IrStrOp};
++
++const DEPTH: usize = 10;
++const NODES: usize = 65_536;
++
++pub(super) fn needs_structured_document(detection: &IrDetection) -> bool {
++    let mut pending = vec![detection];
++    while let Some(detection) = pending.pop() {
++        match detection {
++            IrDetection::AllOf(items) => {
++                if items.iter().any(|item| field_reference(&item.matcher)) {
++                    return true;
++                }
++            }
++            IrDetection::Keywords(matcher) => {
++                if field_reference(matcher) {
++                    return true;
++                }
++            }
++            IrDetection::AnyOf(items) | IrDetection::And(items) => pending.extend(items),
++            IrDetection::ArrayMatch { body, .. } => pending.push(body),
++            IrDetection::Conditional { named, .. } => pending.extend(named.values()),
++        }
++    }
++    false
++}
++fn field_reference(matcher: &IrMatcher) -> bool {
++    let mut pending = vec![matcher];
++    while let Some(matcher) = pending.pop() {
++        match matcher {
++            IrMatcher::FieldRef { .. } => return true,
++            IrMatcher::AnyOf(items) | IrMatcher::AllOf(items) => pending.extend(items),
++            IrMatcher::Not(inner) | IrMatcher::TimestampPart { inner, .. } => pending.push(inner),
++            _ => {}
++        }
++    }
++    false
++}
++
++pub(super) fn tagged_document() -> String {
++    // The input is already validated JSON. A quoted token followed by a colon
++    // is an object key; including its optional whitespace/colon preserves it.
++    // Quoted values receive an 's' prefix without decoding/re-escaping them.
++    let tokens = str_literal(
++        r#""(?:[^"\\]|\\.)*"(?:\s*:)?|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[{}\[\],:]"#,
++    );
++    let value = "JSONExtract(__rsigma_token, 'Float64')";
++    let integer = "JSONExtract(__rsigma_token, 'Int64')";
++    let unsigned = "JSONExtract(__rsigma_token, 'UInt64')";
++    // EventValue keeps unsigned integers above Int64::MAX distinct from floats.
++    // Retain signed zero for string operators; structural equality handles
++    // the two zero encodings as equal without changing their text rendering.
++    let number = format!(
++        "if(JSONType(__rsigma_token) = 'Int64' OR (JSONType(__rsigma_token) = 'UInt64' AND {unsigned} <= toUInt64('9223372036854775807')), concat('\"i', toString({integer}), '\"'), if(JSONType(__rsigma_token)='UInt64',concat('\"u',toString({unsigned}),'\"'),concat('\"f', toString(reinterpretAsUInt64({value})), '\"')))"
++    );
++    format!(
++        "arrayStringConcat(arrayMap(__rsigma_token -> multiIf(endsWith(__rsigma_token, ':'), __rsigma_token, startsWith(__rsigma_token, '\"'), concat('\"s', substring(__rsigma_token, 2)), match(__rsigma_token, '^[-0-9]'), {number}, __rsigma_token), extractAll(__rsigma_original, {tokens})))"
++    )
++}
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
++}
++
++impl ClickHouseBackend {
++    fn tagged_json_raw(&self, field: &str) -> Result<String> {
++        let mut locations = self.locations(field, None)?;
++        // Selection and parent guards still refer to the original document.
++        // Raw operand reads enforce those guards outside the structural walk.
++        for location in &mut locations {
++            location.document = location.structured_document.clone();
++            location.guards.clear();
++        }
++        Ok(choose(
++            &locations,
++            |location| {
++                format!(
++                    "if({}, {}, '')",
++                    location.present,
++                    location.call("JSONExtractRaw", None)
++                )
++            },
++            "''",
++        ))
++    }
++
++    /// String field references recurse through left arrays only. Objects and
++    /// null have no scalar text; they must never be JSON-stringified.
++    pub(super) fn text_array_string_ref(
++        &self,
++        left: &str,
++        right_value: &str,
++        op: IrStrOp,
++        case_insensitive: bool,
++    ) -> Result<String> {
++        // Tags come exclusively from tagged_document. Safe numeric parsers are
++        // necessary because the engine may evaluate unused multiIf branches.
++        let decoded = "multiIf(JSONType(__rsigma_leaf) = 'Bool', CAST(JSONExtract(__rsigma_leaf, 'Bool'), 'Dynamic'), startsWith(__rsigma_tag, 's'), CAST(substring(__rsigma_tag, 2), 'Dynamic'), startsWith(__rsigma_tag, 'i'), CAST(toInt64OrZero(substring(__rsigma_tag, 2)), 'Dynamic'), startsWith(__rsigma_tag, 'u'), CAST(toUInt64OrZero(substring(__rsigma_tag, 2)), 'Dynamic'), startsWith(__rsigma_tag, 'f'), CAST(reinterpretAsFloat64(toUInt64OrZero(substring(__rsigma_tag, 2))), 'Dynamic'), CAST(NULL, 'Dynamic'))";
++        let compare = super::super::field_ref::compare(
++            "__rsigma_decoded",
++            "__rsigma_array_rhs",
++            op,
++            case_insensitive,
++        );
++        let matches = bind(
++            "__rsigma_tag",
++            "JSONExtractString(__rsigma_leaf)",
++            &bind(
++                "__rsigma_decoded",
++                decoded,
++                &format!("toUInt8(ifNull({compare}, false))"),
++            ),
++        );
++        let node = format!(
++            "({matches}, JSONExtractArrayRaw(__rsigma_leaf), toUInt8(length(JSONExtractArrayRaw(__rsigma_leaf)) > 4096))"
++        );
++        let evaluated = format!(
++            "arrayMap(__rsigma_leaf -> {node}, if(__rsigma_walk.4 OR __rsigma_walk.3 + length(__rsigma_walk.1) > {NODES}, [], __rsigma_walk.1))"
++        );
++        let step = bind(
++            "__rsigma_nodes",
++            &evaluated,
++            "(arrayFlatten(arrayMap(n -> n.2, __rsigma_nodes)), toUInt8(__rsigma_walk.2 OR arrayExists(n -> n.1, __rsigma_nodes)), __rsigma_walk.3 + length(__rsigma_walk.1), toUInt8(__rsigma_walk.4 OR arrayExists(n -> n.3, __rsigma_nodes)))",
++        );
++        let seed = "if(JSONType(__rsigma_array_root) = 'Array', [__rsigma_array_root], [])";
++        let fold = format!(
++            "arrayFold((__rsigma_walk, __rsigma_depth) -> {step}, range(if(empty({seed}), 0, {})), ({seed}, toUInt8(0), toUInt64(0), toUInt8(0)))",
++            DEPTH + 1,
++        );
++        let checked = bind(
++            "__rsigma_tree",
++            &fold,
++            &format!(
++                "if(throwIf(notEmpty(__rsigma_tree.1) OR __rsigma_tree.3 > {NODES} OR __rsigma_tree.4, 'RSigma: array fieldref depth, nodes or array limit') = 0, __rsigma_tree.2, toUInt8(0))"
++            ),
++        );
++        Ok(bind(
++            "__rsigma_array_root",
++            &self.tagged_json_raw(left)?,
++            &bind("__rsigma_array_rhs", right_value, &checked),
++        ))
++    }
++
++    pub(super) fn text_structured_equal(
++        &self,
++        left: &str,
++        root: &Self,
++        right: &str,
++    ) -> Result<String> {
++        let parts = |side| {
++            let raw = format!("__rsigma_pair.{side}");
++            format!(
++                "tuple(JSONType({raw}), arraySort(x -> x.1, JSONExtractKeysAndValuesRaw({raw})), JSONExtractArrayRaw({raw}), JSONExtractString({raw}), {raw})"
++            )
++        };
++        let children =
++            |side| format!("if({side}.1 = 'Object', arrayMap(kv -> kv.2, {side}.2), {side}.3)");
++        let invalid = "length(arrayDistinct(arrayMap(kv -> kv.1, l.2))) != length(l.2) OR length(arrayDistinct(arrayMap(kv -> kv.1, r.2))) != length(r.2) OR greatest(length(l.3), length(r.3)) > 4096";
++        let equal = "l.1 = r.1 AND multiIf(l.1 = 'Object', arrayMap(kv -> kv.1, l.2) = arrayMap(kv -> kv.1, r.2), l.1 = 'Array', length(l.3) = length(r.3), l.1 = 'String', l.4 = r.4 OR (l.4 IN ('f0', 'f9223372036854775808') AND r.4 IN ('f0', 'f9223372036854775808')), l.5 = r.5)";
++        let node = format!(
++            "arrayElement(arrayMap((l, r) -> tuple(toUInt8({equal}), arrayMap(k -> (ifNull(k.1, ''), ifNull(k.2, '')), arrayZipUnaligned({}, {})), toUInt8({invalid})), [{}], [{}]), 1)",
++            children("l"),
++            children("r"),
++            parts(1),
++            parts(2)
++        );
++        // Mask the frontier before decoding it. Preserve count and invalid flag
++        // so skipped work produces an explicit refusal, never a partial answer.
++        let evaluated = format!(
++            "arrayMap(__rsigma_pair -> {node}, if(__rsigma_walk.4 OR __rsigma_walk.3 + length(__rsigma_walk.1) > {NODES}, [], __rsigma_walk.1))"
++        );
++        let step = bind(
++            "__rsigma_nodes",
++            &evaluated,
++            "(arrayFlatten(arrayMap(n -> n.2, __rsigma_nodes)), toUInt8(__rsigma_walk.2 AND arrayAll(n -> n.1, __rsigma_nodes)), __rsigma_walk.3 + length(__rsigma_walk.1), toUInt8(__rsigma_walk.4 OR arrayExists(n -> n.3, __rsigma_nodes)))",
++        );
++        let seed = "if(JSONType(__rsigma_roots.1) IN ('Array', 'Object') OR JSONType(__rsigma_roots.2) IN ('Array', 'Object'), [__rsigma_roots], [])";
++        let fold = format!(
++            "arrayFold((__rsigma_walk, __rsigma_depth) -> {step}, range(if(empty({seed}), 0, {})), ({seed}, toUInt8(1), toUInt64(0), toUInt8(0)))",
++            DEPTH + 1
++        );
++        let checked = bind(
++            "__rsigma_tree",
++            &fold,
++            &format!(
++                "if(throwIf(notEmpty(__rsigma_tree.1) OR __rsigma_tree.3 > {NODES} OR __rsigma_tree.4, 'RSigma: structured comparison depth, nodes, duplicate keys or array limit') = 0, __rsigma_tree.2, toUInt8(0))"
++            ),
++        );
++        Ok(bind(
++            "__rsigma_roots",
++            &format!(
++                "({}, {})",
++                self.tagged_json_raw(left)?,
++                root.tagged_json_raw(right)?
++            ),
++            &checked,
++        ))
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/shared_json.rs b/crates/rsigma-convert/src/backends/clickhouse/shared_json.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7629909a3755a2970cb33f49264aa05cd0416ac8
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/shared_json.rs
+@@ -0,0 +1,311 @@
++//! Share identical guarded JSON reads across predicates in one eager batch.
++use super::{Backend, ClickHouseBackend, PipelineState, SigmaRule};
++use std::collections::BTreeMap;
++use std::ops::Range;
++
++const PREFIX: &str = "__rsigma_shared_json_";
++
++pub(super) const ROOT_KEY: &str = "__rsigma_root_field_key";
++const KEY_PROGRAM: &str = "arrayElement(arrayMap(__rsigma_root_field_key -> ";
++const KEY_ARGUMENT: &str = ", [unhex('";
++const KEY_END: &str = "')]), 1)";
++
++/// Use an unambiguous ASCII representation for arbitrary user field names.
++/// The compiler may then group these exact applications without parsing SQL.
++pub(super) fn field_program(program: &str, field: &str) -> String {
++    let literal: String = field
++        .as_bytes()
++        .iter()
++        .map(|byte| format!("{byte:02x}"))
++        .collect();
++    format!("{KEY_PROGRAM}{program}{KEY_ARGUMENT}{literal}{KEY_END}")
++}
++
++fn key_application(expression: &str) -> Option<(&str, &str)> {
++    let (program, hex) = expression
++        .strip_prefix(KEY_PROGRAM)?
++        .strip_suffix(KEY_END)?
++        .rsplit_once(KEY_ARGUMENT)?;
++    (!hex.is_empty() && hex.len().is_multiple_of(2) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
++        .then_some((program, hex))
++}
++
++enum Input<'a> {
++    Exact(&'a str),
++    Fields {
++        program: &'a str,
++        keys: Vec<&'a str>,
++    },
++}
++
++impl Input<'_> {
++    fn argument(&self, limit: usize) -> Option<std::borrow::Cow<'_, str>> {
++        match self {
++            Self::Exact(sql) => (sql.len() <= limit).then_some((*sql).into()),
++            Self::Fields { program, keys } => {
++                let prefix = "arrayMap(__rsigma_root_field_key -> ";
++                let mut size = prefix
++                    .len()
++                    .checked_add(program.len())?
++                    .checked_add(", [])".len())?;
++                for (i, key) in keys.iter().enumerate() {
++                    size = size
++                        .checked_add("unhex('')".len())?
++                        .checked_add(key.len())?;
++                    if i != 0 {
++                        size = size.checked_add(2)?;
++                    }
++                }
++                if size > limit {
++                    return None;
++                }
++                let mut sql = String::new();
++                sql.try_reserve_exact(size).ok()?;
++                sql.push_str(prefix);
++                sql.push_str(program);
++                sql.push_str(", [");
++                for (i, key) in keys.iter().enumerate() {
++                    if i != 0 {
++                        sql.push_str(", ");
++                    }
++                    sql.push_str("unhex('");
++                    sql.push_str(key);
++                    sql.push_str("')");
++                }
++                sql.push_str("])");
++                Some(sql.into())
++            }
++        }
++    }
++}
++
++impl ClickHouseBackend {
++    /// Locate root JSON value reads in an ordinary rule output. The marked
++    /// second rendering is private. Every byte must match the admitted query
++    /// before a span can be used, including literals and UTF-8 identifiers.
++    pub fn shared_json_value_ranges(
++        &self,
++        rule: &SigmaRule,
++        output_format: &str,
++        rendered: &str,
++    ) -> Vec<Range<usize>> {
++        if self.json_string_field.is_none()
++            || self.tagged_json.is_some()
++            || rendered.contains('\0')
++            || !rendered.contains("__rsigma_json_values")
++        {
++            return Vec::new();
++        }
++        let mut marked = self.clone();
++        marked.mark_root_json_values = true;
++        let Ok(queries) = marked.convert_rule(rule, output_format, &PipelineState::default())
++        else {
++            return Vec::new();
++        };
++        let [query] = queries.as_slice() else {
++            return Vec::new();
++        };
++        let mut position = 0;
++        let mut inside = false;
++        let mut ranges = Vec::new();
++        for part in query.split('\0') {
++            let end = position + part.len();
++            if rendered.get(position..end) != Some(part) {
++                return Vec::new();
++            }
++            if inside {
++                ranges.push(position..end);
++            }
++            inside = !inside;
++            position = end;
++        }
++        if inside && position == rendered.len() {
++            ranges
++        } else {
++            Vec::new()
++        }
++    }
++}
++
++/// A single lexical scope for the exact root reads recorded by the compiler.
++/// Input slices remain borrowed until the completed expression is emitted.
++#[derive(Default)]
++pub struct JsonBindings<'a> {
++    slots: BTreeMap<&'a str, (usize, Option<usize>)>,
++    programs: BTreeMap<&'a str, usize>,
++    inputs: Vec<Input<'a>>,
++    occurrences: usize,
++    saved_bytes: usize,
++}
++
++impl<'a> JsonBindings<'a> {
++    /// Replace the compiler-owned ranges in one expression with local names.
++    /// Discard these bindings on a collision with input text or an invalid range.
++    pub fn replace(&mut self, sql: &'a str, ranges: &[Range<usize>]) -> Option<String> {
++        if sql.contains(PREFIX) {
++            return None;
++        }
++        let mut output = String::new();
++        let mut prior = 0;
++        for range in ranges {
++            let expr = sql.get(range.clone())?;
++            output.push_str(sql.get(prior..range.start)?);
++            let (slot, key_index) = if let Some(slot) = self.slots.get(expr) {
++                *slot
++            } else {
++                let location = if let Some((program, key)) = key_application(expr) {
++                    let slot = *self.programs.entry(program).or_insert_with(|| {
++                        self.inputs.push(Input::Fields {
++                            program,
++                            keys: Vec::new(),
++                        });
++                        self.inputs.len() - 1
++                    });
++                    let Input::Fields { keys, .. } = self.inputs.get_mut(slot)? else {
++                        return None;
++                    };
++                    keys.push(key);
++                    (slot, Some(keys.len()))
++                } else {
++                    self.inputs.push(Input::Exact(expr));
++                    (self.inputs.len() - 1, None)
++                };
++                self.slots.insert(expr, location);
++                location
++            };
++            output.push_str(PREFIX);
++            output.push_str(&slot.to_string());
++            if let Some(index) = key_index {
++                output.push('[');
++                output.push_str(&index.to_string());
++                output.push(']');
++            }
++            self.occurrences += 1;
++            prior = range.end;
++        }
++        output.push_str(sql.get(prior..)?);
++        self.saved_bytes += sql.len().checked_sub(output.len())?;
++        Some(output)
++    }
++
++    /// Enclose the completed scalar expression in a single lexical binding.
++    /// Each one-element input array contains the unchanged guarded expression.
++    pub fn finish(self, body: &str, limit: usize) -> Option<String> {
++        if self.occurrences <= self.inputs.len() {
++            return None;
++        }
++        let names = (0..self.inputs.len())
++            .map(|slot| format!("{PREFIX}{slot}"))
++            .collect::<Vec<_>>()
++            .join(", ");
++        let prefix = format!("arrayElement(arrayMap(({names}) -> ");
++        let suffix = "), 1)";
++        let mut wrapper = prefix.len().checked_add(suffix.len())?;
++        let mut args = Vec::new();
++        for input in &self.inputs {
++            wrapper = wrapper.checked_add(", []".len())?;
++            let budget = limit.checked_sub(body.len())?.checked_sub(wrapper)?;
++            let argument = input.argument(budget)?;
++            wrapper = wrapper.checked_add(argument.len())?;
++            args.push(argument);
++        }
++        let size = body.len().checked_add(wrapper)?;
++        if wrapper >= self.saved_bytes {
++            return None;
++        }
++        let mut result = String::new();
++        result.try_reserve_exact(size).ok()?;
++        result.push_str(&prefix);
++        result.push_str(body);
++        for expr in args {
++            result.push_str(", [");
++            result.push_str(&expr);
++            result.push(']');
++        }
++        result.push_str(suffix);
++        Some(result)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{ConvertError, convert_collection};
++    use rsigma_parser::{SigmaParserError, parse_sigma_yaml};
++
++    #[derive(Debug, thiserror::Error)]
++    enum Error {
++        #[error(transparent)]
++        Parse(#[from] SigmaParserError),
++        #[error(transparent)]
++        Convert(#[from] ConvertError),
++        #[error("missing fixture rule or query")]
++        Fixture,
++    }
++
++    #[test]
++    fn text_predicates_share_the_canonical_scalar_conversion() -> Result<(), Error> {
++        let collection = parse_sigma_yaml(
++            "title: text reuse\nlogsource: {category: test}\ndetection: {a: {F|contains: ball}, b: {F|endswith: BAT}, condition: a or b}\n",
++        )?;
++        let rule = collection.rules.first().ok_or(Error::Fixture)?;
++        let mut backend = ClickHouseBackend::new();
++        backend.json_string_field = Some("payload".into());
++        let queries = convert_collection(&backend, &collection, &[], "default")?;
++        let sql = queries
++            .queries
++            .first()
++            .and_then(|r| r.queries.first())
++            .ok_or(Error::Fixture)?;
++        let spans = backend.shared_json_value_ranges(rule, "default", sql);
++        assert_eq!(spans.len(), 2);
++        let mut bindings = JsonBindings::default();
++        let body = bindings.replace(sql, &spans).ok_or(Error::Fixture)?;
++        assert!(!body.contains("__rsigma_decimal"));
++        assert!(body.contains("__rsigma_shared_scalar_text"));
++        let expression = bindings.finish(&body, 1_048_576).ok_or(Error::Fixture)?;
++        assert!(expression.contains("__rsigma_decimal"));
++        assert!(expression.contains("RSigma: nested JSON arrays"));
++        Ok(())
++    }
++    #[test]
++    fn exact_root_fields_share_one_scalar_program() -> Result<(), Error> {
++        let collection = rsigma_parser::parse_sigma_yaml(
++            "title: distinct roots\nlogsource: {category: test}\ndetection: {s: {alpha|contains: first, beta|contains: second}, condition: s}",
++        )?;
++        let rule = collection.rules.first().ok_or(Error::Fixture)?;
++        let mut backend = ClickHouseBackend::new();
++        backend.json_string_field = Some("payload".into());
++        let outputs = backend.convert_rule(rule, "default", &PipelineState::default())?;
++        let sql = outputs.first().ok_or(Error::Fixture)?;
++        let ranges = backend.shared_json_value_ranges(rule, "default", sql);
++        assert_eq!(ranges.len(), 2);
++        let mut bindings = JsonBindings::default();
++        let body = bindings.replace(sql, &ranges).ok_or(Error::Fixture)?;
++        let grouped = bindings.finish(&body, 1_048_576).ok_or(Error::Fixture)?;
++        assert_eq!(
++            grouped
++                .matches("RSigma: JSON scalar traversal depth, nodes or array limit")
++                .count(),
++            1
++        );
++        assert_eq!(
++            grouped
++                .matches("RSigma: invalid JSON text document or duplicate keys")
++                .count(),
++            1
++        );
++        Ok(())
++    }
++    #[test]
++    fn source_column_named_like_the_key_keeps_its_original_scope() -> Result<(), Error> {
++        let mut backend = ClickHouseBackend::new();
++        backend.json_string_field = Some(ROOT_KEY.into());
++        assert!(
++            backend
++                .root_field_program("field", str::to_owned)?
++                .is_none()
++        );
++        Ok(())
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..edf3bbdddbb91e00ce40f95878199e27205a89b8
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json.rs
+@@ -0,0 +1,582 @@
++//! Decode the explicit native JSON envelope in SQL. Its numeric leaves are
++//! integer words (Float64 uses IEEE bits), so native JSON serialization cannot
++//! erase decimal types or negative zero before the logical document is rebuilt.
++mod encode;
++mod probe;
++use super::{keyword, quote_literal_ident, str_literal};
++pub use encode::JsonProjectionMode;
++use serde::{Deserialize, Serialize};
++use std::collections::BTreeMap;
++
++/// Physical carrier of the same versioned envelope; not part of its identity.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub enum TaggedJsonStorage {
++    #[default]
++    Json,
++    Text,
++}
++impl TaggedJsonStorage {
++    pub fn physical_type(self) -> &'static str {
++        match self {
++            Self::Json => "JSON",
++            Self::Text => "String",
++        }
++    }
++    pub fn from_physical_type(value: &str) -> Result<Self> {
++        match value {
++            "JSON" => Ok(Self::Json),
++            "String" => Ok(Self::Text),
++            _ => Err(TaggedJsonError::Storage),
++        }
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "lowercase")]
++pub enum TaggedJsonKind {
++    String,
++    Int64,
++    UInt64,
++    Float64,
++    Number,
++    Object,
++    Array,
++    Tuple,
++    Union,
++    Bool,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct TaggedJsonField {
++    #[serde(rename = "type")]
++    pub kind: TaggedJsonKind,
++    #[serde(default)]
++    pub array: bool,
++    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
++    pub scalar_or_array: bool,
++    #[serde(default)]
++    pub optional: bool,
++    #[serde(default)]
++    pub nullable: bool,
++    #[serde(default)]
++    pub element_nullable: bool,
++    #[serde(default, deserialize_with = "unique_fields")]
++    pub properties: BTreeMap<String, TaggedJsonField>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub items: Option<Box<TaggedJsonField>>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub elements: Vec<TaggedJsonField>,
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub alternatives: Vec<TaggedJsonField>,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct TaggedJsonSchema {
++    pub contract_id: String,
++    #[serde(deserialize_with = "unique_fields")]
++    pub fields: BTreeMap<String, TaggedJsonField>,
++}
++
++fn unique_fields<'de, D: serde::Deserializer<'de>>(
++    deserializer: D,
++) -> std::result::Result<BTreeMap<String, TaggedJsonField>, D::Error> {
++    struct Fields;
++    impl<'de> serde::de::Visitor<'de> for Fields {
++        type Value = BTreeMap<String, TaggedJsonField>;
++        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++            formatter.write_str("unique tagged JSON field names")
++        }
++        fn visit_map<M: serde::de::MapAccess<'de>>(
++            self,
++            mut map: M,
++        ) -> std::result::Result<Self::Value, M::Error> {
++            let mut fields = BTreeMap::new();
++            while let Some((name, field)) = map.next_entry::<String, TaggedJsonField>()? {
++                if fields.insert(name, field).is_some() {
++                    return Err(serde::de::Error::custom("duplicate tagged JSON field"));
++                }
++            }
++            Ok(fields)
++        }
++    }
++    deserializer.deserialize_map(Fields)
++}
++
++#[derive(Debug, thiserror::Error)]
++pub enum TaggedJsonError {
++    #[error("invalid tagged native JSON contract or storage profile")]
++    Schema,
++    #[error("tagged JSON storage must be native JSON or required String text")]
++    Storage,
++    #[error("tagged native JSON schema exceeds its depth or node budget")]
++    Limit,
++    #[error("invalid tagged JSON schema document")]
++    Document(#[source] serde_json::Error),
++    #[error("unable to serialize a logical JSON field name")]
++    FieldName(#[from] serde_json::Error),
++}
++
++type Result<T> = std::result::Result<T, TaggedJsonError>;
++
++fn encoded_key(name: &str) -> String {
++    let mut key = String::from("k");
++    for byte in name.bytes() {
++        const HEX: &[u8; 16] = b"0123456789abcdef";
++        key.push(char::from(HEX[usize::from(byte >> 4)]));
++        key.push(char::from(HEX[usize::from(byte & 15)]));
++    }
++    key
++}
++
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
++}
++// Reuse identical branch codecs without changing declared branch identities.
++// Probe multiplicity still determines ambiguity and the canonical work charge.
++fn union_layout(alternatives: &[TaggedJsonField]) -> (Vec<&TaggedJsonField>, String) {
++    let mut unique = Vec::new();
++    let mut positions = Vec::with_capacity(alternatives.len());
++    for alternative in alternatives {
++        let position = match unique
++            .iter()
++            .position(|candidate| *candidate == alternative)
++        {
++            Some(position) => position,
++            None => {
++                unique.push(alternative);
++                unique.len() - 1
++            }
++        };
++        positions.push((position + 1).to_string());
++    }
++    (unique, format!("[{}]", positions.join(",")))
++}
++fn duplicate_keys(value: &str) -> String {
++    format!("length(arrayDistinct(JSONExtractKeys({value}))) != length(JSONExtractKeys({value}))")
++}
++
++impl TaggedJsonSchema {
++    /// Parse a bounded descriptor shared by API, CLI and MCP backend options.
++    ///
++    /// # Errors
++    /// Rejects malformed/duplicate/unknown fields and invalid or oversized shapes.
++    pub fn from_json(bytes: &[u8]) -> Result<Self> {
++        if bytes.len() > 1024 * 1024 {
++            return Err(TaggedJsonError::Limit);
++        }
++        let schema: Self = serde_json::from_slice(bytes).map_err(TaggedJsonError::Document)?;
++        schema.validate()?;
++        Ok(schema)
++    }
++    pub(super) fn validate(&self) -> Result<()> {
++        if self.contract_id.len() != 64
++            || !self
++                .contract_id
++                .bytes()
++                .all(|byte| byte.is_ascii_hexdigit())
++            || self.fields.is_empty()
++        {
++            return Err(TaggedJsonError::Schema);
++        }
++        fn field(value: &TaggedJsonField, depth: usize, nodes: &mut usize) -> Result<()> {
++            *nodes = nodes.saturating_add(1);
++            if depth > 10
++                || *nodes > 1024
++                || value.elements.len() > 64
++                || value.alternatives.len() > 16
++            {
++                return Err(TaggedJsonError::Limit);
++            }
++            if (!value.array && !value.scalar_or_array && value.element_nullable)
++                || (value.array && value.scalar_or_array)
++                || (value.kind != TaggedJsonKind::Object && !value.properties.is_empty())
++                || ((value.kind == TaggedJsonKind::Array) != value.items.is_some())
++                || (value.kind == TaggedJsonKind::Array
++                    && (value.array || value.scalar_or_array || value.element_nullable))
++                || value.items.as_ref().is_some_and(|item| item.optional)
++            {
++                return Err(TaggedJsonError::Schema);
++            }
++            if (value.kind != TaggedJsonKind::Tuple && !value.elements.is_empty())
++                || (value.kind == TaggedJsonKind::Tuple
++                    && (value.array || value.scalar_or_array || value.element_nullable))
++                || value.elements.iter().any(|element| element.optional)
++            {
++                return Err(TaggedJsonError::Schema);
++            }
++            if (value.kind == TaggedJsonKind::Union
++                && (value.alternatives.len() < 2
++                    || value.array
++                    || value.scalar_or_array
++                    || value.element_nullable))
++                || (value.kind != TaggedJsonKind::Union && !value.alternatives.is_empty())
++                || value.alternatives.iter().any(|a| a.optional || a.nullable)
++            {
++                return Err(TaggedJsonError::Schema);
++            }
++            for alternative in &value.alternatives {
++                field(alternative, depth + 1, nodes)?;
++            }
++            for element in &value.elements {
++                field(element, depth + 1, nodes)?;
++            }
++            if let Some(items) = &value.items {
++                field(items, depth + 1, nodes)?;
++            }
++            if !value.properties.is_empty() {
++                fields(&value.properties, depth + 1, nodes)?;
++            }
++            Ok(())
++        }
++        fn fields(
++            entries: &BTreeMap<String, TaggedJsonField>,
++            depth: usize,
++            nodes: &mut usize,
++        ) -> Result<()> {
++            if depth > 10 || entries.len() > 64 {
++                return Err(TaggedJsonError::Limit);
++            }
++            for (name, value) in entries {
++                if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
++                    return Err(TaggedJsonError::Schema);
++                }
++                field(value, depth, nodes)?;
++            }
++            Ok(())
++        }
++        fields(&self.fields, 0, &mut 0)
++    }
++
++    /// Decode a physical column to canonical logical JSON, validating all fields.
++    /// Use `short_circuit_function_evaluation=disable` and
++    /// `output_format_json_quote_64bit_integers=0`; configured backend conversion
++    /// and `take_query_settings` supply these required settings.
++    ///
++    /// # Errors
++    /// Rejects invalid descriptors or identifiers. Row/type errors fail in SQL.
++    pub fn decode_column(
++        &self,
++        column: &str,
++        storage: TaggedJsonStorage,
++    ) -> std::result::Result<String, crate::error::ConvertError> {
++        Ok(self.document(&quote_literal_ident(column)?, storage)?)
++    }
++
++    fn document(&self, column: &str, storage: TaggedJsonStorage) -> Result<String> {
++        self.document_with_limit(column, storage, true)
++    }
++
++    fn document_with_limit(
++        &self,
++        column: &str,
++        storage: TaggedJsonStorage,
++        bounded: bool,
++    ) -> Result<String> {
++        self.validate()?;
++        let mut renderer = Renderer { next: 0 };
++        let document = "__rsigma_native_document";
++        let logical = renderer.fields(&self.fields, document, "true")?;
++        let invalid = format!(
++            "{} OR NOT isValidJSON({document}) OR JSONType({document}) != 'Object' OR ({}) OR JSONExtractRaw({document}, 'v') != '1' OR JSONExtractString({document}, 'c') != {}",
++            if bounded {
++                format!("length({document}) > 1048576")
++            } else {
++                "false".into()
++            },
++            duplicate_keys(document),
++            str_literal(&self.contract_id)
++        );
++        let physical = match storage {
++            TaggedJsonStorage::Json => format!("toJSONString({column})"),
++            TaggedJsonStorage::Text => column.to_owned(),
++        };
++        // Check the physical type outside the document lambda so a literal
++        // source column named like that lambda cannot be captured by it.
++        let physical = format!(
++            "if(throwIf(toTypeName({column}) != {}, 'RSigma: tagged JSON physical column type mismatch') = 0, {physical}, '')",
++            str_literal(storage.physical_type())
++        );
++        Ok(bind(
++            document,
++            &physical,
++            &format!(
++                "if(throwIf({invalid}, 'RSigma: invalid native JSON envelope or contract identity') = 0, {logical}, '')"
++            ),
++        ))
++    }
++}
++
++struct Renderer {
++    next: usize,
++}
++
++impl Renderer {
++    // Bind once and disable validation in the unselected alternative. This is
++    // necessary even with SQL short-circuit evaluation explicitly disabled.
++    fn choice(
++        &mut self,
++        value: &str,
++        active: &str,
++        tag: u8,
++        yes: &TaggedJsonField,
++        no: &TaggedJsonField,
++    ) -> Result<String> {
++        let index = self.next;
++        self.next += 1;
++        let node = format!("__rsigma_native_choice_{index}");
++        let condition = format!("JSONExtractRaw({node}, 't') = '{tag}'");
++        let yes_body = self.node(yes, &node, &format!("({active} AND ({condition}))"))?;
++        let no_body = self.node(no, &node, &format!("({active} AND NOT ({condition}))"))?;
++        Ok(bind(
++            &node,
++            value,
++            &format!("if({condition}, {yes_body}, {no_body})"),
++        ))
++    }
++
++    fn fields(
++        &mut self,
++        fields: &BTreeMap<String, TaggedJsonField>,
++        parent: &str,
++        active: &str,
++    ) -> Result<String> {
++        let mut entries = Vec::with_capacity(fields.len());
++        for (name, field) in fields {
++            let value = self.node(
++                field,
++                &format!(
++                    "JSONExtractRaw({parent}, 'o', {})",
++                    str_literal(&encoded_key(name))
++                ),
++                active,
++            )?;
++            let key = str_literal(&serde_json::to_string(name)?);
++            entries.push(format!("ifNull(concat({key}, ':', {value}), '')"));
++        }
++        let body = if fields.is_empty() {
++            "'{}'".into()
++        } else {
++            format!(
++                "concat('{{', arrayStringConcat(arrayFilter(__rsigma_native_entry -> __rsigma_native_entry != '', [{}]), ','), '}}')",
++                entries.join(", ")
++            )
++        };
++        let duplicates = duplicate_keys(&format!("JSONExtractRaw({parent}, 'o')"));
++        Ok(format!(
++            "if(throwIf({active} AND JSONHas({parent}, 'o') AND (JSONType({parent}, 'o') != 'Object' OR ({duplicates})), 'RSigma: invalid native JSON object or duplicate keys') = 0, {body}, '')"
++        ))
++    }
++
++    fn node(&mut self, field: &TaggedJsonField, value: &str, active: &str) -> Result<String> {
++        if field.scalar_or_array {
++            let mut array = field.clone();
++            array.scalar_or_array = false;
++            array.array = true;
++            let index = self.next;
++            self.next += 1;
++            let node = format!("__rsigma_native_union_{index}");
++            let unchanged = format!("JSONExtractRaw({node}, 't') IN ('0', '1', '7')");
++            // Decode the member shape only once, even for nested unions. A
++            // scalar becomes a singleton encoded array; presence states and
++            // actual arrays keep their original node. Removing the outer text
++            // brackets afterwards preserves exact numeric lexical categories.
++            let normalized =
++                format!("if({unchanged}, {node}, concat('{{\"t\":7,\"a\":[', {node}, ']}}'))");
++            let body = self.node(&array, &normalized, active)?;
++            // Refer to the decoded child once: repeated lambda references can
++            // still expand exponentially during engine analysis. Only strip
++            // the two outer brackets, never parse/serialize the child again.
++            let checked = format!(
++                "if(throwIf(({active}) AND JSONType({node}) != 'Object', 'RSigma: invalid native JSON union node') = 0, replaceRegexpAll({body}, if({unchanged}, '^$', {}), ''), '')",
++                str_literal(r"^\[|\]$")
++            );
++            return Ok(bind(&node, value, &checked));
++        }
++        if field.kind == TaggedJsonKind::Number && !field.array {
++            let mut integer = field.clone();
++            integer.kind = TaggedJsonKind::Int64;
++            let mut unsigned = field.clone();
++            unsigned.kind = TaggedJsonKind::UInt64;
++            let mut float = field.clone();
++            float.kind = TaggedJsonKind::Float64;
++            let index = self.next;
++            self.next += 1;
++            let node = format!("__rsigma_native_number_{index}");
++            let floating = format!("JSONExtractRaw({node}, 't') = '5'");
++            let body = self.choice(
++                &node,
++                &format!("({active} AND NOT ({floating}))"),
++                4,
++                &unsigned,
++                &integer,
++            )?;
++            let float_body = self.node(&float, &node, &format!("({active} AND ({floating}))"))?;
++            return Ok(bind(
++                &node,
++                value,
++                &format!("if({floating}, {float_body}, {body})"),
++            ));
++        }
++        let index = self.next;
++        self.next += 1;
++        // One binding per node keeps the logical depth budget independent of
++        // the engine's lambda-depth limit, including scalar/array alternatives.
++        let cell = format!("__rsigma_native_cell_{index}");
++        let node = format!("{cell}.1");
++        let enabled = format!("{cell}.2");
++        let tag = format!("JSONExtractUInt({node}, 't')");
++        let kind_tag =
++            if field.array || matches!(field.kind, TaggedJsonKind::Array | TaggedJsonKind::Tuple) {
++                7
++            } else {
++                match field.kind {
++                    TaggedJsonKind::String => 2,
++                    TaggedJsonKind::Int64 => 3,
++                    TaggedJsonKind::UInt64 => 4,
++                    TaggedJsonKind::Float64 => 5,
++                    TaggedJsonKind::Object => 6,
++                    TaggedJsonKind::Bool => 8,
++                    TaggedJsonKind::Union => 9,
++                    TaggedJsonKind::Number | TaggedJsonKind::Array | TaggedJsonKind::Tuple => {
++                        return Err(TaggedJsonError::Schema);
++                    }
++                }
++            };
++        let mut allowed = vec![format!("'{kind_tag}'")];
++        if field.optional {
++            allowed.push("'0'".into());
++        }
++        if field.nullable {
++            allowed.push("'1'".into());
++        }
++        let present = format!("({enabled} AND {tag} = {kind_tag})");
++        let (body, invalid) = if field.kind == TaggedJsonKind::Union {
++            let allowed = (0..field.alternatives.len())
++                .map(|i| format!("'u:{i}'"))
++                .collect::<Vec<_>>()
++                .join(",");
++            let choice = format!("indexOf([{allowed}], JSONExtractString({node}, 'i'))");
++            let (unique, positions) = union_layout(&field.alternatives);
++            let selected = format!("arrayElement({positions}, {choice})");
++            let mut children = Vec::with_capacity(unique.len());
++            for (index, alternative) in unique.into_iter().enumerate() {
++                children.push(self.node(
++                    alternative,
++                    &format!("JSONExtractRaw({node}, 'v')"),
++                    &format!("({present} AND {selected} = {})", index + 1),
++                )?);
++            }
++            (
++                format!("arrayElement([{}], {selected})", children.join(",")),
++                format!("JSONType({node}, 'i') != 'String' OR {choice} = 0"),
++            )
++        } else if field.kind == TaggedJsonKind::Tuple {
++            let items = format!("JSONExtractArrayRaw({node}, 'a')");
++            let mut children = Vec::with_capacity(field.elements.len());
++            for (position, element) in field.elements.iter().enumerate() {
++                children.push(format!(
++                    "assumeNotNull({})",
++                    self.node(
++                        element,
++                        &format!("arrayElement({items}, {})", position + 1),
++                        &present
++                    )?
++                ));
++            }
++            let body = if children.is_empty() {
++                "'[]'".into()
++            } else {
++                format!(
++                    "concat('[', arrayStringConcat([{}], ','), ']')",
++                    children.join(",")
++                )
++            };
++            (
++                body,
++                format!(
++                    "JSONType({node}, 'a') != 'Array' OR length({items}) != {}",
++                    field.elements.len()
++                ),
++            )
++        } else if field.array || field.kind == TaggedJsonKind::Array {
++            let items = format!("JSONExtractArrayRaw({node}, 'a')");
++            let member_name = format!("__rsigma_native_member_{index}");
++            let member = if field.kind == TaggedJsonKind::Array {
++                field
++                    .items
++                    .as_deref()
++                    .ok_or(TaggedJsonError::Schema)?
++                    .clone()
++            } else {
++                let mut member = field.clone();
++                member.array = false;
++                member.optional = false;
++                member.nullable = field.element_nullable;
++                member.element_nullable = false;
++                member
++            };
++            // Inactive parents have no visited members. Keeping their activity
++            // outside the member lambda also avoids capturing the entire chain
++            // of ancestor lambdas when arrays are deeply nested.
++            let element = self.node(&member, &member_name, "true")?;
++            (
++                format!(
++                    "concat('[', arrayStringConcat(arrayMap({member_name} -> assumeNotNull({element}), if({present}, {items}, [])), ','), ']')"
++                ),
++                format!("JSONType({node}, 'a') != 'Array' OR length({items}) > 4096"),
++            )
++        } else {
++            match field.kind {
++                TaggedJsonKind::Object => (
++                    self.fields(&field.properties, &node, &present)?,
++                    format!("JSONHas({node}, 'o') AND JSONType({node}, 'o') != 'Object'"),
++                ),
++                TaggedJsonKind::String => {
++                    let value = format!("JSONExtractString({node}, 's')");
++                    (
++                        encode::string(&format!("substring({value}, 3)")),
++                        format!(
++                            "JSONType({node}, 's') != 'String' OR NOT startsWith({value}, 's:') OR NOT isValidUTF8({value})"
++                        ),
++                    )
++                }
++                TaggedJsonKind::Bool => (
++                    format!("if(JSONExtractBool({node}, 'b'), 'true', 'false')"),
++                    format!("JSONType({node}, 'b') != 'Bool'"),
++                ),
++                kind => {
++                    let (key, ty) = match kind {
++                        TaggedJsonKind::Int64 => ("i", "Int64"),
++                        TaggedJsonKind::UInt64 => ("u", "UInt64"),
++                        _ => ("f", "UInt64"),
++                    };
++                    let number =
++                        format!("accurateCastOrNull(JSONExtractRaw({node}, '{key}'), '{ty}')");
++                    let mut invalid = format!(
++                        "JSONType({node}, '{key}') NOT IN ('Int64', 'UInt64') OR isNull({number})"
++                    );
++                    let value = format!("ifNull({number}, CAST(0, '{ty}'))");
++                    let body = if kind == TaggedJsonKind::Float64 {
++                        let floating = format!("reinterpretAsFloat64({value})");
++                        invalid.push_str(&format!(" OR NOT isFinite({floating})"));
++                        keyword::float_text(&floating)
++                    } else {
++                        format!("toString({value})")
++                    };
++                    (body, invalid)
++                }
++            }
++        };
++        let guard = format!(
++            "{enabled} AND (JSONType({node}) != 'Object' OR ({}) OR JSONExtractRaw({node}, 't') NOT IN ({}) OR ({tag} = {kind_tag} AND ({invalid})))",
++            duplicate_keys(&node),
++            allowed.join(", ")
++        );
++        let body = format!(
++            "if(throwIf({guard}, 'RSigma: invalid native JSON node, state, value or array limit') = 0, multiIf({tag} = 0, CAST(NULL, 'Nullable(String)'), {tag} = 1, 'null', {body}), '')"
++        );
++        Ok(bind(&cell, &format!("({value}, {active})"), &body))
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f6ca44181793fe75c000c86d43c457212d5260c
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/encode.rs
+@@ -0,0 +1,544 @@
++//! Project original JSON tokens into the typed envelope entirely in SQL.
++use super::super::{json_text::path, numeric};
++use super::{
++    Result, TaggedJsonError, TaggedJsonField, TaggedJsonKind, TaggedJsonSchema, bind, encoded_key,
++    quote_literal_ident, str_literal,
++};
++use std::collections::BTreeMap;
++
++/// Destination semantics of an original-JSON projection.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum JsonProjectionMode {
++    /// Bounded native tagged envelope, including its 1 MiB output limit.
++    Tagged,
++    /// Logical JSON text, with the 1 MiB limit applied after decoding.
++    Logical,
++    /// Intermediate envelope for flat typed columns; selected-input budget only.
++    Flat,
++}
++
++impl TaggedJsonSchema {
++    /// Project a required String column containing original event JSON into an
++    /// envelope String. Paths are literal object keys, not Sigma field paths.
++    /// All input values are checked, including unselected numbers and keys.
++    /// Use short_circuit_function_evaluation=disable and
++    /// output_format_json_quote_64bit_integers=0.
++    ///
++    /// # Errors
++    /// Invalid descriptors, identifiers or path mappings fail compilation.
++    /// Invalid rows, incompatible shapes and resource limits fail in SQL.
++    pub fn encode_column(
++        &self,
++        column: &str,
++        paths: &BTreeMap<String, Vec<String>>,
++    ) -> std::result::Result<String, crate::error::ConvertError> {
++        self.project_column(column, paths, JsonProjectionMode::Tagged)
++    }
++
++    /// Project original JSON into tagged or logical text, or a flat-column
++    /// intermediate envelope. Flat mode admits only homogeneous scalar shapes.
++    /// Original input and selected subtrees retain their 4 MiB budgets. Logical
++    /// and tagged modes also charge nested projection work and limit arrays.
++    ///
++    /// # Errors
++    /// Invalid schema/path mappings fail compilation; invalid rows fail in SQL.
++    pub fn project_column(
++        &self,
++        column: &str,
++        paths: &BTreeMap<String, Vec<String>>,
++        mode: JsonProjectionMode,
++    ) -> std::result::Result<String, crate::error::ConvertError> {
++        let envelope = self.encode_envelope(column, paths, mode)?;
++        if mode != JsonProjectionMode::Logical {
++            return Ok(envelope);
++        }
++        let decoded = self.document_with_limit(
++            "__rsigma_projection_envelope",
++            super::TaggedJsonStorage::Text,
++            false,
++        )?;
++        let checked = bind(
++            "__rsigma_projection_logical",
++            &decoded,
++            "if(throwIf(length(__rsigma_projection_logical)>1048576,'RSigma: logical JSON projection budget exceeded')=0,__rsigma_projection_logical,'')",
++        );
++        Ok(bind("__rsigma_projection_envelope", &envelope, &checked))
++    }
++
++    fn encode_envelope(
++        &self,
++        column: &str,
++        paths: &BTreeMap<String, Vec<String>>,
++        mode: JsonProjectionMode,
++    ) -> std::result::Result<String, crate::error::ConvertError> {
++        self.validate()?;
++        if mode == JsonProjectionMode::Flat
++            && self.fields.values().any(|f| {
++                f.scalar_or_array
++                    || matches!(
++                        f.kind,
++                        TaggedJsonKind::Object
++                            | TaggedJsonKind::Number
++                            | TaggedJsonKind::Array
++                            | TaggedJsonKind::Tuple
++                            | TaggedJsonKind::Union
++                    )
++            })
++        {
++            return Err(TaggedJsonError::Schema.into());
++        }
++        if paths.len() != self.fields.len()
++            || self.fields.keys().any(|k| !paths.contains_key(k))
++            || paths.values().any(|p| {
++                p.is_empty()
++                    || p.len() > 16
++                    || p.iter()
++                        .any(|s| s.is_empty() || s.len() > 128 || s.chars().any(char::is_control))
++            })
++        {
++            return Err(TaggedJsonError::Schema.into());
++        }
++        let column = quote_literal_ident(column)?;
++        let raw = "__rsigma_encode_original";
++        let doc = "__rsigma_encode_document";
++        let mut encoder = Encoder {
++            next: 0,
++            nested: mode != JsonProjectionMode::Flat,
++        };
++        let mut fields = Vec::new();
++        for (name, shape) in &self.fields {
++            let selected = select(doc, paths.get(name).ok_or(TaggedJsonError::Schema)?);
++            let node = encoder.node("__rsigma_encode_selected", shape, "true")?;
++            // Flat projection admits missing/null cells before measuring values.
++            // Nested projection measures every selected subtree before shape work.
++            let cost = measure("__rsigma_encode_selected");
++            let cost = if mode == JsonProjectionMode::Flat {
++                format!("if(__rsigma_encode_selected='null',toUInt64(0),{cost})")
++            } else {
++                cost
++            };
++            let node = bind(
++                "__rsigma_encode_selected",
++                &selected,
++                &format!("({node}, {cost})"),
++            );
++            fields.push(format!("({}, {node})", str_literal(&encoded_key(name))));
++        }
++        let combined = format!("[{}]", fields.join(","));
++        let body = format!(
++            "concat('{{\"c\":',{},',\"o\":{{',arrayStringConcat(arrayMap(f -> concat(toJSONString(f.1),':',f.2.1.1),__rsigma_encode_fields),','),'}},\"v\":1}}')",
++            str_literal(&serde_json::to_string(&self.contract_id).map_err(TaggedJsonError::from)?)
++        );
++        let checked = bind(
++            "__rsigma_encode_output",
++            &body,
++            &format!(
++                "if(throwIf({} OR arraySum(arrayMap(f -> {},__rsigma_encode_fields))>4194304,'RSigma: canonical projection budget exceeded')=0,__rsigma_encode_output,'')",
++                if mode == JsonProjectionMode::Tagged {
++                    "length(__rsigma_encode_output)>1048576"
++                } else {
++                    "false"
++                },
++                if mode == JsonProjectionMode::Flat {
++                    "f.2.2"
++                } else {
++                    "f.2.1.2+f.2.2"
++                }
++            ),
++        );
++        let body = bind("__rsigma_encode_fields", &combined, &checked);
++        let body = bind(doc, &validate(&path::encode(raw)), &body);
++        // Validate before token rewriting; rewriting must not repair bad JSON.
++        let value = format!(
++            "if(throwIf(toTypeName({column})!='String' OR length({column})>4194304 OR NOT isValidUTF8({column}) OR NOT isValidJSON({column}) OR JSONType({column})!='Object','RSigma: invalid original JSON event')=0,{column},'')"
++        );
++        Ok(bind(raw, &value, &body))
++    }
++}
++
++fn select(document: &str, parts: &[String]) -> String {
++    let keys = parts
++        .iter()
++        .map(|s| str_literal(s))
++        .collect::<Vec<_>>()
++        .join(",");
++    format!(
++        "arrayFold((__rsigma_select_value,__rsigma_select_key) -> if(throwIf(notEmpty(__rsigma_select_value) AND __rsigma_select_value!='null' AND JSONType(__rsigma_select_value)!='Object','RSigma: canonical path ancestor is not an object')=0,JSONExtractRaw(__rsigma_select_value,__rsigma_select_key),''),[{keys}],{document})"
++    )
++}
++
++fn measure(document: &str) -> String {
++    let token = "__rsigma_measure_token";
++    let text = format!("JSONExtractString({token})");
++    let key = format!("JSONExtractString(replaceRegexpOne({token},'[:][[:space:]]*$', ''))");
++    format!(
++        "arraySum(arrayMap({token} -> toUInt64(multiIf(endsWith({token},':'),length({key}),startsWith({token},'\"'),16+if(startsWith({text},'s'),length({text})-1,0),has(['{{','[','true','false','null'],{token}),16,0)),extractAll({document},{})))",
++        str_literal(path::TOKENS)
++    )
++}
++
++// Integer casts can wrap on overflow, so compare decimal magnitude first.
++pub(super) fn signed(token: &str) -> String {
++    format!(
++        "match({token},'^-?(0|[1-9][0-9]*)$') AND if(startsWith({token},'-'),length({token})<20 OR (length({token})=20 AND substring({token},2)<='9223372036854775808'),length({token})<19 OR (length({token})=19 AND {token}<='9223372036854775807')) AND {token}!='-0'"
++    )
++}
++pub(super) fn unsigned(token: &str) -> String {
++    format!(
++        "match({token},'^(0|[1-9][0-9]*)$') AND (length({token})<20 OR (length({token})=20 AND {token}<='18446744073709551615'))"
++    )
++}
++pub(super) fn floating(token: &str) -> String {
++    format!("({token}='-0' OR match({token},'[.eE]'))")
++}
++
++fn validate(encoded: &str) -> String {
++    let v = "__rsigma_validate_node";
++    let keys = format!("JSONExtractKeys({v})");
++    let children = format!(
++        "multiIf(JSONType({v})='Object',arrayMap(k -> JSONExtractRaw({v},k),{keys}),JSONType({v})='Array',JSONExtractArrayRaw({v}),CAST([],'Array(String)'))"
++    );
++    let token = "__rsigma_validate_number";
++    let parsed = numeric::parse_float(token);
++    let number_ok = format!(
++        "if({},isNotNull({parsed}) AND isFinite(ifNull({parsed},0)),({}) OR ({}))",
++        floating(token),
++        signed(token),
++        unsigned(token)
++    );
++    let bad_number = bind(
++        token,
++        &format!("substring(JSONExtractString({v}),2)"),
++        &format!("startsWith(JSONExtractString({v}),'n') AND NOT ({number_ok})"),
++    );
++    let bad = format!(
++        "(JSONType({v})='Object' AND (length({keys})>65536 OR length({keys})!=length(arrayDistinct({keys})))) OR ({bad_number})"
++    );
++    let visited = format!("arrayMap({v} -> ({children},toUInt8({bad})),__rsigma_validate_state.1)");
++    let step = bind(
++        "__rsigma_validate_nodes",
++        &visited,
++        "(arrayFlatten(arrayMap(n -> n.1,__rsigma_validate_nodes)),toUInt8(__rsigma_validate_state.2 OR arrayExists(n -> n.2,__rsigma_validate_nodes)))",
++    );
++    let fold = format!(
++        "arrayFold((__rsigma_validate_state,__rsigma_validate_depth) -> {step},range(33),([__rsigma_validate_input],toUInt8(0)))"
++    );
++    let guard = bind(
++        "__rsigma_validate_result",
++        &fold,
++        "if(throwIf(notEmpty(__rsigma_validate_result.1) OR __rsigma_validate_result.2,'RSigma: invalid JSON depth, duplicate keys or numeric domain')=0,__rsigma_validate_input,'')",
++    );
++    bind(
++        "__rsigma_validate_input",
++        encoded,
++        &format!(
++            "if(throwIf({}>4194304,'RSigma: input measurement budget exceeded')=0,{guard},'')",
++            measure("__rsigma_validate_input")
++        ),
++    )
++}
++
++struct Encoder {
++    next: usize,
++    nested: bool,
++}
++impl Encoder {
++    // Every result is (envelope JSON, Rust projection allocation charge).
++    fn node(&mut self, value: &str, shape: &TaggedJsonField, active: &str) -> Result<String> {
++        let input = format!("({value},toUInt8({active}))");
++        let index = self.next;
++        self.next += 1;
++        let pair = format!("__rsigma_encode_pair_{index}");
++        let node = format!("{pair}.1");
++        let active = format!("{pair}.2");
++        let present = format!("({active} AND notEmpty({node}) AND {node}!='null')");
++        let scalar_active = if shape.array || shape.scalar_or_array {
++            format!("({present} AND JSONType({node})!='Array')")
++        } else {
++            present.clone()
++        };
++        let explicit_array = shape.kind == TaggedJsonKind::Array;
++        let scalar = if explicit_array
++            || matches!(shape.kind, TaggedJsonKind::Tuple | TaggedJsonKind::Union)
++        {
++            "('',toUInt64(0))".into()
++        } else {
++            self.scalar(&node, shape, &scalar_active)?
++        };
++        let values = if shape.kind == TaggedJsonKind::Union {
++            self.union(&node, shape, &present, index)?
++        } else if shape.kind == TaggedJsonKind::Tuple {
++            let mut children = Vec::with_capacity(shape.elements.len());
++            for (position, element) in shape.elements.iter().enumerate() {
++                children.push(self.node(
++                    &format!(
++                        "arrayElement(JSONExtractArrayRaw({node}), {})",
++                        position + 1
++                    ),
++                    element,
++                    &format!("{present} AND JSONType({node})='Array'"),
++                )?);
++            }
++            let children = if children.is_empty() {
++                "CAST([], 'Array(Tuple(String,UInt64))')".into()
++            } else {
++                format!("[{}]", children.join(","))
++            };
++            let body = bind(
++                "__rsigma_encode_tuple",
++                &children,
++                "(concat('{\"a\":[',arrayStringConcat(arrayMap(i -> i.1,__rsigma_encode_tuple),','),'],\"t\":7}'),toUInt64(128)+arraySum(arrayMap(i -> i.2,__rsigma_encode_tuple)))",
++            );
++            format!(
++                "if(throwIf({present} AND (JSONType({node})!='Array' OR length(JSONExtractArrayRaw({node}))!={}), 'RSigma: invalid canonical tuple arity')=0,{body},('',toUInt64(0)))",
++                shape.elements.len()
++            )
++        } else if explicit_array || shape.array || shape.scalar_or_array {
++            let member = if explicit_array {
++                shape
++                    .items
++                    .as_deref()
++                    .ok_or(TaggedJsonError::Schema)?
++                    .clone()
++            } else {
++                let mut member = shape.clone();
++                member.array = false;
++                member.scalar_or_array = false;
++                member.optional = false;
++                member.nullable = shape.element_nullable;
++                member.element_nullable = false;
++                member
++            };
++            let item = format!("__rsigma_encode_item_{index}");
++            // Recursive members enter project_cell; scalar/object members
++            // enter project_value and omit one 128-byte cell charge.
++            let cost = if matches!(
++                member.kind,
++                TaggedJsonKind::Array | TaggedJsonKind::Tuple | TaggedJsonKind::Union
++            ) || member.array
++                || member.scalar_or_array
++            {
++                "i.2"
++            } else {
++                "if(i.1='{\"t\":1}',i.2,toUInt64(i.2-least(i.2,toUInt64(128))))"
++            };
++            // Inactive union alternatives have no visited members. Gate the
++            // input before the lambda, avoiding both discarded projections and
++            // repeated ancestor captures through recursive array scopes.
++            let child = self.node(&item, &member, "true")?;
++            let items = format!(
++                "arrayMap({item} -> {child},if({present} AND JSONType({node})='Array',JSONExtractArrayRaw({node}),CAST([],'Array(String)')))"
++            );
++            let arr = bind(
++                &format!("__rsigma_encode_items_{index}"),
++                &items,
++                &format!(
++                    "(concat('{{\"a\":[',arrayStringConcat(arrayMap(i -> i.1,__rsigma_encode_items_{index}),','),'],\"t\":7}}'),toUInt64(128)+arraySum(arrayMap(i -> {cost},__rsigma_encode_items_{index})))"
++                ),
++            );
++            let check = format!(
++                "{present} AND ({}{})",
++                if self.nested {
++                    format!("length(JSONExtractArrayRaw({node}))>4096")
++                } else {
++                    "false".into()
++                },
++                if explicit_array || shape.array {
++                    format!(" OR JSONType({node})!='Array'")
++                } else {
++                    String::new()
++                }
++            );
++            format!(
++                "if(throwIf({check},'RSigma: invalid canonical array')=0,if(JSONType({node})='Array',{arr},{scalar}),('',toUInt64(0)))"
++            )
++        } else {
++            scalar
++        };
++        let invalid = format!(
++            "{active} AND ((empty({node}) AND {}) OR ({node}='null' AND {}))",
++            !shape.optional, !shape.nullable
++        );
++        let result = format!(
++            "if(throwIf({invalid},'RSigma: invalid canonical field presence')=0,multiIf(NOT {active},('',toUInt64(0)),empty({node}),('{{\"t\":0}}',toUInt64(128)),{node}='null',('{{\"t\":1}}',toUInt64(128)),{values}),('',toUInt64(0)))"
++        );
++        Ok(bind(&pair, &input, &result))
++    }
++    fn union(
++        &mut self,
++        node: &str,
++        shape: &TaggedJsonField,
++        active: &str,
++        index: usize,
++    ) -> Result<String> {
++        let probes = format!("__rsigma_union_probes_{index}");
++        let mut probe = super::probe::Probe::default();
++        let tested = shape
++            .alternatives
++            .iter()
++            .map(|a| probe.node(node, a, active))
++            .collect::<Result<Vec<_>>>()?;
++        let choice = format!("__rsigma_union_choice_{index}");
++        let (unique, positions) = super::union_layout(&shape.alternatives);
++        let codec = format!("arrayElement({positions},{choice})");
++        let mut children = Vec::with_capacity(unique.len());
++        for (index, alternative) in unique.into_iter().enumerate() {
++            children.push(self.node(
++                node,
++                alternative,
++                &format!("({active}) AND {codec}={}", index + 1),
++            )?);
++        }
++        let selected = format!("__rsigma_union_value_{index}");
++        let value = bind(
++            &selected,
++            &format!("arrayElement([{}],{codec})", children.join(",")),
++            &format!(
++                "(concat('{{\"t\":9,\"i\":\"u:',toString(greatest({choice},toUInt64(1))-1),'\",\"v\":',{selected}.1,'}}'),toUInt64(128)+arraySum(arrayMap(p -> p.2,{probes}))+{selected}.2)"
++            ),
++        );
++        let checked = format!(
++            "if(throwIf(({active}) AND arrayCount(p -> p.1,{probes})!=1,'RSigma: exactly one union alternative must match')=0,{value},('',toUInt64(0)))"
++        );
++        let body = bind(
++            &choice,
++            &format!("arrayFirstIndex(p -> p.1,{probes})"),
++            &checked,
++        );
++        Ok(bind(&probes, &format!("[{}]", tested.join(",")), &body))
++    }
++
++    fn scalar(&mut self, node: &str, shape: &TaggedJsonField, active: &str) -> Result<String> {
++        let (valid, payload, cost): (String, String, String) = match shape.kind {
++            TaggedJsonKind::String => (
++                format!("JSONType({node})='String' AND startsWith(JSONExtractString({node}),'s')"),
++                format!(
++                    "concat('{{\"s\":',{},',\"t\":2}}')",
++                    string(&format!(
++                        "concat('s:',substring(JSONExtractString({node}),2))"
++                    ))
++                ),
++                "toUInt64(256)".into(),
++            ),
++            TaggedJsonKind::Bool => (
++                format!("{node} IN ('true','false')"),
++                format!("concat('{{\"b\":',{node},',\"t\":8}}')"),
++                "toUInt64(256)".into(),
++            ),
++            TaggedJsonKind::Object => {
++                let mut children = Vec::new();
++                for (name, child) in &shape.properties {
++                    let child = self.node(
++                        &format!("JSONExtractRaw({node},{})", str_literal(name)),
++                        child,
++                        &format!("{active} AND JSONType({node})='Object'"),
++                    )?;
++                    children.push(format!(
++                        "({}, {child}, toUInt64({}))",
++                        str_literal(&encoded_key(name)),
++                        name.len()
++                    ));
++                }
++                let fields = if children.is_empty() {
++                    "CAST([],'Array(Tuple(String,Tuple(String,UInt64),UInt64))')".into()
++                } else {
++                    format!("[{}]", children.join(","))
++                };
++                let body = "(concat('{\"o\":{',arrayStringConcat(arrayMap(f -> concat(toJSONString(f.1),':',f.2.1),__rsigma_encode_object),','),'},\"t\":6}'),toUInt64(256)+arraySum(arrayMap(f -> f.2.2+f.3,__rsigma_encode_object)))";
++                let object = bind("__rsigma_encode_object", &fields, body);
++                return Ok(format!(
++                    "if(throwIf({active} AND JSONType({node})!='Object','RSigma: canonical object type mismatch')=0,{object},('',toUInt64(0)))"
++                ));
++            }
++            TaggedJsonKind::Array | TaggedJsonKind::Tuple | TaggedJsonKind::Union => {
++                return Err(TaggedJsonError::Schema);
++            }
++            kind @ (TaggedJsonKind::Int64
++            | TaggedJsonKind::UInt64
++            | TaggedJsonKind::Float64
++            | TaggedJsonKind::Number) => {
++                let token = "__rsigma_encode_number";
++                let is_signed = signed(token);
++                let is_unsigned = unsigned(token);
++                let is_float = floating(token);
++                let number = "__rsigma_encode_float";
++                let float_ok =
++                    format!("{is_float} AND isNotNull({number}) AND isFinite(ifNull({number},0))");
++                let valid = match kind {
++                    TaggedJsonKind::Int64 => is_signed.clone(),
++                    TaggedJsonKind::UInt64 => is_unsigned.clone(),
++                    TaggedJsonKind::Float64 => float_ok,
++                    _ => format!("({is_signed}) OR ({is_unsigned}) OR ({float_ok})"),
++                };
++                let tag = match kind {
++                    TaggedJsonKind::Int64 => "3".into(),
++                    TaggedJsonKind::UInt64 => "4".into(),
++                    TaggedJsonKind::Float64 => "5".into(),
++                    _ => format!("multiIf({is_float},5,({is_signed}),3,4)"),
++                };
++                let signed_payload = format!("concat('{{\"i\":',{token},',\"t\":3}}')");
++                let unsigned_payload = format!("concat('{{\"t\":4,\"u\":',{token},'}}')");
++                let floating_payload = format!(
++                    "concat('{{\"f\":',toString(reinterpretAsUInt64(ifNull({number},0))),',\"t\":5}}')"
++                );
++                // Fixed integer schemas never need the floating parser. Emitting
++                // its inactive branch still costs SQL analysis with short circuit
++                // disabled, especially across distinct union object alternatives.
++                let payload = match kind {
++                    TaggedJsonKind::Int64 => signed_payload,
++                    TaggedJsonKind::UInt64 => unsigned_payload,
++                    TaggedJsonKind::Float64 => floating_payload,
++                    _ => format!(
++                        "multiIf(__rsigma_encode_tag=3,{signed_payload},__rsigma_encode_tag=4,{unsigned_payload},{floating_payload})"
++                    ),
++                };
++                let checked = format!(
++                    "if(throwIf({active} AND (NOT startsWith(JSONExtractString({node}),'n') OR NOT ({valid})),'RSigma: canonical numeric type mismatch')=0,{payload},'')"
++                );
++                let result = bind(
++                    "__rsigma_encode_tag",
++                    &tag,
++                    &format!("({checked},toUInt64(256))"),
++                );
++                // Parse once for validation and IEEE-bit encoding. Duplicating
++                // the decimal parser makes nested number unions exceed the
++                // source SQL budget before any event can be evaluated.
++                let result = if matches!(kind, TaggedJsonKind::Float64 | TaggedJsonKind::Number) {
++                    bind(number, &numeric::parse_float(token), &result)
++                } else {
++                    result
++                };
++                return Ok(bind(
++                    token,
++                    &format!("substring(JSONExtractString({node}),2)"),
++                    &result,
++                ));
++            }
++        };
++        Ok(format!(
++            "(if(throwIf({active} AND NOT ({valid}),'RSigma: canonical scalar type mismatch')=0,{payload},''),{cost})"
++        ))
++    }
++}
++
++pub(super) fn string(value: &str) -> String {
++    // Antalya also escapes '/', U+2028 and U+2029; serde_json leaves them
++    // literal. Split around escaped backslash pairs before normalizing so a
++    // literal backslash followed by "u2028" cannot become a Unicode character.
++    let pair = str_literal("\\\\");
++    let mut chunk = "__rsigma_json_chunk".to_owned();
++    for (escaped, literal) in [
++        ("\\/", "/"),
++        ("\\u2028", "\u{2028}"),
++        ("\\u2029", "\u{2029}"),
++    ] {
++        chunk = format!(
++            "replaceAll({chunk},{},{})",
++            str_literal(escaped),
++            str_literal(literal)
++        );
++    }
++    format!(
++        "arrayStringConcat(arrayMap(__rsigma_json_chunk -> {chunk},splitByString({pair},toJSONString({value}))),{pair})"
++    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/tagged_json/probe.rs b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/probe.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1974280dcfd4d905ae99c5604f58bec3e65697d2
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/tagged_json/probe.rs
+@@ -0,0 +1,177 @@
++//! Non-allocating shape selection over original token-preserving JSON. Results
++//! are (matches UInt8, visited-shape charge UInt64); only active children count.
++use super::super::numeric;
++use super::encode::{floating, signed, unsigned};
++use super::{Result, TaggedJsonError, TaggedJsonField, TaggedJsonKind, bind, str_literal};
++
++#[derive(Default)]
++pub(super) struct Probe {
++    next: usize,
++}
++impl Probe {
++    pub(super) fn node(
++        &mut self,
++        value: &str,
++        shape: &TaggedJsonField,
++        active: &str,
++    ) -> Result<String> {
++        let index = self.next;
++        self.next += 1;
++        let pair = format!("__rsigma_probe_pair_{index}");
++        let node = format!("{pair}.1");
++        let enabled = format!("{pair}.2");
++        let present = format!("({enabled} AND notEmpty({node}) AND {node}!='null')");
++        let body = self.body(&node, shape, &present)?;
++        let result = format!("__rsigma_probe_result_{index}");
++        let checked = bind(
++            &result,
++            &body,
++            &format!(
++                "(multiIf(NOT {enabled},toUInt8(1),empty({node}),toUInt8({}),{node}='null',toUInt8({}),{result}.1),if({enabled},toUInt64(16)+if({present},{result}.2,toUInt64(0)),toUInt64(0)))",
++                shape.optional, shape.nullable
++            ),
++        );
++        Ok(bind(
++            &pair,
++            &format!("({value},toUInt8({active}))"),
++            &checked,
++        ))
++    }
++    fn combined(&mut self, children: Vec<String>, valid: &str, union: bool) -> String {
++        let index = self.next;
++        self.next += 1;
++        let name = format!("__rsigma_probe_children_{index}");
++        let items = if children.is_empty() {
++            "CAST([],'Array(Tuple(UInt8,UInt64))')".into()
++        } else {
++            format!("[{}]", children.join(","))
++        };
++        let matches = if union {
++            format!("arrayCount(p -> p.1,{name})=1")
++        } else {
++            format!("arrayAll(p -> p.1,{name})")
++        };
++        bind(
++            &name,
++            &items,
++            &format!("(toUInt8(({valid}) AND ({matches})),arraySum(arrayMap(p -> p.2,{name})))"),
++        )
++    }
++    fn body(&mut self, node: &str, shape: &TaggedJsonField, active: &str) -> Result<String> {
++        let array = shape.kind == TaggedJsonKind::Array || shape.array || shape.scalar_or_array;
++        if array {
++            let member = if shape.kind == TaggedJsonKind::Array {
++                shape
++                    .items
++                    .as_deref()
++                    .ok_or(TaggedJsonError::Schema)?
++                    .clone()
++            } else {
++                let mut member = shape.clone();
++                member.array = false;
++                member.scalar_or_array = false;
++                member.optional = false;
++                member.nullable = shape.element_nullable;
++                member.element_nullable = false;
++                member
++            };
++            let index = self.next;
++            self.next += 1;
++            let item = format!("__rsigma_probe_item_{index}");
++            let items = format!("JSONExtractArrayRaw({node})");
++            let valid = format!("JSONType({node})='Array' AND length({items})<=4096");
++            let child = self.node(&item, &member, "true")?;
++            let name = format!("__rsigma_probe_array_{index}");
++            let body = bind(
++                &name,
++                &format!(
++                    "arrayMap({item} -> {child},if(({active}) AND ({valid}),{items},CAST([],'Array(String)')))"
++                ),
++                &format!(
++                    "(toUInt8(({valid}) AND arrayAll(p -> p.1,{name})),arraySum(arrayMap(p -> p.2,{name})))"
++                ),
++            );
++            if shape.scalar_or_array {
++                let mut scalar = shape.clone();
++                scalar.scalar_or_array = false;
++                scalar.element_nullable = false;
++                let single = self.body(
++                    node,
++                    &scalar,
++                    &format!("({active}) AND JSONType({node})!='Array'"),
++                )?;
++                return Ok(format!("if(JSONType({node})='Array',{body},{single})"));
++            }
++            return Ok(body);
++        }
++        let valid = match shape.kind {
++            TaggedJsonKind::Object => {
++                let valid = format!("JSONType({node})='Object'");
++                let mut children = Vec::new();
++                for (name, child) in &shape.properties {
++                    children.push(self.node(
++                        &format!("JSONExtractRaw({node},{})", str_literal(name)),
++                        child,
++                        &format!("({active}) AND ({valid})"),
++                    )?);
++                }
++                return Ok(self.combined(children, &valid, false));
++            }
++            TaggedJsonKind::Tuple => {
++                let items = format!("JSONExtractArrayRaw({node})");
++                let valid = format!(
++                    "JSONType({node})='Array' AND length({items})={}",
++                    shape.elements.len()
++                );
++                let mut children = Vec::new();
++                for (index, child) in shape.elements.iter().enumerate() {
++                    children.push(self.node(
++                        &format!("arrayElement({items},{})", index + 1),
++                        child,
++                        &format!("({active}) AND ({valid})"),
++                    )?);
++                }
++                return Ok(self.combined(children, &valid, false));
++            }
++            TaggedJsonKind::Union => {
++                let mut children = Vec::new();
++                for alternative in &shape.alternatives {
++                    children.push(self.node(node, alternative, active)?);
++                }
++                return Ok(self.combined(children, "true", true));
++            }
++            TaggedJsonKind::String => {
++                format!("JSONType({node})='String' AND startsWith(JSONExtractString({node}),'s')")
++            }
++            TaggedJsonKind::Bool => format!("{node} IN ('true','false')"),
++            TaggedJsonKind::Int64
++            | TaggedJsonKind::UInt64
++            | TaggedJsonKind::Float64
++            | TaggedJsonKind::Number => {
++                let token = format!("substring(JSONExtractString({node}),2)");
++                let parsed = numeric::parse_float(&token);
++                let float = bind(
++                    "__rsigma_probe_float",
++                    &parsed,
++                    &format!(
++                        "({}) AND isNotNull(__rsigma_probe_float) AND isFinite(ifNull(__rsigma_probe_float,0))",
++                        floating(&token)
++                    ),
++                );
++                let valid = match shape.kind {
++                    TaggedJsonKind::Int64 => signed(&token),
++                    TaggedJsonKind::UInt64 => unsigned(&token),
++                    TaggedJsonKind::Float64 => float,
++                    _ => format!(
++                        "({}) OR ({}) OR ({float})",
++                        signed(&token),
++                        unsigned(&token)
++                    ),
++                };
++                format!("startsWith(JSONExtractString({node}),'n') AND ({valid})")
++            }
++            TaggedJsonKind::Array => return Err(TaggedJsonError::Schema),
++        };
++        Ok(format!("(toUInt8({valid}),toUInt64(0))"))
++    }
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a78e4ec5b51d27937411641b8531874565a81449
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/json_text.rs
+@@ -0,0 +1,487 @@
++use super::*;
++fn rule(field: &str) -> String {
++    format!(
++        "title: detection\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  sel:\n    {field}: a\n  condition: sel\n"
++    )
++}
++#[test]
++fn json_text_schema_and_profile_are_explicit() -> TestResult<()> {
++    let b = ClickHouseBackend::from_options(&HashMap::from([(
++        "json_string_field".into(),
++        "data".into(),
++    )]));
++    assert!(b.validate_schema([("data", "String")]).is_ok());
++    for columns in [
++        vec![],
++        vec![("data", "JSON")],
++        vec![("data", "Nullable(String)")],
++    ] {
++        assert!(b.validate_schema(columns).is_err());
++    }
++    for options in [
++        vec![("json_string_field", "data"), ("json_field", "data")],
++        vec![("json_string_field", "data"), ("array_fields", "items")],
++        vec![("json_string_field", "")],
++    ] {
++        let b = ClickHouseBackend::from_options(
++            &options
++                .iter()
++                .map(|(k, v)| (k.to_string(), v.to_string()))
++                .collect(),
++        );
++        let output = convert_collection(&b, &parse_sigma_yaml(&rule("x"))?, &[], "default")?;
++        assert!(!output.errors.is_empty());
++    }
++    for options in [vec![], vec![("json_field", "data")]] {
++        let b = ClickHouseBackend::from_options(
++            &options
++                .iter()
++                .map(|(k, v)| (k.to_string(), v.to_string()))
++                .collect(),
++        );
++        let output = convert_collection(&b, &parse_sigma_yaml(&rule("items[0]"))?, &[], "default")?;
++        assert!(!output.errors.is_empty());
++    }
++    Ok(())
++}
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_invalid_inputs_and_replay_bounds_fail_closed() -> TestResult<()> {
++    let options = [("json_string_field", "data")];
++    let q = one_query(&rule("items[any]"), "default", &options)?;
++    for value in [
++        "not json".to_owned(),
++        "[]".into(),
++        "{\"items\":[\"a\"],\"items\":[\"b\"]}".into(),
++        format!(
++            "{{\"items\":{},\"padding\":\"{}\"}}",
++            "[\"a\"]",
++            "x".repeat(1048576)
++        ),
++        format!("{{\"items\":{}}}", serde_json::json!(vec!["a"; 4097])),
++    ] {
++        let sql = format!(
++            "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT * FROM ({q});",
++            rsigma_convert::backends::clickhouse::str_literal(&value)
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("JSON text guard refusal"))?;
++        assert!(
++            error
++                .to_string()
++                .contains("Code: 395. DB::Exception: RSigma:"),
++            "{error}"
++        );
++    }
++    let q = one_query(
++        "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]: {x: a}\n  condition: sel\n",
++        "default",
++        &options,
++    )?;
++    let value = "{\"items\":[{\"x\":\"a\"},{\"x\":\"a\",\"x\":\"b\"}]}";
++    let sql = format!(
++        "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT * FROM ({q});",
++        rsigma_convert::backends::clickhouse::str_literal(value)
++    );
++    let error = execute(&sql)
++        .err()
++        .ok_or(TestError::Missing("duplicate key refusal"))?;
++    assert!(
++        error
++            .to_string()
++            .contains("Code: 395. DB::Exception: RSigma:"),
++        "{error}"
++    );
++    Ok(())
++}
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_array_capacity_and_implicit_traversal_are_explicit() -> TestResult<()> {
++    let options = [("json_string_field", "data")];
++    let q = one_query(&rule("items[all]"), "default", &options)?;
++    let value = serde_json::json!({"items": vec!["a";4096]}).to_string();
++    let setup = format!(
++        "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({});",
++        rsigma_convert::backends::clickhouse::str_literal(&value)
++    );
++    assert_eq!(
++        execute(&format!("{setup} SELECT count() FROM ({q});"))?,
++        "1\n"
++    );
++    let q = one_query(&rule("items.x"), "default", &options)?;
++    // Primitive members have no x property: traversal yields missing.
++    assert_eq!(
++        execute(&format!("{setup} SELECT count() FROM ({q});"))?,
++        "0\n"
++    );
++    Ok(())
++}
++
++#[test]
++fn json_text_depth_and_path_limits_are_conversion_errors() -> TestResult<()> {
++    let b = ClickHouseBackend::from_options(&HashMap::from([(
++        "json_string_field".into(),
++        "data".into(),
++    )]));
++    for depth in [10, 11] {
++        let mut yaml =
++            "title: depth\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n"
++                .to_owned();
++        for i in 0..depth {
++            yaml.push_str(&format!("{}items[any]:\n", " ".repeat(4 + i * 2)));
++        }
++        yaml.push_str(&format!(
++            "{}x: a\n  condition: sel\n",
++            " ".repeat(4 + depth * 2)
++        ));
++        let result = convert_collection(&b, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++        assert_eq!(result.errors.is_empty(), depth == 10);
++    }
++    let long = vec!["x"; 33].join(".");
++    for field in [long, "bad\0field".into()] {
++        let yaml = rule(&serde_json::json!(field).to_string());
++        let result = convert_collection(&b, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++        assert!(!result.errors.is_empty());
++    }
++    Ok(())
++}
++
++#[test]
++fn json_text_guard_settings_are_required_and_forwarded() -> TestResult<()> {
++    let mut backend = ClickHouseBackend::from_options(&HashMap::from([(
++        "json_string_field".into(),
++        "data".into(),
++    )]));
++    assert!(
++        one_query(&rule("x"), "default", &[("json_string_field", "data")])?
++            .contains("short_circuit_function_evaluation = 'disable'")
++    );
++    for setting in ["enable", "force_enable"] {
++        let backend = ClickHouseBackend::from_options(&HashMap::from([
++            ("json_string_field".into(), "data".into()),
++            (
++                "settings".into(),
++                format!("short_circuit_function_evaluation={setting}"),
++            ),
++        ]));
++        assert!(backend.validate_options().is_err());
++    }
++    assert_eq!(
++        backend.take_query_settings()?,
++        vec![
++            ("precise_float_parsing".into(), "1".into()),
++            ("short_circuit_function_evaluation".into(), "disable".into()),
++        ]
++    );
++    let output = convert_collection(&backend, &parse_sigma_yaml(&rule("x"))?, &[], "default")?;
++    assert!(output.errors.is_empty());
++    assert!(!output.queries[0].queries[0].contains(" SETTINGS "));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_nested_guards_do_not_depend_on_predicate_order() -> TestResult<()> {
++    for fields in ["name: a, inner.x: a", "inner.x: a, name: a"] {
++        let yaml = format!(
++            "title: detection\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  sel:\n    items[any]: {{{fields}}}\n  condition: sel\n"
++        );
++        let query = one_query(&yaml, "default", &[("json_string_field", "data")])?;
++        let inner = r#"{"x":"a","x":"b"}"#;
++        let value = format!(
++            r#"{{"items":[{{"name":"a","inner":{{"x":"a"}}}},{{"name":"b","inner":{inner}}}]}}"#
++        );
++        let setup = format!(
++            "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({});",
++            rsigma_convert::backends::clickhouse::str_literal(&value)
++        );
++        let error = execute(&format!("{setup} SELECT count() FROM ({query});"))
++            .err()
++            .ok_or(TestError::Missing("nested JSON guard refusal"))?;
++        assert!(
++            error
++                .to_string()
++                .contains("Code: 395. DB::Exception: RSigma:"),
++            "{error}"
++        );
++    }
++    let query = one_query(
++        &rule("items.inner.x"),
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    let value = r#"{"items":[{"inner":[{"x":"b"},{"x":"a"}]}]}"#;
++    let sql = format!(
++        "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++        rsigma_convert::backends::clickhouse::str_literal(value)
++    );
++    assert_eq!(execute(&sql)?, "1\n");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_integer_negative_zero_preserves_float_identity() -> TestResult<()> {
++    let query = one_query(&rule("x"), "default", &[("json_string_field", "data")])?;
++    for raw in [r#"{"x":"a","n":-0}"#, r#"{"x":"a","n":[-0]}"#] {
++        let sql = format!(
++            "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++            rsigma_convert::backends::clickhouse::str_literal(raw)
++        );
++        assert_eq!(execute(&sql)?, "1\n");
++    }
++    let raw = r#"{"x":"a","n":-0.0,"s":"\"n\":-0","z":"\\"}"#;
++    let sql = format!(
++        "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++        rsigma_convert::backends::clickhouse::str_literal(raw)
++    );
++    assert_eq!(execute(&sql)?, "1\n");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn scoped_string_fieldref_traverses_arrays_and_ignores_objects() -> TestResult<()> {
++    let yaml = "title: detection\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      x|fieldref|contains: other\n  condition: sel";
++    let query = one_query(yaml, "default", &[("json_string_field", "data")])?;
++    for (raw, expected) in [
++        (r#"{"items":[{"x":"a"},{"x":["a"]}],"other":"a"}"#, "1\n"),
++        (r#"{"items":[{"x":[["abc"]]}],"other":"b"}"#, "1\n"),
++        (r#"{"items":[{"x":{"k":"abc"}}],"other":"b"}"#, "0\n"),
++        (r#"{"items":[{"x":"a"}],"other":{"x":"a"}}"#, "0\n"),
++        (
++            r#"{"items":[{"x":["abc"],"other":"b"}],"other":"z"}"#,
++            "0\n",
++        ),
++    ] {
++        let sql = format!(
++            "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++            rsigma_convert::backends::clickhouse::str_literal(raw)
++        );
++        assert_eq!(execute(&sql)?, expected, "{raw}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_numeric_admission_matches_serde_and_evaluator() -> TestResult<()> {
++    let numbers = [
++        "18446744073709551616",
++        "-9223372036854775809",
++        "18446744073709551615",
++        "9223372036854775808",
++        "-9223372036854775808",
++        "9007199254740993",
++        "-0",
++        "0",
++        "-0.0",
++        "0.0",
++        "1.0",
++        "1e15",
++        "1e16",
++        "1e-6",
++        "-1e-999",
++        "5e-324",
++        "1.7976931348623157e308",
++        "179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
++    ];
++    let raw: Vec<_> = numbers.iter().map(|n| format!(r#"{{"x":"a","n":{n},"other":{n},"nested":{{"n":{n}}},"items":[{{"n":{n}}}],"values":[{n},"a"]}}"#)).collect();
++    let events: Vec<serde_json::Value> = raw
++        .iter()
++        .map(|body| serde_json::from_str(body))
++        .collect::<Result<_, _>>()?;
++    let mut setup = "CREATE TABLE security_events(id UInt32,data String) ENGINE=Memory;".to_owned();
++    for (id, body) in raw.iter().enumerate() {
++        setup.push_str(&format!(
++            "INSERT INTO security_events VALUES ({id},{});",
++            rsigma_convert::backends::clickhouse::str_literal(body)
++        ));
++    }
++    let selections = [
++        "{x: a}",
++        "{n: 0}",
++        "{n|gte: 1.0e19}",
++        "{n|lt: 0}",
++        "{n|fieldref: other}",
++        "{n|contains: '0'}",
++        "{nested.n|fieldref: other}",
++        "{values: a}",
++        "{'items[any]': {n|fieldref: other}}",
++        "{'items[all]': {n|gte: 0}}",
++        "['18446744']",
++        "['-0.0']",
++    ];
++    let mut sql = setup;
++    let mut expected = String::new();
++    for (index, selection) in selections.iter().enumerate() {
++        let yaml = format!(
++            "title: numeric document\nsigma-version: 3\nlogsource: {{category: test}}\ndetection: {{sel: {selection}, condition: sel}}\n"
++        );
++        let query = one_query(&yaml, "default", &[("json_string_field", "data")])?;
++        sql.push_str(&format!("SELECT {index},id FROM ({query}) ORDER BY id;"));
++        for id in evaluator_matches(&yaml, &events)? {
++            expected.push_str(&format!("{index}\t{id}\n"));
++        }
++    }
++    assert_eq!(execute(&sql)?, expected);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_numeric_normalization_preserves_float_scalar_identity() -> TestResult<()> {
++    let mut values = vec![
++        -0.0,
++        0.0,
++        1.0,
++        -1.0,
++        1e15,
++        1e16,
++        1e-6,
++        f64::MIN_POSITIVE,
++        f64::from_bits(1),
++        f64::MAX,
++    ];
++    let mut bits = 0x57d8_303e_1e99_45a5_u64;
++    while values.len() < 512 {
++        // Deterministic bit coverage; wraparound is intentional for this LCG.
++        bits = bits.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
++        let value = f64::from_bits(bits);
++        if value.is_finite() {
++            values.push(value);
++        }
++    }
++    let yaml = "title: float identity\nlogsource: {category: test}\ndetection: {sel: {n|fieldref: expected}, condition: sel}";
++    let mut events = Vec::new();
++    let mut sql = "CREATE TABLE security_events(id UInt32,data String) ENGINE=Memory;".to_owned();
++    for (id, value) in values.into_iter().enumerate() {
++        let scalar = serde_json::to_string(&value)?;
++        // Bare -0 forces document normalization even for otherwise native tokens.
++        // Field references use Rust Display rather than JSON's scientific
++        // notation. This independent expected string is untouched by admission.
++        let raw = format!(
++            "{{\"force\":-0,\"n\":{scalar},\"expected\":{}}}",
++            serde_json::to_string(&value.to_string())?
++        );
++        events.push(serde_json::from_str(&raw)?);
++        sql.push_str(&format!(
++            "INSERT INTO security_events VALUES ({id},{});",
++            rsigma_convert::backends::clickhouse::str_literal(&raw)
++        ));
++    }
++    let expected = evaluator_matches(yaml, &events)?;
++    assert_eq!(expected.len(), events.len());
++    let query = one_query(yaml, "default", &[("json_string_field", "data")])?;
++    sql.push_str(&format!("SELECT id FROM ({query}) ORDER BY id;"));
++    let expected: String = expected.into_iter().map(|id| format!("{id}\n")).collect();
++    assert_eq!(execute(&sql)?, expected);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_numeric_admission_does_not_repair_invalid_json() -> TestResult<()> {
++    let query = one_query(&rule("x"), "default", &[("json_string_field", "data")])?;
++    for body in [
++        r#"{1:2,"x":"a"}"#,
++        r#"{"nested":{1:2},"x":"a"}"#,
++        r#"{"n":1e1e2,"x":"a"}"#,
++        r#"{"n":1e-1e2,"x":"a"}"#,
++        r#"{"n":1.0e2e3,"x":"a"}"#,
++        r#"{"n":1e1-2,"x":"a"}"#,
++        r#"{"n":01,"x":"a"}"#,
++        r#"{"n":1e309,"x":"a"}"#,
++        r#"{"n":NaN,"x":"a"}"#,
++        r#"{"n":18446744073709551616,"s":"\x61","x":"a"}"#,
++        "{\"n\":18446744073709551616,\"x\"\u{000b}:\"a\"}",
++        r#"{"n":18446744073709551616,"s":"\ud800","x":"a"}"#,
++        r#"{"n":18446744073709551616,"x":"a"} trailing"#,
++    ] {
++        assert!(
++            serde_json::from_str::<serde_json::Value>(body).is_err(),
++            "oracle accepted invalid case {body}"
++        );
++        let result = execute(&format!(
++            "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++            rsigma_convert::backends::clickhouse::str_literal(body)
++        ));
++        assert!(
++            matches!(result, Err(TestError::Engine { .. })),
++            "accepted {body}: {result:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_numeric_admission_bounds_whitespace_work() -> TestResult<()> {
++    let query = one_query(&rule("x"), "default", &[("json_string_field", "data")])?;
++    let spaces = " ".repeat(1_048_540);
++    for number in ["-0", "0"] {
++        let body = format!(r#"{{"x":"a","n":{spaces}{number}}}"#);
++        assert!(body.len() <= 1_048_576);
++        let result = execute(&format!(
++            "SET max_memory_usage=536870912; CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++            rsigma_convert::backends::clickhouse::str_literal(&body)
++        ))?;
++        assert_eq!(result, "1\n", "{number}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_correlation_projection_preserves_physical_names_and_null_keys() -> TestResult<()> {
++    let rule = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: corr\ncorrelation: {type: value_count, rules: [source], group-by: [User], timespan: 10s, condition: {field: Value, gte: 1}}\n";
++    for (document, identity, timestamp) in [
++        ("data", "__rsigma_json_normalized", "timestamp"),
++        ("__rsigma_json_normalized", "id", "timestamp"),
++        ("data", "id", "__rsigma_json_normalized"),
++    ] {
++        let query = one_query(
++            rule,
++            "default",
++            &[
++                ("json_string_field", document),
++                ("event_id_field", identity),
++                ("timestamp_field", timestamp),
++                ("as_of_unix_micros", "100000000"),
++            ],
++        )?;
++        let body = rsigma_convert::backends::clickhouse::str_literal(
++            r#"{"E":"a","User":"alice","Value":null,"force":-0}"#,
++        );
++        let sql = format!(
++            "CREATE TABLE security_events({identity} String,{timestamp} DateTime64(6,'UTC'),{document} String) ENGINE=Memory; INSERT INTO security_events VALUES ('first',fromUnixTimestamp64Micro(99000000),{body}),('second',fromUnixTimestamp64Micro(100000000),{body}); SELECT User,value_count FROM ({query}) FORMAT TSV;"
++        );
++        assert_eq!(
++            execute(&sql)?,
++            "alice\t1\n",
++            "{document}/{identity}/{timestamp}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_physical_keyword_count_does_not_read_unused_payload() -> TestResult<()> {
++    let rule = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: [needle], condition: s}\n---\ntitle: corr\ncorrelation: {type: event_count, rules: [source], timespan: 10s, condition: {gte: 1}}\n";
++    let query = one_query(
++        rule,
++        "default",
++        &[
++            ("json_string_field", "absent_payload"),
++            ("keyword_field", "message"),
++            ("as_of_unix_micros", "100000000"),
++        ],
++    )?;
++    let sql = format!(
++        "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),message String) ENGINE=Memory; INSERT INTO security_events VALUES (fromUnixTimestamp64Micro(99000000),'needle'); SELECT event_count FROM ({query}) FORMAT TSV;"
++    );
++    assert_eq!(execute(&sql)?, "1\n");
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs b/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce343d55666665f6ea3aa5142d9d4a2591065b2e
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/structured.rs
+@@ -0,0 +1,213 @@
++use super::*;
++
++fn query(field: &str) -> TestResult<String> {
++    one_query(
++        &format!(
++            "title: structure\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  sel:\n    {field}|fieldref|cased: W\n  condition: sel\n"
++        ),
++        "default",
++        &[("json_string_field", "data")],
++    )
++}
++fn run(query: &str, document: &str) -> TestResult<String> {
++    execute(&format!(
++        "SET max_execution_time=20; CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++        rsigma_convert::backends::clickhouse::str_literal(document)
++    ))
++}
++fn refused(query: &str, document: &str) -> TestResult<()> {
++    let result = run(query, document);
++    assert!(result.is_err(), "accepted {document}: {result:?}");
++    let error = result
++        .err()
++        .ok_or(TestError::Missing("structured input refusal"))?;
++    assert!(
++        error
++            .to_string()
++            .contains("Code: 395. DB::Exception: RSigma:"),
++        "{error}"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn structured_guards_preserve_parent_and_descendant_validation() -> TestResult<()> {
++    let root = query("V")?;
++    for value in [
++        r#"{"V":{"a":1,"a":2},"W":{"a":1}}"#,
++        r#"{"V":[{"a":1,"a":2}],"W":[{"a":1}]}"#,
++        r#"{"V":[1],"W":[{"a":1,"a":2}]}"#,
++    ] {
++        refused(&root, value)?;
++    }
++    let nested = query("outer.V")?;
++    let traversed = r#"{"outer":[{"V":[1]}],"W":[1]}"#;
++    let yaml = "title: traversal\nlogsource: {category: test}\ndetection: {s: {'outer.V|fieldref|cased': W}, condition: s}";
++    assert_eq!(
++        evaluator_matches(yaml, &[serde_json::from_str(traversed)?])?,
++        vec![0]
++    );
++    assert_eq!(run(&nested, traversed)?, "1\n");
++    refused(&nested, r#"{"outer":{"V":[1],"V":[2]},"W":[1]}"#)?;
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn structured_depth_and_frontier_overflow_fail_before_unbounded_work() -> TestResult<()> {
++    let query = query("V")?;
++    let nested = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
++    let ten = nested(10);
++    assert_eq!(run(&query, &format!(r#"{{"V":{ten},"W":{ten}}}"#))?, "1\n");
++    let eleven = nested(11);
++    refused(&query, &format!(r#"{{"V":{eleven},"W":{eleven}}}"#))?;
++    let wide = serde_json::json!(vec![0; 4097]);
++    refused(&query, &format!(r#"{{"V":{wide},"W":{wide}}}"#))?;
++    let many = serde_json::json!(vec![vec![0; 4096]; 17]);
++    refused(&query, &format!(r#"{{"V":{many},"W":{many}}}"#))?;
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn structured_raw_tokens_preserve_types_keys_and_escaped_strings() -> TestResult<()> {
++    let query = query("V")?;
++    for (document, expected) in [
++        (r#"{"V":{"z":1.0,"a":"x"},"W":{"a":"x","z":1.0}}"#, "1\n"),
++        (r#"{"V":{"\u0061":1},"W":{"a":1}}"#, "1\n"),
++        (
++            r#"{"V":["1","1.0","null",":","\"a\":1","\\u0061"],"W":["1","1.0","null",":","\"a\":1","\\u0061"]}"#,
++            "1\n",
++        ),
++        (
++            r#"{"V":["i1","f0","n","btrue"],"W":[1,0.0,null,true]}"#,
++            "0\n",
++        ),
++        (
++            r#"{"V":{"a\"\\":"s\\\"\u0061","\u0062":0.0},"W":{"b":-0.0,"a\"\\":"s\\\"a"}}"#,
++            "1\n",
++        ),
++        (r#"{"V":[1e0,100e-2],"W":[1.0,1.0]}"#, "1\n"),
++        (
++            r#"{"V":[18446744073709551615],"W":[1.8446744073709552e19]}"#,
++            "1\n",
++        ),
++        (r#"{"V":[-0.0],"W":[0]}"#, "0\n"),
++        (r#"{"V":[-0.0],"W":[0.0]}"#, "1\n"),
++        (r#"{"V":[0.0],"W":[-0.0]}"#, "1\n"),
++    ] {
++        assert_eq!(run(&query, document)?, expected, "{document}");
++    }
++    refused(&query, r#"{"V":{"a":1,"\u0061":2},"W":{"a":1}}"#)?;
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn structured_missing_index_does_not_inspect_an_object_ordinal() -> TestResult<()> {
++    let query = query("items[0].V")?;
++    assert_eq!(
++        run(
++            &query,
++            r#"{"items":{"ordinary":{"V":{"bad":{"x":1,"x":2}}}},"W":0}"#
++        )?,
++        "0\n"
++    );
++    let unrelated = serde_json::json!(vec![0; 4097]);
++    assert_eq!(
++        run(
++            &query,
++            &format!(r#"{{"items":{{"ordinary":{{"V":{unrelated}}}}},"W":0}}"#)
++        )?,
++        "0\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn structured_scope_checks_descendants_after_an_earlier_match() -> TestResult<()> {
++    let query = one_query(
++        "title: scoped structure\nsigma-version: 3\nlogsource: {category: test}\ndetection:\n  sel:\n    items[any]:\n      V|fieldref: W\n  condition: sel\n",
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    refused(
++        &query,
++        r#"{"items":[{"V":{"a":1}},{"V":{"a":1,"a":2}}],"W":{"a":1}}"#,
++    )?;
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn array_string_refs_enforce_depth_nodes_and_array_limits_after_matches() -> TestResult<()> {
++    let query = one_query(
++        "title: arrays\nlogsource: {category: test}\ndetection: {sel: {'V|fieldref|contains': W}, condition: sel}",
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    let nested = |depth: usize| format!("{}\"match\"{}", "[".repeat(depth), "]".repeat(depth));
++    assert_eq!(
++        run(&query, &format!(r#"{{"V":{},"W":"match"}}"#, nested(10)))?,
++        "1\n"
++    );
++    refused(&query, &format!(r#"{{"V":{},"W":"match"}}"#, nested(11)))?;
++    let wide = serde_json::json!(vec!["match"; 4097]);
++    refused(&query, &format!(r#"{{"V":{wide},"W":"match"}}"#))?;
++    let many = serde_json::json!(vec![vec!["match"; 4096]; 17]);
++    refused(&query, &format!(r#"{{"V":{many},"W":"match"}}"#))?;
++    // A prior match cannot hide an invalid later branch.
++    refused(
++        &query,
++        &format!(r#"{{"V":["match",{}],"W":"match"}}"#, nested(10)),
++    )?;
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn array_string_refs_preserve_raw_tokens_and_logical_path_presence() -> TestResult<()> {
++    let query_for = |field: &str| {
++        one_query(
++            &format!(
++                "title: arrays\nlogsource: {{category: test}}\ndetection: {{sel: {{'{field}|fieldref|contains': W}}, condition: sel}}"
++            ),
++            "default",
++            &[("json_string_field", "data")],
++        )
++    };
++    let root = query_for("V")?;
++    for (raw, expected) in [
++        (r#"{"V":[[-0.0]],"W":"-0"}"#, "1\n"),
++        (r#"{"V":[[1e-7]],"W":"0.0000001"}"#, "1\n"),
++        (r#"{"V":[["\u0061\"\\b"]],"W":"a\"\\b"}"#, "1\n"),
++        (r#"{"V":[["f0","i1","sX"]],"W":"f0"}"#, "1\n"),
++        (r#"{"V":[[{"k":"match"}]],"W":"match"}"#, "0\n"),
++    ] {
++        assert_eq!(run(&root, raw)?, expected, "{raw}");
++    }
++    let absent = query_for("items[0].V")?;
++    let too_deep = format!("{}0{}", "[".repeat(12), "]".repeat(12));
++    assert_eq!(
++        run(
++            &absent,
++            &format!(r#"{{"items":{{"V":{too_deep}}},"W":"0"}}"#)
++        )?,
++        "0\n"
++    );
++    let nested = query_for("outer.V")?;
++    let traversed = r#"{"outer":[{"V":["match"]}],"W":"match"}"#;
++    let yaml = "title: traversal\nlogsource: {category: test}\ndetection: {s: {'outer.V|fieldref|contains': W}, condition: s}";
++    assert_eq!(
++        evaluator_matches(yaml, &[serde_json::from_str(traversed)?])?,
++        vec![0]
++    );
++    assert_eq!(run(&nested, traversed)?, "1\n");
++    refused(
++        &nested,
++        r#"{"outer":{"V":["match"],"V":["other"]},"W":"match"}"#,
++    )?;
++    Ok(())
++}

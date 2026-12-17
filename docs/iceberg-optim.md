@@ -12,7 +12,7 @@ batching and full runner costs. [Matched measurements](performance.md#matched-ho
 | Source integrity | Each scan checks source coverage, snapshot, schema and authorization. The default plan groups by event ID, collapses identical copies and refuses conflicts before rule filtering. |
 | Direct source | A host can bind metadata JSON to a snapshot. On one protected data-only direct snapshot with up to one million rows, a verified proof can replace repeated event-ID aggregation. Fresh authority checks still apply. [Read bindings and proof eligibility](iceberg-read-pin.md) |
 | Shared scans | Compatible flat detections can be explicitly batched. The catalogue planner shares compatible fixed-window count/distinct scans with complete evidence. [Runner consumer](runner-consumer.md) |
-| Distinct policy | Hybrid HLL by default for `value_count`, exact on request. [Cardinality guarantees](optimizations.md#distinct-cardinality-policy) |
+| Distinct policy | Exact by default for `value_count`, hybrid HLL on request. [Cardinality guarantees](optimizations.md#distinct-cardinality-policy) |
 | Physical design | File size, clustering, partitions and indexes belong to the producer/deployment. The manifest-summary helper and frequency index are experimental. [Manifest prototype](qualification/iceberg-manifest-pruning.md) |
 
 ## Runner scan qualification

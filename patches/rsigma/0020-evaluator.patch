@@ -1,0 +1,3105 @@
+diff --git a/crates/rsigma-eval/Cargo.toml b/crates/rsigma-eval/Cargo.toml
+index ccaa6afbf39335d13658dc5297c356a97319333a..9d90c20a832fe35f7fc324713e9fd3c74e1bc846 100644
+--- a/crates/rsigma-eval/Cargo.toml
++++ b/crates/rsigma-eval/Cargo.toml
+@@ -17,7 +17,7 @@ daachorse-index = ["dep:daachorse"]
+ rsigma-parser = { path = "../rsigma-parser", version = "0.27.0", default-features = false }
+ rsigma-ir = { path = "../rsigma-ir", version = "0.27.0", default-features = false }
+ serde = { version = "1", features = ["derive", "rc"] }
+-serde_json = "1"
++serde_json = { version = "1", features = ["float_roundtrip"] }
+ yaml_serde = "0.10"
+ regex = "1"
+ regex-syntax = "0.8"
+diff --git a/crates/rsigma-eval/README.md b/crates/rsigma-eval/README.md
+index 66f2b1ff549799d170518375523f05436563eb51..c2418e55a7a7bd06a0a7161073d11dcdadd9a8de 100644
+--- a/crates/rsigma-eval/README.md
++++ b/crates/rsigma-eval/README.md
+@@ -290,7 +290,7 @@ Stateful processing with sliding time windows, group-by aggregation, and all 8 c
+ ### Timestamp Extraction
+ 
+ - **Field priority list**: configurable ordered list of fields to try (default: `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`)
+-- **Format support**: RFC 3339, `%Y-%m-%dT%H:%M:%S` and `%Y-%m-%d %H:%M:%S` with an optional fractional second (read as UTC), epoch seconds, epoch milliseconds (auto-detected if value > 10^12). The time-part modifiers (`|hour`, `|day`, and the others) accept the same formats. For correlation, a value before 1970, a non-finite number, or a date past the representable range does not count as a timestamp, so the next timestamp field and then `timestamp_fallback` apply.
++- **Format support**: RFC 3339, `%Y-%m-%dT%H:%M:%S` and `%Y-%m-%d %H:%M:%S` with an optional fractional second (read as UTC), epoch seconds, epoch milliseconds (auto-detected if magnitude > 10^12). The time-part modifiers (`|hour`, `|day`, and the others) accept the same formats. Pre-epoch dates are retained and fractional epochs floor to the earlier second. Non-finite numbers and dates outside the representable range do not count as timestamps, so the next timestamp field and then `timestamp_fallback` apply.
+ - **Fallback policy**: `WallClock` (use `Utc::now()`, good for real-time streaming) or `Skip` (skip event from correlation, recommended for batch/replay)
+ 
+ ### Value Percentile
+diff --git a/crates/rsigma-eval/src/candidate_index.rs b/crates/rsigma-eval/src/candidate_index.rs
+index a99de5325ec10ee15347f1c703d2e6436220de18..7c33806e2942b7f077fe17adcbc6181cd6c77cab 100644
+--- a/crates/rsigma-eval/src/candidate_index.rs
++++ b/crates/rsigma-eval/src/candidate_index.rs
+@@ -600,6 +600,7 @@ fn for_each_projection(value: &EventValue<'_>, visit: &mut dyn FnMut(&str)) {
+     match value {
+         EventValue::Str(s) => visit(s.as_ref()),
+         EventValue::Int(n) => visit(&n.to_string()),
++        EventValue::UInt(n) => visit(&n.to_string()),
+         EventValue::Float(f) => visit(&f.to_string()),
+         EventValue::Bool(b) => visit(if *b { "true" } else { "false" }),
+         EventValue::Array(members) => {
+diff --git a/crates/rsigma-eval/src/compiler/optimizer.rs b/crates/rsigma-eval/src/compiler/optimizer.rs
+index 897fcb24a2cf9e0084af0d163d6b9c7e9b1b1f8f..130979c4517a876de997dd41676545701508e9e3 100644
+--- a/crates/rsigma-eval/src/compiler/optimizer.rs
++++ b/crates/rsigma-eval/src/compiler/optimizer.rs
+@@ -512,7 +512,9 @@ mod tests {
+             Regex::new(r"^foo").unwrap()
+         )));
+         // Numeric and CIDR are never pre-lowerable.
+-        assert!(!is_pre_lowerable(&CompiledMatcher::NumericEq(42.into())));
++        assert!(!is_pre_lowerable(&CompiledMatcher::NumericEq(
++            42_i64.into()
++        )));
+         assert!(!is_pre_lowerable(&CompiledMatcher::Cidr(
+             "10.0.0.0/8".parse().unwrap()
+         )));
+diff --git a/crates/rsigma-eval/src/engine/cross_rule_ac.rs b/crates/rsigma-eval/src/engine/cross_rule_ac.rs
+index 41892bd720ad259f08d73552361fd146fc935487..c4f754ed4aa4754871063ce3326e3269570f7ea1 100644
+--- a/crates/rsigma-eval/src/engine/cross_rule_ac.rs
++++ b/crates/rsigma-eval/src/engine/cross_rule_ac.rs
+@@ -192,6 +192,7 @@ fn mark_value_hits(ac: &FieldAc, value: &EventValue, hits: &mut [bool]) {
+     match value {
+         EventValue::Str(s) => mark_str_hits(ac, s, hits),
+         EventValue::Int(n) => mark_str_hits(ac, &n.to_string(), hits),
++        EventValue::UInt(n) => mark_str_hits(ac, &n.to_string(), hits),
+         EventValue::Float(f) => mark_str_hits(ac, &f.to_string(), hits),
+         EventValue::Bool(b) => mark_str_hits(ac, if *b { "true" } else { "false" }, hits),
+         EventValue::Array(members) => {
+diff --git a/crates/rsigma-eval/src/error.rs b/crates/rsigma-eval/src/error.rs
+index 9b0697d41e65e412824eae6e42eec4582d8f0768..c6ee4cf087270f901947c062493289727c2a1d53 100644
+--- a/crates/rsigma-eval/src/error.rs
++++ b/crates/rsigma-eval/src/error.rs
+@@ -6,6 +6,15 @@ use thiserror::Error;
+ #[derive(Debug, Error)]
+ #[non_exhaustive]
+ pub enum EvalError {
++    #[error("new correlation cannot use retained history: {0}")]
++    HistoricalState(#[source] crate::SnapshotImportError),
++
++    #[error("ambiguous correlation reference: {reference}")]
++    AmbiguousCorrelationReference { reference: String },
++
++    #[error("conflicting field alias {alias} for correlation reference {reference}")]
++    ConflictingCorrelationAlias { alias: String, reference: String },
++
+     /// A regex pattern failed to compile.
+     #[error("invalid regex pattern: {0}")]
+     InvalidRegex(#[from] regex::Error),
+diff --git a/crates/rsigma-eval/src/event/fields.rs b/crates/rsigma-eval/src/event/fields.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3234bd0394ad6d4d256c5bd42d0eee921a282a0
+--- /dev/null
++++ b/crates/rsigma-eval/src/event/fields.rs
+@@ -0,0 +1,145 @@
++//! Complete field lookup recipes, independent of display JSON and compiler caches.
++use super::{EventValue, path};
++use serde::{Deserialize, Serialize};
++use std::borrow::Cow;
++use std::collections::{BTreeMap, HashMap};
++
++/// Float payloads use their bits: JSON must not turn infinities into null.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub(crate) enum StoredValue {
++    String(String),
++    Integer(i64),
++    Unsigned(u64),
++    Float(u64),
++    Bool(bool),
++    Null,
++    Array(Vec<Self>),
++    Map(Vec<(String, Self)>),
++}
++
++impl StoredValue {
++    pub(crate) fn capture(value: EventValue<'_>) -> Self {
++        match value {
++            EventValue::Str(value) => Self::String(value.into_owned()),
++            EventValue::Int(value) => Self::Integer(value),
++            EventValue::UInt(value) => Self::Unsigned(value),
++            EventValue::Float(value) => Self::Float(value.to_bits()),
++            EventValue::Bool(value) => Self::Bool(value),
++            EventValue::Null => Self::Null,
++            EventValue::Array(values) => {
++                Self::Array(values.into_iter().map(Self::capture).collect())
++            }
++            EventValue::Map(values) => Self::Map(
++                values
++                    .into_iter()
++                    .map(|(key, value)| (key.into_owned(), Self::capture(value)))
++                    .collect(),
++            ),
++        }
++    }
++
++    pub(crate) fn borrow(&self) -> EventValue<'_> {
++        match self {
++            Self::String(value) => EventValue::Str(Cow::Borrowed(value)),
++            Self::Integer(value) => EventValue::Int(*value),
++            Self::Unsigned(value) => EventValue::UInt(*value),
++            Self::Float(value) => EventValue::Float(f64::from_bits(*value)),
++            Self::Bool(value) => EventValue::Bool(*value),
++            Self::Null => EventValue::Null,
++            Self::Array(values) => EventValue::Array(values.iter().map(Self::borrow).collect()),
++            Self::Map(values) => EventValue::Map(
++                values
++                    .iter()
++                    .map(|(key, value)| (Cow::Borrowed(key.as_str()), value.borrow()))
++                    .collect(),
++            ),
++        }
++    }
++}
++
++impl path::PathValue for StoredValue {
++    fn is_object(&self) -> bool {
++        matches!(self, Self::Map(_))
++    }
++    fn object_get(&self, key: &str) -> Option<&Self> {
++        if let Self::Map(entries) = self {
++            entries.iter().find(|(name, _)| name == key).map(|(_, v)| v)
++        } else {
++            None
++        }
++    }
++    fn array(&self) -> Option<&[Self]> {
++        if let Self::Array(v) = self {
++            Some(v)
++        } else {
++            None
++        }
++    }
++    fn event_value(&self) -> EventValue<'_> {
++        self.borrow()
++    }
++}
++
++/// Complete, owned semantics for subsequent `get_field` calls on one event.
++/// Supply this only when it faithfully covers every field (including absence).
++/// Custom accessors may omit it; already captured required fields remain usable.
++/// Floating-point values retain their bits through snapshot serialization.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++pub struct FieldSnapshot(Fields);
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++enum Fields {
++    Nested(StoredValue),
++    Flat(
++        #[serde(deserialize_with = "crate::snapshot_wire::unique_map")]
++        BTreeMap<String, StoredValue>,
++    ),
++    Empty,
++    Mapped {
++        inner: Box<FieldSnapshot>,
++        #[serde(deserialize_with = "crate::snapshot_wire::unique_map")]
++        fields: BTreeMap<String, Vec<String>>,
++    },
++}
++impl FieldSnapshot {
++    /// JSON field semantics, including flat-key precedence and array navigation.
++    pub fn json(value: &serde_json::Value) -> Self {
++        Self::nested(EventValue::from(value))
++    }
++    /// The same lookup semantics over typed values, including nonfinite floats.
++    pub fn nested(value: EventValue<'_>) -> Self {
++        Self(Fields::Nested(StoredValue::capture(value)))
++    }
++    /// Exact flat-key lookup; the first occurrence of a duplicate key wins.
++    pub fn flat<'a>(values: impl IntoIterator<Item = (Cow<'a, str>, EventValue<'a>)>) -> Self {
++        let mut fields = BTreeMap::new();
++        for (key, value) in values {
++            fields
++                .entry(key.into_owned())
++                .or_insert_with(|| StoredValue::capture(value));
++        }
++        Self(Fields::Flat(fields))
++    }
++    /// An accessor that returns None for every field, such as PlainEvent.
++    pub fn empty() -> Self {
++        Self(Fields::Empty)
++    }
++    /// Apply MappedEvent's first-present target and original-name fallback.
++    pub fn mapped(self, fields: &HashMap<String, Vec<String>>) -> Self {
++        Self(Fields::Mapped {
++            inner: Box::new(self),
++            fields: fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
++        })
++    }
++    pub fn get_field(&self, name: &str) -> Option<EventValue<'_>> {
++        match &self.0 {
++            Fields::Nested(value) => path::lookup(value, name),
++            Fields::Flat(fields) => fields.get(name).map(StoredValue::borrow),
++            Fields::Empty => None,
++            Fields::Mapped { inner, fields } => fields
++                .get(name)
++                .and_then(|targets| targets.iter().find_map(|target| inner.get_field(target)))
++                .or_else(|| inner.get_field(name)),
++        }
++    }
++}
+diff --git a/crates/rsigma-eval/src/event/input.rs b/crates/rsigma-eval/src/event/input.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ded2ae05b62d139f4cd24759c29f861b61afc4ca
+--- /dev/null
++++ b/crates/rsigma-eval/src/event/input.rs
+@@ -0,0 +1,162 @@
++//! Input provenance is independent of field-access and source identities.
++use super::{Event, EventIdentity, EventValue};
++use serde::{Deserialize, Serialize};
++use std::{borrow::Cow, collections::BTreeSet};
++
++/// Versioned parser behavior and all options affecting decoded values.
++/// Change the version when an implementation changes these semantics.
++#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
++pub enum ParserIdentity {
++    JsonV1,
++    PlainV1,
++    AutoV1 {
++        default_tz_offset_secs: i32,
++        strip_bom: bool,
++    },
++    SyslogV1 {
++        default_tz_offset_secs: i32,
++        strip_bom: bool,
++    },
++    LogfmtV1,
++    CefV1,
++    Custom {
++        contract: String,
++        revision: String,
++        configuration: Vec<u8>,
++    },
++}
++
++/// Complete semantics of payload extraction after parsing. Custom contracts are
++/// declared by the caller; function addresses/types and displayed JSON are not proof.
++#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
++pub enum FilterIdentity {
++    None,
++    JqV1(String),
++    JsonPathV1(String),
++    Custom {
++        contract: String,
++        revision: String,
++        configuration: Vec<u8>,
++    },
++}
++
++/// How values reached the Event boundary. Decoded means the caller supplies
++/// already-decoded values; it makes no claim about an external decoder.
++#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
++pub enum InputIdentity {
++    Decoded,
++    Parsed {
++        parser: ParserIdentity,
++        filter: FilterIdentity,
++    },
++}
++pub(super) static DECODED_INPUT: InputIdentity = InputIdentity::Decoded;
++
++/// Explicitly allowed input paths. A union supports intentional mixed ingestion.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct InputSnapshotPolicy(BTreeSet<InputIdentity>);
++impl InputSnapshotPolicy {
++    pub fn new(identities: impl IntoIterator<Item = InputIdentity>) -> Self {
++        Self(identities.into_iter().collect())
++    }
++}
++impl Default for InputSnapshotPolicy {
++    fn default() -> Self {
++        Self::new([InputIdentity::Decoded])
++    }
++}
++
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct InputBinding {
++    policy: InputSnapshotPolicy,
++    unbound: bool,
++    mismatched: bool,
++    changed: bool,
++}
++impl InputBinding {
++    pub(crate) fn bind(&mut self, policy: InputSnapshotPolicy, retained: bool) {
++        self.changed |= retained && self.policy != policy;
++        self.policy = policy;
++    }
++    pub(crate) fn observe(&mut self, event: &(impl Event + ?Sized), retained: bool) {
++        if !retained {
++            self.restored();
++        }
++        match event.input_snapshot_identity() {
++            Some(identity) => self.mismatched |= !self.policy.0.contains(identity),
++            None => self.unbound = true,
++        }
++    }
++    pub(crate) fn restored(&mut self) {
++        self.unbound = false;
++        self.mismatched = false;
++        self.changed = false;
++    }
++    pub(crate) fn validate(&self, current: &Self) -> Result<(), crate::SnapshotImportError> {
++        if self.unbound {
++            return Err(crate::SnapshotImportError::UnboundInput);
++        }
++        if self.changed {
++            return Err(crate::SnapshotImportError::InputPolicyChangedDuringProcessing);
++        }
++        if self.mismatched {
++            return Err(crate::SnapshotImportError::InputMismatch);
++        }
++        if self.policy != current.policy {
++            return Err(crate::SnapshotImportError::InputPolicyChanged);
++        }
++        Ok(())
++    }
++}
++
++/// Transparent borrowed view retaining the actual parser/filter contract.
++/// `None` identifies opaque preprocessing. The caller must describe the entire
++/// preprocessing chain truthfully; this wrapper does not authenticate a function.
++pub struct InputEvent<'a, E: Event + ?Sized> {
++    inner: &'a E,
++    identity: Option<&'a InputIdentity>,
++}
++impl<'a, E: Event + ?Sized> InputEvent<'a, E> {
++    pub fn new(inner: &'a E, identity: Option<&'a InputIdentity>) -> Self {
++        Self { inner, identity }
++    }
++}
++impl<E: Event + ?Sized> Event for InputEvent<'_, E> {
++    fn snapshot_fields(&self) -> Option<super::FieldSnapshot> {
++        self.inner.snapshot_fields()
++    }
++    fn input_snapshot_identity(&self) -> Option<&InputIdentity> {
++        self.identity
++    }
++    fn snapshot_identity(&self) -> Option<EventIdentity> {
++        self.inner.snapshot_identity()
++    }
++    fn matches_snapshot_identity(&self, identity: &EventIdentity) -> bool {
++        self.inner.matches_snapshot_identity(identity)
++    }
++    fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
++        self.inner.get_field(path)
++    }
++    fn any_string_value(&self, pred: &dyn Fn(&str) -> bool) -> bool {
++        self.inner.any_string_value(pred)
++    }
++    fn all_string_values(&self) -> Vec<Cow<'_, str>> {
++        self.inner.all_string_values()
++    }
++    fn visit_string_values(&self, visit: &mut dyn FnMut(&str)) {
++        self.inner.visit_string_values(visit);
++    }
++    fn to_json(&self) -> serde_json::Value {
++        self.inner.to_json()
++    }
++    fn field_keys(&self) -> Vec<Cow<'_, str>> {
++        self.inner.field_keys()
++    }
++    fn top_level_keys(&self) -> Option<Vec<Cow<'_, str>>> {
++        self.inner.top_level_keys()
++    }
++    fn visit_top_level_keys(&self, visit: &mut dyn FnMut(&str)) -> bool {
++        self.inner.visit_top_level_keys(visit)
++    }
++}
+diff --git a/crates/rsigma-eval/src/event/json.rs b/crates/rsigma-eval/src/event/json.rs
+index 952950f2cfa13752d5b58bb8013a95630c8f5f9b..c51a2b677bafc59c8a9832f02fdb92ca599f7e94 100644
+--- a/crates/rsigma-eval/src/event/json.rs
++++ b/crates/rsigma-eval/src/event/json.rs
+@@ -1,6 +1,7 @@
+ use std::borrow::Cow;
+ 
+-use rsigma_parser::fieldpath::{first_unescaped, unescape_brackets};
++#[cfg(test)]
++use super::path::path_root_key;
+ use serde_json::Value;
+ 
+ use super::{Event, EventValue};
+@@ -54,6 +55,9 @@ impl From<Value> for JsonEvent<'static> {
+ }
+ 
+ impl<'a> Event for JsonEvent<'a> {
++    fn snapshot_identity(&self) -> Option<super::EventIdentity> {
++        Some(super::EventIdentity::JsonV1)
++    }
+     /// Get a field value by name, supporting dot-notation for nested access.
+     ///
+     /// Checks for a flat key first (exact match), then falls back to
+@@ -63,46 +67,11 @@ impl<'a> Event for JsonEvent<'a> {
+     /// [`EventValue::Array`] so the matcher applies any-member semantics
+     /// (rather than only testing the first element).
+     fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
+-        let value: &Value = &self.inner;
+-
+-        if let Some(obj) = value.as_object() {
+-            if let Some(v) = obj.get(path) {
+-                return Some(EventValue::from(v));
+-            }
+-
+-            if path.contains('.') || path.contains('[') || path.contains('\\') {
+-                // Most candidate-index probes miss. If the first path segment
+-                // is absent at the root, skip path parsing and traversal.
+-                if let Some(root) = path_root_key(path)
+-                    && !obj.contains_key(root.as_ref())
+-                {
+-                    return None;
+-                }
+-                let ops = parse_path_ops(path);
+-                let mut collected: Vec<EventValue<'_>> = Vec::new();
+-                collect_by_ops(value, &ops, &mut collected);
+-                return match collected.len() {
+-                    0 => None,
+-                    1 => collected.pop(),
+-                    _ => Some(EventValue::Array(collected)),
+-                };
+-            }
+-
+-            return None;
+-        }
+-
+-        if path.contains('.') || path.contains('[') || path.contains('\\') {
+-            let ops = parse_path_ops(path);
+-            let mut collected: Vec<EventValue<'_>> = Vec::new();
+-            collect_by_ops(value, &ops, &mut collected);
+-            return match collected.len() {
+-                0 => None,
+-                1 => collected.pop(),
+-                _ => Some(EventValue::Array(collected)),
+-            };
+-        }
++        super::path::lookup(self.inner.as_ref(), path)
++    }
+ 
+-        None
++    fn snapshot_fields(&self) -> Option<super::FieldSnapshot> {
++        Some(super::FieldSnapshot::json(&self.inner))
+     }
+ 
+     fn top_level_keys(&self) -> Option<Vec<Cow<'_, str>>> {
+@@ -171,129 +140,6 @@ impl<'a> Event for JsonEvent<'a> {
+     }
+ }
+ 
+-/// First object-key segment of a field path, bracket-unescaped.
+-///
+-/// `actor.id` → `actor`, `name[0].x` → `name`, `CommandLine` → `CommandLine`.
+-/// Leading dots or a bare `[index]` yield `None` (no root object key).
+-fn path_root_key(path: &str) -> Option<Cow<'_, str>> {
+-    let segment = match first_unescaped(path, b'.') {
+-        Some(0) => return None,
+-        Some(pos) => &path[..pos],
+-        None => path,
+-    };
+-    if segment.is_empty() {
+-        return None;
+-    }
+-    let name = match first_unescaped(segment, b'[') {
+-        Some(0) => return None,
+-        Some(pos) => &segment[..pos],
+-        None => segment,
+-    };
+-    if name.is_empty() {
+-        return None;
+-    }
+-    Some(unescape_brackets(name))
+-}
+-
+-/// A single field-path navigation step.
+-enum PathOp<'a> {
+-    /// Object key lookup (bracket-unescaped). Distributes over arrays (implicit
+-    /// any-member).
+-    Key(Cow<'a, str>),
+-    /// Positional array index, possibly negative. Selects one element; never
+-    /// fans out.
+-    Index(i64),
+-}
+-
+-/// Resolve a positional index against an array length. Negative indices count
+-/// from the end (`-1` is the last element); out-of-range yields `None`.
+-pub(crate) fn resolve_array_index(index: i64, len: usize) -> Option<usize> {
+-    if index >= 0 {
+-        usize::try_from(index).ok().filter(|&i| i < len)
+-    } else {
+-        usize::try_from(index.unsigned_abs())
+-            .ok()
+-            .and_then(|abs| len.checked_sub(abs))
+-    }
+-}
+-
+-/// Parse a dot path into navigation ops, recognizing positional `name[N]`
+-/// (and chained `name[N][M]`, with negative indices counting from the end). A
+-/// bracket group that is not an integer degrades to a literal object key so it
+-/// simply fails to match.
+-fn parse_path_ops(path: &str) -> Vec<PathOp<'_>> {
+-    let mut ops = Vec::new();
+-    for part in path.split('.') {
+-        match first_unescaped(part, b'[') {
+-            Some(bpos) if parse_index_groups(&part[bpos..]).is_some() => {
+-                let name = &part[..bpos];
+-                if !name.is_empty() {
+-                    ops.push(PathOp::Key(unescape_brackets(name)));
+-                }
+-                for idx in parse_index_groups(&part[bpos..]).expect("checked") {
+-                    ops.push(PathOp::Index(idx));
+-                }
+-            }
+-            // No unescaped index group: the whole segment is a literal key,
+-            // with `\[` / `\]` unescaped to match the event's actual key.
+-            _ => ops.push(PathOp::Key(unescape_brackets(part))),
+-        }
+-    }
+-    ops
+-}
+-
+-/// Parse `[N]` or `[N][M]...` into the contained indices (negative allowed), or
+-/// `None` if any group is malformed or non-numeric.
+-fn parse_index_groups(s: &str) -> Option<Vec<i64>> {
+-    let mut out = Vec::new();
+-    let mut rem = s;
+-    while !rem.is_empty() {
+-        let rest = rem.strip_prefix('[')?;
+-        let close = rest.find(']')?;
+-        let idx: i64 = rest[..close].parse().ok()?;
+-        out.push(idx);
+-        rem = &rest[close + 1..];
+-    }
+-    Some(out)
+-}
+-
+-/// Follow navigation ops, collecting every terminal value into `out`.
+-///
+-/// A `Key` op distributes over arrays (implicit any-member): the remaining ops
+-/// are applied to every element, so a path crossing an array of objects yields
+-/// one value per element. An `Index` op selects a single element and never
+-/// fans out, giving deterministic positional access.
+-fn collect_by_ops<'a>(current: &'a Value, ops: &[PathOp<'_>], out: &mut Vec<EventValue<'a>>) {
+-    let Some((op, rest)) = ops.split_first() else {
+-        out.push(EventValue::from(current));
+-        return;
+-    };
+-
+-    match op {
+-        PathOp::Key(key) => match current {
+-            Value::Object(map) => {
+-                if let Some(next) = map.get(key.as_ref()) {
+-                    collect_by_ops(next, rest, out);
+-                }
+-            }
+-            Value::Array(arr) => {
+-                for item in arr {
+-                    collect_by_ops(item, ops, out);
+-                }
+-            }
+-            _ => {}
+-        },
+-        PathOp::Index(i) => {
+-            if let Value::Array(arr) = current
+-                && let Some(idx) = resolve_array_index(*i, arr.len())
+-                && let Some(next) = arr.get(idx)
+-            {
+-                collect_by_ops(next, rest, out);
+-            }
+-        }
+-    }
+-}
+-
+ fn any_string_value_json(v: &Value, pred: &dyn Fn(&str) -> bool, depth: usize) -> bool {
+     if depth == 0 {
+         return false;
+diff --git a/crates/rsigma-eval/src/event/kv.rs b/crates/rsigma-eval/src/event/kv.rs
+index a3d6736ddcd57c1ac8081996a3f982eee4a6137b..64e6549f62ab2939495e68ff71506d92639b7c9e 100644
+--- a/crates/rsigma-eval/src/event/kv.rs
++++ b/crates/rsigma-eval/src/event/kv.rs
+@@ -24,6 +24,19 @@ impl KvEvent {
+ }
+ 
+ impl Event for KvEvent {
++    fn snapshot_fields(&self) -> Option<super::FieldSnapshot> {
++        Some(super::FieldSnapshot::flat(self.fields.iter().map(
++            |(k, v)| {
++                (
++                    Cow::Borrowed(k.as_str()),
++                    EventValue::Str(Cow::Borrowed(v.as_str())),
++                )
++            },
++        )))
++    }
++    fn snapshot_identity(&self) -> Option<super::EventIdentity> {
++        Some(super::EventIdentity::KvV1)
++    }
+     fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
+         self.fields
+             .iter()
+diff --git a/crates/rsigma-eval/src/event/map.rs b/crates/rsigma-eval/src/event/map.rs
+index 01a958488cb44144b6c825621ccdf21c1626cf51..7b5f5579d6ebda2d245faede63156319ea19b35a 100644
+--- a/crates/rsigma-eval/src/event/map.rs
++++ b/crates/rsigma-eval/src/event/map.rs
+@@ -32,6 +32,19 @@ where
+     K: AsRef<str> + std::fmt::Debug + Clone,
+     V: AsRef<str> + std::fmt::Debug + Clone,
+ {
++    fn snapshot_fields(&self) -> Option<super::FieldSnapshot> {
++        Some(super::FieldSnapshot::flat(self.inner.iter().map(
++            |(k, v)| {
++                (
++                    Cow::Borrowed(k.as_ref()),
++                    EventValue::Str(Cow::Borrowed(v.as_ref())),
++                )
++            },
++        )))
++    }
++    fn snapshot_identity(&self) -> Option<super::EventIdentity> {
++        Some(super::EventIdentity::MapV1)
++    }
+     fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
+         self.inner
+             .iter()
+diff --git a/crates/rsigma-eval/src/event/mapped.rs b/crates/rsigma-eval/src/event/mapped.rs
+index c9798bc4dbca4d8513318635a4e1557c6a7ba0f4..60bf7541fbdceafccc3f5084e27a6f4d6848a622 100644
+--- a/crates/rsigma-eval/src/event/mapped.rs
++++ b/crates/rsigma-eval/src/event/mapped.rs
+@@ -39,6 +39,33 @@ impl<'a, E: Event + ?Sized> MappedEvent<'a, E> {
+ }
+ 
+ impl<E: Event + ?Sized> Event for MappedEvent<'_, E> {
++    fn snapshot_fields(&self) -> Option<super::FieldSnapshot> {
++        Some(self.inner.snapshot_fields()?.mapped(self.mapping))
++    }
++    fn input_snapshot_identity(&self) -> Option<&super::InputIdentity> {
++        self.inner.input_snapshot_identity()
++    }
++    fn snapshot_identity(&self) -> Option<super::EventIdentity> {
++        Some(super::EventIdentity::Mapped {
++            inner: Box::new(self.inner.snapshot_identity()?),
++            fields: self
++                .mapping
++                .iter()
++                .map(|(k, v)| (k.clone(), v.clone()))
++                .collect(),
++        })
++    }
++
++    fn matches_snapshot_identity(&self, identity: &super::EventIdentity) -> bool {
++        match identity {
++            super::EventIdentity::Mapped { inner, fields } => {
++                self.inner.matches_snapshot_identity(inner)
++                    && fields.len() == self.mapping.len()
++                    && fields.iter().all(|(k, v)| self.mapping.get(k) == Some(v))
++            }
++            _ => false,
++        }
++    }
+     fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
+         if let Some(targets) = self.mapping.get(path) {
+             for target in targets {
+diff --git a/crates/rsigma-eval/src/event/mod.rs b/crates/rsigma-eval/src/event/mod.rs
+index 1b1a5bd204a1ab6f6712a0598a95c4bb17c443ed..adfb85fbe717ff765125fe05fa9daf6b38d3203f 100644
+--- a/crates/rsigma-eval/src/event/mod.rs
++++ b/crates/rsigma-eval/src/event/mod.rs
+@@ -7,17 +7,24 @@
+ //! - [`PlainEvent`] — raw log line (keyword matching only)
+ //! - [`MapEvent`] — generic `HashMap<K, V>` adapter
+ 
++pub(crate) mod input;
++pub use input::{FilterIdentity, InputEvent, InputIdentity, InputSnapshotPolicy, ParserIdentity};
++pub(crate) mod fields;
++pub use fields::FieldSnapshot;
+ mod json;
+ mod kv;
+ mod map;
+ mod mapped;
++mod path;
+ mod plain;
++pub(crate) mod snapshot;
++pub use snapshot::{EventIdentity, EventSnapshotPolicy};
+ 
+ pub use json::JsonEvent;
+-pub(crate) use json::resolve_array_index;
+ pub use kv::KvEvent;
+ pub use map::MapEvent;
+ pub use mapped::MappedEvent;
++pub(crate) use path::resolve_array_index;
+ pub use plain::PlainEvent;
+ 
+ use std::borrow::Cow;
+@@ -37,6 +44,7 @@ use serde_json::Value;
+ pub enum EventValue<'a> {
+     Str(Cow<'a, str>),
+     Int(i64),
++    UInt(u64),
+     Float(f64),
+     Bool(bool),
+     Null,
+@@ -45,38 +53,46 @@ pub enum EventValue<'a> {
+ }
+ 
+ impl<'a> EventValue<'a> {
+-    /// Coerce to string. Str as-is, Int/Float decimal, Bool "true"/"false".
++    /// Coerce to string. Str as-is, Int/UInt/Float decimal, Bool "true"/"false".
+     #[inline]
+     pub fn as_str(&self) -> Option<Cow<'_, str>> {
+         match self {
+             EventValue::Str(s) => Some(Cow::Borrowed(s)),
+             EventValue::Int(n) => Some(Cow::Owned(n.to_string())),
++            EventValue::UInt(n) => Some(Cow::Owned(n.to_string())),
+             EventValue::Float(f) => Some(Cow::Owned(f.to_string())),
+             EventValue::Bool(b) => Some(Cow::Borrowed(if *b { "true" } else { "false" })),
+             _ => None,
+         }
+     }
+ 
+-    /// Coerce to f64. Int lossless, Float as-is, Str parsed.
++    /// Coerce to f64. Integers may round above 2^53; Float as-is, Str parsed.
+     #[inline]
+     pub fn as_f64(&self) -> Option<f64> {
+         match self {
+             EventValue::Float(f) => Some(*f),
+             EventValue::Int(n) => Some(*n as f64),
++            EventValue::UInt(n) => Some(*n as f64),
+             EventValue::Str(s) => s.parse().ok(),
+             _ => None,
+         }
+     }
+ 
+-    /// Coerce to i64. Int as-is, Float truncated if exact, Str parsed.
++    /// Coerce to i64. Integers checked, integral Float range-checked, Str parsed.
+     #[inline]
+     pub fn as_i64(&self) -> Option<i64> {
+         match self {
+             EventValue::Int(n) => Some(*n),
++            EventValue::UInt(n) => i64::try_from(*n).ok(),
+             EventValue::Float(f) => {
+-                let truncated = *f as i64;
+-                if (truncated as f64 - f).abs() < f64::EPSILON {
+-                    Some(truncated)
++                // A binary integer is exact here; the upper bound is exclusive
++                // because i64::MAX rounds to 2^63 as Float64.
++                if f.is_finite()
++                    && *f >= -9_223_372_036_854_775_808.0
++                    && *f < 9_223_372_036_854_775_808.0
++                    && f.fract() == 0.0
++                {
++                    Some(*f as i64)
+                 } else {
+                     None
+                 }
+@@ -110,6 +126,7 @@ impl<'a> EventValue<'a> {
+         match self {
+             EventValue::Str(s) => Value::String(s.to_string()),
+             EventValue::Int(n) => Value::Number((*n).into()),
++            EventValue::UInt(n) => Value::Number((*n).into()),
+             EventValue::Float(f) => {
+                 serde_json::Number::from_f64(*f).map_or(Value::Null, Value::Number)
+             }
+@@ -134,6 +151,8 @@ impl<'a> From<&'a Value> for EventValue<'a> {
+             Value::Number(n) => {
+                 if let Some(i) = n.as_i64() {
+                     EventValue::Int(i)
++                } else if let Some(u) = n.as_u64() {
++                    EventValue::UInt(u)
+                 } else {
+                     EventValue::Float(n.as_f64().unwrap_or(f64::NAN))
+                 }
+@@ -159,6 +178,34 @@ impl<'a> From<&'a Value> for EventValue<'a> {
+ /// Implementations provide field lookup (with dot-notation), keyword search
+ /// over all string values, and serialization to JSON for correlation storage.
+ pub trait Event {
++    /// Optional complete field-lookup representation for future correlation rules.
++    /// The default retains only names actually requested or enumerated at capture.
++    /// Do not construct this from display JSON unless its lookup semantics are
++    /// exactly those of this accessor, including virtual fields and missing values.
++    fn snapshot_fields(&self) -> Option<FieldSnapshot> {
++        None
++    }
++
++    /// Actual preprocessing contract. Raw ingestion adapters must retain it
++    /// through decoded views; None means the preprocessing is opaque.
++    fn input_snapshot_identity(&self) -> Option<&InputIdentity> {
++        Some(&input::DECODED_INPUT)
++    }
++
++    /// Complete accessor semantics, including instance configuration. The
++    /// default is opaque: evaluation works, but state accumulated from it cannot
++    /// satisfy a declared snapshot policy. Do not use display JSON or Rust type
++    /// names as a substitute for the behavior of these methods.
++    fn snapshot_identity(&self) -> Option<EventIdentity> {
++        None
++    }
++
++    /// Compare with a declared accessor contract. Overrides may avoid allocating
++    /// descriptors but must agree with `snapshot_identity` equality.
++    fn matches_snapshot_identity(&self, identity: &EventIdentity) -> bool {
++        self.snapshot_identity().as_ref() == Some(identity)
++    }
++
+     /// Look up a field by name. Supports dot-notation for nested access.
+     ///
+     /// Returns `None` if the field is absent.
+@@ -265,6 +312,19 @@ fn collect_field_keys_json_depth(value: &Value, prefix: &str, out: &mut Vec<Stri
+ }
+ 
+ impl<T: Event + ?Sized> Event for &T {
++    fn snapshot_fields(&self) -> Option<FieldSnapshot> {
++        (**self).snapshot_fields()
++    }
++
++    fn input_snapshot_identity(&self) -> Option<&InputIdentity> {
++        (**self).input_snapshot_identity()
++    }
++    fn snapshot_identity(&self) -> Option<EventIdentity> {
++        (**self).snapshot_identity()
++    }
++    fn matches_snapshot_identity(&self, identity: &EventIdentity) -> bool {
++        (**self).matches_snapshot_identity(identity)
++    }
+     fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
+         (**self).get_field(path)
+     }
+diff --git a/crates/rsigma-eval/src/event/path.rs b/crates/rsigma-eval/src/event/path.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf8d183a60c776e8d406a1f226ec428b63cf056c
+--- /dev/null
++++ b/crates/rsigma-eval/src/event/path.rs
+@@ -0,0 +1,168 @@
++//! One path interpreter for live JSON and bit-preserving historical trees.
++use super::EventValue;
++use rsigma_parser::fieldpath::{first_unescaped, unescape_brackets};
++use serde_json::Value;
++use std::borrow::Cow;
++
++pub(super) trait PathValue: Sized {
++    fn is_object(&self) -> bool;
++    fn object_get(&self, key: &str) -> Option<&Self>;
++    fn array(&self) -> Option<&[Self]>;
++    fn event_value(&self) -> EventValue<'_>;
++}
++impl PathValue for Value {
++    fn is_object(&self) -> bool {
++        self.is_object()
++    }
++    fn object_get(&self, key: &str) -> Option<&Self> {
++        self.as_object()?.get(key)
++    }
++    fn array(&self) -> Option<&[Self]> {
++        self.as_array().map(Vec::as_slice)
++    }
++    fn event_value(&self) -> EventValue<'_> {
++        EventValue::from(self)
++    }
++}
++
++pub(super) fn lookup<'a, T: PathValue>(value: &'a T, path: &str) -> Option<EventValue<'a>> {
++    if let Some(exact) = value.object_get(path) {
++        return Some(exact.event_value());
++    }
++    if !path.contains('.') && !path.contains('[') && !path.contains('\\') {
++        return None;
++    }
++    if value.is_object()
++        && let Some(root) = path_root_key(path)
++        && value.object_get(&root).is_none()
++    {
++        return None;
++    }
++    let mut collected = Vec::new();
++    collect_by_ops(value, &parse_path_ops(path), &mut collected);
++    match collected.len() {
++        0 => None,
++        1 => collected.pop(),
++        _ => Some(EventValue::Array(collected)),
++    }
++}
++
++/// First object-key segment of a field path, bracket-unescaped.
++///
++/// `actor.id` → `actor`, `name[0].x` → `name`, `CommandLine` → `CommandLine`.
++/// Leading dots or a bare `[index]` yield `None` (no root object key).
++pub(super) fn path_root_key(path: &str) -> Option<Cow<'_, str>> {
++    let segment = match first_unescaped(path, b'.') {
++        Some(0) => return None,
++        Some(pos) => &path[..pos],
++        None => path,
++    };
++    if segment.is_empty() {
++        return None;
++    }
++    let name = match first_unescaped(segment, b'[') {
++        Some(0) => return None,
++        Some(pos) => &segment[..pos],
++        None => segment,
++    };
++    if name.is_empty() {
++        return None;
++    }
++    Some(unescape_brackets(name))
++}
++
++/// A single field-path navigation step.
++enum PathOp<'a> {
++    /// Object key lookup (bracket-unescaped). Distributes over arrays (implicit
++    /// any-member).
++    Key(Cow<'a, str>),
++    /// Positional array index, possibly negative. Selects one element; never
++    /// fans out.
++    Index(i64),
++}
++
++/// Resolve a positional index against an array length. Negative indices count
++/// from the end (`-1` is the last element); out-of-range yields `None`.
++pub(crate) fn resolve_array_index(index: i64, len: usize) -> Option<usize> {
++    if index >= 0 {
++        usize::try_from(index).ok().filter(|&i| i < len)
++    } else {
++        usize::try_from(index.unsigned_abs())
++            .ok()
++            .and_then(|abs| len.checked_sub(abs))
++    }
++}
++
++/// Parse a dot path into navigation ops, recognizing positional `name[N]`
++/// (and chained `name[N][M]`, with negative indices counting from the end). A
++/// bracket group that is not an integer degrades to a literal object key so it
++/// simply fails to match.
++fn parse_path_ops(path: &str) -> Vec<PathOp<'_>> {
++    let mut ops = Vec::new();
++    for part in path.split('.') {
++        if let Some((position, indices)) = first_unescaped(part, b'[').and_then(|position| {
++            parse_index_groups(&part[position..]).map(|indices| (position, indices))
++        }) {
++            let name = &part[..position];
++            if !name.is_empty() {
++                ops.push(PathOp::Key(unescape_brackets(name)));
++            }
++            ops.extend(indices.into_iter().map(PathOp::Index));
++        } else {
++            // A malformed or escaped index group is a literal object key.
++            ops.push(PathOp::Key(unescape_brackets(part)));
++        }
++    }
++    ops
++}
++
++/// Parse `[N]` or `[N][M]...` into the contained indices (negative allowed), or
++/// `None` if any group is malformed or non-numeric.
++fn parse_index_groups(s: &str) -> Option<Vec<i64>> {
++    let mut out = Vec::new();
++    let mut rem = s;
++    while !rem.is_empty() {
++        let rest = rem.strip_prefix('[')?;
++        let close = rest.find(']')?;
++        let idx: i64 = rest[..close].parse().ok()?;
++        out.push(idx);
++        rem = &rest[close + 1..];
++    }
++    Some(out)
++}
++
++/// Follow navigation ops, collecting every terminal value into `out`.
++///
++/// A `Key` op distributes over arrays (implicit any-member): the remaining ops
++/// are applied to every element, so a path crossing an array of objects yields
++/// one value per element. An `Index` op selects a single element and never
++/// fans out, giving deterministic positional access.
++fn collect_by_ops<'a, T: PathValue>(
++    current: &'a T,
++    ops: &[PathOp<'_>],
++    out: &mut Vec<EventValue<'a>>,
++) {
++    let Some((op, rest)) = ops.split_first() else {
++        out.push(current.event_value());
++        return;
++    };
++    match op {
++        PathOp::Key(key) => {
++            if let Some(next) = current.object_get(key) {
++                collect_by_ops(next, rest, out);
++            } else if let Some(array) = current.array() {
++                for item in array {
++                    collect_by_ops(item, ops, out);
++                }
++            }
++        }
++        PathOp::Index(index) => {
++            if let Some(array) = current.array()
++                && let Some(index) = resolve_array_index(*index, array.len())
++                && let Some(next) = array.get(index)
++            {
++                collect_by_ops(next, rest, out);
++            }
++        }
++    }
++}
+diff --git a/crates/rsigma-eval/src/event/plain.rs b/crates/rsigma-eval/src/event/plain.rs
+index 0f98d669eecf90c68461dcdb0d58e79c2ecca24e..9c7fae5b38c2fedf8b07f08a3a8c2f4bad4424d0 100644
+--- a/crates/rsigma-eval/src/event/plain.rs
++++ b/crates/rsigma-eval/src/event/plain.rs
+@@ -23,6 +23,12 @@ impl PlainEvent {
+ }
+ 
+ impl Event for PlainEvent {
++    fn snapshot_fields(&self) -> Option<super::FieldSnapshot> {
++        Some(super::FieldSnapshot::empty())
++    }
++    fn snapshot_identity(&self) -> Option<super::EventIdentity> {
++        Some(super::EventIdentity::PlainV1)
++    }
+     fn get_field(&self, _path: &str) -> Option<EventValue<'_>> {
+         None
+     }
+diff --git a/crates/rsigma-eval/src/event/snapshot.rs b/crates/rsigma-eval/src/event/snapshot.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0f413b6d538ef19a035c3f8798a816c869cb1cee
+--- /dev/null
++++ b/crates/rsigma-eval/src/event/snapshot.rs
+@@ -0,0 +1,84 @@
++//! Event accessor identities describe behavior, never the current event values.
++use super::Event;
++use serde::{Deserialize, Serialize};
++use std::collections::{BTreeMap, BTreeSet};
++
++/// Versioned semantics of field lookup, keyword access and event serialization.
++#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
++pub enum EventIdentity {
++    JsonV1,
++    KvV1,
++    PlainV1,
++    MapV1,
++    Mapped {
++        inner: Box<Self>,
++        fields: BTreeMap<String, Vec<String>>,
++    },
++    /// An explicit contract for a custom adapter. Include every configuration
++    /// setting that affects Event methods and change revision with semantics.
++    Custom {
++        contract: String,
++        revision: String,
++        configuration: Vec<u8>,
++    },
++}
++
++/// The complete set of accessor contracts allowed in one processing stream.
++/// Declaring several identities supports intentionally mixed decoded formats.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct EventSnapshotPolicy(BTreeSet<EventIdentity>);
++
++impl EventSnapshotPolicy {
++    pub fn new(identities: impl IntoIterator<Item = EventIdentity>) -> Self {
++        Self(identities.into_iter().collect())
++    }
++
++    fn accepts(&self, event: &(impl Event + ?Sized)) -> bool {
++        self.0
++            .iter()
++            .any(|identity| event.matches_snapshot_identity(identity))
++    }
++}
++
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct EventBinding {
++    policy: Option<EventSnapshotPolicy>,
++    mismatched: bool,
++}
++
++impl EventBinding {
++    pub(crate) fn bind(&mut self, policy: EventSnapshotPolicy, retained: bool) {
++        self.policy = Some(policy);
++        self.mismatched |= retained;
++    }
++
++    pub(crate) fn observe(&mut self, event: &(impl Event + ?Sized), retained: bool) {
++        if !retained {
++            self.mismatched = false;
++        }
++        if let Some(policy) = &self.policy {
++            self.mismatched |= !policy.accepts(event);
++        }
++    }
++
++    pub(crate) fn restored(&mut self) {
++        self.mismatched = false;
++    }
++
++    pub(crate) fn validate(&self, current: &Self) -> Result<(), crate::SnapshotImportError> {
++        let Some(saved) = &self.policy else {
++            return Err(crate::SnapshotImportError::UnboundEventAccessor);
++        };
++        let Some(loaded) = &current.policy else {
++            return Err(crate::SnapshotImportError::UnboundEventAccessor);
++        };
++        if self.mismatched {
++            return Err(crate::SnapshotImportError::EventAccessorMismatch);
++        }
++        if saved != loaded {
++            return Err(crate::SnapshotImportError::EventAccessorChanged);
++        }
++        Ok(())
++    }
++}
+diff --git a/crates/rsigma-eval/src/lib.rs b/crates/rsigma-eval/src/lib.rs
+index 9237ac7ed37f3e2ea9263bd68b82b3d929c92eab..5ad06f900a1cc5ae37b40f7af0cba448203059f6 100644
+--- a/crates/rsigma-eval/src/lib.rs
++++ b/crates/rsigma-eval/src/lib.rs
+@@ -126,12 +126,23 @@ pub use correlation::{
+ };
+ pub use correlation_engine::{
+     CorrelationAction, CorrelationConfig, CorrelationEngine, CorrelationEventMode, CorrelationInfo,
+-    CorrelationSnapshot, CorrelationStateSnapshot, GroupKeyPart, GroupStateInfo, ProcessResult,
+-    TimestampFallback,
++    CorrelationSnapshot, CorrelationStateSnapshot, DetectionProducerIdentity, EvaluationClock,
++    GroupKeyPart, GroupStateInfo, ProcessResult, SnapshotDefinitions, SnapshotImportError,
++    SnapshotMap, SnapshotRuleKind, SnapshotStateError, SnapshotWindowKind, TimestampFallback,
++};
++pub use correlation_engine::{
++    CorrelationStateReset, PreparedCorrelationState, SourceIdentity, StateMigrationReport,
++    StateResetReason,
+ };
+ pub use engine::{Engine, apply_filters};
+ pub use error::{EvalError, Result};
+-pub use event::{Event, EventValue, JsonEvent, KvEvent, MapEvent, MappedEvent, PlainEvent};
++pub use event::input::{
++    FilterIdentity, InputEvent, InputIdentity, InputSnapshotPolicy, ParserIdentity,
++};
++pub use event::{
++    Event, EventIdentity, EventSnapshotPolicy, EventValue, FieldSnapshot, JsonEvent, KvEvent,
++    MapEvent, MappedEvent, PlainEvent,
++};
+ pub use exemplar::{
+     ExemplarReport, ExemplarResult, ExemplarRunError, MissingExemplars, run_exemplars,
+ };
+@@ -141,7 +152,7 @@ pub use explain::{
+ };
+ pub use field_observer::{FieldCoverage, FieldObservation, FieldObservationEntry, FieldObserver};
+ pub use fields::{FieldOrigin, FieldSource, RuleFieldSet};
+-pub use logsource::{ExtractLogSource, LogSourceExtractor};
++pub use logsource::{ExtractLogSource, LogSourceExtractor, LogSourceIdentity, SnapshotLogSource};
+ pub use matcher::{CompiledMatcher, MatchDescriptor};
+ pub use pipeline::{
+     Pipeline, PipelineState, TransformationItem, TransformedRule, apply_pipelines,
+@@ -169,12 +180,14 @@ pub use rule_tune::{
+ pub use schema::{
+     FieldValueConfig, OnUnknown, PredicateOutcome, RouteDecision, RoutingConfig, RoutingPlan,
+     SchemaBinding, SchemaClassifier, SchemaCountEntry, SchemaError, SchemaExplanation, SchemaMatch,
+-    SchemaObservation, SchemaObserver, SchemaPredicate, SchemaPredicateConfig, SchemaSignature,
+-    SchemaSignatureConfig, SchemaSignaturesFile, SignatureExplanation, UnknownShapeEntry,
+-    builtin_schema_names, load_schema_config, load_schema_signatures, parse_schema_config,
+-    parse_schema_signatures, validate_schema_config,
++    SchemaObservation, SchemaObserver, SchemaPredicate, SchemaPredicateConfig, SchemaRegex,
++    SchemaRegexOptions, SchemaSignature, SchemaSignatureConfig, SchemaSignaturesFile,
++    SignatureExplanation, UnknownShapeEntry, builtin_schema_names, load_schema_config,
++    load_schema_signatures, parse_schema_config, parse_schema_signatures, validate_schema_config,
+ };
+ pub use schema_discovery::{
+     CandidateSource, DiscoveryCandidate, DiscoveryConfig, DiscoveryReport, DiscoveryStats,
+     FieldProfile, cluster_count, mine_events, mine_shapes,
+ };
++
++mod snapshot_wire;
+diff --git a/crates/rsigma-eval/src/logsource.rs b/crates/rsigma-eval/src/logsource.rs
+index afeaa917b31e1a35bc54ce6e063c3355b7b60502..8268ac9943def332592ca48217951ed073567f24 100644
+--- a/crates/rsigma-eval/src/logsource.rs
++++ b/crates/rsigma-eval/src/logsource.rs
+@@ -22,6 +22,9 @@ use rsigma_parser::LogSource;
+ 
+ use crate::event::Event;
+ 
++pub(crate) mod snapshot;
++pub use snapshot::{LogSourceIdentity, SnapshotLogSource};
++
+ /// Derives an event's [`LogSource`] for conflict-based logsource pruning.
+ ///
+ /// [`Engine`](crate::Engine), [`CorrelationEngine`](crate::CorrelationEngine),
+@@ -125,7 +128,7 @@ pub trait ExtractLogSource<E: Event> {
+ /// assert_eq!(ls.product.as_deref(), Some("windows"));
+ /// assert_eq!(ls.category, None); // absent fields stay unset (fail-open)
+ /// ```
+-#[derive(Debug, Clone)]
++#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub struct LogSourceExtractor {
+     product_field: String,
+     service_field: String,
+diff --git a/crates/rsigma-eval/src/logsource/snapshot.rs b/crates/rsigma-eval/src/logsource/snapshot.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c0e04188c8144912932c4296d770b2e547b8c55
+--- /dev/null
++++ b/crates/rsigma-eval/src/logsource/snapshot.rs
+@@ -0,0 +1,121 @@
++//! Explicit extractor identities, without inferring behavior from a Rust type.
++use serde::{Deserialize, Serialize};
++
++use super::LogSourceExtractor;
++
++/// The complete extraction policy that governs detection pruning.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub enum LogSourceIdentity {
++    Fields(LogSourceExtractor),
++    /// An embedder-defined contract. Configuration must encode every setting
++    /// affecting extraction; revision must change when implementation semantics
++    /// change. Do not include credentials or other secrets.
++    Custom {
++        contract: String,
++        revision: String,
++        configuration: Vec<u8>,
++    },
++}
++
++/// Supply an explicit, complete identity for a custom extractor.
++///
++/// The method must describe actual configuration and have no side effects. The
++/// extractor's policy must remain stable throughout each event/batch operation.
++/// Changes between operations are detected and make accumulated state unsuitable
++/// for restoration. Bind this contract before processing with
++/// `CorrelationEngine::bind_logsource_snapshot` or `SchemaRouter::bind_logsource_snapshot`.
++pub trait SnapshotLogSource {
++    fn snapshot_identity(&self) -> LogSourceIdentity;
++
++    /// Compare against a retained identity. Implementations may avoid allocating
++    /// a new descriptor, but must agree with `snapshot_identity` equality.
++    fn matches_snapshot_identity(&self, identity: &LogSourceIdentity) -> bool {
++        self.snapshot_identity() == *identity
++    }
++}
++
++impl SnapshotLogSource for LogSourceExtractor {
++    fn snapshot_identity(&self) -> LogSourceIdentity {
++        LogSourceIdentity::Fields(self.clone())
++    }
++
++    fn matches_snapshot_identity(&self, identity: &LogSourceIdentity) -> bool {
++        matches!(identity, LogSourceIdentity::Fields(saved) if self == saved)
++    }
++}
++
++#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
++pub(crate) enum ExtractorPolicy {
++    Disabled,
++    Known(Box<LogSourceIdentity>),
++    #[default]
++    Unbound,
++}
++
++pub(crate) struct ExtractorBinding<L> {
++    identify: Option<fn(&L) -> LogSourceIdentity>,
++    matches: Option<fn(&L, &LogSourceIdentity) -> bool>,
++    observed: Option<ExtractorPolicy>,
++    mixed: bool,
++}
++
++impl<L> Default for ExtractorBinding<L> {
++    fn default() -> Self {
++        Self {
++            identify: None,
++            matches: None,
++            observed: None,
++            mixed: false,
++        }
++    }
++}
++
++impl<L> ExtractorBinding<L> {
++    pub(crate) fn bind(&mut self, retained: bool)
++    where
++        L: SnapshotLogSource,
++    {
++        self.identify = Some(L::snapshot_identity);
++        self.matches = Some(L::matches_snapshot_identity);
++        // Installing an identity after accumulation cannot establish which
++        // policy governed those earlier inputs.
++        self.mixed |= retained;
++    }
++
++    pub(crate) fn policy(&self, extractor: Option<&L>) -> ExtractorPolicy {
++        match (extractor, self.identify) {
++            (None, _) => ExtractorPolicy::Disabled,
++            (Some(extractor), Some(identify)) => {
++                ExtractorPolicy::Known(Box::new(identify(extractor)))
++            }
++            (Some(_), None) => ExtractorPolicy::Unbound,
++        }
++    }
++
++    pub(crate) fn observe(&mut self, extractor: Option<&L>, retained: bool) {
++        if !retained {
++            self.mixed = false;
++        }
++        let unchanged = match (extractor, self.observed.as_ref(), self.matches) {
++            (None, Some(ExtractorPolicy::Disabled), _) => true,
++            (Some(_), Some(ExtractorPolicy::Unbound), None) => true,
++            (Some(extractor), Some(ExtractorPolicy::Known(identity)), Some(matches)) => {
++                matches(extractor, identity)
++            }
++            _ => false,
++        };
++        if !unchanged {
++            self.mixed |= retained && self.observed.is_some();
++            self.observed = Some(self.policy(extractor));
++        }
++    }
++
++    pub(crate) fn reusable(&self, current: &ExtractorPolicy) -> bool {
++        !self.mixed && self.observed.as_ref().is_none_or(|old| old == current)
++    }
++
++    pub(crate) fn restored(&mut self, extractor: Option<&L>) {
++        self.observed = Some(self.policy(extractor));
++        self.mixed = false;
++    }
++}
+diff --git a/crates/rsigma-eval/src/matcher/helpers.rs b/crates/rsigma-eval/src/matcher/helpers.rs
+index ae7fe61af5064ff024f63bfe176accef044ccd58..b5742171d819f1cb914306850484cd4cabdcaeed 100644
+--- a/crates/rsigma-eval/src/matcher/helpers.rs
++++ b/crates/rsigma-eval/src/matcher/helpers.rs
+@@ -8,7 +8,7 @@ use rsigma_ir::NumericLiteral;
+ 
+ use super::{ExpandPart, TimePart};
+ use crate::event::{Event, EventValue};
+-use crate::timestamp::{normalize_epoch, parse_timestamp_str};
++use crate::timestamp::{epoch_seconds_from_float, epoch_seconds_from_int, parse_timestamp_str};
+ 
+ /// Lowercase a `&str` with minimal allocation, falling back to full Unicode case
+ /// folding only when the input contains non-ASCII bytes.
+@@ -45,6 +45,7 @@ fn match_str_value_ref(value: &EventValue, pred: &dyn Fn(&str) -> bool) -> bool
+     match value {
+         EventValue::Str(s) => pred(s),
+         EventValue::Int(n) => pred(&n.to_string()),
++        EventValue::UInt(n) => pred(&n.to_string()),
+         EventValue::Float(f) => pred(&f.to_string()),
+         EventValue::Bool(b) => pred(if *b { "true" } else { "false" }),
+         EventValue::Array(arr) => arr.iter().any(|v| match_str_value_ref(v, pred)),
+@@ -91,6 +92,7 @@ impl NumericOp {
+ pub(super) fn match_numeric_value(value: &EventValue, op: NumericOp, lit: NumericLiteral) -> bool {
+     let v = match value {
+         EventValue::Int(n) => NumericLiteral::Integer(*n),
++        EventValue::UInt(n) => NumericLiteral::Unsigned(*n),
+         EventValue::Float(f) => NumericLiteral::Float(*f),
+         EventValue::Str(s) => match NumericLiteral::parse(s) {
+             Some(v) => v,
+@@ -102,12 +104,42 @@ pub(super) fn match_numeric_value(value: &EventValue, op: NumericOp, lit: Numeri
+     match (v, lit) {
+         (_, NumericLiteral::Float(n)) => op.holds_f64(v.as_f64(), n),
+         (NumericLiteral::Integer(v), NumericLiteral::Integer(n)) => op.holds(v.cmp(&n)),
++        (NumericLiteral::Unsigned(v), NumericLiteral::Unsigned(n)) => op.holds(v.cmp(&n)),
++        (NumericLiteral::Integer(v), NumericLiteral::Unsigned(n)) => {
++            op.holds(i128::from(v).cmp(&i128::from(n)))
++        }
++        (NumericLiteral::Unsigned(v), NumericLiteral::Integer(n)) => {
++            op.holds(i128::from(v).cmp(&i128::from(n)))
++        }
++        (NumericLiteral::Float(v), NumericLiteral::Unsigned(n)) => {
++            cmp_f64_u64(v, n).is_some_and(|ord| op.holds(ord))
++        }
+         (NumericLiteral::Float(v), NumericLiteral::Integer(n)) => {
+             cmp_f64_i64(v, n).is_some_and(|ord| op.holds(ord))
+         }
+     }
+ }
+ 
++/// Exact unsigned ordering, without rounding the integer operand to Float64.
++fn cmp_f64_u64(f: f64, n: u64) -> Option<Ordering> {
++    if f.is_nan() {
++        return None;
++    }
++    if f < 0.0 {
++        return Some(Ordering::Less);
++    }
++    if f >= 18_446_744_073_709_551_616.0 {
++        return Some(Ordering::Greater);
++    }
++    let floor = f.floor();
++    // The checks above prove 0 <= floor < 2^64. Equality here is exact binary
++    // integrality, not an approximate numerical comparison.
++    Some(match (floor as u64).cmp(&n) {
++        Ordering::Equal if f != floor => Ordering::Greater,
++        ord => ord,
++    })
++}
++
+ /// Exact ordering of a float against an integer, `None` for NaN.
+ fn cmp_f64_i64(f: f64, n: i64) -> Option<Ordering> {
+     // 2^63 is exact as an f64 and exceeds every i64.
+@@ -222,8 +254,11 @@ pub fn parse_expand_template(s: &str) -> Vec<ExpandPart> {
+ pub(super) fn extract_timestamp_part(value: &EventValue, part: TimePart) -> Option<i64> {
+     let dt = match value {
+         EventValue::Str(s) => parse_timestamp_str(s)?,
+-        EventValue::Int(n) => chrono::DateTime::from_timestamp(normalize_epoch(*n), 0)?,
+-        EventValue::Float(f) => chrono::DateTime::from_timestamp(normalize_epoch(*f as i64), 0)?,
++        EventValue::Int(n) => chrono::DateTime::from_timestamp(epoch_seconds_from_int(*n)?, 0)?,
++        EventValue::UInt(n) => {
++            chrono::DateTime::from_timestamp(epoch_seconds_from_int(i64::try_from(*n).ok()?)?, 0)?
++        }
++        EventValue::Float(f) => chrono::DateTime::from_timestamp(epoch_seconds_from_float(*f)?, 0)?,
+         _ => return None,
+     };
+     Some(extract_part_from_datetime(&dt, part))
+diff --git a/crates/rsigma-eval/src/matcher/matching.rs b/crates/rsigma-eval/src/matcher/matching.rs
+index 33f5f5735c383ddc223b6cdb42dd616e1474f0ab..c291582e0afccc40644ee6fd5d6aaa1064065bc9 100644
+--- a/crates/rsigma-eval/src/matcher/matching.rs
++++ b/crates/rsigma-eval/src/matcher/matching.rs
+@@ -182,8 +182,8 @@ impl CompiledMatcher {
+                     "false" | "0" | "no" => !*expected,
+                     _ => false,
+                 },
+-                EventValue::Int(1) => *expected,
+-                EventValue::Int(0) => !*expected,
++                EventValue::Int(1) | EventValue::UInt(1) => *expected,
++                EventValue::Int(0) | EventValue::UInt(0) => !*expected,
+                 EventValue::Float(f) if *f == 1.0 => *expected,
+                 EventValue::Float(f) if *f == 0.0 => !*expected,
+                 EventValue::Array(arr) => arr.iter().any(|v| self.matches(v, event)),
+@@ -481,7 +481,7 @@ mod tests {
+ 
+     #[test]
+     fn test_numeric() {
+-        let m = CompiledMatcher::NumericGte(100.into());
++        let m = CompiledMatcher::NumericGte(100_i64.into());
+         let e = empty_event();
+         let event = JsonEvent::borrow(&e);
+         assert!(m.matches(&EventValue::Int(100), &event));
+@@ -810,7 +810,7 @@ mod tests {
+     fn test_timestamp_part_hour() {
+         let m = CompiledMatcher::TimestampPart {
+             part: TimePart::Hour,
+-            inner: Box::new(CompiledMatcher::NumericEq(12.into())),
++            inner: Box::new(CompiledMatcher::NumericEq(12_i64.into())),
+         };
+         let e = json!({});
+         let event = JsonEvent::borrow(&e);
+@@ -822,7 +822,7 @@ mod tests {
+     fn test_timestamp_part_month() {
+         let m = CompiledMatcher::TimestampPart {
+             part: TimePart::Month,
+-            inner: Box::new(CompiledMatcher::NumericEq(7.into())),
++            inner: Box::new(CompiledMatcher::NumericEq(7_i64.into())),
+         };
+         let e = json!({});
+         let event = JsonEvent::borrow(&e);
+@@ -834,7 +834,7 @@ mod tests {
+     fn test_timestamp_part_day() {
+         let m = CompiledMatcher::TimestampPart {
+             part: TimePart::Day,
+-            inner: Box::new(CompiledMatcher::NumericEq(10.into())),
++            inner: Box::new(CompiledMatcher::NumericEq(10_i64.into())),
+         };
+         let e = json!({});
+         let event = JsonEvent::borrow(&e);
+@@ -846,7 +846,7 @@ mod tests {
+     fn test_timestamp_part_year() {
+         let m = CompiledMatcher::TimestampPart {
+             part: TimePart::Year,
+-            inner: Box::new(CompiledMatcher::NumericEq(2024.into())),
++            inner: Box::new(CompiledMatcher::NumericEq(2024_i64.into())),
+         };
+         let e = json!({});
+         let event = JsonEvent::borrow(&e);
+@@ -858,7 +858,7 @@ mod tests {
+     fn test_timestamp_part_from_epoch() {
+         let m = CompiledMatcher::TimestampPart {
+             part: TimePart::Hour,
+-            inner: Box::new(CompiledMatcher::NumericEq(12.into())),
++            inner: Box::new(CompiledMatcher::NumericEq(12_i64.into())),
+         };
+         let e = json!({});
+         let event = JsonEvent::borrow(&e);
+diff --git a/crates/rsigma-eval/src/matcher/mod.rs b/crates/rsigma-eval/src/matcher/mod.rs
+index 6cdf4f01e2527f846f1efa20c9bc839316600dc6..ef5e5d1c80bdb7c335aeb7bbae4d14d86aa505f2 100644
+--- a/crates/rsigma-eval/src/matcher/mod.rs
++++ b/crates/rsigma-eval/src/matcher/mod.rs
+@@ -244,7 +244,7 @@ pub enum CompiledMatcher {
+ /// `Any` corresponds to OR semantics; `All` to AND. Used by
+ /// `CaseInsensitiveGroup` to encode whether a single match suffices or every
+ /// child must match.
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+ pub enum GroupMode {
+     /// At least one child must match (`AnyOf` semantics).
+     Any,
+@@ -253,7 +253,7 @@ pub enum GroupMode {
+ }
+ 
+ /// A part of an expand template.
+-#[derive(Debug, Clone)]
++#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+ pub enum ExpandPart {
+     /// Literal text.
+     Literal(String),
+@@ -262,7 +262,7 @@ pub enum ExpandPart {
+ }
+ 
+ /// Which time component to extract from a timestamp.
+-#[derive(Debug, Clone, Copy)]
++#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+ pub enum TimePart {
+     Minute,
+     Hour,
+@@ -463,7 +463,7 @@ mod describe_tests {
+ 
+     #[test]
+     fn numeric_exists_and_null_descriptors() {
+-        let gt = CompiledMatcher::NumericGt(5.into()).describe();
++        let gt = CompiledMatcher::NumericGt(5_i64.into()).describe();
+         assert_eq!(gt.kind, MatcherKind::Numeric);
+         assert_eq!(gt.pattern.as_deref(), Some("> 5"));
+ 
+diff --git a/crates/rsigma-eval/src/pipeline/conditions.rs b/crates/rsigma-eval/src/pipeline/conditions.rs
+index f24605ba1c5a99b6976ff2b43138e5bec966b900..860761d542446ae002978075d7a64e72bda389da 100644
+--- a/crates/rsigma-eval/src/pipeline/conditions.rs
++++ b/crates/rsigma-eval/src/pipeline/conditions.rs
+@@ -620,6 +620,7 @@ fn item_matches(item: &DetectionItem, field: &str, value: Option<&str>) -> bool
+                 .unwrap_or_else(|| s.original.clone())
+                 .eq_ignore_ascii_case(val),
+             SigmaValue::Integer(i) => i.to_string() == val,
++            SigmaValue::Unsigned(i) => i.to_string() == val,
+             SigmaValue::Float(f) => f.to_string() == val,
+             SigmaValue::Bool(b) => b.to_string() == val,
+             SigmaValue::Null => val == "null",
+diff --git a/crates/rsigma-eval/src/pipeline/mod.rs b/crates/rsigma-eval/src/pipeline/mod.rs
+index e4e6f350190b01b84c6299478646dd504815c77b..334acec9ba044e2fb00ab1f6b5c2df8f76dcb88b 100644
+--- a/crates/rsigma-eval/src/pipeline/mod.rs
++++ b/crates/rsigma-eval/src/pipeline/mod.rs
+@@ -427,6 +427,23 @@ fn map_correlation_fields(
+         }
+     }
+ 
++    // The child output schema must undergo the same field mapping as parent
++    // references. Otherwise a mapped metric name is mistaken for an original
++    // event field with that physical name.
++    let metric_names = corr.metric_fields.clone().unwrap_or_else(|| {
++        vec![
++            corr.correlation_type.as_str().to_owned(),
++            "sigma_metric".to_owned(),
++        ]
++    });
++    let mapped_metrics = metric_names
++        .iter()
++        .flat_map(|name| rename(name).unwrap_or_else(|| vec![name.clone()]))
++        .collect::<Vec<_>>();
++    if mapped_metrics != metric_names {
++        corr.metric_fields = Some(mapped_metrics);
++    }
++
+     state.track_field_renames(renames);
+     Ok(())
+ }
+diff --git a/crates/rsigma-eval/src/pipeline/parsing.rs b/crates/rsigma-eval/src/pipeline/parsing.rs
+index d7b7c03852124115a25b9fae92c01ce18c97807d..908bd0125757d0718b0d2557fcd51a27d9adb285 100644
+--- a/crates/rsigma-eval/src/pipeline/parsing.rs
++++ b/crates/rsigma-eval/src/pipeline/parsing.rs
+@@ -1206,6 +1206,8 @@ fn force_set_value_type(
+             let trimmed = text.trim();
+             if let Ok(int) = trimmed.parse::<i64>() {
+                 Ok(SigmaValue::Integer(int))
++            } else if let Ok(int) = trimmed.parse::<u64>() {
++                Ok(SigmaValue::Unsigned(int))
+             } else if let Ok(float) = trimmed.parse::<f64>()
+                 && float.is_finite()
+             {
+diff --git a/crates/rsigma-eval/src/pipeline/tests.rs b/crates/rsigma-eval/src/pipeline/tests.rs
+index 202d6f0a0f263f31ae77602628e3b26c72741e3f..fee947c56d1e2ae23f43f3bbcbab3e516bf25b36 100644
+--- a/crates/rsigma-eval/src/pipeline/tests.rs
++++ b/crates/rsigma-eval/src/pipeline/tests.rs
+@@ -730,11 +730,13 @@ fn make_test_correlation() -> CorrelationRule {
+         level: None,
+         scope: vec![],
+         correlation_type: rsigma_parser::CorrelationType::EventCount,
++        metric_fields: None,
+         rules: vec!["rule_a".to_string()],
+         group_by: vec!["SourceIP".to_string(), "DestinationIP".to_string()],
+         timespan: rsigma_parser::Timespan::parse("5m").unwrap(),
+         window: rsigma_parser::WindowMode::Sliding,
+         gap: None,
++        condition_is_default: false,
+         condition: rsigma_parser::CorrelationCondition::Threshold {
+             predicates: vec![(rsigma_parser::ConditionOperator::Gte, 10)],
+             field: None,
+diff --git a/crates/rsigma-eval/src/pipeline/transformations/helpers.rs b/crates/rsigma-eval/src/pipeline/transformations/helpers.rs
+index d13151554c22e7dbd5291138a1091f5653d1d180..825d4af708c3ec298ce6e1db35ee44aa18f2205a 100644
+--- a/crates/rsigma-eval/src/pipeline/transformations/helpers.rs
++++ b/crates/rsigma-eval/src/pipeline/transformations/helpers.rs
+@@ -1512,6 +1512,7 @@ fn convert_value(val: &SigmaValue, target: &str) -> SigmaValue {
+         "str" | "string" => match val {
+             SigmaValue::String(_) => val.clone(),
+             SigmaValue::Integer(n) => SigmaValue::String(SigmaString::new(&n.to_string())),
++            SigmaValue::Unsigned(n) => SigmaValue::String(SigmaString::new(&n.to_string())),
+             SigmaValue::Float(f) => SigmaValue::String(SigmaString::new(&f.to_string())),
+             SigmaValue::Bool(b) => SigmaValue::String(SigmaString::new(&b.to_string())),
+             SigmaValue::Null => SigmaValue::String(SigmaString::new("null")),
+@@ -1522,6 +1523,7 @@ fn convert_value(val: &SigmaValue, target: &str) -> SigmaValue {
+                 plain
+                     .parse::<i64>()
+                     .map(SigmaValue::Integer)
++                    .or_else(|_| plain.parse::<u64>().map(SigmaValue::Unsigned))
+                     .unwrap_or_else(|_| val.clone())
+             }
+             SigmaValue::Float(f) => SigmaValue::Integer(*f as i64),
+@@ -1537,6 +1539,7 @@ fn convert_value(val: &SigmaValue, target: &str) -> SigmaValue {
+                     .unwrap_or_else(|_| val.clone())
+             }
+             SigmaValue::Integer(n) => SigmaValue::Float(*n as f64),
++            SigmaValue::Unsigned(n) => SigmaValue::Float(*n as f64),
+             SigmaValue::Bool(b) => SigmaValue::Float(if *b { 1.0 } else { 0.0 }),
+             _ => val.clone(),
+         },
+@@ -1550,6 +1553,7 @@ fn convert_value(val: &SigmaValue, target: &str) -> SigmaValue {
+                 }
+             }
+             SigmaValue::Integer(n) => SigmaValue::Bool(*n != 0),
++            SigmaValue::Unsigned(n) => SigmaValue::Bool(*n != 0),
+             SigmaValue::Float(f) => SigmaValue::Bool(*f != 0.0),
+             _ => val.clone(),
+         },
+diff --git a/crates/rsigma-eval/src/router.rs b/crates/rsigma-eval/src/router.rs
+index 39aecf46f471662c0e2f50aa99d987c00bb28fb5..f00abd9b1d950581fcafdc6a270655a449c6f74f 100644
+--- a/crates/rsigma-eval/src/router.rs
++++ b/crates/rsigma-eval/src/router.rs
+@@ -209,6 +209,8 @@ pub struct SchemaRouter<L = LogSourceExtractor> {
+     /// pruning. Resolution happens per event in the router (extractor value
+     /// plus the schema's implied logsource), so it is not set on the engines.
+     logsource_extractor: Option<L>,
++    logsource_binding: crate::logsource::snapshot::ExtractorBinding<L>,
++    event_binding: crate::event::snapshot::EventBinding,
+ }
+ 
+ impl SchemaRouter {
+@@ -226,7 +228,7 @@ impl SchemaRouter {
+         logsource_extractor: Option<LogSourceExtractor>,
+         partition_rules: bool,
+     ) -> Result<Self> {
+-        Self::build_inner(
++        let mut router = Self::build_inner(
+             collection,
+             classifier,
+             plan,
+@@ -236,7 +238,9 @@ impl SchemaRouter {
+             match_detail,
+             logsource_extractor,
+             partition_rules,
+-        )
++        )?;
++        router.bind_logsource_snapshot();
++        Ok(router)
+     }
+ }
+ 
+@@ -245,6 +249,8 @@ impl<L> SchemaRouter<L> {
+     /// [`ExtractLogSource`] implementation. Arguments are otherwise as in
+     /// [`SchemaRouter::build`]. The recognized schema's implied logsource
+     /// still fills any dimension the extractor leaves unset.
++    /// For restorable state, implement [`crate::SnapshotLogSource`] and call
++    /// [`Self::bind_logsource_snapshot`] before processing events.
+     #[allow(clippy::too_many_arguments)]
+     pub fn build_with_logsource_extractor(
+         collection: &SigmaCollection,
+@@ -339,9 +345,74 @@ impl<L> SchemaRouter<L> {
+             field_maps,
+             correlation,
+             logsource_extractor,
++            logsource_binding: Default::default(),
++            event_binding: Default::default(),
+         })
+     }
+ 
++    /// Bind a custom extractor's complete identity before processing events.
++    /// The built-in [`SchemaRouter::build`] constructor binds automatically.
++    pub fn bind_logsource_snapshot(&mut self)
++    where
++        L: crate::SnapshotLogSource,
++    {
++        let retained = self
++            .correlation
++            .as_ref()
++            .is_some_and(|c| c.has_snapshot_state());
++        self.logsource_binding.bind(retained);
++    }
++
++    fn observe_logsource_policy(&mut self) {
++        let retained = self
++            .correlation
++            .as_ref()
++            .is_some_and(|c| c.has_snapshot_state());
++        self.logsource_binding
++            .observe(self.logsource_extractor.as_ref(), retained);
++    }
++
++    /// Declare the original input accessor contracts before accumulating state.
++    /// The router separately binds its logical field mappings in each snapshot.
++    pub fn bind_event_snapshot(&mut self, policy: crate::EventSnapshotPolicy) {
++        let retained = self
++            .correlation
++            .as_ref()
++            .is_some_and(|c| c.has_snapshot_state());
++        self.event_binding.bind(policy, retained);
++    }
++
++    /// Bind the logical input stream for the shared correlation store before
++    /// processing. Source continuity is independent of schema routing.
++    pub fn bind_source_snapshot(&mut self, identity: crate::SourceIdentity) {
++        if let Some(correlation) = &mut self.correlation {
++            correlation.bind_source_snapshot(identity);
++        }
++    }
++
++    /// Declare the input paths accepted by the shared correlation store.
++    pub fn bind_input_snapshot(&mut self, policy: crate::InputSnapshotPolicy) {
++        if let Some(correlation) = &mut self.correlation {
++            correlation.bind_input_snapshot(policy);
++        }
++    }
++
++    fn snapshot_definition(&self) -> crate::correlation_engine::RoutedSnapshotDefinition {
++        let policy = self
++            .logsource_binding
++            .policy(self.logsource_extractor.as_ref());
++        let reusable = self.logsource_binding.reusable(&policy);
++        crate::correlation_engine::RoutedSnapshotDefinition::capture(
++            &self.classifier,
++            &self.plan,
++            &self.field_maps,
++            &self.engines,
++            policy,
++            reusable,
++            self.event_binding.clone(),
++        )
++    }
++
+     /// The unknown-handling policy this router enforces.
+     pub fn on_unknown(&self) -> OnUnknown {
+         self.plan.on_unknown()
+@@ -465,15 +536,64 @@ impl<L> SchemaRouter<L> {
+ 
+     /// Export the shared correlation state, if any, for hot-reload carry-over.
+     pub fn export_state(&self) -> Option<CorrelationSnapshot> {
+-        self.correlation.as_ref().map(|c| c.export_state())
++        self.correlation
++            .as_ref()
++            .map(|c| c.export_routed_state(self.snapshot_definition()))
++    }
++
++    /// Validate the actual routed source context before selective migration.
++    pub fn export_state_for_migration(
++        &self,
++    ) -> std::result::Result<Option<crate::PreparedCorrelationState>, crate::SnapshotImportError>
++    {
++        self.correlation
++            .as_ref()
++            .map(|engine| engine.export_routed_state_for_migration(self.snapshot_definition()))
++            .transpose()
++    }
++
++    /// Migrate compatible roots into the shared store; reset causes remain typed.
++    /// Global errors leave every state map and policy observation unchanged.
++    pub fn try_migrate_state(
++        &mut self,
++        prepared: crate::PreparedCorrelationState,
++    ) -> std::result::Result<crate::StateMigrationReport, crate::SnapshotImportError> {
++        let definition = self.snapshot_definition();
++        match &mut self.correlation {
++            Some(engine) => {
++                let report = engine.try_migrate_routed_state(prepared, definition)?;
++                self.logsource_binding
++                    .restored(self.logsource_extractor.as_ref());
++                self.event_binding.restored();
++                Ok(report)
++            }
++            None => Ok(prepared.discard()),
++        }
+     }
+ 
+     /// Import previously exported correlation state into the shared store.
+     /// No-op (returns `true`) when there is no correlation store.
++    /// Use [`Self::try_import_state`] to retain the typed refusal reason.
+     pub fn import_state(&mut self, snapshot: CorrelationSnapshot) -> bool {
++        self.try_import_state(snapshot).is_ok()
++    }
++
++    /// Validate and replace the shared correlation state atomically.
++    /// No-op when there is no correlation store. On error, live state is unchanged.
++    pub fn try_import_state(
++        &mut self,
++        snapshot: CorrelationSnapshot,
++    ) -> std::result::Result<(), crate::SnapshotImportError> {
++        let definition = self.snapshot_definition();
+         match &mut self.correlation {
+-            Some(c) => c.import_state(snapshot),
+-            None => true,
++            Some(c) => {
++                c.try_import_routed_state(snapshot, definition)?;
++                self.logsource_binding
++                    .restored(self.logsource_extractor.as_ref());
++                self.event_binding.restored();
++                Ok(())
++            }
++            None => Ok(()),
+         }
+     }
+ 
+@@ -528,6 +648,9 @@ impl<L> SchemaRouter<L> {
+     where
+         L: ExtractLogSource<E> + Sync,
+     {
++        if !events.is_empty() {
++            self.observe_logsource_policy();
++        }
+         if self.correlation.is_none() {
+             return self.detect_batch(events);
+         }
+@@ -560,15 +683,19 @@ impl<L> SchemaRouter<L> {
+         // event order. Disjoint field borrows let the field maps and the
+         // correlation store be held at once.
+         let field_maps = &self.field_maps;
++        let event_binding = &mut self.event_binding;
+         let correlation = self.correlation.as_mut().expect("checked above");
+         phase1
+             .into_iter()
+             .zip(events)
+-            .map(|(routed, event)| match routed {
+-                Routed1::Skip => Vec::new(),
+-                Routed1::Eval { set, detections } => {
+-                    let mapped = MappedEvent::new(*event, &field_maps[set]);
+-                    correlation.correlate_identified_detections(&mapped, detections)
++            .map(|(routed, event)| {
++                event_binding.observe(*event, correlation.has_snapshot_state());
++                match routed {
++                    Routed1::Skip => Vec::new(),
++                    Routed1::Eval { set, detections } => {
++                        let mapped = MappedEvent::new(*event, &field_maps[set]);
++                        correlation.correlate_identified_detections(&mapped, detections)
++                    }
+                 }
+             })
+             .collect()
+@@ -579,6 +706,12 @@ impl<L> SchemaRouter<L> {
+     where
+         L: ExtractLogSource<E>,
+     {
++        self.observe_logsource_policy();
++        let retained = self
++            .correlation
++            .as_ref()
++            .is_some_and(|c| c.has_snapshot_state());
++        self.event_binding.observe(event, retained);
+         let schema = self.classifier.classify(event).map(|m| m.name);
+         match self.plan.decide(schema.as_deref()) {
+             RouteDecision::Drop => RouteResult {
+diff --git a/crates/rsigma-eval/src/rule_draft/draft_core.rs b/crates/rsigma-eval/src/rule_draft/draft_core.rs
+index 8cc11c15b6d1e4b23b8f16b3c715eedb498378d2..f3a112ce49589171b972ea5960f38f700e7d88a8 100644
+--- a/crates/rsigma-eval/src/rule_draft/draft_core.rs
++++ b/crates/rsigma-eval/src/rule_draft/draft_core.rs
+@@ -16,6 +16,7 @@ use super::{DraftConfig, Stability};
+ pub(crate) enum DraftValue {
+     Str(String),
+     Int(i64),
++    UInt(u64),
+     Float(f64),
+     Bool(bool),
+ }
+@@ -25,6 +26,7 @@ impl DraftValue {
+         match v {
+             EventValue::Str(s) => Some(DraftValue::Str(s.to_string())),
+             EventValue::Int(n) => Some(DraftValue::Int(*n)),
++            EventValue::UInt(n) => Some(DraftValue::UInt(*n)),
+             EventValue::Float(f) => Some(DraftValue::Float(*f)),
+             EventValue::Bool(b) => Some(DraftValue::Bool(*b)),
+             EventValue::Null | EventValue::Array(_) | EventValue::Map(_) => None,
+@@ -35,6 +37,7 @@ impl DraftValue {
+         match self {
+             DraftValue::Str(s) => s.clone(),
+             DraftValue::Int(n) => n.to_string(),
++            DraftValue::UInt(n) => n.to_string(),
+             DraftValue::Float(f) => f.to_string(),
+             DraftValue::Bool(b) => b.to_string(),
+         }
+@@ -380,6 +383,7 @@ pub(crate) fn is_volatile_value(value: &DraftValue) -> bool {
+     match value {
+         DraftValue::Str(s) => is_timestamp_string(s) || is_uuid_string(s),
+         DraftValue::Int(n) => is_epoch_number(*n as f64),
++        DraftValue::UInt(n) => is_epoch_number(*n as f64),
+         DraftValue::Float(f) => is_epoch_number(*f),
+         DraftValue::Bool(_) => false,
+     }
+@@ -788,6 +792,7 @@ pub(crate) fn emit_value(v: &DraftValue) -> String {
+     match v {
+         DraftValue::Str(s) => yaml_str(&escape_sigma_value(s)),
+         DraftValue::Int(n) => n.to_string(),
++        DraftValue::UInt(n) => n.to_string(),
+         DraftValue::Float(f) => f.to_string(),
+         DraftValue::Bool(b) => b.to_string(),
+     }
+diff --git a/crates/rsigma-eval/src/rule_tune.rs b/crates/rsigma-eval/src/rule_tune.rs
+index 226c5b4368c171d2903d9e0b629b7099ef1f4950..519296b68bdfb7f49d4b6a51cacb3484ff7bac41 100644
+--- a/crates/rsigma-eval/src/rule_tune.rs
++++ b/crates/rsigma-eval/src/rule_tune.rs
+@@ -637,6 +637,7 @@ fn scalar_partitions(events: &[Value]) -> BTreeMap<String, BTreeMap<String, Vec<
+             let key = match value {
+                 crate::event::EventValue::Str(value) => value.to_string(),
+                 crate::event::EventValue::Int(value) => value.to_string(),
++                crate::event::EventValue::UInt(value) => value.to_string(),
+                 crate::event::EventValue::Float(value) => value.to_string(),
+                 crate::event::EventValue::Bool(value) => value.to_string(),
+                 crate::event::EventValue::Null
+diff --git a/crates/rsigma-eval/src/schema.rs b/crates/rsigma-eval/src/schema.rs
+index 0ae6ffcbde8fb6f05d0333c3ef624d56e8db43af..db0b31012a1befbbe43f5f6769c663e24954484e 100644
+--- a/crates/rsigma-eval/src/schema.rs
++++ b/crates/rsigma-eval/src/schema.rs
+@@ -41,8 +41,12 @@ use serde::{Deserialize, Serialize};
+ 
+ use crate::event::Event;
+ 
++mod configured_regex;
++pub(crate) mod snapshot;
++pub use configured_regex::{SchemaRegex, SchemaRegexOptions};
++
+ /// Numeric comparison operator for [`SchemaPredicate::Compare`].
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+ pub enum CompareOp {
+     /// Strictly greater than.
+     Gt,
+@@ -91,7 +95,13 @@ pub enum SchemaPredicate {
+     /// (ASCII case-insensitive).
+     Equals { field: String, value: String },
+     /// The field is present and its string-coerced value matches `regex`.
++    /// Builder options cannot be recovered from an opaque `regex::Regex`.
++    /// Classification remains supported, but retained routed state cannot be
++    /// restored with this predicate. Use [`Self::ConfiguredMatches`] to persist
++    /// explicit regex options, including their defaults.
+     Matches { field: String, regex: Regex },
++    /// Regex matching with an explicit, restorable construction policy.
++    ConfiguredMatches { field: String, regex: SchemaRegex },
+     /// The field is present, numeric-coercible, and compares to `value` under
+     /// `op`. A non-numeric or absent field fails closed (no match).
+     Compare {
+@@ -131,6 +141,10 @@ impl SchemaPredicate {
+                 .get_field(field)
+                 .and_then(|v| v.as_str().map(|s| regex.is_match(s.as_ref())))
+                 .unwrap_or(false),
++            SchemaPredicate::ConfiguredMatches { field, regex } => event
++                .get_field(field)
++                .and_then(|v| v.as_str().map(|s| regex.is_match(s.as_ref())))
++                .unwrap_or(false),
+             SchemaPredicate::Compare { field, op, value } => event
+                 .get_field(field)
+                 .and_then(|v| v.as_f64())
+@@ -172,6 +186,9 @@ impl SchemaPredicate {
+             SchemaPredicate::Matches { field, regex } => {
+                 format!("{field} matches /{}/", regex.as_str())
+             }
++            SchemaPredicate::ConfiguredMatches { field, regex } => {
++                format!("{field} matches /{}/", regex.as_str())
++            }
+             SchemaPredicate::Compare { field, op, value } => {
+                 format!("{field} {} {value}", op.symbol())
+             }
+@@ -582,9 +599,9 @@ fn builtin_signatures() -> Vec<SchemaSignature> {
+                     field: "kind".to_string(),
+                     value: "Event".to_string(),
+                 },
+-                SchemaPredicate::Matches {
++                SchemaPredicate::ConfiguredMatches {
+                     field: "apiVersion".to_string(),
+-                    regex: regex::Regex::new("^audit\\.k8s\\.io/")
++                    regex: SchemaRegex::new("^audit\\.k8s\\.io/")
+                         .expect("k8s audit apiVersion regex"),
+                 },
+                 SchemaPredicate::FieldPresent("auditID".to_string()),
+@@ -673,9 +690,9 @@ fn builtin_signatures() -> Vec<SchemaSignature> {
+                         "Security".to_string(),
+                     ],
+                 },
+-                SchemaPredicate::Matches {
++                SchemaPredicate::ConfiguredMatches {
+                     field: "id".to_string(),
+-                    regex: regex::Regex::new("(?i)^/subscriptions/")
++                    regex: SchemaRegex::new("(?i)^/subscriptions/")
+                         .expect("Azure resourceId regex"),
+                 },
+                 SchemaPredicate::FieldPresent("operationName".to_string()),
+@@ -714,9 +731,9 @@ fn builtin_signatures() -> Vec<SchemaSignature> {
+         SchemaSignature {
+             name: "azure".to_string(),
+             specificity: 65,
+-            predicates: vec![SchemaPredicate::Matches {
++            predicates: vec![SchemaPredicate::ConfiguredMatches {
+                 field: "id".to_string(),
+-                regex: regex::Regex::new("(?i)^/subscriptions/")
++                regex: SchemaRegex::new("(?i)^/subscriptions/")
+                     .expect("Azure subscriptionId regex"),
+             }],
+         },
+@@ -821,7 +838,11 @@ pub enum SchemaError {
+     Parse(String),
+     /// A predicate carried an invalid regular expression.
+     #[error("invalid regex in schema '{name}': {error}")]
+-    InvalidRegex { name: String, error: String },
++    InvalidRegex {
++        name: String,
++        #[source]
++        error: regex::Error,
++    },
+ }
+ 
+ /// A `{ field: ..., value: ... }` pair used by the `equals` and `matches`
+@@ -934,11 +955,11 @@ impl SchemaPredicateConfig {
+         }
+         if let Some(fv) = self.matches {
+             set += 1;
+-            chosen = Some(SchemaPredicate::Matches {
++            chosen = Some(SchemaPredicate::ConfiguredMatches {
+                 field: fv.field,
+-                regex: Regex::new(&fv.value).map_err(|e| SchemaError::InvalidRegex {
++                regex: SchemaRegex::new(&fv.value).map_err(|error| SchemaError::InvalidRegex {
+                     name: schema_name.to_string(),
+-                    error: e.to_string(),
++                    error,
+                 })?,
+             });
+         }
+@@ -1195,7 +1216,7 @@ pub fn validate_schema_config(
+ // =============================================================================
+ 
+ /// What to do with an event whose schema matched no signature.
+-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+ #[serde(rename_all = "snake_case")]
+ pub enum OnUnknown {
+     /// Evaluate against the default pipeline-set and log a warning.
+diff --git a/crates/rsigma-eval/src/schema/configured_regex.rs b/crates/rsigma-eval/src/schema/configured_regex.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..31d9b4f0004e9654df24e0f56e1e0985b1178649
+--- /dev/null
++++ b/crates/rsigma-eval/src/schema/configured_regex.rs
+@@ -0,0 +1,88 @@
++//! Regex construction whose matching options remain available for persistence.
++use serde::{Deserialize, Serialize};
++
++/// Matching options for a schema regex. Resource limits are not matching
++/// semantics; compilation still uses the regex crate's bounded defaults.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct SchemaRegexOptions {
++    pub case_insensitive: bool,
++    pub multi_line: bool,
++    pub dot_matches_new_line: bool,
++    pub crlf: bool,
++    pub line_terminator: u8,
++    pub swap_greed: bool,
++    pub ignore_whitespace: bool,
++    pub unicode: bool,
++    pub octal: bool,
++}
++
++impl Default for SchemaRegexOptions {
++    fn default() -> Self {
++        Self {
++            case_insensitive: false,
++            multi_line: false,
++            dot_matches_new_line: false,
++            crlf: false,
++            line_terminator: b'\n',
++            swap_greed: false,
++            ignore_whitespace: false,
++            unicode: true,
++            octal: false,
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct RegexDefinition {
++    pattern: String,
++    options: SchemaRegexOptions,
++}
++
++/// A compiled regex paired with the exact options that constructed it.
++/// Use with [`super::SchemaPredicate::ConfiguredMatches`] for restorable routing.
++#[derive(Debug, Clone)]
++pub struct SchemaRegex {
++    compiled: regex::Regex,
++    definition: RegexDefinition,
++}
++
++impl SchemaRegex {
++    pub fn new(pattern: &str) -> Result<Self, regex::Error> {
++        Self::with_options(pattern, SchemaRegexOptions::default())
++    }
++
++    pub fn with_options(pattern: &str, options: SchemaRegexOptions) -> Result<Self, regex::Error> {
++        let compiled = regex::RegexBuilder::new(pattern)
++            .case_insensitive(options.case_insensitive)
++            .multi_line(options.multi_line)
++            .dot_matches_new_line(options.dot_matches_new_line)
++            .crlf(options.crlf)
++            .line_terminator(options.line_terminator)
++            .swap_greed(options.swap_greed)
++            .ignore_whitespace(options.ignore_whitespace)
++            .unicode(options.unicode)
++            .octal(options.octal)
++            .build()?;
++        Ok(Self {
++            compiled,
++            definition: RegexDefinition {
++                pattern: pattern.to_owned(),
++                options,
++            },
++        })
++    }
++
++    pub fn is_match(&self, haystack: &str) -> bool {
++        self.compiled.is_match(haystack)
++    }
++
++    pub fn as_str(&self) -> &str {
++        &self.definition.pattern
++    }
++
++    pub(crate) fn definition(&self) -> RegexDefinition {
++        self.definition.clone()
++    }
++}
+diff --git a/crates/rsigma-eval/src/schema/snapshot.rs b/crates/rsigma-eval/src/schema/snapshot.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd2af06c5c463576f0daab3f9b5cd844fff47042
+--- /dev/null
++++ b/crates/rsigma-eval/src/schema/snapshot.rs
+@@ -0,0 +1,179 @@
++//! Owned classifier and routing semantics, independent of compiled regex caches.
++use std::collections::BTreeMap;
++
++use serde::{Deserialize, Serialize};
++
++use super::configured_regex::RegexDefinition;
++use super::{CompareOp, OnUnknown, RoutingPlan, SchemaClassifier, SchemaPredicate};
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct ClassifierSnapshot {
++    signatures: Vec<Signature>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Signature {
++    name: String,
++    specificity: u32,
++    predicates: Vec<Predicate>,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++enum Predicate {
++    FieldPresent(String),
++    FieldAbsent(String),
++    AnyOf(Vec<String>),
++    Equals {
++        field: String,
++        value: String,
++    },
++    OpaqueRegex {
++        field: String,
++        pattern: String,
++    },
++    ConfiguredRegex {
++        field: String,
++        definition: RegexDefinition,
++    },
++    Compare {
++        field: String,
++        op: CompareOp,
++        value_bits: u64,
++    },
++    In {
++        field: String,
++        values: Vec<String>,
++    },
++    FieldEqualsField {
++        left: String,
++        right: String,
++    },
++    Not(Box<Self>),
++    Any(Vec<Self>),
++    All(Vec<Self>),
++    HasAnyField,
++}
++
++impl From<&SchemaPredicate> for Predicate {
++    fn from(predicate: &SchemaPredicate) -> Self {
++        match predicate {
++            SchemaPredicate::FieldPresent(field) => Self::FieldPresent(field.clone()),
++            SchemaPredicate::FieldAbsent(field) => Self::FieldAbsent(field.clone()),
++            SchemaPredicate::AnyOf(fields) => Self::AnyOf(fields.clone()),
++            SchemaPredicate::Equals { field, value } => Self::Equals {
++                field: field.clone(),
++                value: value.clone(),
++            },
++            SchemaPredicate::Matches { field, regex } => Self::OpaqueRegex {
++                field: field.clone(),
++                pattern: regex.as_str().to_owned(),
++            },
++            SchemaPredicate::ConfiguredMatches { field, regex } => Self::ConfiguredRegex {
++                field: field.clone(),
++                definition: regex.definition(),
++            },
++            SchemaPredicate::Compare { field, op, value } => Self::Compare {
++                field: field.clone(),
++                op: *op,
++                value_bits: value.to_bits(),
++            },
++            SchemaPredicate::In { field, values } => Self::In {
++                field: field.clone(),
++                values: values.clone(),
++            },
++            SchemaPredicate::FieldEqualsField { left, right } => Self::FieldEqualsField {
++                left: left.clone(),
++                right: right.clone(),
++            },
++            SchemaPredicate::Not(inner) => Self::Not(Box::new(inner.as_ref().into())),
++            SchemaPredicate::Any(predicates) => {
++                Self::Any(predicates.iter().map(Self::from).collect())
++            }
++            SchemaPredicate::All(predicates) => {
++                Self::All(predicates.iter().map(Self::from).collect())
++            }
++            SchemaPredicate::HasAnyField => Self::HasAnyField,
++        }
++    }
++}
++
++impl From<&SchemaClassifier> for ClassifierSnapshot {
++    fn from(classifier: &SchemaClassifier) -> Self {
++        Self {
++            signatures: classifier
++                .signatures
++                .iter()
++                .map(|signature| Signature {
++                    name: signature.name.clone(),
++                    specificity: signature.specificity,
++                    predicates: signature.predicates.iter().map(Predicate::from).collect(),
++                })
++                .collect(),
++        }
++    }
++}
++
++impl ClassifierSnapshot {
++    pub(crate) fn validate_bound(&self) -> Result<(), crate::SnapshotImportError> {
++        for signature in &self.signatures {
++            for predicate in &signature.predicates {
++                predicate.validate_bound()?;
++            }
++        }
++        Ok(())
++    }
++}
++
++impl Predicate {
++    fn validate_bound(&self) -> Result<(), crate::SnapshotImportError> {
++        match self {
++            Self::OpaqueRegex { field, .. } => {
++                Err(crate::SnapshotImportError::UnboundClassifierRegex {
++                    field: field.clone(),
++                })
++            }
++            Self::Not(inner) => inner.validate_bound(),
++            Self::Any(predicates) | Self::All(predicates) => {
++                for predicate in predicates {
++                    predicate.validate_bound()?;
++                }
++                Ok(())
++            }
++            _ => Ok(()),
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct RoutingPlanSnapshot {
++    schema_to_set: BTreeMap<String, usize>,
++    schema_logsource: BTreeMap<String, rsigma_parser::LogSource>,
++    aliases: BTreeMap<String, String>,
++    on_unknown: OnUnknown,
++}
++
++impl From<&RoutingPlan> for RoutingPlanSnapshot {
++    fn from(plan: &RoutingPlan) -> Self {
++        Self {
++            schema_to_set: plan
++                .schema_to_set
++                .iter()
++                .map(|(k, v)| (k.clone(), *v))
++                .collect(),
++            schema_logsource: plan
++                .schema_logsource
++                .iter()
++                .map(|(k, v)| (k.clone(), v.clone()))
++                .collect(),
++            aliases: plan
++                .aliases
++                .iter()
++                .map(|(k, v)| (k.clone(), v.clone()))
++                .collect(),
++            on_unknown: plan.on_unknown,
++        }
++    }
++}
+diff --git a/crates/rsigma-eval/src/timestamp.rs b/crates/rsigma-eval/src/timestamp.rs
+index 9abbd4a4451991c026ad5a70f576384c9a2b1919..41bd1e1243e8a607468a4ed0dbeff5c735604852 100644
+--- a/crates/rsigma-eval/src/timestamp.rs
++++ b/crates/rsigma-eval/src/timestamp.rs
+@@ -3,25 +3,22 @@
+ 
+ use chrono::{DateTime, NaiveDateTime, Utc};
+ 
+-/// Epoch values above this are milliseconds rather than seconds.
++/// Epoch magnitudes above this are milliseconds rather than seconds.
+ const EPOCH_MILLIS_THRESHOLD: i64 = 1_000_000_000_000;
+ 
+-/// Normalize an epoch value to seconds, treating values above 10^12 as
+-/// milliseconds.
++/// Normalize an epoch value to seconds, treating magnitudes above 10^12 as
++/// milliseconds. Floor toward the earlier second, including before 1970.
+ pub(crate) fn normalize_epoch(v: i64) -> i64 {
+-    if v > EPOCH_MILLIS_THRESHOLD {
+-        v / 1000
++    if !(-EPOCH_MILLIS_THRESHOLD..=EPOCH_MILLIS_THRESHOLD).contains(&v) {
++        v.div_euclid(1000)
+     } else {
+         v
+     }
+ }
+ 
+-/// An integer epoch (seconds, or milliseconds above 10^12) in seconds, or
+-/// `None` when it is negative or later than the latest representable date.
++/// An integer epoch (seconds, or milliseconds when magnitude exceeds 10^12),
++/// or `None` outside the representable date range.
+ pub(crate) fn epoch_seconds_from_int(v: i64) -> Option<i64> {
+-    if v < 0 {
+-        return None;
+-    }
+     let secs = normalize_epoch(v);
+     DateTime::from_timestamp(secs, 0).map(|_| secs)
+ }
+@@ -29,10 +26,17 @@ pub(crate) fn epoch_seconds_from_int(v: i64) -> Option<i64> {
+ /// A float epoch like [`epoch_seconds_from_int`], also rejecting NaN and
+ /// infinities.
+ pub(crate) fn epoch_seconds_from_float(v: f64) -> Option<i64> {
+-    if !v.is_finite() || v < 0.0 || v >= i64::MAX as f64 {
++    // Choose the unit before rounding: 10^12 + 0.5 is already milliseconds.
++    let seconds = if v.abs() > EPOCH_MILLIS_THRESHOLD as f64 {
++        v / 1000.0
++    } else {
++        v
++    };
++    if !seconds.is_finite() || seconds < i64::MIN as f64 || seconds >= i64::MAX as f64 {
+         return None;
+     }
+-    epoch_seconds_from_int(v as i64)
++    let seconds = seconds.floor() as i64;
++    DateTime::from_timestamp(seconds, 0).map(|_| seconds)
+ }
+ 
+ /// Parse a timestamp string: RFC 3339, or `YYYY-MM-DD` followed by `T` or a
+@@ -92,14 +96,14 @@ mod tests {
+     fn epoch_values_outside_the_representable_range_are_rejected() {
+         assert_eq!(epoch_seconds_from_int(0), Some(0));
+         assert_eq!(epoch_seconds_from_int(1720614600500), Some(1720614600));
+-        assert_eq!(epoch_seconds_from_int(-1), None);
++        assert_eq!(epoch_seconds_from_int(-1), Some(-1));
+         assert_eq!(epoch_seconds_from_int(i64::MIN), None);
+         assert_eq!(epoch_seconds_from_int(i64::MAX), None);
+ 
+         assert_eq!(epoch_seconds_from_float(1720614600.5), Some(1720614600));
+         for v in [
+-            -0.5,
+-            -1e12,
++            -1e19,
++            -1e300,
+             f64::NAN,
+             f64::INFINITY,
+             f64::NEG_INFINITY,
+diff --git a/crates/rsigma-eval/tests/event_field_snapshots.rs b/crates/rsigma-eval/tests/event_field_snapshots.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fe368fb28c82272385614fcabdd606aa5526fdd
+--- /dev/null
++++ b/crates/rsigma-eval/tests/event_field_snapshots.rs
+@@ -0,0 +1,137 @@
++//! Complete field recipes must retain the original accessor's behavior.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{
++    Event, EventValue, FieldSnapshot, InputEvent, InputIdentity, JsonEvent, KvEvent, MapEvent,
++    MappedEvent, PlainEvent,
++};
++use serde_json::json;
++use std::{borrow::Cow, collections::HashMap};
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error("missing complete field recipe")]
++    Missing,
++}
++fn compare(event: &impl Event, fields: &[&str]) -> Result<(), Error> {
++    let captured = event.snapshot_fields().ok_or(Error::Missing)?;
++    let restored: FieldSnapshot = serde_json::from_slice(&serde_json::to_vec(&captured)?)?;
++    for field in fields {
++        assert_eq!(captured.get_field(field), event.get_field(field), "{field}");
++        assert_eq!(restored.get_field(field), event.get_field(field), "{field}");
++    }
++    Ok(())
++}
++#[test]
++fn json_paths_match_live_lookup_before_and_after_serialization() -> Result<(), Error> {
++    let paths = [
++        "",
++        "E",
++        "missing",
++        "a",
++        "a.b",
++        "a.b.c",
++        "a[0]",
++        "a[-1]",
++        "a[0].b",
++        "a[-1].b",
++        "a.b[0]",
++        "a[0][1]",
++        "a[99]",
++        "a[-99]",
++        "a[bad]",
++        "a[0]junk",
++        r"a\[0\]",
++        r"a\[0\].b",
++        "[0].a",
++        "[-1].a",
++        ".a",
++        "a..b",
++        "a.b.",
++        "a[9223372036854775808]",
++        "a[-9223372036854775808]",
++        "n",
++        "f",
++        "z",
++    ];
++    for value in [
++        json!({"E":"match","a":{"b":{"c":4}},"a.b":7,"n":null,"f":-0.0,"z":true}),
++        json!({"a":[{"b":[2,3]},{"b":null},{"b":[4,5]},{}],"a[0]":{"b":99}}),
++        json!({"a":[[1,2],[3,4]],"a[0]":{"b":9},"a[bad]":11}),
++        json!([{"a":1},{"a":2}]),
++        json!("raw"),
++        json!(null),
++        json!({}),
++    ] {
++        compare(&JsonEvent::borrow(&value), &paths)?;
++    }
++    Ok(())
++}
++#[test]
++fn flat_plain_mapped_and_transparent_wrappers_preserve_lookup() -> Result<(), Error> {
++    let kv = KvEvent::new(vec![
++        ("a.b".into(), "first".into()),
++        ("a.b".into(), "second".into()),
++        ("a[0]".into(), "position".into()),
++    ]);
++    compare(&kv, &["a", "a.b", "a[0]", "missing"])?;
++    compare(&PlainEvent::new("raw".into()), &["_raw", "missing", ""])?;
++    compare(
++        &MapEvent::new(HashMap::from([("a.b".to_owned(), "value".to_owned())])),
++        &["a.b", "a", "missing"],
++    )?;
++    let value = json!({"items":[{"v":2},{"v":null}],"Fallback":3});
++    let inner = JsonEvent::borrow(&value);
++    let mapping = HashMap::from([
++        (
++            "Logical".into(),
++            vec!["absent".into(), "items[-1].v".into(), "items[0].v".into()],
++        ),
++        ("Fallback".into(), vec!["absent".into()]),
++    ]);
++    let mapped = MappedEvent::new(&inner, &mapping);
++    let input = InputEvent::new(&mapped, Some(&InputIdentity::Decoded));
++    compare(
++        &&input,
++        &["Logical", "Fallback", "items[0].v", "items.v", "missing"],
++    )?;
++    let outer_map = HashMap::from([("Outer".into(), vec!["Logical".into()])]);
++    compare(
++        &MappedEvent::new(&mapped, &outer_map),
++        &["Outer", "Logical", "Fallback"],
++    )?;
++    Ok(())
++}
++#[test]
++fn typed_lookup_values_preserve_float_bits_and_present_null() -> Result<(), Error> {
++    let bits = [
++        0x8000000000000000,
++        0x7ff0000000000000,
++        0xfff0000000000000,
++        0x7ff8000000000042,
++        1,
++    ];
++    let captured = FieldSnapshot::nested(EventValue::Map(vec![
++        (
++            Cow::Borrowed("values"),
++            EventValue::Array(
++                bits.iter()
++                    .map(|b| EventValue::Float(f64::from_bits(*b)))
++                    .collect(),
++            ),
++        ),
++        (Cow::Borrowed("null"), EventValue::Null),
++    ]));
++    let restored: FieldSnapshot = serde_json::from_slice(&serde_json::to_vec(&captured)?)?;
++    for (index, bits) in bits.iter().enumerate() {
++        let path = format!("values[{index}]");
++        let actual = restored
++            .get_field(&path)
++            .and_then(|v| v.as_f64())
++            .ok_or(Error::Missing)?;
++        assert_eq!(actual.to_bits(), *bits);
++    }
++    assert_eq!(restored.get_field("null"), Some(EventValue::Null));
++    assert_eq!(restored.get_field("absent"), None);
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/helpers/mod.rs b/crates/rsigma-eval/tests/helpers/mod.rs
+index d0cf585ecb5625fe418854f04e3ea09a4c2e7f40..11dc87f809dfa59b054e497b0a38332d64de1783 100644
+--- a/crates/rsigma-eval/tests/helpers/mod.rs
++++ b/crates/rsigma-eval/tests/helpers/mod.rs
+@@ -21,6 +21,14 @@ pub fn corr_engine(yaml: &str) -> CorrelationEngine {
+ pub fn corr_engine_with_config(yaml: &str, config: CorrelationConfig) -> CorrelationEngine {
+     let collection = parse_sigma_yaml(yaml).unwrap();
+     let mut engine = CorrelationEngine::new(config);
++    engine.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    engine.bind_event_snapshot(rsigma_eval::EventSnapshotPolicy::new([
++        rsigma_eval::EventIdentity::JsonV1,
++    ]));
+     engine.add_collection(&collection).unwrap();
+     engine
+ }
+diff --git a/crates/rsigma-eval/tests/json_rounding.rs b/crates/rsigma-eval/tests/json_rounding.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2f96b218f66beff3864cbfa416f891463e9028a
+--- /dev/null
++++ b/crates/rsigma-eval/tests/json_rounding.rs
+@@ -0,0 +1,10 @@
++//! JSON ingestion must preserve correctly rounded IEEE values before matching.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++
++#[test]
++fn json_decimal_midpoints_round_to_even() -> Result<(), serde_json::Error> {
++    let number: serde_json::Value =
++        serde_json::from_str("1.00000000000000011102230246251565404236316680908203125")?;
++    assert_eq!(number.as_f64().map(f64::to_bits), Some(1.0_f64.to_bits()));
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/state_migration.rs b/crates/rsigma-eval/tests/state_migration.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5d62ed6194536ebde6e3ad9e5f4c6a86990f6fe3
+--- /dev/null
++++ b/crates/rsigma-eval/tests/state_migration.rs
+@@ -0,0 +1,359 @@
++//! Selective reload is available only from validated live state.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{
++    CorrelationConfig, CorrelationEngine, CorrelationEventMode, Event, EventIdentity,
++    EventSnapshotPolicy, EventValue, FieldSnapshot, JsonEvent, SnapshotImportError,
++    SnapshotStateError, SourceIdentity, StateResetReason,
++};
++use serde_json::{Value, json};
++use std::{borrow::Cow, collections::BTreeMap};
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Import(#[from] SnapshotImportError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error("missing fixture item")]
++    Fixture,
++}
++const RULES: &str = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {A: 'on'}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {B: 'on'}, condition: s}\n---\ntitle: a_count\nname: a_count\ncorrelation: {type: event_count, rules: [a], timespan: 1h, condition: {gte: 1}}\n---\ntitle: a_parent\nname: a_parent\ncorrelation: {type: event_count, rules: [a_count], timespan: 1h, condition: {gte: 1}}\n---\ntitle: b_count\nname: b_count\ncorrelation: {type: event_count, rules: [b], timespan: 1h, condition: {gte: 1}}\n";
++fn identity(generation: &str) -> SourceIdentity {
++    SourceIdentity {
++        namespace: "test".into(),
++        stream: "migration".into(),
++        generation: generation.into(),
++    }
++}
++fn engine(
++    rules: &str,
++    config: CorrelationConfig,
++    accessor: EventIdentity,
++) -> Result<CorrelationEngine, Error> {
++    let mut e = CorrelationEngine::new(config);
++    e.bind_source_snapshot(identity("1"));
++    e.bind_event_snapshot(EventSnapshotPolicy::new([accessor]));
++    let rules = rsigma_parser::parse_sigma_yaml(rules)?;
++    assert!(rules.diagnostics.is_empty(), "{:?}", rules.diagnostics);
++    e.add_collection(&rules)?;
++    Ok(e)
++}
++fn feed(e: &mut CorrelationEngine, event: &impl Event, t: i64) -> BTreeMap<String, f64> {
++    e.process_event_at(event, t)
++        .iter()
++        .filter_map(|r| {
++            r.as_correlation()
++                .map(|c| (r.header.rule_title.to_string(), c.aggregated_value))
++        })
++        .collect()
++}
++fn old() -> Value {
++    json!({"A":"on","B":"on","Value":2,"User":"alice","id":"old"})
++}
++fn new() -> Value {
++    json!({"A":"changed","B":"on","Value":3,"User":"alice","id":"new"})
++}
++#[test]
++fn migration_preserves_all_independent_maps_and_strict_import_stays_atomic() -> Result<(), Error> {
++    for mode in [
++        CorrelationEventMode::None,
++        CorrelationEventMode::Full,
++        CorrelationEventMode::Refs,
++    ] {
++        let config = CorrelationConfig {
++            correlation_event_mode: mode,
++            ..Default::default()
++        };
++        let mut source = engine(RULES, config.clone(), EventIdentity::JsonV1)?;
++        feed(&mut source, &JsonEvent::borrow(&old()), 100);
++        let saved = source.export_state();
++        let mut target = engine(
++            &RULES.replace("A: 'on'", "A: changed"),
++            config,
++            EventIdentity::JsonV1,
++        )?;
++        feed(&mut target, &JsonEvent::borrow(&new()), 500);
++        let before = serde_json::to_value(target.export_state())?;
++        assert!(matches!(
++            target.try_import_state(saved.clone()),
++            Err(SnapshotImportError::DefinitionChanged { .. })
++        ));
++        assert_eq!(serde_json::to_value(target.export_state())?, before);
++        let report = target.try_migrate_state(source.export_state_for_migration()?)?;
++        assert_eq!(report.retained, ["b_count"]);
++        assert_eq!(
++            report
++                .reset
++                .iter()
++                .map(|r| r.rule_id.as_str())
++                .collect::<Vec<_>>(),
++            ["a_count", "a_parent"]
++        );
++        for reset in &report.reset {
++            assert!(
++                matches!(&reset.reason,StateResetReason::Incompatible{source:SnapshotImportError::DefinitionChanged{rule_id,..}} if rule_id=="a")
++            );
++            assert!(std::error::Error::source(&reset.reason).is_some());
++        }
++        let after = serde_json::to_value(target.export_state())?;
++        let saved = serde_json::to_value(saved)?;
++        for map in [
++            "windows",
++            "contributions",
++            "last_alert",
++            "event_buffers",
++            "event_ref_buffers",
++        ] {
++            assert_eq!(
++                after[map].get("b_count"),
++                saved[map].get("b_count"),
++                "{mode:?}/{map}"
++            );
++            assert!(after[map].get("a_count").is_none());
++            assert!(after[map].get("a_parent").is_none());
++        }
++        assert_eq!(after["event_sequence"], saved["event_sequence"]);
++        assert_eq!(
++            feed(&mut target, &JsonEvent::borrow(&new()), 101),
++            BTreeMap::from([("a_parent".into(), 1.0), ("b_count".into(), 2.0)])
++        );
++        assert_eq!(
++            serde_json::to_value(target.export_state())?["event_sequence"],
++            json!([2])
++        );
++    }
++    Ok(())
++}
++#[test]
++fn global_source_drift_and_ambiguous_targets_never_partially_replace_state() -> Result<(), Error> {
++    let mut source = engine(RULES, Default::default(), EventIdentity::JsonV1)?;
++    feed(&mut source, &JsonEvent::borrow(&old()), 100);
++    for ambiguous in [false, true] {
++        let mut target = engine(RULES, Default::default(), EventIdentity::JsonV1)?;
++        if !ambiguous {
++            target.bind_source_snapshot(identity("2"));
++        }
++        feed(&mut target, &JsonEvent::borrow(&old()), 500);
++        if ambiguous {
++            let rules = rsigma_parser::parse_sigma_yaml(RULES)?;
++            target.add_correlation(rules.correlations.last().ok_or(Error::Fixture)?)?;
++        }
++        let before = serde_json::to_value(target.export_state())?;
++        let error = target.try_migrate_state(source.export_state_for_migration()?);
++        if ambiguous {
++            assert!(
++                matches!(error,Err(SnapshotImportError::DuplicateCorrelation{rule_id}) if rule_id=="b_count")
++            );
++        } else {
++            assert!(matches!(error, Err(SnapshotImportError::SourceChanged)));
++        }
++        assert_eq!(serde_json::to_value(target.export_state())?, before);
++    }
++    Ok(())
++}
++#[test]
++fn changed_window_kinds_groups_and_thresholds_reset_only_their_branch() -> Result<(), Error> {
++    let original = "type: event_count, rules: [a], timespan: 1h, condition: {gte: 1}";
++    for replacement in [
++        "type: value_sum, rules: [a], timespan: 1h, condition: {field: Value, gte: 1}",
++        "type: event_count, rules: [a], group-by: [User], timespan: 1h, condition: {gte: 1}",
++        "type: event_count, rules: [a], timespan: 2h, condition: {gte: 1}",
++        "type: event_count, rules: [a], timespan: 1h, condition: {gte: 2}",
++    ] {
++        let mut source = engine(RULES, Default::default(), EventIdentity::JsonV1)?;
++        feed(&mut source, &JsonEvent::borrow(&old()), 100);
++        let mut target = engine(
++            &RULES.replace(original, replacement),
++            Default::default(),
++            EventIdentity::JsonV1,
++        )?;
++        let report = target.try_migrate_state(source.export_state_for_migration()?)?;
++        assert_eq!(report.retained, ["b_count"]);
++        assert_eq!(report.reset.len(), 2);
++        assert_eq!(target.state_count(), 1);
++        assert_eq!(
++            feed(&mut target, &JsonEvent::borrow(&old()), 101).get("b_count"),
++            Some(&2.0)
++        );
++    }
++    Ok(())
++}
++fn custom() -> EventIdentity {
++    EventIdentity::Custom {
++        contract: "migration-hidden".into(),
++        revision: "1".into(),
++        configuration: vec![],
++    }
++}
++struct Hidden;
++impl Event for Hidden {
++    fn snapshot_identity(&self) -> Option<EventIdentity> {
++        Some(custom())
++    }
++    fn get_field(&self, name: &str) -> Option<EventValue<'_>> {
++        match name {
++            "A" | "B" => Some(EventValue::Str(Cow::Borrowed("on"))),
++            "Hidden" => Some(EventValue::Int(2)),
++            _ => None,
++        }
++    }
++    fn to_json(&self) -> Value {
++        json!({"A":"on","B":"on"})
++    }
++    fn any_string_value(&self, p: &dyn Fn(&str) -> bool) -> bool {
++        p("on")
++    }
++    fn all_string_values(&self) -> Vec<Cow<'_, str>> {
++        vec![Cow::Borrowed("on")]
++    }
++}
++#[test]
++fn historical_resets_propagate_through_empty_intermediates() -> Result<(), Error> {
++    for empty_intermediate in [false, true] {
++        let base = if empty_intermediate {
++            RULES.replace(
++                "rules: [a], timespan: 1h, condition: {gte: 1}",
++                "rules: [a], timespan: 1h, condition: {gte: 100}",
++            ) + "---\ntitle: top\nname: top\ncorrelation: {type: event_count, rules: [a_parent,b], timespan: 1h, condition: {gte: 1}}\n"
++        } else {
++            RULES.to_owned()
++        };
++        let addition = "---\ntitle: added\nname: added\ncorrelation: {type: value_sum, rules: [a_count], timespan: 1h, condition: {field: Hidden, gte: 1}}\n";
++        let mut source = engine(&base, Default::default(), custom())?;
++        feed(&mut source, &Hidden, 100);
++        let mut target = engine(&format!("{base}{addition}"), Default::default(), custom())?;
++        let report = target.try_migrate_state(source.export_state_for_migration()?)?;
++        assert_eq!(report.retained, ["b_count"]);
++        let root = report
++            .reset
++            .iter()
++            .find(|r| r.rule_id == "a_count")
++            .ok_or(Error::Fixture)?;
++        assert!(
++            matches!(&root.reason,StateResetReason::Incompatible{source:SnapshotImportError::State{source:SnapshotStateError::MissingHistoricalField{field,..},..}} if field=="Hidden")
++        );
++        let descendant = if empty_intermediate {
++            "top"
++        } else {
++            "a_parent"
++        };
++        let reset = report
++            .reset
++            .iter()
++            .find(|r| r.rule_id == descendant)
++            .ok_or(Error::Fixture)?;
++        assert!(matches!(
++            &reset.reason,
++            StateResetReason::DependencyReset { .. }
++        ));
++        assert_eq!(report.reset.len(), 2);
++        assert_eq!(feed(&mut target, &Hidden, 101).get("b_count"), Some(&2.0));
++    }
++    Ok(())
++}
++struct BadRecipe;
++impl Event for BadRecipe {
++    fn snapshot_identity(&self) -> Option<EventIdentity> {
++        Some(custom())
++    }
++    fn snapshot_fields(&self) -> Option<FieldSnapshot> {
++        Some(FieldSnapshot::json(&json!({"A":"on","B":"on","Hidden":99})))
++    }
++    fn get_field(&self, name: &str) -> Option<EventValue<'_>> {
++        match name {
++            "A" | "B" => Some(EventValue::Str(Cow::Borrowed("on"))),
++            "Hidden" => Some(EventValue::Int(2)),
++            _ => None,
++        }
++    }
++    fn to_json(&self) -> Value {
++        Hidden.to_json()
++    }
++    fn any_string_value(&self, p: &dyn Fn(&str) -> bool) -> bool {
++        Hidden.any_string_value(p)
++    }
++    fn all_string_values(&self) -> Vec<Cow<'_, str>> {
++        vec![Cow::Borrowed("on")]
++    }
++}
++#[test]
++fn invalid_source_state_cannot_be_hidden_by_dropping_its_root() -> Result<(), Error> {
++    let rules = RULES.replace(
++        "type: event_count, rules: [a], timespan: 1h, condition: {gte: 1}",
++        "type: value_sum, rules: [a], timespan: 1h, condition: {field: Hidden, gte: 1}",
++    );
++    let mut source = engine(&rules, Default::default(), custom())?;
++    feed(&mut source, &BadRecipe, 100);
++    let before = serde_json::to_value(source.export_state())?;
++    assert!(
++        matches!(source.export_state_for_migration(),Err(SnapshotImportError::State {source:SnapshotStateError::ConflictingCapturedField{field,..},..}) if field=="Hidden")
++    );
++    assert_eq!(serde_json::to_value(source.export_state())?, before);
++    Ok(())
++}
++#[test]
++fn removed_roots_and_detection_only_targets_are_reported() -> Result<(), Error> {
++    let b = "title: b\nname: b\nlogsource: {category: test}\ndetection: {s: {B: 'on'}, condition: s}\n---\ntitle: b_count\nname: b_count\ncorrelation: {type: event_count, rules: [b], timespan: 1h, condition: {gte: 1}}\n";
++    let mut source = engine(RULES, Default::default(), EventIdentity::JsonV1)?;
++    feed(&mut source, &JsonEvent::borrow(&old()), 100);
++    let mut target = engine(b, Default::default(), EventIdentity::JsonV1)?;
++    let report = target.try_migrate_state(source.export_state_for_migration()?)?;
++    assert_eq!(report.retained, ["b_count"]);
++    assert_eq!(report.reset.len(), 2);
++    assert!(
++        report
++            .reset
++            .iter()
++            .all(|r| matches!(r.reason, StateResetReason::Removed))
++    );
++    let report = source.export_state_for_migration()?.discard();
++    assert!(report.retained.is_empty());
++    assert_eq!(report.reset.len(), 3);
++    Ok(())
++}
++
++#[test]
++fn migration_proof_cannot_relabel_unbound_or_late_bound_sources() -> Result<(), Error> {
++    let mut source = CorrelationEngine::new(Default::default());
++    source.bind_event_snapshot(EventSnapshotPolicy::new([EventIdentity::JsonV1]));
++    source.add_collection(&rsigma_parser::parse_sigma_yaml(RULES)?)?;
++    feed(&mut source, &JsonEvent::borrow(&old()), 100);
++    assert!(matches!(
++        source.export_state_for_migration(),
++        Err(SnapshotImportError::UnboundSource)
++    ));
++    source.bind_source_snapshot(identity("1"));
++    assert!(matches!(
++        source.export_state_for_migration(),
++        Err(SnapshotImportError::SourceChangedDuringProcessing)
++    ));
++    Ok(())
++}
++#[test]
++fn compatible_suppression_survives_while_reset_branch_starts_fresh() -> Result<(), Error> {
++    let config = CorrelationConfig {
++        suppress: Some(10),
++        correlation_event_mode: CorrelationEventMode::Refs,
++        ..Default::default()
++    };
++    let mut source = engine(RULES, config.clone(), EventIdentity::JsonV1)?;
++    feed(&mut source, &JsonEvent::borrow(&old()), 100);
++    let mut target = engine(
++        &RULES.replace("A: 'on'", "A: changed"),
++        config,
++        EventIdentity::JsonV1,
++    )?;
++    target.try_migrate_state(source.export_state_for_migration()?)?;
++    assert_eq!(
++        feed(&mut target, &JsonEvent::borrow(&new()), 101),
++        BTreeMap::from([("a_parent".into(), 1.0)])
++    );
++    assert_eq!(
++        feed(&mut target, &JsonEvent::borrow(&new()), 110),
++        BTreeMap::from([("b_count".into(), 3.0)])
++    );
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/state_snapshot.rs b/crates/rsigma-eval/tests/state_snapshot.rs
+index 00ced0c25f39a3fef5cde2c0342edc51ba28d370..6c7541d45f534708b1dec117d3407bd88b59836a 100644
+--- a/crates/rsigma-eval/tests/state_snapshot.rs
++++ b/crates/rsigma-eval/tests/state_snapshot.rs
+@@ -413,8 +413,12 @@ detection:
+     // Engine with only detection rules, no correlations
+     let mut engine = corr_engine(yaml);
+     let snapshot = CorrelationSnapshot {
+-        version: 1,
++        version: engine.export_state().version,
++        definitions: engine.export_state().definitions,
+         windows: Default::default(),
++        contributions: Default::default(),
++        event_sequence: Default::default(),
++        clock: Default::default(),
+         last_alert: Default::default(),
+         event_buffers: Default::default(),
+         event_ref_buffers: Default::default(),
+diff --git a/crates/rsigma-eval/tests/temporal_selectors.rs b/crates/rsigma-eval/tests/temporal_selectors.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bf4938f15c55b29a675340f89d303b6cad06e5f
+--- /dev/null
++++ b/crates/rsigma-eval/tests/temporal_selectors.rs
+@@ -0,0 +1,47 @@
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::correlation::{CompiledCondition, WindowState};
++use rsigma_parser::{ConditionOperator, CorrelationType, SigmaParserError, parse_condition};
++use std::collections::{HashMap, VecDeque};
++
++#[test]
++fn selectors_count_declared_references_not_events_or_observed_keys() -> Result<(), SigmaParserError>
++{
++    let refs = ["a", "a", "b", "_hidden"].map(str::to_owned);
++    let condition = CompiledCondition {
++        field: None,
++        predicates: vec![(ConditionOperator::Gte, 1.0)],
++        percentile: None,
++    };
++    for b in [VecDeque::new(), VecDeque::from([3])] {
++        let complete = !b.is_empty();
++        let state = WindowState::Temporal {
++            rule_hits: HashMap::from([
++                ("a".into(), VecDeque::from([1, 2, 3])),
++                ("b".into(), b),
++                ("not_declared".into(), VecDeque::from([3])),
++            ]),
++        };
++        for (expression, expected) in [
++            ("1 of them", true),
++            ("all of them", complete),
++            ("2 of them", complete),
++            ("3 of them", false),
++            ("2 of a*", false),
++            ("all of missing*", false),
++            ("not 1 of missing*", true),
++            ("all of _*", false),
++            ("all of a*", true),
++            ("1 of them and not 1 of missing*", true),
++        ] {
++            let expr = parse_condition(expression)?;
++            assert_eq!(
++                state
++                    .check_condition(&condition, CorrelationType::Temporal, &refs, Some(&expr))
++                    .is_some(),
++                expected,
++                "{expression}"
++            );
++        }
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/unsigned_snapshot.rs b/crates/rsigma-eval/tests/unsigned_snapshot.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff1c2d8afa461cdb8b3eba2e7230c22a2edcf291
+--- /dev/null
++++ b/crates/rsigma-eval/tests/unsigned_snapshot.rs
+@@ -0,0 +1,67 @@
++//! Restored original fields must not round distinct unsigned values together.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{
++    CorrelationConfig, CorrelationEngine, EventIdentity, EventSnapshotPolicy, JsonEvent,
++    SnapshotImportError, SourceIdentity,
++};
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Parser(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Import(#[from] SnapshotImportError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++}
++const RULES: &str = "title: source
++name: source
++logsource: {category: test}
++detection: {s: {'V|gte': 9223372036854775808}, condition: s}
++---
++title: child
++name: child
++correlation: {type: event_count, rules: [source], timespan: 1h, condition: {gte: 1}}
++---
++title: parent
++correlation: {type: value_count, rules: [child], timespan: 1h, condition: {field: V, gte: 2}}
++";
++fn engine() -> Result<CorrelationEngine, Error> {
++    let mut e = CorrelationEngine::new(CorrelationConfig::default());
++    e.bind_source_snapshot(SourceIdentity {
++        namespace: "test".into(),
++        stream: "unsigned".into(),
++        generation: "1".into(),
++    });
++    e.bind_event_snapshot(EventSnapshotPolicy::new([EventIdentity::JsonV1]));
++    e.add_collection(&rsigma_parser::parse_sigma_yaml(RULES)?)?;
++    Ok(e)
++}
++fn feed(e: &mut CorrelationEngine, value: u64, time: i64) -> Vec<f64> {
++    e.process_event_at(&JsonEvent::borrow(&serde_json::json!({"V":value})), time)
++        .iter()
++        .filter(|r| r.header.rule_title == "parent")
++        .filter_map(|r| r.as_correlation().map(|c| c.aggregated_value))
++        .collect()
++}
++#[test]
++fn unsigned_chain_fields_survive_snapshot_restore() -> Result<(), Error> {
++    let mut original = engine()?;
++    assert!(feed(&mut original, u64::MAX - 1, 100).is_empty());
++    let snapshot = serde_json::from_slice(&serde_json::to_vec(&original.export_state())?)?;
++    let mut restored = engine()?;
++    restored.try_import_state(snapshot)?;
++    for (value, time) in [(u64::MAX, 101), (u64::MAX - 1, 102)] {
++        let expected = feed(&mut original, value, time);
++        assert_eq!(expected, vec![2.0]);
++        assert_eq!(feed(&mut restored, value, time), expected);
++    }
++    let mut old = restored.export_state();
++    old.version = 7;
++    assert!(matches!(
++        restored.try_import_state(old),
++        Err(SnapshotImportError::Version { .. })
++    ));
++    Ok(())
++}

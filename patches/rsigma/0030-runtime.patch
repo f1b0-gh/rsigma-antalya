@@ -1,0 +1,3224 @@
+diff --git a/crates/rsigma-runtime/src/engine.rs b/crates/rsigma-runtime/src/engine.rs
+index af46d3dc875a4da49801ae63424a3923e36c6ca9..a40da54acdde911a7e2aa4a006a0b6b3330cbe4c 100644
+--- a/crates/rsigma-runtime/src/engine.rs
++++ b/crates/rsigma-runtime/src/engine.rs
+@@ -17,6 +17,8 @@ use crate::sources::{self, SourceResolver, TemplateExpander};
+ /// the runtime needs: process events, reload rules, and query state.
+ pub struct RuntimeEngine {
+     engine: EngineVariant,
++    last_state_migration:
++        Option<Result<rsigma_eval::StateMigrationReport, rsigma_eval::SnapshotImportError>>,
+     pipelines: Vec<Pipeline>,
+     pipeline_paths: Vec<PathBuf>,
+     rules_path: std::path::PathBuf,
+@@ -61,6 +63,9 @@ pub struct RuntimeEngine {
+     /// Opt-in conflict-based logsource extractor. Forwarded to the inner
+     /// detection engine(s) on every rule reload and carried across hot-reload.
+     logsource_extractor: Option<LogSourceExtractor>,
++    event_snapshot_policy: rsigma_eval::EventSnapshotPolicy,
++    source_identity: Option<rsigma_eval::SourceIdentity>,
++    input_snapshot_policy: rsigma_eval::InputSnapshotPolicy,
+ }
+ 
+ /// Everything needed to (re)build a [`SchemaRouter`] on rule load. Pipeline
+@@ -102,6 +107,7 @@ impl RuntimeEngine {
+     ) -> Self {
+         RuntimeEngine {
+             engine: EngineVariant::DetectionOnly(Box::new(Engine::new())),
++            last_state_migration: None,
+             pipelines,
+             pipeline_paths: Vec::new(),
+             rules_path,
+@@ -120,6 +126,13 @@ impl RuntimeEngine {
+             rule_field_set: Arc::new(ArcSwap::from_pointee(RuleFieldSet::default())),
+             routing: None,
+             logsource_extractor: None,
++            source_identity: None,
++            input_snapshot_policy: Default::default(),
++            event_snapshot_policy: rsigma_eval::EventSnapshotPolicy::new([
++                rsigma_eval::EventIdentity::JsonV1,
++                rsigma_eval::EventIdentity::KvV1,
++                rsigma_eval::EventIdentity::PlainV1,
++            ]),
+         }
+     }
+ 
+@@ -154,6 +167,38 @@ impl RuntimeEngine {
+         self.logsource_extractor.clone()
+     }
+ 
++    /// Declare custom event accessors for the next rule load. The default covers
++    /// the runtime's decoded JSON, key/value and plain adapters. This identifies
++    /// field access semantics; it does not identify the input source or parser.
++    pub fn set_event_snapshot_policy(&mut self, policy: rsigma_eval::EventSnapshotPolicy) {
++        self.event_snapshot_policy = policy;
++    }
++
++    pub fn event_snapshot_policy(&self) -> &rsigma_eval::EventSnapshotPolicy {
++        &self.event_snapshot_policy
++    }
++
++    /// Declare the input stream for the next load and subsequent reloads.
++    /// No identity is inferred from the rules path or transport URL. Without a
++    /// declaration, evaluation works but retained snapshots cannot be restored.
++    pub fn set_source_identity(&mut self, identity: Option<rsigma_eval::SourceIdentity>) {
++        self.source_identity = identity;
++    }
++
++    pub fn source_identity(&self) -> Option<&rsigma_eval::SourceIdentity> {
++        self.source_identity.as_ref()
++    }
++
++    /// Declare accepted preprocessing paths for the next load and reloads.
++    /// The default accepts already-decoded Event values only. Raw-input processors
++    /// retain their actual parser/filter identity independently of this declaration.
++    pub fn set_input_snapshot_policy(&mut self, policy: rsigma_eval::InputSnapshotPolicy) {
++        self.input_snapshot_policy = policy;
++    }
++    pub fn input_snapshot_policy(&self) -> &rsigma_eval::InputSnapshotPolicy {
++        &self.input_snapshot_policy
++    }
++
+     /// Total rule candidates pruned by logsource across the active engine
+     /// variant since the last load. Zero when no extractor is configured.
+     pub fn logsource_pruned_total(&self) -> u64 {
+@@ -343,9 +388,11 @@ impl RuntimeEngine {
+ 
+     /// Load (or reload) rules from the configured path.
+     ///
+-    /// On reload, correlation state is exported before replacing the engine
+-    /// and re-imported after, so in-flight windows and suppression state
+-    /// survive rule changes (entries for removed correlations are dropped).
++    /// On reload, the source validates its live state before replacement.
++    /// Compatible roots retain windows, evidence and suppression; incompatible
++    /// roots and their descendants reset with typed reasons. Global provenance
++    /// or validation failures are logged and the replacement starts fresh.
++    /// Inspect [`Self::last_state_migration`] for the committed migration outcome.
+     ///
+     /// If pipeline paths are set (via [`set_pipeline_paths`](Self::set_pipeline_paths)),
+     /// pipelines are re-read from disk before rebuilding the engine. If any
+@@ -405,7 +452,7 @@ impl RuntimeEngine {
+             }
+         }
+ 
+-        let previous_state = self.export_state();
++        let previous_state = self.export_state_for_migration();
+         let collection = load_collection(&self.rules_path)?;
+         check_parse_errors(&collection, self.strict_rules)?;
+         let parse_errors = collection.error_count();
+@@ -459,10 +506,15 @@ impl RuntimeEngine {
+             )
+             .map_err(|e| format!("Error building schema router: {e}"))?;
+ 
+-            if let Some(snapshot) = previous_state {
+-                router.import_state(snapshot);
++            router.bind_event_snapshot(self.event_snapshot_policy.clone());
++            router.bind_input_snapshot(self.input_snapshot_policy.clone());
++            if let Some(identity) = &self.source_identity {
++                router.bind_source_snapshot(identity.clone());
+             }
+ 
++            self.last_state_migration =
++                reload_state_migration(previous_state, |state| router.try_migrate_state(state));
++
+             let stats = EngineStats {
+                 detection_rules: router.detection_rule_count(),
+                 correlation_rules: router.correlation_rule_count(),
+@@ -483,6 +535,11 @@ impl RuntimeEngine {
+ 
+         if has_correlations {
+             let mut engine = CorrelationEngine::new(self.corr_config.clone());
++            engine.bind_event_snapshot(self.event_snapshot_policy.clone());
++            engine.bind_input_snapshot(self.input_snapshot_policy.clone());
++            if let Some(identity) = &self.source_identity {
++                engine.bind_source_snapshot(identity.clone());
++            }
+             engine.set_include_event(self.include_event);
+             engine.set_match_detail(self.match_detail);
+             if let Some(budget) = self.bloom_max_bytes {
+@@ -499,9 +556,8 @@ impl RuntimeEngine {
+                 .add_collection(&collection)
+                 .map_err(|e| format!("Error compiling rules: {e}"))?;
+ 
+-            if let Some(snapshot) = previous_state {
+-                engine.import_state(snapshot);
+-            }
++            self.last_state_migration =
++                reload_state_migration(previous_state, |state| engine.try_migrate_state(state));
+ 
+             let stats = EngineStats {
+                 detection_rules: engine.detection_rule_count(),
+@@ -537,6 +593,8 @@ impl RuntimeEngine {
+                 .add_collection(&collection)
+                 .map_err(|e| format!("Error compiling rules: {e}"))?;
+ 
++            self.last_state_migration =
++                reload_state_migration(previous_state, |state| Ok(state.discard()));
+             let stats = EngineStats {
+                 detection_rules: engine.rule_count(),
+                 correlation_rules: 0,
+@@ -670,6 +728,52 @@ impl RuntimeEngine {
+         }
+     }
+ 
++    /// Validate the current live state and capture an opaque migration proof.
++    pub fn export_state_for_migration(
++        &self,
++    ) -> Result<Option<rsigma_eval::PreparedCorrelationState>, rsigma_eval::SnapshotImportError>
++    {
++        match &self.engine {
++            EngineVariant::DetectionOnly(_) => Ok(None),
++            EngineVariant::WithCorrelations(engine) => {
++                engine.export_state_for_migration().map(Some)
++            }
++            EngineVariant::Routed(router) => router.export_state_for_migration(),
++        }
++    }
++
++    /// Explicit selective migration. Errors leave existing target state unchanged;
++    /// successful results identify every retained/reset root and its typed cause.
++    pub fn try_migrate_state(
++        &mut self,
++        state: rsigma_eval::PreparedCorrelationState,
++    ) -> Result<rsigma_eval::StateMigrationReport, rsigma_eval::SnapshotImportError> {
++        match &mut self.engine {
++            EngineVariant::DetectionOnly(_) => Ok(state.discard()),
++            EngineVariant::WithCorrelations(engine) => engine.try_migrate_state(state),
++            EngineVariant::Routed(router) => router.try_migrate_state(state),
++        }
++    }
++
++    /// Outcome of the most recently committed rule-load migration. A failed rule
++    /// load keeps both the active engine and this previous outcome unchanged.
++    pub fn last_state_migration(
++        &self,
++    ) -> Option<&Result<rsigma_eval::StateMigrationReport, rsigma_eval::SnapshotImportError>> {
++        self.last_state_migration.as_ref()
++    }
++
++    pub(crate) fn migrate_for_reload(
++        &mut self,
++        previous: Result<
++            Option<rsigma_eval::PreparedCorrelationState>,
++            rsigma_eval::SnapshotImportError,
++        >,
++    ) {
++        self.last_state_migration =
++            reload_state_migration(previous, |state| self.try_migrate_state(state));
++    }
++
+     /// Read-only introspection of the correlation window state, filtered by
+     /// correlation id and/or group-key substring. `None` for a detection-only
+     /// engine or a routed engine with no correlation rules.
+@@ -686,15 +790,59 @@ impl RuntimeEngine {
+     }
+ 
+     /// Import previously exported correlation state.
+-    /// Returns `true` if the import succeeded, `false` if the snapshot version
+-    /// is incompatible. No-op (returns `true`) if the engine is detection-only.
++    /// Returns `false` for any incompatible snapshot without changing live state.
++    /// No-op (returns `true`) if the engine is detection-only.
++    /// Use [`Self::try_import_state`] to retain the typed refusal reason.
+     pub fn import_state(&mut self, snapshot: &CorrelationSnapshot) -> bool {
++        self.try_import_state(snapshot).is_ok()
++    }
++
++    /// Validate and replace correlation state, preserving the evaluator's typed
++    /// reason on refusal. An error leaves live state unchanged. Detection-only
++    /// engines have no correlation store and accept this as a no-op.
++    pub fn try_import_state(
++        &mut self,
++        snapshot: &CorrelationSnapshot,
++    ) -> Result<(), rsigma_eval::SnapshotImportError> {
+         match &mut self.engine {
+-            EngineVariant::WithCorrelations(engine) => engine.import_state(snapshot.clone()),
+-            EngineVariant::Routed(router) => router.import_state(snapshot.clone()),
+-            EngineVariant::DetectionOnly(_) => true,
++            EngineVariant::WithCorrelations(engine) => engine.try_import_state(snapshot.clone()),
++            EngineVariant::Routed(router) => router.try_import_state(snapshot.clone()),
++            EngineVariant::DetectionOnly(_) => Ok(()),
++        }
++    }
++}
++
++fn reload_state_migration(
++    previous: Result<
++        Option<rsigma_eval::PreparedCorrelationState>,
++        rsigma_eval::SnapshotImportError,
++    >,
++    migrate: impl FnOnce(
++        rsigma_eval::PreparedCorrelationState,
++    )
++        -> Result<rsigma_eval::StateMigrationReport, rsigma_eval::SnapshotImportError>,
++) -> Option<Result<rsigma_eval::StateMigrationReport, rsigma_eval::SnapshotImportError>> {
++    let outcome = match previous {
++        Ok(None) => return None,
++        Ok(Some(state)) => migrate(state),
++        Err(error) => Err(error),
++    };
++    match &outcome {
++        Ok(report) => {
++            for reset in &report.reset {
++                tracing::warn!(rule_id=%reset.rule_id,reason=%reset.reason,"Correlation state reset during rule reload");
++            }
++            tracing::debug!(
++                retained = report.retained.len(),
++                reset = report.reset.len(),
++                "Correlation state migration complete"
++            );
++        }
++        Err(error) => {
++            tracing::warn!(error=%error,"Correlation state migration rejected, starting fresh")
+         }
+     }
++    Some(outcome)
+ }
+ 
+ fn load_collection(path: &Path) -> Result<SigmaCollection, String> {
+diff --git a/crates/rsigma-runtime/src/enrichment/attack.rs b/crates/rsigma-runtime/src/enrichment/attack.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..83ce3943ce8690baead2708eadd785e86a3e69cd
+--- /dev/null
++++ b/crates/rsigma-runtime/src/enrichment/attack.rs
+@@ -0,0 +1,577 @@
++//! Frozen ATT&CK Detection Strategy context. Preparation owns all store access;
++//! alert resolution clones bounded compact references, never executable Analytics.
++use std::collections::{BTreeMap, BTreeSet};
++use std::io::{self, Write};
++use std::sync::Arc;
++use std::time::Duration;
++
++use async_trait::async_trait;
++use rsigma_eval::EvaluationResult;
++use rstix::core::{StixId, StixIdError, StixTimestamp, TimestampError};
++use rstix::store::{StixQuery, StixStore, StoreError};
++use serde_json::{Value, json};
++use sha2::{Digest, Sha256};
++
++use super::{
++    EnrichError, EnrichErrorKind, Enricher, EnricherKind, OnError, Scope, inject_enrichment,
++};
++
++const MAX_OBJECTS: usize = 32_768;
++const MAX_BYTES: usize = 64 * 1024 * 1024;
++const MAX_CONTEXT_BYTES: usize = 256 * 1024;
++const TECHNIQUE: &str = "attack-pattern";
++const STRATEGY: &str = "x-mitre-detection-strategy";
++const ANALYTIC: &str = "x-mitre-analytic";
++const COMPONENT: &str = "x-mitre-data-component";
++
++/// Preparation and resolution failures retain their underlying typed causes.
++#[derive(Debug, thiserror::Error)]
++pub enum AttackCatalogueError {
++    #[error("ATT&CK {resource} exceeds limit {limit}")]
++    Limit {
++        resource: &'static str,
++        limit: usize,
++    },
++    #[error("ATT&CK object {object_id} has invalid or absent {field}")]
++    Malformed {
++        object_id: String,
++        field: &'static str,
++    },
++    #[error("invalid ATT&CK object id {object_id}")]
++    Identifier {
++        object_id: String,
++        #[source]
++        source: StixIdError,
++    },
++    #[error("invalid ATT&CK version for {object_id}")]
++    Version {
++        object_id: String,
++        #[source]
++        source: TimestampError,
++    },
++    #[error("duplicate ATT&CK object id {object_id}")]
++    DuplicateId { object_id: String },
++    #[error("ambiguous active ATT&CK external id {external_id}")]
++    AmbiguousExternalId { external_id: String },
++    #[error("ATT&CK object {object_id} requires active {expected} reference {target}")]
++    Reference {
++        object_id: String,
++        target: String,
++        expected: &'static str,
++    },
++    #[error("ATT&CK catalogue has no active MITRE techniques")]
++    Empty,
++    #[error("ATT&CK store query failed")]
++    Store(#[from] StoreError),
++    #[error("ATT&CK serialization failed")]
++    Json(#[from] serde_json::Error),
++}
++
++fn malformed(object: &Value, field: &'static str) -> AttackCatalogueError {
++    AttackCatalogueError::Malformed {
++        object_id: object
++            .get("id")
++            .and_then(Value::as_str)
++            .unwrap_or("<unknown>")
++            .to_owned(),
++        field,
++    }
++}
++fn text<'a>(object: &'a Value, field: &'static str) -> Result<&'a str, AttackCatalogueError> {
++    object
++        .get(field)
++        .and_then(Value::as_str)
++        .filter(|s| !s.is_empty())
++        .ok_or_else(|| malformed(object, field))
++}
++fn array<'a>(object: &'a Value, field: &'static str) -> Result<&'a [Value], AttackCatalogueError> {
++    object
++        .get(field)
++        .and_then(Value::as_array)
++        .map(Vec::as_slice)
++        .ok_or_else(|| malformed(object, field))
++}
++fn optional_array<'a>(
++    object: &'a Value,
++    field: &'static str,
++) -> Result<&'a [Value], AttackCatalogueError> {
++    if object.get(field).is_none() {
++        Ok(&[])
++    } else {
++        array(object, field)
++    }
++}
++fn active(object: &Value) -> Result<bool, AttackCatalogueError> {
++    let mut result = true;
++    for flag in ["revoked", "x_mitre_deprecated"] {
++        if let Some(value) = object.get(flag) {
++            result &= !value.as_bool().ok_or_else(|| malformed(object, flag))?;
++        }
++    }
++    Ok(result)
++}
++fn technique_id(value: &str) -> bool {
++    let bytes = value.as_bytes();
++    (bytes.len() == 5 || bytes.len() == 9)
++        && bytes[0] == b'T'
++        && bytes[1..5].iter().all(u8::is_ascii_digit)
++        && (bytes.len() == 5 || (bytes[5] == b'.' && bytes[6..].iter().all(u8::is_ascii_digit)))
++}
++fn external(object: &Value) -> Result<Option<&str>, AttackCatalogueError> {
++    let Some(refs) = object.get("external_references") else {
++        return Ok(None);
++    };
++    let refs = refs
++        .as_array()
++        .ok_or_else(|| malformed(object, "external_references"))?;
++    let mut found = None;
++    for reference in refs {
++        if reference.get("source_name").and_then(Value::as_str) == Some("mitre-attack") {
++            let id = text(reference, "external_id")?;
++            if found.is_some_and(|previous| previous != id) {
++                return Err(malformed(object, "external_references"));
++            }
++            found = Some(id);
++        }
++    }
++    Ok(found)
++}
++fn reference(object: &Value) -> Result<Value, AttackCatalogueError> {
++    Ok(
++        json!({"id":text(object,"id")?, "modified":text(object,"modified")?,
++              "external_id":external(object)?.ok_or_else(||malformed(object,"external_references"))?}),
++    )
++}
++fn required<'a>(
++    objects: &'a BTreeMap<String, Value>,
++    owner: &Value,
++    id: &str,
++    kind: &'static str,
++) -> Result<&'a Value, AttackCatalogueError> {
++    objects
++        .get(id)
++        .filter(|o| o.get("type").and_then(Value::as_str) == Some(kind))
++        .ok_or_else(|| AttackCatalogueError::Reference {
++            object_id: owner
++                .get("id")
++                .and_then(Value::as_str)
++                .unwrap_or("<unknown>")
++                .to_owned(),
++            target: id.to_owned(),
++            expected: kind,
++        })
++}
++
++// Counts serialized bytes without first allocating an equally large buffer.
++struct Counter {
++    bytes: usize,
++    limit: usize,
++    exceeded: bool,
++}
++impl Write for Counter {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        match self
++            .bytes
++            .checked_add(bytes.len())
++            .filter(|n| *n <= self.limit)
++        {
++            Some(n) => {
++                self.bytes = n;
++                Ok(bytes.len())
++            }
++            None => {
++                self.exceeded = true;
++                Err(io::ErrorKind::FileTooLarge.into())
++            }
++        }
++    }
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++fn size(
++    value: &Value,
++    limit: usize,
++    resource: &'static str,
++) -> Result<usize, AttackCatalogueError> {
++    let mut counter = Counter {
++        bytes: 0,
++        limit,
++        exceeded: false,
++    };
++    let result = serde_json::to_writer(&mut counter, value);
++    if counter.exceeded {
++        return Err(AttackCatalogueError::Limit { resource, limit });
++    }
++    result?;
++    Ok(counter.bytes)
++}
++struct Hasher(Sha256);
++impl Write for Hasher {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        self.0.update(bytes);
++        Ok(bytes.len())
++    }
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++/// Immutable, content-addressed details and cached technique associations.
++/// Limits cover admitted serialized content, not upstream store materialization,
++/// already decoded input, allocator overhead or total process RSS.
++#[derive(Debug)]
++pub struct AttackCatalogue {
++    id: String,
++    document: Value,
++    contexts: BTreeMap<String, (Value, usize)>,
++}
++impl AttackCatalogue {
++    /// Read one store snapshot at preparation. No store handle is retained.
++    pub fn from_store(store: &dyn StixStore) -> Result<Self, AttackCatalogueError> {
++        let page = store.query(&StixQuery::new().max_results(MAX_OBJECTS + 1))?;
++        if page.next_cursor.is_some() || page.objects.len() > MAX_OBJECTS {
++            return Err(AttackCatalogueError::Limit {
++                resource: "source objects",
++                limit: MAX_OBJECTS,
++            });
++        }
++        let objects = page
++            .objects
++            .into_iter()
++            .map(serde_json::to_value)
++            .collect::<Result<Vec<_>, _>>()?;
++        Self::from_objects(objects)
++    }
++
++    /// Prepare active exact MITRE associations from a frozen source inventory.
++    /// Input ownership is transferred; this does not bound a caller's decoding.
++    pub fn from_objects(input: Vec<Value>) -> Result<Self, AttackCatalogueError> {
++        if input.len() > MAX_OBJECTS {
++            return Err(AttackCatalogueError::Limit {
++                resource: "source objects",
++                limit: MAX_OBJECTS,
++            });
++        }
++        let mut bytes = 0;
++        let mut objects = BTreeMap::new();
++        let mut inactive = BTreeMap::new();
++        let mut seen = BTreeSet::new();
++        let mut external_ids = BTreeSet::new();
++        for mut object in input {
++            bytes += size(&object, MAX_BYTES - bytes, "source bytes")?;
++            let kind = text(&object, "type")?;
++            if ![TECHNIQUE, STRATEGY, ANALYTIC, COMPONENT].contains(&kind)
++                && !(kind == "relationship"
++                    && object.get("relationship_type").and_then(Value::as_str) == Some("detects"))
++            {
++                continue;
++            }
++            let id = text(&object, "id")?.to_owned();
++            StixId::parse(&id).map_err(|source| AttackCatalogueError::Identifier {
++                object_id: id.clone(),
++                source,
++            })?;
++            if !id.starts_with(&format!("{kind}--")) {
++                return Err(malformed(&object, "id"));
++            }
++            if !seen.insert(id.clone()) {
++                return Err(AttackCatalogueError::DuplicateId { object_id: id });
++            }
++            if !active(&object)? {
++                inactive.insert(id, kind.to_owned());
++                continue;
++            }
++            let modified = text(&object, "modified")?;
++            if modified.len() > 64 {
++                return Err(malformed(&object, "modified"));
++            }
++            StixTimestamp::parse(modified).map_err(|source| AttackCatalogueError::Version {
++                object_id: id.clone(),
++                source,
++            })?;
++            if kind != "relationship" {
++                let Some(external_id) = external(&object)? else {
++                    if kind == TECHNIQUE {
++                        continue;
++                    }
++                    return Err(malformed(&object, "external_references"));
++                };
++                let valid = if kind == TECHNIQUE {
++                    technique_id(external_id)
++                } else {
++                    let prefix = match kind {
++                        STRATEGY => "DET",
++                        ANALYTIC => "AN",
++                        _ => "DC",
++                    };
++                    external_id.strip_prefix(prefix).is_some_and(|digits| {
++                        digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit())
++                    })
++                };
++                if !valid {
++                    return Err(malformed(&object, "external_references"));
++                }
++                if !external_ids.insert(external_id.to_owned()) {
++                    return Err(AttackCatalogueError::AmbiguousExternalId {
++                        external_id: external_id.to_owned(),
++                    });
++                }
++                text(&object, "name")?;
++            }
++            object.sort_all_objects();
++            objects.insert(id, object);
++        }
++        let mut analytics = BTreeMap::new();
++        let mut retained_bytes = 0;
++        for (id, object) in &objects {
++            if object.get("type").and_then(Value::as_str) != Some(ANALYTIC) {
++                continue;
++            }
++            text(object, "description")?;
++            for platform in array(object, "x_mitre_platforms")? {
++                if platform.as_str().is_none_or(str::is_empty) {
++                    return Err(malformed(object, "x_mitre_platforms"));
++                }
++            }
++            for source in optional_array(object, "x_mitre_log_source_references")? {
++                let component = text(source, "x_mitre_data_component_ref")?;
++                required(&objects, object, component, COMPONENT)?;
++                text(source, "name")?;
++                text(source, "channel")?;
++            }
++            for element in optional_array(object, "x_mitre_mutable_elements")? {
++                text(element, "field")?;
++                text(element, "description")?;
++            }
++            let compact = reference(object)?;
++            let length = size(&compact, MAX_CONTEXT_BYTES, "analytic reference bytes")?;
++            retained_bytes += length;
++            analytics.insert(id.clone(), (compact, length));
++        }
++        let mut strategies = BTreeMap::new();
++        for (id, object) in &objects {
++            if object.get("type").and_then(Value::as_str) != Some(STRATEGY) {
++                continue;
++            }
++            let mut refs = BTreeMap::new();
++            let mut budget = 512;
++            for value in array(object, "x_mitre_analytic_refs")? {
++                let target = value
++                    .as_str()
++                    .ok_or_else(|| malformed(object, "x_mitre_analytic_refs"))?;
++                required(&objects, object, target, ANALYTIC)?;
++                let (analytic, length) = analytics
++                    .get(target)
++                    .ok_or_else(|| malformed(object, "x_mitre_analytic_refs"))?;
++                if refs.insert(target, analytic).is_none() {
++                    budget += length + 1;
++                }
++                if budget > MAX_CONTEXT_BYTES {
++                    return Err(AttackCatalogueError::Limit {
++                        resource: "strategy context bytes",
++                        limit: MAX_CONTEXT_BYTES,
++                    });
++                }
++            }
++            retained_bytes += budget;
++            if retained_bytes > MAX_BYTES {
++                return Err(AttackCatalogueError::Limit {
++                    resource: "cached context bytes",
++                    limit: MAX_BYTES,
++                });
++            }
++            let mut compact = reference(object)?;
++            compact["analytics"] = Value::Array(refs.into_values().cloned().collect());
++            strategies.insert(id.clone(), (compact, budget));
++        }
++        let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
++        let mut excluded_edges = Vec::new();
++        for (id, object) in &objects {
++            if object.get("type").and_then(Value::as_str) != Some("relationship") {
++                continue;
++            }
++            let source = text(object, "source_ref")?;
++            let target = text(object, "target_ref")?;
++            if !source.starts_with("x-mitre-detection-strategy--")
++                || !target.starts_with("attack-pattern--")
++            {
++                return Err(malformed(object, "source_ref/target_ref"));
++            }
++            if inactive.get(source).is_some_and(|kind| kind == STRATEGY)
++                || inactive.get(target).is_some_and(|kind| kind == TECHNIQUE)
++            {
++                excluded_edges.push(id.clone());
++                continue;
++            }
++            required(&objects, object, source, STRATEGY)?;
++            required(&objects, object, target, TECHNIQUE)?;
++            edges
++                .entry(target.to_owned())
++                .or_default()
++                .insert(source.to_owned());
++        }
++        for id in excluded_edges {
++            objects.remove(&id);
++        }
++        let mut contexts = BTreeMap::new();
++        for (id, object) in &objects {
++            if object.get("type").and_then(Value::as_str) != Some(TECHNIQUE) {
++                continue;
++            }
++            let mut context = reference(object)?;
++            let mut budget = 512;
++            for strategy in edges.get(id).into_iter().flatten() {
++                let (_, length) = strategies
++                    .get(strategy)
++                    .ok_or_else(|| malformed(object, "detects"))?;
++                budget += length + 1;
++                if budget > MAX_CONTEXT_BYTES {
++                    return Err(AttackCatalogueError::Limit {
++                        resource: "technique context bytes",
++                        limit: MAX_CONTEXT_BYTES,
++                    });
++                }
++            }
++            retained_bytes += budget;
++            if retained_bytes > MAX_BYTES {
++                return Err(AttackCatalogueError::Limit {
++                    resource: "cached context bytes",
++                    limit: MAX_BYTES,
++                });
++            }
++            let related = edges
++                .get(id)
++                .into_iter()
++                .flatten()
++                .map(|strategy| {
++                    strategies
++                        .get(strategy)
++                        .map(|(value, _)| value.clone())
++                        .ok_or_else(|| malformed(object, "detects"))
++                })
++                .collect::<Result<Vec<_>, _>>()?;
++            context["strategies"] = Value::Array(related);
++            let length = size(&context, MAX_CONTEXT_BYTES, "technique context bytes")?;
++            let external_id = text(&context, "external_id")?.to_owned();
++            contexts.insert(external_id, (context, length));
++        }
++        if contexts.is_empty() {
++            return Err(AttackCatalogueError::Empty);
++        }
++        let mut document = json!({"schema":"rsigma.attack-catalogue/1","policy":"active-exact-mitre-attack/1",
++                                  "objects":objects.into_values().collect::<Vec<_>>()});
++        document.sort_all_objects();
++        size(&document, MAX_BYTES, "catalogue bytes")?;
++        let mut hasher = Hasher(Sha256::new());
++        serde_json::to_writer(&mut hasher, &document)?;
++        let id = format!("sha256:{}", hex::encode(hasher.0.finalize()));
++        Ok(Self {
++            id,
++            document,
++            contexts,
++        })
++    }
++    /// Identity of this prepared catalogue, not the original bundle byte hash.
++    pub fn id(&self) -> &str {
++        &self.id
++    }
++    /// Detailed versioned document for separate retention/inspection.
++    pub fn document(&self) -> &Value {
++        &self.document
++    }
++    /// Resolve every distinct valid lowercase Sigma technique tag from the cache.
++    pub fn resolve(&self, tags: &[String]) -> Result<Value, AttackCatalogueError> {
++        if tags.len() > 128 {
++            return Err(AttackCatalogueError::Limit {
++                resource: "input tags",
++                limit: 128,
++            });
++        }
++        let techniques: BTreeSet<String> = tags
++            .iter()
++            .filter_map(|tag| {
++                let suffix = tag.strip_prefix("attack.t")?;
++                if suffix.len() != 4 && suffix.len() != 8 {
++                    return None;
++                }
++                let id = format!("T{suffix}");
++                technique_id(&id).then_some(id)
++            })
++            .collect();
++        if techniques.len() > 32 {
++            return Err(AttackCatalogueError::Limit {
++                resource: "technique tags",
++                limit: 32,
++            });
++        }
++        let mut budget = 512; // envelope, catalogue hash, separators and empty lists
++        for technique in &techniques {
++            budget += self
++                .contexts
++                .get(technique)
++                .map_or(technique.len() + 3, |(_, bytes)| bytes + 1);
++            if budget > MAX_CONTEXT_BYTES {
++                return Err(AttackCatalogueError::Limit {
++                    resource: "alert context bytes",
++                    limit: MAX_CONTEXT_BYTES,
++                });
++            }
++        }
++        let mut known = Vec::new();
++        let mut unknown = Vec::new();
++        for technique in techniques {
++            match self.contexts.get(&technique) {
++                Some((context, _)) => known.push(context.clone()),
++                None => unknown.push(technique),
++            }
++        }
++        Ok(
++            json!({"schema":"rsigma.attack-context/1","basis":"rule_technique_tags","catalogue_id":self.id,
++                  "techniques":known,"unresolved_techniques":unknown}),
++        )
++    }
++}
++
++/// Optional enrichment using a shared immutable prepared catalogue.
++pub struct AttackDetectionEnricher {
++    pub(crate) id: String,
++    pub(crate) kind: EnricherKind,
++    pub(crate) inject_field: String,
++    pub(crate) timeout: Duration,
++    pub(crate) on_error: OnError,
++    pub(crate) scope: Scope,
++    pub(crate) catalogue: Arc<AttackCatalogue>,
++}
++#[async_trait]
++impl Enricher for AttackDetectionEnricher {
++    fn id(&self) -> &str {
++        &self.id
++    }
++    fn kind(&self) -> EnricherKind {
++        self.kind
++    }
++    fn inject_field(&self) -> &str {
++        &self.inject_field
++    }
++    fn timeout(&self) -> Duration {
++        self.timeout
++    }
++    fn on_error(&self) -> OnError {
++        self.on_error
++    }
++    fn scope(&self) -> &Scope {
++        &self.scope
++    }
++    async fn enrich(&self, result: &mut EvaluationResult) -> Result<(), EnrichError> {
++        let value = self
++            .catalogue
++            .resolve(&result.header.tags)
++            .map_err(|source| EnrichError {
++                enricher_id: self.id.clone(),
++                kind: EnrichErrorKind::AttackCatalogue(Arc::new(source)),
++            })?;
++        inject_enrichment(result, &self.inject_field, value);
++        Ok(())
++    }
++}
+diff --git a/crates/rsigma-runtime/src/enrichment/config.rs b/crates/rsigma-runtime/src/enrichment/config.rs
+index 7c6f3d2d3b8fb875f844e365fcf2e0ee91a6c7e7..c2a7567523d93651d4c30c429fb01ae0f6adaba9 100644
+--- a/crates/rsigma-runtime/src/enrichment/config.rs
++++ b/crates/rsigma-runtime/src/enrichment/config.rs
+@@ -278,6 +278,9 @@ pub struct ScopeConfig {
+ /// Errors produced while loading or validating an enrichers config.
+ #[derive(Debug)]
+ pub enum EnrichersConfigError {
++    /// A prepared ATT&CK catalogue could not be built.
++    #[cfg(feature = "stix-enrich")]
++    AttackCatalogue(super::attack::AttackCatalogueError),
+     /// File could not be read.
+     Io(std::io::Error, std::path::PathBuf),
+     /// YAML failed to deserialize.
+@@ -317,6 +320,10 @@ pub enum EnrichersConfigError {
+ impl std::fmt::Display for EnrichersConfigError {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
++            #[cfg(feature = "stix-enrich")]
++            EnrichersConfigError::AttackCatalogue(error) => {
++                write!(f, "cannot prepare ATT&CK catalogue: {error}")
++            }
+             EnrichersConfigError::Io(e, p) => {
+                 write!(f, "failed to read enrichers config '{}': {e}", p.display())
+             }
+@@ -328,7 +335,7 @@ impl std::fmt::Display for EnrichersConfigError {
+                 f,
+                 "enricher '{enricher_id}': unknown type '{type_name}' (built-ins: template, lookup, http, command{STIX_BUILTIN}{MMDB_BUILTIN}{DNS_BUILTIN}; bespoke types must register_builtin() before daemon start)",
+                 STIX_BUILTIN = if cfg!(feature = "stix-enrich") {
+-                    ", stix"
++                    ", stix, attack_detection"
+                 } else {
+                     ""
+                 },
+@@ -376,7 +383,18 @@ impl std::fmt::Display for EnrichersConfigError {
+     }
+ }
+ 
+-impl std::error::Error for EnrichersConfigError {}
++impl std::error::Error for EnrichersConfigError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            #[cfg(feature = "stix-enrich")]
++            Self::AttackCatalogue(error) => Some(error),
++            Self::Io(error, _) => Some(error),
++            Self::Yaml(error) => Some(error),
++            Self::Template(error) => Some(error),
++            _ => None,
++        }
++    }
++}
+ 
+ /// Read and deserialize an enrichers config file.
+ pub fn load_enrichers_file(path: &Path) -> Result<EnrichersFile, EnrichersConfigError> {
+@@ -421,6 +439,8 @@ pub fn build_enrichers_full(
+             message,
+         })?;
+     let mut ctx = BuildContext {
++        #[cfg(feature = "stix-enrich")]
++        attack_catalogue: None,
+         http_client,
+         resources: &resources,
+         metrics: metrics.clone(),
+@@ -440,6 +460,8 @@ pub fn build_enrichers_full(
+ /// State shared by every [`build_one`] call in one
+ /// [`build_enrichers_full`] invocation.
+ struct BuildContext<'a> {
++    #[cfg(feature = "stix-enrich")]
++    attack_catalogue: Option<std::sync::Arc<super::attack::AttackCatalogue>>,
+     http_client: HttpEnricherClient,
+     resources: &'a EnricherResources,
+     metrics: std::sync::Arc<dyn MetricsHook>,
+@@ -587,6 +609,34 @@ fn build_one(
+             )))
+         }
+         #[cfg(feature = "stix-enrich")]
++        "attack_detection" => {
++            let catalogue = match &ctx.attack_catalogue {
++                Some(catalogue) => catalogue.clone(),
++                None => {
++                    let store = ctx.resources.stix_store.as_ref().ok_or_else(||
++                        EnrichersConfigError::MissingField {
++                            enricher_id: cfg.id.clone(), type_name: cfg.type_name.clone(),
++                            field: "<stix_store: pass --stix-store with a retained ATT&CK reference>",
++                        })?;
++                    let catalogue = std::sync::Arc::new(
++                        super::attack::AttackCatalogue::from_store(store.as_ref())
++                            .map_err(EnrichersConfigError::AttackCatalogue)?,
++                    );
++                    ctx.attack_catalogue = Some(catalogue.clone());
++                    catalogue
++                }
++            };
++            Ok(Box::new(super::attack::AttackDetectionEnricher {
++                id: cfg.id,
++                kind,
++                inject_field: cfg.inject_field,
++                timeout,
++                on_error,
++                scope,
++                catalogue,
++            }))
++        }
++        #[cfg(feature = "stix-enrich")]
+         "stix" => {
+             let store =
+                 ctx.resources
+@@ -628,7 +678,7 @@ fn build_one(
+             )))
+         }
+         #[cfg(not(feature = "stix-enrich"))]
+-        "stix" => Err(EnrichersConfigError::BespokeFactory {
++        "stix" | "attack_detection" => Err(EnrichersConfigError::BespokeFactory {
+             enricher_id: cfg.id.clone(),
+             message: "stix enricher requires the stix-enrich feature".into(),
+         }),
+diff --git a/crates/rsigma-runtime/src/enrichment/mod.rs b/crates/rsigma-runtime/src/enrichment/mod.rs
+index 4d88fdf6cb38fdc1a5d19ad433124f7e0db09438..a4b78e641d78448440ca891241e6d6998a0a9bc1 100644
+--- a/crates/rsigma-runtime/src/enrichment/mod.rs
++++ b/crates/rsigma-runtime/src/enrichment/mod.rs
+@@ -47,6 +47,8 @@ use tokio::sync::Semaphore;
+ 
+ use crate::metrics::{MetricsHook, NoopMetrics};
+ 
++#[cfg(feature = "stix-enrich")]
++pub mod attack;
+ mod command;
+ pub mod config;
+ #[cfg(feature = "dns-enrich")]
+@@ -151,11 +153,22 @@ impl std::fmt::Display for EnrichError {
+     }
+ }
+ 
+-impl std::error::Error for EnrichError {}
++impl std::error::Error for EnrichError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        #[cfg(feature = "stix-enrich")]
++        if let EnrichErrorKind::AttackCatalogue(error) = &self.kind {
++            return Some(error.as_ref());
++        }
++        None
++    }
++}
+ 
+ /// Categorized enrichment failure.
+ #[derive(Debug, Clone)]
+ pub enum EnrichErrorKind {
++    /// Prepared ATT&CK resolution failed with its typed cause retained.
++    #[cfg(feature = "stix-enrich")]
++    AttackCatalogue(Arc<attack::AttackCatalogueError>),
+     /// The per-enricher timeout elapsed before [`Enricher::enrich`] returned.
+     Timeout,
+     /// External fetch failed (HTTP non-2xx, connection refused, command exit
+@@ -174,6 +187,8 @@ pub enum EnrichErrorKind {
+ impl std::fmt::Display for EnrichErrorKind {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match self {
++            #[cfg(feature = "stix-enrich")]
++            EnrichErrorKind::AttackCatalogue(error) => write!(f, "ATT&CK context failed: {error}"),
+             EnrichErrorKind::Timeout => write!(f, "timeout"),
+             EnrichErrorKind::Fetch(m) => write!(f, "fetch failed: {m}"),
+             EnrichErrorKind::Parse(m) => write!(f, "parse failed: {m}"),
+diff --git a/crates/rsigma-runtime/src/enrichment/stix.rs b/crates/rsigma-runtime/src/enrichment/stix.rs
+index 2f2d47becd0186e3bd3268ccbcd186de0014f95d..09c04c8087a27441892c007733aaf690c11a5b89 100644
+--- a/crates/rsigma-runtime/src/enrichment/stix.rs
++++ b/crates/rsigma-runtime/src/enrichment/stix.rs
+@@ -27,8 +27,8 @@ pub struct StixEnricherQuery {
+     pub stix_id: Option<String>,
+     /// Template-expanded substring passed to [`StixQuery::text_search`].
+     pub text_search: Option<String>,
+-    /// When true, derive `text_search` from the first `attack.t*` technique tag
+-    /// on the firing rule (`attack.t1059.001` → `1059.001`).
++    /// When true, match the exact `mitre-attack` external reference from the first
++    /// `attack.t*` technique tag (`attack.t1059.001` → `T1059.001`).
+     pub attack_technique: bool,
+     /// Optional STIX type filter (for example `indicator`, `attack-pattern`).
+     pub type_filter: Vec<StixObjectKind>,
+@@ -122,13 +122,22 @@ impl StixEnricher {
+                 .max_results(self.query.max_results));
+         }
+ 
+-        let text_search = if self.query.attack_technique {
+-            Self::attack_technique_search_term(&result.header.tags).ok_or_else(|| EnrichError {
+-                enricher_id: self.id.clone(),
+-                kind: EnrichErrorKind::Fetch(
+-                    "attack_technique: no attack.t* technique tag on rule".into(),
+-                ),
+-            })?
++        let mut query = if self.query.attack_technique {
++            let term =
++                Self::attack_technique_search_term(&result.header.tags).ok_or_else(|| {
++                    EnrichError {
++                        enricher_id: self.id.clone(),
++                        kind: EnrichErrorKind::Fetch(
++                            "attack_technique: no attack.t* technique tag on rule".into(),
++                        ),
++                    }
++                })?;
++            let external_id = format!("T{term}");
++            // Keep the existing text index as a candidate prefilter; the exact
++            // reference predicate below determines identity before pagination.
++            StixQuery::new()
++                .text_search(&external_id)
++                .external_reference("mitre-attack", external_id)
+         } else {
+             let template = self.query.text_search.as_ref().ok_or_else(|| EnrichError {
+                 enricher_id: self.id.clone(),
+@@ -143,12 +152,9 @@ impl StixEnricher {
+                     kind: EnrichErrorKind::Fetch("text_search template rendered empty".into()),
+                 });
+             }
+-            rendered
+-        };
+-
+-        let mut query = StixQuery::new()
+-            .text_search(text_search)
+-            .max_results(self.query.max_results);
++            StixQuery::new().text_search(rendered)
++        }
++        .max_results(self.query.max_results);
+         if !self.query.type_filter.is_empty() {
+             query = query.type_filter(self.query.type_filter.clone());
+         }
+diff --git a/crates/rsigma-runtime/src/input/mod.rs b/crates/rsigma-runtime/src/input/mod.rs
+index fada3a4784e07ea40dda5a441ec58036c2ed480e..1e538733fe21c8afc6b70a69460b4b6cd4007da9 100644
+--- a/crates/rsigma-runtime/src/input/mod.rs
++++ b/crates/rsigma-runtime/src/input/mod.rs
+@@ -20,7 +20,9 @@ pub mod evtx;
+ mod json;
+ #[cfg(feature = "logfmt")]
+ mod logfmt;
++mod parsed;
+ mod plain;
++pub use parsed::{ParsedInput, parse_line_with_identity};
+ mod syslog;
+ 
+ #[cfg(feature = "cef")]
+@@ -52,13 +54,39 @@ pub enum InputFormat {
+     Cef,
+ }
+ 
++impl InputFormat {
++    /// Complete versioned parsing semantics for retained-state compatibility.
++    pub fn snapshot_identity(&self) -> rsigma_eval::ParserIdentity {
++        use rsigma_eval::ParserIdentity;
++        match self {
++            Self::Auto(config) => ParserIdentity::AutoV1 {
++                default_tz_offset_secs: config.default_tz_offset_secs,
++                strip_bom: config.strip_bom,
++            },
++            Self::Json => ParserIdentity::JsonV1,
++            Self::Syslog(config) => ParserIdentity::SyslogV1 {
++                default_tz_offset_secs: config.default_tz_offset_secs,
++                strip_bom: config.strip_bom,
++            },
++            Self::Plain => ParserIdentity::PlainV1,
++            #[cfg(feature = "logfmt")]
++            Self::Logfmt => ParserIdentity::LogfmtV1,
++            #[cfg(feature = "cef")]
++            Self::Cef => ParserIdentity::CefV1,
++        }
++    }
++}
++
+ impl Default for InputFormat {
+     fn default() -> Self {
+         InputFormat::Auto(SyslogConfig::default())
+     }
+ }
+ 
+-/// A decoded event ready for Sigma rule evaluation.
++/// A decoded event ready for Sigma rule evaluation. Its variant alone does not
++/// identify parser/filter semantics, so its input provenance is opaque. Use
++/// parse_line_with_identity for standalone stateful ingestion, or retain the
++/// actual context with rsigma_eval::InputEvent after custom processing.
+ ///
+ /// Static dispatch enum — avoids `Box<dyn Event>` on the hot path while
+ /// supporting all input formats through a single type.
+@@ -70,6 +98,34 @@ pub enum EventInputDecoded {
+ }
+ 
+ impl Event for EventInputDecoded {
++    fn snapshot_fields(&self) -> Option<rsigma_eval::FieldSnapshot> {
++        match self {
++            Self::Json(e) => e.snapshot_fields(),
++            Self::Kv(e) => e.snapshot_fields(),
++            Self::Plain(e) => e.snapshot_fields(),
++        }
++    }
++    // The variant does not identify Auto versus Json, syslog options, or filters.
++    // Stateful raw processors retain the actual context in InputEvent instead.
++    fn input_snapshot_identity(&self) -> Option<&rsigma_eval::InputIdentity> {
++        None
++    }
++
++    fn snapshot_identity(&self) -> Option<rsigma_eval::event::EventIdentity> {
++        match self {
++            Self::Json(e) => e.snapshot_identity(),
++            Self::Kv(e) => e.snapshot_identity(),
++            Self::Plain(e) => e.snapshot_identity(),
++        }
++    }
++
++    fn matches_snapshot_identity(&self, identity: &rsigma_eval::event::EventIdentity) -> bool {
++        match self {
++            Self::Json(e) => e.matches_snapshot_identity(identity),
++            Self::Kv(e) => e.matches_snapshot_identity(identity),
++            Self::Plain(e) => e.matches_snapshot_identity(identity),
++        }
++    }
+     fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
+         match self {
+             EventInputDecoded::Json(e) => e.get_field(path),
+@@ -113,6 +169,9 @@ impl Event for EventInputDecoded {
+ 
+ /// Parse a raw log line using the specified format.
+ ///
++/// This returns an unbound decoded value. For direct stateful ingestion, prefer
++/// parse_line_with_identity; raw LogProcessor methods retain context themselves.
++///
+ /// Returns `None` if:
+ /// - the line is empty or whitespace-only,
+ /// - `InputFormat::Json` and the line is not valid JSON, or
+diff --git a/crates/rsigma-runtime/src/input/parsed.rs b/crates/rsigma-runtime/src/input/parsed.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..749cdf80e68dfab9ba0ee22bc6f579d04164d3cb
+--- /dev/null
++++ b/crates/rsigma-runtime/src/input/parsed.rs
+@@ -0,0 +1,68 @@
++//! Owned input carrying the semantics of the standalone decoder.
++use super::{EventInputDecoded, InputFormat, parse_line};
++use rsigma_eval::{Event, EventIdentity, EventValue, FilterIdentity, InputIdentity};
++use std::borrow::Cow;
++
++/// An owned decoded event retaining its complete parser/no-filter contract.
++/// Configure a matching input snapshot policy before stateful processing.
++#[derive(Debug)]
++pub struct ParsedInput {
++    event: EventInputDecoded,
++    identity: InputIdentity,
++}
++impl ParsedInput {
++    pub fn identity(&self) -> &InputIdentity {
++        &self.identity
++    }
++}
++
++/// Parse a line while retaining the input contract for direct engine consumers.
++/// Returns None under the same conditions as parse_line. Custom post-parse
++/// transformations must retain their own complete parser/filter contract.
++pub fn parse_line_with_identity(line: &str, format: &InputFormat) -> Option<ParsedInput> {
++    Some(ParsedInput {
++        event: parse_line(line, format)?,
++        identity: InputIdentity::Parsed {
++            parser: format.snapshot_identity(),
++            filter: FilterIdentity::None,
++        },
++    })
++}
++impl Event for ParsedInput {
++    fn snapshot_fields(&self) -> Option<rsigma_eval::FieldSnapshot> {
++        self.event.snapshot_fields()
++    }
++    fn input_snapshot_identity(&self) -> Option<&InputIdentity> {
++        Some(&self.identity)
++    }
++    fn snapshot_identity(&self) -> Option<EventIdentity> {
++        self.event.snapshot_identity()
++    }
++    fn matches_snapshot_identity(&self, identity: &EventIdentity) -> bool {
++        self.event.matches_snapshot_identity(identity)
++    }
++    fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
++        self.event.get_field(path)
++    }
++    fn any_string_value(&self, pred: &dyn Fn(&str) -> bool) -> bool {
++        self.event.any_string_value(pred)
++    }
++    fn all_string_values(&self) -> Vec<Cow<'_, str>> {
++        self.event.all_string_values()
++    }
++    fn visit_string_values(&self, visit: &mut dyn FnMut(&str)) {
++        self.event.visit_string_values(visit);
++    }
++    fn to_json(&self) -> serde_json::Value {
++        self.event.to_json()
++    }
++    fn field_keys(&self) -> Vec<Cow<'_, str>> {
++        self.event.field_keys()
++    }
++    fn top_level_keys(&self) -> Option<Vec<Cow<'_, str>>> {
++        self.event.top_level_keys()
++    }
++    fn visit_top_level_keys(&self, visit: &mut dyn FnMut(&str)) -> bool {
++        self.event.visit_top_level_keys(visit)
++    }
++}
+diff --git a/crates/rsigma-runtime/src/lib.rs b/crates/rsigma-runtime/src/lib.rs
+index f9279ea4b19c5e95bdf6ea29d1c2d8aea93ef2ae..46af298c0c0755bd8c2af9535c1dddd79aed1530 100644
+--- a/crates/rsigma-runtime/src/lib.rs
++++ b/crates/rsigma-runtime/src/lib.rs
+@@ -108,7 +108,9 @@ pub use enrichment::{MmdbDatabase, MmdbEnricher, MmdbFields, MmdbLookupError};
+ #[cfg(feature = "stix-enrich")]
+ pub use enrichment::{StixEnricher, StixEnricherQuery};
+ pub use error::RuntimeError;
+-pub use input::{EventInputDecoded, InputFormat, parse_line};
++pub use input::{
++    EventInputDecoded, InputFormat, ParsedInput, parse_line, parse_line_with_identity,
++};
+ pub use io::webhook::{
+     BuiltWebhook, WebhookConfig, WebhookConfigError, WebhookKind, WebhookSink, WebhooksFile,
+     build_webhooks, load_webhooks_file,
+diff --git a/crates/rsigma-runtime/src/processor.rs b/crates/rsigma-runtime/src/processor.rs
+index 23b819a91111252dbe647fe1e7f19300275b6e5f..8ae65fc68e49d6f5e56e7c9f3b3ee31ac5537a42 100644
+--- a/crates/rsigma-runtime/src/processor.rs
++++ b/crates/rsigma-runtime/src/processor.rs
+@@ -156,11 +156,33 @@ impl LogProcessor {
+     /// 4. Merges per-payload results back into per-line results.
+     /// 5. Updates metrics (events processed, latency, match counts).
+     ///
+-    /// Returns one `ProcessResult` per input line.
++    /// Returns one `ProcessResult` per input line. The closure is opaque for
++    /// persistence; use `process_batch_lines_with_filter_identity` for restorable
++    /// state and declare its input policy before processing.
+     pub fn process_batch_lines(
+         &self,
+         batch: &[String],
+         event_filter: &EventFilter,
++    ) -> Vec<ProcessResult> {
++        self.process_json_batch(batch, event_filter, None)
++    }
++
++    /// Process JSON lines with a caller-declared complete filter contract.
++    /// Configure the matching input policy before accumulating restorable state.
++    pub fn process_batch_lines_with_filter_identity(
++        &self,
++        batch: &[String],
++        event_filter: &EventFilter,
++        identity: &rsigma_eval::FilterIdentity,
++    ) -> Vec<ProcessResult> {
++        self.process_json_batch(batch, event_filter, Some(identity))
++    }
++
++    fn process_json_batch(
++        &self,
++        batch: &[String],
++        event_filter: &EventFilter,
++        identity: Option<&rsigma_eval::FilterIdentity>,
+     ) -> Vec<ProcessResult> {
+         let _order_guard = self.processing_order.lock();
+         let engine_guard = self.engine.load();
+@@ -197,7 +219,15 @@ impl LogProcessor {
+ 
+         // Phase 2: Batch evaluation — parallel detection + sequential correlation
+         let events: Vec<JsonEvent> = flat.iter().map(|(_, v)| JsonEvent::borrow(v)).collect();
+-        let event_refs: Vec<&JsonEvent> = events.iter().collect();
++        let input_identity = identity.map(|filter| rsigma_eval::InputIdentity::Parsed {
++            parser: rsigma_eval::ParserIdentity::JsonV1,
++            filter: filter.clone(),
++        });
++        let inputs: Vec<_> = events
++            .iter()
++            .map(|event| rsigma_eval::InputEvent::new(event, input_identity.as_ref()))
++            .collect();
++        let event_refs: Vec<_> = inputs.iter().collect();
+ 
+         let start = Instant::now();
+         let batch_results = engine.process_batch(&event_refs);
+@@ -270,6 +300,20 @@ impl LogProcessor {
+         batch: &[String],
+         format: &InputFormat,
+         event_filter: Option<&EventFilter>,
++    ) -> BatchProcessOutcome {
++        self.process_batch_with_filter_identity_detailed(batch, format, event_filter, None)
++    }
++
++    /// Process a batch while retaining the actual parser and optional filter
++    /// contract. A supplied closure without an identity remains opaque. With no
++    /// closure, the actual filter identity is None regardless of the argument.
++    /// Custom callers are responsible for a complete, truthful filter contract.
++    pub fn process_batch_with_filter_identity_detailed(
++        &self,
++        batch: &[String],
++        format: &InputFormat,
++        event_filter: Option<&EventFilter>,
++        filter_identity: Option<&rsigma_eval::FilterIdentity>,
+     ) -> BatchProcessOutcome {
+         let mut engine_guard = self.engine.load();
+         let mut concurrent = engine_guard.read().allows_concurrent_detection();
+@@ -401,7 +445,22 @@ impl LogProcessor {
+ 
+         // Batch evaluation: shared read for detection-only; exclusive write
+         // when correlation state must advance in batch order.
+-        let event_refs: Vec<&EventInputDecoded> = decoded_events.iter().map(|(_, e)| e).collect();
++        let input_identity = match (event_filter, filter_identity) {
++            (None, _) => Some(rsigma_eval::InputIdentity::Parsed {
++                parser: format.snapshot_identity(),
++                filter: rsigma_eval::FilterIdentity::None,
++            }),
++            (Some(_), Some(filter)) => Some(rsigma_eval::InputIdentity::Parsed {
++                parser: format.snapshot_identity(),
++                filter: filter.clone(),
++            }),
++            (Some(_), None) => None,
++        };
++        let inputs: Vec<_> = decoded_events
++            .iter()
++            .map(|(_, event)| rsigma_eval::InputEvent::new(event, input_identity.as_ref()))
++            .collect();
++        let event_refs: Vec<_> = inputs.iter().collect();
+ 
+         let start = Instant::now();
+         let (batch_results, state_entries) = if concurrent {
+@@ -478,9 +537,8 @@ impl LogProcessor {
+     ///
+     /// If pipeline or rule loading fails, the old engine remains active.
+     pub fn reload_rules(&self) -> Result<crate::engine::EngineStats, String> {
+-        let (new_engine, stats) = self.prepare_reload()?;
+-        self.commit_reload(new_engine);
+-        Ok(stats)
++        let (new_engine, _) = self.prepare_reload()?;
++        Ok(self.commit_reload(new_engine))
+     }
+ 
+     /// Build and load the replacement engine without holding the batch-order
+@@ -509,6 +567,9 @@ impl LogProcessor {
+         let match_detail = old.match_detail();
+         let routing = old.routing();
+         let logsource_extractor = old.logsource_extractor();
++        let event_snapshot_policy = old.event_snapshot_policy().clone();
++        let source_identity = old.source_identity().cloned();
++        let input_snapshot_policy = old.input_snapshot_policy().clone();
+         #[cfg(feature = "daachorse-index")]
+         let cross_rule_ac = old.cross_rule_ac();
+         drop(old);
+@@ -534,6 +595,9 @@ impl LogProcessor {
+         new_engine.set_routing(routing);
+         // Carry the logsource extractor so pruning survives hot-reload.
+         new_engine.set_logsource_extractor(logsource_extractor);
++        new_engine.set_event_snapshot_policy(event_snapshot_policy);
++        new_engine.set_source_identity(source_identity);
++        new_engine.set_input_snapshot_policy(input_snapshot_policy);
+         let stats = new_engine.load_rules()?;
+         Ok((new_engine, stats))
+     }
+@@ -541,17 +605,13 @@ impl LogProcessor {
+     /// Move the live engine's correlation state into `new_engine` and swap it
+     /// in, all under the batch-order lock so no batch advances the old
+     /// windows between the export and the swap.
+-    fn commit_reload(&self, mut new_engine: RuntimeEngine) {
++    fn commit_reload(&self, mut new_engine: RuntimeEngine) -> crate::engine::EngineStats {
+         let _order_guard = self.processing_order.lock();
+-        let live_state = self.engine.load().read().export_state();
+-        if let Some(state) = live_state
+-            && !new_engine.import_state(&state)
+-        {
+-            tracing::warn!(
+-                "Incompatible correlation snapshot version during reload, starting fresh"
+-            );
+-        }
++        let live_state = self.engine.load().read().export_state_for_migration();
++        new_engine.migrate_for_reload(live_state);
++        let stats = new_engine.stats();
+         self.swap_engine(new_engine);
++        stats
+     }
+ 
+     /// Return the rules path from the current engine.
+@@ -575,11 +635,21 @@ impl LogProcessor {
+     }
+ 
+     /// Import correlation state into the current engine.
++    /// Use [`Self::try_import_state`] to retain the typed refusal reason.
+     pub fn import_state(&self, snapshot: &rsigma_eval::CorrelationSnapshot) -> bool {
++        self.try_import_state(snapshot).is_ok()
++    }
++
++    /// Validate and replace state while holding the processing-order lock.
++    /// A refusal retains its typed cause and leaves the current engine unchanged.
++    pub fn try_import_state(
++        &self,
++        snapshot: &rsigma_eval::CorrelationSnapshot,
++    ) -> Result<(), rsigma_eval::SnapshotImportError> {
+         let _order_guard = self.processing_order.lock();
+         let guard = self.engine.load();
+         let mut engine = guard.write();
+-        engine.import_state(snapshot)
++        engine.try_import_state(snapshot)
+     }
+ 
+     /// Return summary statistics about the current engine.
+@@ -662,6 +732,16 @@ mod tests {
+     use crate::metrics::NoopMetrics;
+     use rsigma_eval::CorrelationConfig;
+ 
++    fn fixture_input_policy() -> rsigma_eval::InputSnapshotPolicy {
++        rsigma_eval::InputSnapshotPolicy::new([
++            rsigma_eval::InputIdentity::Decoded,
++            rsigma_eval::InputIdentity::Parsed {
++                parser: rsigma_eval::ParserIdentity::JsonV1,
++                filter: rsigma_eval::FilterIdentity::None,
++            },
++        ])
++    }
++
+     fn identity_filter(v: serde_json::Value) -> Vec<serde_json::Value> {
+         vec![v]
+     }
+@@ -672,6 +752,12 @@ mod tests {
+         std::fs::write(&rule_path, rules_yaml).unwrap();
+ 
+         let mut engine = RuntimeEngine::new(rule_path, vec![], CorrelationConfig::default(), false);
++        engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "processor".into(),
++            generation: "1".into(),
++        }));
++        engine.set_input_snapshot_policy(fixture_input_policy());
+         engine.load_rules().unwrap();
+         // Leak the tempdir so the path stays valid
+         std::mem::forget(dir);
+@@ -697,7 +783,11 @@ detection:
+             r#"{"EventID": 1}"#.to_string(),
+             r#"{"EventID": 2}"#.to_string(),
+         ];
+-        let results = proc.process_batch_lines(&batch, &identity_filter);
++        let results = proc.process_batch_lines_with_filter_identity(
++            &batch,
++            &identity_filter,
++            &rsigma_eval::FilterIdentity::None,
++        );
+         assert_eq!(results.len(), 2);
+         assert!(results[0].detection_count() > 0, "EventID=1 should match");
+         assert!(
+@@ -769,7 +859,11 @@ detection:
+         );
+ 
+         let batch = vec!["not json".to_string(), r#"{"EventID": 1}"#.to_string()];
+-        let results = proc.process_batch_lines(&batch, &identity_filter);
++        let results = proc.process_batch_lines_with_filter_identity(
++            &batch,
++            &identity_filter,
++            &rsigma_eval::FilterIdentity::None,
++        );
+         assert_eq!(results.len(), 2);
+         assert!(
+             results[0].detection_count() == 0,
+@@ -803,11 +897,25 @@ detection:
+             CorrelationConfig::default(),
+             false,
+         );
++        engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "processor".into(),
++            generation: "1".into(),
++        }));
++        engine.set_input_snapshot_policy(fixture_input_policy());
+         engine.load_rules().unwrap();
+         let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+ 
+         let batch = vec![r#"{"EventID": 1}"#.to_string()];
+-        assert!(proc.process_batch_lines(&batch, &identity_filter)[0].detection_count() > 0);
++        assert!(
++            proc.process_batch_lines_with_filter_identity(
++                &batch,
++                &identity_filter,
++                &rsigma_eval::FilterIdentity::None
++            )[0]
++            .detection_count()
++                > 0
++        );
+ 
+         // Swap to a rule that matches EventID: 99
+         std::fs::write(
+@@ -827,13 +935,35 @@ detection:
+ 
+         let mut new_engine =
+             RuntimeEngine::new(rule_path, vec![], CorrelationConfig::default(), false);
++        new_engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "processor".into(),
++            generation: "1".into(),
++        }));
++        new_engine.set_input_snapshot_policy(fixture_input_policy());
+         new_engine.load_rules().unwrap();
+         proc.swap_engine(new_engine);
+ 
+-        assert!(proc.process_batch_lines(&batch, &identity_filter)[0].detection_count() == 0);
++        assert!(
++            proc.process_batch_lines_with_filter_identity(
++                &batch,
++                &identity_filter,
++                &rsigma_eval::FilterIdentity::None
++            )[0]
++            .detection_count()
++                == 0
++        );
+ 
+         let batch2 = vec![r#"{"EventID": 99}"#.to_string()];
+-        assert!(proc.process_batch_lines(&batch2, &identity_filter)[0].detection_count() > 0);
++        assert!(
++            proc.process_batch_lines_with_filter_identity(
++                &batch2,
++                &identity_filter,
++                &rsigma_eval::FilterIdentity::None
++            )[0]
++            .detection_count()
++                > 0
++        );
+ 
+         std::mem::forget(dir);
+     }
+@@ -873,6 +1003,12 @@ detection:
+         engine.set_bloom_max_bytes(2 * 1024 * 1024);
+         #[cfg(feature = "daachorse-index")]
+         engine.set_cross_rule_ac(true);
++        engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "processor".into(),
++            generation: "1".into(),
++        }));
++        engine.set_input_snapshot_policy(fixture_input_policy());
+         engine.load_rules().unwrap();
+ 
+         let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+@@ -923,11 +1059,25 @@ detection:
+             CorrelationConfig::default(),
+             false,
+         );
++        engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "processor".into(),
++            generation: "1".into(),
++        }));
++        engine.set_input_snapshot_policy(fixture_input_policy());
+         engine.load_rules().unwrap();
+         let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+ 
+         let batch = vec![r#"{"EventID": 1}"#.to_string()];
+-        assert!(proc.process_batch_lines(&batch, &identity_filter)[0].detection_count() > 0);
++        assert!(
++            proc.process_batch_lines_with_filter_identity(
++                &batch,
++                &identity_filter,
++                &rsigma_eval::FilterIdentity::None
++            )[0]
++            .detection_count()
++                > 0
++        );
+ 
+         // Update the rule file and reload
+         std::fs::write(
+@@ -949,10 +1099,26 @@ detection:
+         assert_eq!(stats.detection_rules, 1);
+ 
+         // Old rule should no longer match
+-        assert!(proc.process_batch_lines(&batch, &identity_filter)[0].detection_count() == 0);
++        assert!(
++            proc.process_batch_lines_with_filter_identity(
++                &batch,
++                &identity_filter,
++                &rsigma_eval::FilterIdentity::None
++            )[0]
++            .detection_count()
++                == 0
++        );
+         // New rule should match
+         let batch2 = vec![r#"{"EventID": 42}"#.to_string()];
+-        assert!(proc.process_batch_lines(&batch2, &identity_filter)[0].detection_count() > 0);
++        assert!(
++            proc.process_batch_lines_with_filter_identity(
++                &batch2,
++                &identity_filter,
++                &rsigma_eval::FilterIdentity::None
++            )[0]
++            .detection_count()
++                > 0
++        );
+ 
+         std::mem::forget(dir);
+     }
+@@ -1003,13 +1169,25 @@ transformations:
+             false,
+         );
+         engine.set_pipeline_paths(vec![pipeline_path.clone()]);
++        engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "processor".into(),
++            generation: "1".into(),
++        }));
++        engine.set_input_snapshot_policy(fixture_input_policy());
+         engine.load_rules().unwrap();
+         let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+ 
+         // Event uses "src_ip" which the pipeline mapped from SourceIP
+         let batch = vec![r#"{"src_ip": "10.0.0.1"}"#.to_string()];
+         assert!(
+-            proc.process_batch_lines(&batch, &identity_filter)[0].detection_count() > 0,
++            proc.process_batch_lines_with_filter_identity(
++                &batch,
++                &identity_filter,
++                &rsigma_eval::FilterIdentity::None
++            )[0]
++            .detection_count()
++                > 0,
+             "src_ip should match because pipeline mapped SourceIP -> src_ip"
+         );
+ 
+@@ -1032,14 +1210,26 @@ transformations:
+ 
+         // src_ip no longer the target, should not match
+         assert!(
+-            proc.process_batch_lines(&batch, &identity_filter)[0].detection_count() == 0,
++            proc.process_batch_lines_with_filter_identity(
++                &batch,
++                &identity_filter,
++                &rsigma_eval::FilterIdentity::None
++            )[0]
++            .detection_count()
++                == 0,
+             "after pipeline reload, src_ip should no longer match"
+         );
+ 
+         // source.ip is now the mapped name, should match
+         let batch2 = vec![r#"{"source.ip": "10.0.0.1"}"#.to_string()];
+         assert!(
+-            proc.process_batch_lines(&batch2, &identity_filter)[0].detection_count() > 0,
++            proc.process_batch_lines_with_filter_identity(
++                &batch2,
++                &identity_filter,
++                &rsigma_eval::FilterIdentity::None
++            )[0]
++            .detection_count()
++                > 0,
+             "after pipeline reload, source.ip should match"
+         );
+ 
+@@ -1088,12 +1278,26 @@ transformations:
+             false,
+         );
+         engine.set_pipeline_paths(vec![pipeline_path.clone()]);
++        engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "processor".into(),
++            generation: "1".into(),
++        }));
++        engine.set_input_snapshot_policy(fixture_input_policy());
+         engine.load_rules().unwrap();
+         let proc = LogProcessor::new(engine, Arc::new(NoopMetrics));
+ 
+         // Verify initial state works (SourceIP mapped to src_ip)
+         let batch = vec![r#"{"src_ip": "10.0.0.1"}"#.to_string()];
+-        assert!(proc.process_batch_lines(&batch, &identity_filter)[0].detection_count() > 0);
++        assert!(
++            proc.process_batch_lines_with_filter_identity(
++                &batch,
++                &identity_filter,
++                &rsigma_eval::FilterIdentity::None
++            )[0]
++            .detection_count()
++                > 0
++        );
+ 
+         // Write broken YAML to the pipeline file
+         std::fs::write(&pipeline_path, "{{{{ invalid yaml !!!!").unwrap();
+@@ -1104,7 +1308,13 @@ transformations:
+ 
+         // Old engine should still be active and working
+         assert!(
+-            proc.process_batch_lines(&batch, &identity_filter)[0].detection_count() > 0,
++            proc.process_batch_lines_with_filter_identity(
++                &batch,
++                &identity_filter,
++                &rsigma_eval::FilterIdentity::None
++            )[0]
++            .detection_count()
++                > 0,
+             "old engine should still work after failed reload"
+         );
+ 
+@@ -1162,7 +1372,11 @@ detection:
+         );
+ 
+         let batch: Vec<String> = vec![];
+-        let results = proc.process_batch_lines(&batch, &identity_filter);
++        let results = proc.process_batch_lines_with_filter_identity(
++            &batch,
++            &identity_filter,
++            &rsigma_eval::FilterIdentity::None,
++        );
+         assert!(results.is_empty());
+     }
+ 
+@@ -1215,6 +1429,12 @@ detection:
+         .unwrap();
+ 
+         let mut engine = RuntimeEngine::new(rule_path, vec![], CorrelationConfig::default(), false);
++        engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "processor".into(),
++            generation: "1".into(),
++        }));
++        engine.set_input_snapshot_policy(fixture_input_policy());
+         engine.load_rules().unwrap();
+ 
+         let metrics = Arc::new(CountingMetrics {
+@@ -1229,7 +1449,11 @@ detection:
+             r#"{"EventID": 1}"#.to_string(),
+             r#"{"EventID": 2}"#.to_string(),
+         ];
+-        proc.process_batch_lines(&batch, &identity_filter);
++        proc.process_batch_lines_with_filter_identity(
++            &batch,
++            &identity_filter,
++            &rsigma_eval::FilterIdentity::None,
++        );
+ 
+         assert_eq!(metrics.parse_errors.load(Ordering::Relaxed), 1);
+         assert_eq!(metrics.events_processed.load(Ordering::Relaxed), 2);
+@@ -1264,6 +1488,12 @@ detection:
+             CorrelationConfig::default(),
+             false,
+         );
++        engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "processor".into(),
++            generation: "1".into(),
++        }));
++        engine.set_input_snapshot_policy(fixture_input_policy());
+         engine.load_rules().unwrap();
+         let proc = Arc::new(LogProcessor::new(engine, Arc::new(NoopMetrics)));
+ 
+@@ -1274,7 +1504,11 @@ detection:
+                 std::thread::spawn(move || {
+                     let batch = vec![r#"{"EventID": 1}"#.to_string()];
+                     for _ in 0..100 {
+-                        let _ = proc.process_batch_lines(&batch, &identity_filter);
++                        let _ = proc.process_batch_lines_with_filter_identity(
++                            &batch,
++                            &identity_filter,
++                            &rsigma_eval::FilterIdentity::None,
++                        );
+                     }
+                     // Thread 0 does a swap mid-flight
+                     if i == 0 {
+@@ -1284,6 +1518,12 @@ detection:
+                             CorrelationConfig::default(),
+                             false,
+                         );
++                        new_engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++                            namespace: "test".into(),
++                            stream: "processor".into(),
++                            generation: "1".into(),
++                        }));
++                        new_engine.set_input_snapshot_policy(fixture_input_policy());
+                         new_engine.load_rules().unwrap();
+                         proc.swap_engine(new_engine);
+                     }
+@@ -1373,6 +1613,12 @@ correlation:
+             CorrelationConfig::default(),
+             false,
+         );
++        engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "processor".into(),
++            generation: "1".into(),
++        }));
++        engine.set_input_snapshot_policy(fixture_input_policy());
+         engine.load_rules().unwrap();
+         let proc = Arc::new(LogProcessor::new(engine, Arc::new(NoopMetrics)));
+ 
+diff --git a/crates/rsigma-runtime/tests/attack_detection.rs b/crates/rsigma-runtime/tests/attack_detection.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd882c775211d3aac9763c9a7f8e309414d6b042
+--- /dev/null
++++ b/crates/rsigma-runtime/tests/attack_detection.rs
+@@ -0,0 +1,368 @@
++#![cfg(feature = "stix-enrich")]
++
++use rsigma_runtime::enrichment::attack::{AttackCatalogue, AttackCatalogueError};
++use serde_json::{Value, json};
++
++fn id(kind: &str, n: u32) -> String {
++    format!("{kind}--00000000-0000-4000-8000-{n:012x}")
++}
++fn object(kind: &str, n: u32, external: &str) -> Value {
++    json!({"type":kind,"id":id(kind,n),"name":external,"modified":"2026-01-01T00:00:00.000Z","created":"2026-01-01T00:00:00.000Z","spec_version":"2.1",
++           "external_references":[{"source_name":"mitre-attack","external_id":external}]})
++}
++fn fixture() -> Vec<Value> {
++    let t = object("attack-pattern", 1, "T1059.001");
++    let mut s = object("x-mitre-detection-strategy", 2, "DET0455");
++    s["x_mitre_analytic_refs"] = json!([id("x-mitre-analytic", 3)]);
++    let mut a = object("x-mitre-analytic", 3, "AN1252");
++    a["description"] = json!("Independent analytic guidance");
++    a["x_mitre_platforms"] = json!(["Windows"]);
++    a["x_mitre_log_source_references"] = json!([{"x_mitre_data_component_ref":id("x-mitre-data-component",4),"name":"PowerShell","channel":"4104"}]);
++    a["x_mitre_mutable_elements"] =
++        json!([{"field":"Threshold","description":"Tune against benign activity"}]);
++    let mut d = object("x-mitre-data-component", 4, "DC0001");
++    d["description"] = json!("Script execution");
++    let r = json!({"type":"relationship","id":id("relationship",5),"modified":"2026-01-01T00:00:00.000Z","created":"2026-01-01T00:00:00.000Z","spec_version":"2.1",
++                   "relationship_type":"detects","source_ref":s["id"],"target_ref":t["id"]});
++    vec![t, s, a, d, r, object("attack-pattern", 6, "T1059")]
++}
++fn tags(values: &[&str]) -> Vec<String> {
++    values.iter().map(|s| (*s).to_owned()).collect()
++}
++
++#[test]
++fn compact_exact_graph_and_separate_details() -> Result<(), AttackCatalogueError> {
++    let catalogue = AttackCatalogue::from_objects(fixture())?;
++    let context = catalogue.resolve(&tags(&["attack.execution", "attack.t1059.001"]))?;
++    assert_eq!(context["basis"], "rule_technique_tags");
++    assert_eq!(context["catalogue_id"], catalogue.id());
++    assert_eq!(context["techniques"][0]["external_id"], "T1059.001");
++    let strategy = &context["techniques"][0]["strategies"][0];
++    assert_eq!(strategy["id"], id("x-mitre-detection-strategy", 2));
++    assert_eq!(strategy["external_id"], "DET0455");
++    assert_eq!(strategy["analytics"][0]["external_id"], "AN1252");
++    assert!(strategy["analytics"][0].get("description").is_none());
++    assert!(
++        catalogue
++            .document()
++            .to_string()
++            .contains("Tune against benign activity")
++    );
++    assert!(context.to_string().len() < 2048);
++    Ok(())
++}
++
++#[test]
++fn multiple_tags_deduplicate_and_separate_parent_unknown_and_known_empty()
++-> Result<(), AttackCatalogueError> {
++    let c = AttackCatalogue::from_objects(fixture())?;
++    let result = c.resolve(&tags(&[
++        "attack.t1059.001",
++        "attack.t1059",
++        "attack.t1059.001",
++        "attack.t9999",
++        "attack.t1059.001.extra",
++    ]))?;
++    assert_eq!(result["techniques"].as_array().map(Vec::len), Some(2));
++    assert_eq!(result["techniques"][0]["external_id"], "T1059");
++    assert_eq!(result["techniques"][0]["strategies"], json!([]));
++    assert_eq!(result["unresolved_techniques"], json!(["T9999"]));
++    assert_eq!(
++        c.resolve(&tags(&["attack.execution"]))?["techniques"],
++        json!([])
++    );
++    Ok(())
++}
++
++#[test]
++fn rejects_wrong_direction_missing_wrong_kind_and_ambiguous_identity() {
++    let mut reversed = fixture();
++    reversed[4]["source_ref"] = reversed[0]["id"].clone();
++    reversed[4]["target_ref"] = reversed[1]["id"].clone();
++    assert!(AttackCatalogue::from_objects(reversed).is_err());
++    let mut missing = fixture();
++    missing.remove(2);
++    assert!(AttackCatalogue::from_objects(missing).is_err());
++    let mut wrong = fixture();
++    wrong[1]["x_mitre_analytic_refs"] = json!([wrong[3]["id"]]);
++    assert!(AttackCatalogue::from_objects(wrong).is_err());
++    let mut ambiguous = fixture();
++    ambiguous.push(object("attack-pattern", 7, "T1059.001"));
++    assert!(matches!(
++        AttackCatalogue::from_objects(ambiguous),
++        Err(AttackCatalogueError::AmbiguousExternalId { .. })
++    ));
++}
++
++#[test]
++fn inactive_strategy_is_excluded_but_required_inactive_analytic_refuses()
++-> Result<(), AttackCatalogueError> {
++    let mut objects = fixture();
++    objects[1]["revoked"] = json!(true);
++    let c = AttackCatalogue::from_objects(objects)?;
++    assert_eq!(
++        c.resolve(&tags(&["attack.t1059.001"]))?["techniques"][0]["strategies"],
++        json!([])
++    );
++    let mut objects = fixture();
++    objects[2]["x_mitre_deprecated"] = json!(true);
++    assert!(AttackCatalogue::from_objects(objects).is_err());
++    Ok(())
++}
++
++#[test]
++fn catalogue_identity_is_order_independent_and_binds_detail_changes()
++-> Result<(), AttackCatalogueError> {
++    let original = AttackCatalogue::from_objects(fixture())?;
++    let mut reordered = fixture();
++    reordered.reverse();
++    assert_eq!(
++        original.id(),
++        AttackCatalogue::from_objects(reordered)?.id()
++    );
++    let mut changed = fixture();
++    changed[2]["description"] = json!("Changed guidance");
++    assert_ne!(original.id(), AttackCatalogue::from_objects(changed)?.id());
++    assert_eq!(
++        original.resolve(&tags(&["attack.t1059.001"]))?["catalogue_id"],
++        original.id()
++    );
++    Ok(())
++}
++
++#[test]
++fn bounds_are_refusals_not_silent_truncation() -> Result<(), AttackCatalogueError> {
++    let c = AttackCatalogue::from_objects(fixture())?;
++    let many: Vec<String> = (1000..1033).map(|n| format!("attack.t{n}")).collect();
++    assert!(matches!(
++        c.resolve(&many),
++        Err(AttackCatalogueError::Limit { .. })
++    ));
++    assert!(matches!(
++        c.resolve(&vec!["attack.execution".to_owned(); 129]),
++        Err(AttackCatalogueError::Limit { .. })
++    ));
++    assert!(matches!(
++        AttackCatalogue::from_objects(vec![json!({}); 32769]),
++        Err(AttackCatalogueError::Limit { .. })
++    ));
++    Ok(())
++}
++
++#[derive(Debug, thiserror::Error)]
++enum FixtureError {
++    #[error(transparent)]
++    Catalogue(#[from] AttackCatalogueError),
++    #[error(transparent)]
++    Parse(#[from] rstix::ParseError),
++    #[error(transparent)]
++    Store(#[from] rstix::store::StoreError),
++    #[error(transparent)]
++    Config(#[from] rsigma_runtime::enrichment::config::EnrichersConfigError),
++    #[error(transparent)]
++    Yaml(#[from] yaml_serde::Error),
++}
++use rstix::core::StixId;
++use rstix::model::{Bundle, ParseOptions, stix_object::StixObject};
++use rstix::store::{ImportReport, MemoryStore, QueryResult, StixQuery, StixStore, StoreError};
++use std::sync::{
++    Arc,
++    atomic::{AtomicBool, AtomicUsize, Ordering},
++};
++
++#[derive(Default)]
++struct CountedStore {
++    inner: MemoryStore,
++    queries: AtomicUsize,
++    fail: AtomicBool,
++}
++impl StixStore for CountedStore {
++    fn upsert(&self, o: &StixObject) -> Result<(), StoreError> {
++        self.inner.upsert(o)
++    }
++    fn get(&self, id: &StixId) -> Result<Option<StixObject>, StoreError> {
++        self.inner.get(id)
++    }
++    fn get_all_versions(&self, id: &StixId) -> Result<Vec<StixObject>, StoreError> {
++        self.inner.get_all_versions(id)
++    }
++    fn query(&self, q: &StixQuery) -> Result<QueryResult, StoreError> {
++        self.queries.fetch_add(1, Ordering::SeqCst);
++        if self.fail.load(Ordering::SeqCst) {
++            return Err(StoreError::LockPoisoned);
++        }
++        self.inner.query(q)
++    }
++    fn import_bundle(&self, b: &Bundle) -> Result<ImportReport, StoreError> {
++        self.inner.import_bundle(b)
++    }
++    fn import_objects(&self, o: &[StixObject]) -> Result<ImportReport, StoreError> {
++        self.inner.import_objects(o)
++    }
++    fn delete(&self, id: &StixId) -> Result<bool, StoreError> {
++        self.inner.delete(id)
++    }
++    fn export_bundle(&self, id: StixId) -> Result<Bundle, StoreError> {
++        self.inner.export_bundle(id)
++    }
++}
++fn seeded_store() -> Result<Arc<CountedStore>, FixtureError> {
++    let mut objects = fixture();
++    for object in &mut objects {
++        object["created"] = json!("2026-01-01T00:00:00.000Z");
++        object["spec_version"] = json!("2.1");
++    }
++    let bundle = Bundle::parse_with_options(
++        &json!({"type":"bundle","id":id("bundle",10),"objects":objects}).to_string(),
++        &ParseOptions::default().allow_custom(true),
++    )?;
++    let store = Arc::new(CountedStore::default());
++    store.import_bundle(&bundle)?;
++    Ok(store)
++}
++fn config() -> Result<rsigma_runtime::enrichment::config::EnrichersFile, yaml_serde::Error> {
++    yaml_serde::from_str(
++        "enrichers:\n  - id: first\n    type: attack_detection\n    kind: detection\n    inject_field: attack\n  - id: second\n    type: attack_detection\n    kind: detection\n    inject_field: attack_copy\n",
++    )
++}
++fn event() -> rsigma_eval::EvaluationResult {
++    rsigma_eval::EvaluationResult {
++        header: rsigma_eval::RuleHeader {
++            rule_title: "prepared reference".into(),
++            rule_id: Some("rule-one".into()),
++            level: None,
++            tags: tags(&["attack.t1059.001"]),
++            custom_attributes: Arc::new(Default::default()),
++            enrichments: None,
++        },
++        body: rsigma_eval::ResultBody::Detection(rsigma_eval::DetectionBody {
++            matched_selections: vec!["selection".into()],
++            matched_fields: vec![],
++            event: Some(json!({"event_id":"original-event"})),
++        }),
++    }
++}
++#[tokio::test]
++async fn one_shared_preparation_no_alert_queries_and_failed_rebuild_retains_old_pipeline()
++-> Result<(), FixtureError> {
++    use rsigma_runtime::enrichment::config::{EnricherResources, build_enrichers_full};
++    let store = seeded_store()?;
++    let resources = || EnricherResources {
++        source_cache: None,
++        stix_store: Some(store.clone()),
++    };
++    let pipeline = build_enrichers_full(
++        config()?,
++        resources(),
++        Arc::new(rsigma_runtime::metrics::NoopMetrics),
++    )?;
++    assert_eq!(store.queries.load(Ordering::SeqCst), 1);
++    let mut first = vec![event()];
++    pipeline.run(&mut first).await;
++    let expected = first[0].header.enrichments.clone();
++    assert!(expected.is_some());
++    store.fail.store(true, Ordering::SeqCst);
++    let failed = build_enrichers_full(
++        config()?,
++        resources(),
++        Arc::new(rsigma_runtime::metrics::NoopMetrics),
++    );
++    assert!(failed.is_err());
++    let mut later = vec![event(); 64];
++    pipeline.run(&mut later).await;
++    assert_eq!(later.len(), 64);
++    assert!(
++        later
++            .iter()
++            .all(|event| event.header.enrichments == expected)
++    );
++    assert_eq!(store.queries.load(Ordering::SeqCst), 2);
++    Ok(())
++}
++#[test]
++fn store_cause_is_retained() {
++    use std::error::Error;
++    let store = CountedStore::default();
++    store.fail.store(true, Ordering::SeqCst);
++    let result = AttackCatalogue::from_store(&store);
++    assert!(matches!(
++        &result,
++        Err(AttackCatalogueError::Store(StoreError::LockPoisoned))
++    ));
++    if let Err(error) = result {
++        assert!(error.source().is_some_and(|cause| cause.is::<StoreError>()));
++    }
++}
++#[test]
++fn strategy_expansion_is_refused_before_large_reference_cloning() {
++    let mut objects = fixture();
++    let analytic = objects[2].clone();
++    let mut refs = Vec::new();
++    // Four thousand references exceed 256 KiB even with compact identity fields.
++    for n in 100..4100 {
++        let mut copy = analytic.clone();
++        copy["id"] = json!(id("x-mitre-analytic", n));
++        copy["external_references"][0]["external_id"] = json!(format!("AN{:04}", n + 3000));
++        refs.push(copy["id"].clone());
++        objects.push(copy);
++    }
++    objects[1]["x_mitre_analytic_refs"] = json!(refs);
++    let result = AttackCatalogue::from_objects(objects);
++    assert!(
++        matches!(&result, Err(AttackCatalogueError::Limit { .. })),
++        "expected expansion refusal, observed error {:?}",
++        result.as_ref().err()
++    );
++}
++#[test]
++fn malformed_properties_and_duplicate_stix_ids_refuse() {
++    for (index, field, value) in [
++        (1, "x_mitre_analytic_refs", json!("not-an-array")),
++        (2, "x_mitre_log_source_references", json!([{"name":"log"}])),
++        (1, "revoked", json!("false")),
++        (2, "modified", json!("yesterday")),
++    ] {
++        let mut objects = fixture();
++        objects[index][field] = value;
++        assert!(AttackCatalogue::from_objects(objects).is_err(), "{field}");
++    }
++    let mut objects = fixture();
++    objects.push(objects[0].clone());
++    assert!(matches!(
++        AttackCatalogue::from_objects(objects),
++        Err(AttackCatalogueError::DuplicateId { .. })
++    ));
++}
++
++#[test]
++fn absent_optional_telemetry_is_preserved_as_absent_not_invented()
++-> Result<(), AttackCatalogueError> {
++    let mut objects = fixture();
++    if let Some(analytic) = objects[2].as_object_mut() {
++        analytic.remove("x_mitre_log_source_references");
++        analytic.remove("x_mitre_mutable_elements");
++    }
++    let c = AttackCatalogue::from_objects(objects)?;
++    let details = c.document()["objects"]
++        .as_array()
++        .into_iter()
++        .flatten()
++        .find(|o| o["type"] == "x-mitre-analytic");
++    assert!(details.is_some());
++    assert!(details.is_some_and(|o| o.get("x_mitre_log_source_references").is_none()));
++    assert_eq!(
++        c.resolve(&tags(&["attack.t1059.001"]))?["techniques"][0]["strategies"][0]["analytics"][0]
++            ["external_id"],
++        "AN1252"
++    );
++    Ok(())
++}
++
++#[test]
++fn declared_log_source_requires_its_channel() {
++    let mut objects = fixture();
++    if let Some(source) = objects[2]["x_mitre_log_source_references"][0].as_object_mut() {
++        source.remove("channel");
++    }
++    assert!(AttackCatalogue::from_objects(objects).is_err());
++}
+diff --git a/crates/rsigma-runtime/tests/selective_reload.rs b/crates/rsigma-runtime/tests/selective_reload.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9c28785584b3ded28dd0a01d56cdacff0dadfe4
+--- /dev/null
++++ b/crates/rsigma-runtime/tests/selective_reload.rs
+@@ -0,0 +1,322 @@
++//! Reload one branch without losing independent in-flight correlation windows.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{CorrelationConfig, JsonEvent, SourceIdentity};
++use rsigma_runtime::{InputFormat, LogProcessor, NoopMetrics, RuntimeEngine};
++use std::{collections::BTreeMap, sync::Arc};
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Import(#[from] rsigma_eval::SnapshotImportError),
++    #[error("missing fixture {0}")]
++    Fixture(&'static str),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Io(#[from] std::io::Error),
++}
++const RULES: &str = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {A: 'on'}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {B: 'on'}, condition: s}\n---\ntitle: a_count\nname: a_count\ncorrelation: {type: event_count, rules: [a], timespan: 1h, condition: {gte: 1}}\n---\ntitle: a_parent\nname: a_parent\ncorrelation: {type: event_count, rules: [a_count], timespan: 1h, condition: {gte: 1}}\n---\ntitle: b_count\nname: b_count\ncorrelation: {type: event_count, rules: [b], timespan: 1h, condition: {gte: 1}}\n";
++fn engine(routed: bool) -> Result<(tempfile::TempDir, RuntimeEngine), Error> {
++    let dir = tempfile::tempdir()?;
++    let path = dir.path().join("rules.yml");
++    std::fs::write(&path, RULES)?;
++    let mut engine = RuntimeEngine::new(path, vec![], CorrelationConfig::default(), false);
++    engine.set_source_identity(Some(SourceIdentity {
++        namespace: "test".into(),
++        stream: "reload".into(),
++        generation: "1".into(),
++    }));
++    engine.set_input_snapshot_policy(rsigma_eval::InputSnapshotPolicy::new([
++        rsigma_eval::InputIdentity::Decoded,
++        rsigma_eval::InputIdentity::Parsed {
++            parser: rsigma_eval::ParserIdentity::JsonV1,
++            filter: rsigma_eval::FilterIdentity::None,
++        },
++    ]));
++    if routed {
++        engine.set_routing(Some(rsigma_runtime::engine::RoutingSpec {
++            classifier: rsigma_eval::SchemaClassifier::new(vec![]),
++            plan: rsigma_eval::RoutingPlan::from_config(&Default::default()),
++            pipeline_sets: vec![vec![]],
++            partition_rules: false,
++        }));
++    }
++    assert!(engine.load_rules().is_ok());
++    Ok((dir, engine))
++}
++fn values(results: &[rsigma_eval::ProcessResult]) -> BTreeMap<String, f64> {
++    results
++        .iter()
++        .flat_map(|r| r.iter())
++        .filter_map(|hit| {
++            hit.as_correlation()
++                .map(|body| (hit.header.rule_title.to_string(), body.aggregated_value))
++        })
++        .collect()
++}
++fn assert_report(engine: &RuntimeEngine) {
++    let report = engine.last_state_migration();
++    assert!(matches!(report, Some(Ok(_))), "{report:?}");
++    if let Some(Ok(report)) = report {
++        assert_eq!(report.retained, ["b_count"]);
++        assert_eq!(
++            report
++                .reset
++                .iter()
++                .map(|r| r.rule_id.as_str())
++                .collect::<Vec<_>>(),
++            ["a_count", "a_parent"]
++        );
++        assert!(report.reset.iter().all(|reset| matches!(
++            reset.reason,
++            rsigma_eval::StateResetReason::Incompatible { .. }
++        )));
++    }
++}
++
++#[test]
++fn runtime_reload_keeps_an_independent_window_and_resets_changed_dependencies() -> Result<(), Error>
++{
++    for routed in [false, true] {
++        let (dir, mut engine) = engine(routed)?;
++        let first = serde_json::json!({"A":"on","B":"on","@timestamp":100});
++        assert_eq!(
++            values(&engine.process_batch(&[&JsonEvent::borrow(&first)])).len(),
++            2
++        );
++        std::fs::write(
++            dir.path().join("rules.yml"),
++            RULES.replace("A: 'on'", "A: changed"),
++        )?;
++        let loaded = engine.load_rules();
++        assert!(loaded.is_ok(), "{loaded:?}");
++        assert_report(&engine);
++        assert_eq!(
++            engine.stats().state_entries,
++            1,
++            "only b_count should survive"
++        );
++        let next = serde_json::json!({"A":"changed","B":"on","@timestamp":101});
++        let actual = values(&engine.process_batch(&[&JsonEvent::borrow(&next)]));
++        assert_eq!(
++            actual,
++            BTreeMap::from([("a_parent".into(), 1.0), ("b_count".into(), 2.0)]),
++            "routed={routed}"
++        );
++    }
++    Ok(())
++}
++#[test]
++fn processor_reload_preserves_independent_state_and_reports_committed_counts() -> Result<(), Error>
++{
++    for routed in [false, true] {
++        let (dir, engine) = engine(routed)?;
++        let processor = LogProcessor::new(engine, Arc::new(NoopMetrics));
++        let first = processor.process_batch_with_format(
++            &[r#"{"A":"on","B":"on","@timestamp":100}"#.to_owned()],
++            &InputFormat::Json,
++            None,
++        );
++        assert_eq!(values(&first).len(), 2);
++        std::fs::write(
++            dir.path().join("rules.yml"),
++            RULES.replace("A: 'on'", "A: changed"),
++        )?;
++        let loaded = processor.reload_rules();
++        assert!(loaded.is_ok(), "{loaded:?}");
++        if let Ok(stats) = loaded {
++            assert_eq!(stats.state_entries, 1);
++        }
++        assert_report(&processor.engine_snapshot().read());
++        let results = processor.process_batch_with_format(
++            &[r#"{"A":"changed","B":"on","@timestamp":101}"#.to_owned()],
++            &InputFormat::Json,
++            None,
++        );
++        assert_eq!(
++            values(&results),
++            BTreeMap::from([("a_parent".into(), 1.0), ("b_count".into(), 2.0)]),
++            "routed={routed}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn routed_effective_detection_changes_reset_only_the_matching_branch() -> Result<(), Error> {
++    let (dir, mut engine) = engine(true)?;
++    let rules = RULES.replace("B: 'on'", "B: stay");
++    std::fs::write(dir.path().join("rules.yml"), &rules)?;
++    assert!(engine.load_rules().is_ok());
++    let before = serde_json::json!({"A":"on","B":"stay","@timestamp":100});
++    assert_eq!(
++        values(&engine.process_batch(&[&JsonEvent::borrow(&before)])).len(),
++        2
++    );
++    let pipeline = rsigma_eval::parse_pipeline(
++        "name: change\ntransformations:\n  - type: replace_string\n    regex: '^on$'\n    replacement: changed\n",
++    )?;
++    engine.set_routing(Some(rsigma_runtime::engine::RoutingSpec {
++        classifier: rsigma_eval::SchemaClassifier::new(vec![]),
++        plan: rsigma_eval::RoutingPlan::from_config(&Default::default()),
++        pipeline_sets: vec![vec![pipeline]],
++        partition_rules: false,
++    }));
++    assert!(engine.load_rules().is_ok());
++    assert_report(&engine);
++    if let Some(Ok(report)) = engine.last_state_migration() {
++        assert!(report.reset.iter().all(|reset|matches!(&reset.reason,
++            rsigma_eval::StateResetReason::Incompatible{source:rsigma_eval::SnapshotImportError::RoutedDefinitionChanged{reference,..}} if reference=="a")));
++    }
++    let after = serde_json::json!({"A":"changed","B":"stay","@timestamp":101});
++    assert_eq!(
++        values(&engine.process_batch(&[&JsonEvent::borrow(&after)])),
++        BTreeMap::from([("a_parent".into(), 1.0), ("b_count".into(), 2.0)])
++    );
++    Ok(())
++}
++#[test]
++fn global_refusals_are_preserved_in_the_runtime_migration_outcome() -> Result<(), Error> {
++    for routed in [false, true] {
++        let (_dir, mut engine) = engine(routed)?;
++        let before = serde_json::json!({"A":"on","B":"on","@timestamp":100});
++        engine.process_batch(&[&JsonEvent::borrow(&before)]);
++        engine.set_source_identity(Some(SourceIdentity {
++            namespace: "test".into(),
++            stream: "reload".into(),
++            generation: "2".into(),
++        }));
++        assert!(engine.load_rules().is_ok());
++        assert!(matches!(
++            engine.last_state_migration(),
++            Some(Err(rsigma_eval::SnapshotImportError::SourceChanged))
++        ));
++        assert_eq!(engine.stats().state_entries, 0);
++    }
++    Ok(())
++}
++
++#[test]
++fn parent_original_display_survives_routed_restore_and_reload() -> Result<(), Error> {
++    for routed in [false, true] {
++        for mode in ["full", "refs"] {
++            let (dir, mut source) = engine(routed)?;
++            let rules = RULES.replace(
++                "name: a_parent\n",
++                &format!("name: a_parent\nrsigma.correlation_event_mode: {mode}\n"),
++            );
++            std::fs::write(dir.path().join("rules.yml"), &rules)?;
++            assert!(source.load_rules().is_ok());
++            let a = serde_json::json!({"A":"on","id":"a","@timestamp":100});
++            source.process_batch(&[&JsonEvent::borrow(&a)]);
++            let snapshot = source.export_state().ok_or(Error::Fixture("snapshot"))?;
++            let snapshot: rsigma_eval::CorrelationSnapshot =
++                serde_json::from_slice(&serde_json::to_vec(&snapshot)?)?;
++            let (target_dir, mut target) = engine(routed)?;
++            std::fs::write(target_dir.path().join("rules.yml"), &rules)?;
++            assert!(target.load_rules().is_ok());
++            target.try_import_state(&snapshot)?;
++            let mut expected = vec![a];
++            for (id, timestamp) in [("b", 101), ("c", 102)] {
++                let event = serde_json::json!({"A":"on","id":id,"@timestamp":timestamp});
++                expected.push(event.clone());
++                let results = target.process_batch(&[&JsonEvent::borrow(&event)]);
++                let body = results
++                    .iter()
++                    .flatten()
++                    .find(|r| r.header.rule_title == "a_parent")
++                    .and_then(|r| r.as_correlation())
++                    .ok_or(Error::Fixture("parent result"))?;
++                if mode == "full" {
++                    assert_eq!(body.events.as_ref(), Some(&expected));
++                } else {
++                    let refs = body
++                        .event_refs
++                        .as_ref()
++                        .ok_or(Error::Fixture("parent refs"))?;
++                    assert_eq!(
++                        refs.iter()
++                            .map(|r| (r.timestamp, r.id.clone()))
++                            .collect::<Vec<_>>(),
++                        expected
++                            .iter()
++                            .map(|e| (e["@timestamp"].as_i64(), e["id"].as_str()))
++                            .map(|(t, id)| Ok((
++                                t.ok_or(Error::Fixture("timestamp"))?,
++                                Some(id.ok_or(Error::Fixture("id"))?.to_owned())
++                            )))
++                            .collect::<Result<Vec<_>, Error>>()?
++                    );
++                }
++                assert!(target.load_rules().is_ok());
++                assert!(
++                    matches!(target.last_state_migration(),Some(Ok(report)) if report.reset.is_empty())
++                );
++            }
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn evaluation_clock_survives_routed_restore_reload_and_unmatched_input() -> Result<(), Error> {
++    let rules = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {A: 'on'}, condition: s}\n---\ntitle: count\nname: count\nrsigma.correlation_event_mode: refs\ncorrelation: {type: event_count, rules: [source], timespan: 5s, condition: {eq: 2}}\n";
++    for routed in [false, true] {
++        for initial_match in [false, true] {
++            let (source_dir, mut source) = engine(routed)?;
++            std::fs::write(source_dir.path().join("rules.yml"), rules)?;
++            assert!(source.load_rules().is_ok());
++            let first = serde_json::json!({"A":if initial_match {"on"} else {"off"},"id":"first","@timestamp":100});
++            source.process_batch(&[&JsonEvent::borrow(&first)]);
++            let snapshot = source
++                .export_state()
++                .ok_or(Error::Fixture("clock snapshot"))?;
++            let snapshot: rsigma_eval::CorrelationSnapshot =
++                serde_json::from_slice(&serde_json::to_vec(&snapshot)?)?;
++            assert_eq!(snapshot.clock.watermark(), Some(100));
++            let (target_dir, mut target) = engine(routed)?;
++            std::fs::write(target_dir.path().join("rules.yml"), rules)?;
++            assert!(target.load_rules().is_ok());
++            target.try_import_state(&snapshot)?;
++            assert!(target.load_rules().is_ok());
++            assert!(
++                matches!(target.last_state_migration(),Some(Ok(report)) if report.reset.is_empty())
++            );
++            let times = if initial_match {
++                vec![90, 91, 101]
++            } else {
++                vec![90, 91, 100, 101]
++            };
++            for timestamp in times {
++                let event =
++                    serde_json::json!({"A":"on","id":timestamp.to_string(),"@timestamp":timestamp});
++                let hits = target.process_batch(&[&JsonEvent::borrow(&event)]);
++                let correlations = hits
++                    .iter()
++                    .flatten()
++                    .filter_map(|r| r.as_correlation())
++                    .collect::<Vec<_>>();
++                if timestamp == 101 {
++                    assert_eq!(
++                        correlations.len(),
++                        1,
++                        "routed={routed} initial={initial_match}"
++                    );
++                    assert_eq!(
++                        correlations[0]
++                            .event_refs
++                            .iter()
++                            .flatten()
++                            .map(|r| r.timestamp)
++                            .collect::<Vec<_>>(),
++                        vec![100, 101]
++                    );
++                } else {
++                    assert!(correlations.is_empty());
++                }
++            }
++        }
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-runtime/tests/snapshot_decoded_input.rs b/crates/rsigma-runtime/tests/snapshot_decoded_input.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..faa6148f60786a205b6ccddac2f15f426b55ca30
+--- /dev/null
++++ b/crates/rsigma-runtime/tests/snapshot_decoded_input.rs
+@@ -0,0 +1,132 @@
++//! Standalone decoder utilities must not erase input provenance.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{CorrelationConfig, SourceIdentity};
++use rsigma_runtime::{InputFormat, RuntimeEngine, parse_line};
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Import(#[from] rsigma_eval::SnapshotImportError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Io(#[from] std::io::Error),
++    #[error("fixture input failed to decode")]
++    MissingDecoded,
++    #[error("fixture has no correlation state")]
++    MissingState,
++}
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 1}}\n";
++fn engine() -> Result<(tempfile::TempDir, RuntimeEngine), Error> {
++    let dir = tempfile::tempdir()?;
++    let path = dir.path().join("rules.yml");
++    std::fs::write(&path, RULES)?;
++    let mut engine = RuntimeEngine::new(path, vec![], CorrelationConfig::default(), false);
++    engine.set_source_identity(Some(SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    }));
++    assert!(engine.load_rules().is_ok());
++    Ok((dir, engine))
++}
++#[test]
++fn bare_decoder_output_cannot_claim_direct_input_semantics() -> Result<(), Error> {
++    let (_dir, mut source) = engine()?;
++    let decoded = parse_line(r#"{"E":"match","User":"alice"}"#, &InputFormat::Json)
++        .ok_or(Error::MissingDecoded)?;
++    source.process_batch(&[&decoded]);
++    let saved = source.export_state().ok_or(Error::MissingState)?;
++    assert!(!saved.windows.is_empty());
++    let (_target_dir, mut target) = engine()?;
++    assert!(
++        matches!(
++            target.try_import_state(&saved),
++            Err(rsigma_eval::SnapshotImportError::UnboundInput)
++        ),
++        "standalone parse_line erased the parser contract"
++    );
++    Ok(())
++}
++
++fn configured(
++    identity: &rsigma_eval::InputIdentity,
++    routed: bool,
++) -> Result<(tempfile::TempDir, RuntimeEngine), Error> {
++    let (dir, mut e) = engine()?;
++    e.set_input_snapshot_policy(rsigma_eval::InputSnapshotPolicy::new([identity.clone()]));
++    if routed {
++        e.set_routing(Some(rsigma_runtime::engine::RoutingSpec {
++            classifier: rsigma_eval::SchemaClassifier::new(vec![]),
++            plan: rsigma_eval::RoutingPlan::from_config(&Default::default()),
++            pipeline_sets: vec![vec![]],
++            partition_rules: false,
++        }));
++    }
++    assert!(e.load_rules().is_ok());
++    Ok((dir, e))
++}
++fn counts(results: &[rsigma_eval::ProcessResult]) -> Vec<f64> {
++    results
++        .iter()
++        .flat_map(|r| r.iter())
++        .filter_map(|h| h.as_correlation().map(|c| c.aggregated_value))
++        .collect()
++}
++#[test]
++fn retained_standalone_parser_contract_supports_replay_and_detects_drift() -> Result<(), Error> {
++    let line = r#"{"E":"match","User":"alice"}"#;
++    let input = rsigma_runtime::parse_line_with_identity(line, &InputFormat::Json)
++        .ok_or(Error::MissingDecoded)?;
++    for routed in [false, true] {
++        let (_dir, mut source) = configured(input.identity(), routed)?;
++        assert_eq!(counts(&source.process_batch(&[&input])), [1.0]);
++        let saved = source.export_state().ok_or(Error::MissingState)?;
++        let (_target_dir, mut target) = configured(input.identity(), routed)?;
++        target.try_import_state(&serde_json::from_slice(&serde_json::to_vec(&saved)?)?)?;
++        assert_eq!(counts(&target.process_batch(&[&input])), [2.0]);
++        let different = rsigma_runtime::parse_line_with_identity(line, &InputFormat::default())
++            .ok_or(Error::MissingDecoded)?;
++        source.process_batch(&[&different]);
++        let before = serde_json::to_value(target.export_state())?;
++        assert!(matches!(
++            target.try_import_state(&source.export_state().ok_or(Error::MissingState)?),
++            Err(rsigma_eval::SnapshotImportError::InputMismatch)
++        ));
++        assert_eq!(serde_json::to_value(target.export_state())?, before);
++    }
++    Ok(())
++}
++
++#[test]
++fn decoded_history_supports_new_array_field_parents_after_runtime_reload() -> Result<(), Error> {
++    let old = rsigma_runtime::parse_line_with_identity(
++        r#"{"E":"match","User":"alice","@timestamp":100,"items":[{"v":2}]}"#,
++        &InputFormat::Json,
++    )
++    .ok_or(Error::MissingDecoded)?;
++    let new = rsigma_runtime::parse_line_with_identity(
++        r#"{"E":"match","User":"alice","@timestamp":101,"items":[{"v":3}]}"#,
++        &InputFormat::Json,
++    )
++    .ok_or(Error::MissingDecoded)?;
++    let addition = "title: parent\nname: parent\ncorrelation: {type: value_sum, rules: [root], group-by: [User], timespan: 1h, condition: {field: 'items[0].v', gte: 1}}\n";
++    for routed in [false, true] {
++        let (dir, mut engine) = configured(old.identity(), routed)?;
++        assert_eq!(counts(&engine.process_batch(&[&old])), [1.0]);
++        std::fs::write(
++            dir.path().join("rules.yml"),
++            format!("{RULES}---\n{addition}"),
++        )?;
++        assert!(engine.load_rules().is_ok());
++        let results = engine.process_batch(&[&new]);
++        let values: Vec<_> = results
++            .iter()
++            .flat_map(|r| r.iter())
++            .filter(|r| r.header.rule_title == "parent")
++            .filter_map(|r| r.as_correlation().map(|c| c.aggregated_value))
++            .collect();
++        assert_eq!(values, [5.0], "routed={routed}");
++        assert!(engine.export_state().is_some());
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-runtime/tests/snapshot_inputs.rs b/crates/rsigma-runtime/tests/snapshot_inputs.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..99b9ef565e842e3a24e733b26327844cb402d967
+--- /dev/null
++++ b/crates/rsigma-runtime/tests/snapshot_inputs.rs
+@@ -0,0 +1,254 @@
++//! Decoder/filter provenance must survive the decoded-event boundary.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{CorrelationConfig, SourceIdentity};
++use rsigma_runtime::{InputFormat, LogProcessor, NoopMetrics, RuntimeEngine};
++use std::sync::Arc;
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Import(#[from] rsigma_eval::SnapshotImportError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Io(#[from] std::io::Error),
++    #[error("fixture has no snapshot")]
++    MissingSnapshot,
++}
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 1}}\n";
++fn engine() -> Result<(tempfile::TempDir, RuntimeEngine), Error> {
++    build(RULES, rsigma_eval::InputSnapshotPolicy::default(), false)
++}
++fn build(
++    rules: &str,
++    policy: rsigma_eval::InputSnapshotPolicy,
++    routed: bool,
++) -> Result<(tempfile::TempDir, RuntimeEngine), Error> {
++    let dir = tempfile::tempdir()?;
++    let path = dir.path().join("rules.yml");
++    std::fs::write(&path, rules)?;
++    let mut e = RuntimeEngine::new(path, vec![], CorrelationConfig::default(), false);
++    e.set_source_identity(Some(SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    }));
++    e.set_input_snapshot_policy(policy);
++    if routed {
++        e.set_routing(Some(rsigma_runtime::engine::RoutingSpec {
++            classifier: rsigma_eval::SchemaClassifier::new(vec![]),
++            plan: rsigma_eval::RoutingPlan::from_config(&Default::default()),
++            pipeline_sets: vec![vec![]],
++            partition_rules: false,
++        }));
++    }
++    assert!(e.load_rules().is_ok());
++    Ok((dir, e))
++}
++#[test]
++fn an_opaque_filter_does_not_prove_input_compatibility() -> Result<(), Error> {
++    let (_dir, source) = engine()?;
++    let processor = LogProcessor::new(source, Arc::new(NoopMetrics));
++    let line = "{\"payload\":{\"E\":\"match\",\"User\":\"alice\"}}".to_owned();
++    processor.process_batch_with_format(
++        &[line],
++        &InputFormat::Json,
++        Some(&|v| vec![v["payload"].clone()]),
++    );
++    let saved = processor.export_state().ok_or(Error::MissingSnapshot)?;
++    assert!(!saved.windows.is_empty());
++    let (_target_dir, mut target) = engine()?;
++    assert!(
++        matches!(
++            target.try_import_state(&saved),
++            Err(rsigma_eval::SnapshotImportError::UnboundInput)
++        ),
++        "opaque preprocessing was accepted as direct decoded input"
++    );
++    Ok(())
++}
++
++use rsigma_eval::{FilterIdentity, InputIdentity, InputSnapshotPolicy, SnapshotImportError};
++fn policy(format: &InputFormat, filter: FilterIdentity) -> InputSnapshotPolicy {
++    InputSnapshotPolicy::new([InputIdentity::Parsed {
++        parser: format.snapshot_identity(),
++        filter,
++    }])
++}
++fn counts(results: &[rsigma_eval::ProcessResult]) -> Vec<f64> {
++    results
++        .iter()
++        .flat_map(|r| r.iter())
++        .filter_map(|h| h.as_correlation().map(|c| c.aggregated_value))
++        .collect()
++}
++fn custom(field: &str) -> FilterIdentity {
++    FilterIdentity::Custom {
++        contract: "test/extract-payload".into(),
++        revision: "1".into(),
++        configuration: field.as_bytes().to_vec(),
++    }
++}
++const LINE: &str = "{\"E\":\"match\",\"User\":\"alice\"}";
++const NESTED: &str = "{\"payload\":{\"E\":\"match\",\"User\":\"alice\"}}";
++
++#[test]
++fn declared_filter_survives_reload_and_configuration_changes_are_rejected() -> Result<(), Error> {
++    for routed in [false, true] {
++        let declared = custom("payload");
++        let (_dir, source) = build(RULES, policy(&InputFormat::Json, declared.clone()), routed)?;
++        let processor = LogProcessor::new(source, Arc::new(NoopMetrics));
++        let filter = |v: serde_json::Value| vec![v["payload"].clone()];
++        assert_eq!(
++            counts(&processor.process_batch_lines_with_filter_identity(
++                &[NESTED.into()],
++                &filter,
++                &declared
++            )),
++            [1.0]
++        );
++        let saved = processor.export_state().ok_or(Error::MissingSnapshot)?;
++        let (_target_dir, mut target) =
++            build(RULES, policy(&InputFormat::Json, custom("other")), routed)?;
++        let before = serde_json::to_value(target.export_state())?;
++        assert!(matches!(
++            target.try_import_state(&saved),
++            Err(SnapshotImportError::InputPolicyChanged)
++        ));
++        assert_eq!(serde_json::to_value(target.export_state())?, before);
++        assert!(processor.reload_rules().is_ok());
++        let outcome = processor.process_batch_with_filter_identity_detailed(
++            &[NESTED.into()],
++            &InputFormat::Json,
++            Some(&filter),
++            Some(&declared),
++        );
++        assert_eq!(counts(&outcome.results), [2.0]);
++        let (_same_dir, mut same) = build(RULES, policy(&InputFormat::Json, declared), routed)?;
++        same.try_import_state(&processor.export_state().ok_or(Error::MissingSnapshot)?)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn actual_format_or_filter_drift_cannot_be_relabelled_by_the_declared_policy() -> Result<(), Error>
++{
++    for routed in [false, true] {
++        let declared = policy(&InputFormat::Json, FilterIdentity::None);
++        let (_dir, source) = build(RULES, declared.clone(), routed)?;
++        let processor = LogProcessor::new(source, Arc::new(NoopMetrics));
++        processor.process_batch_with_format(&[LINE.into()], &InputFormat::Json, None);
++        let valid = processor.export_state().ok_or(Error::MissingSnapshot)?;
++        processor.process_batch_with_format(&[LINE.into()], &InputFormat::default(), None);
++        processor.process_batch_with_format(&[LINE.into()], &InputFormat::Json, None);
++        let (_target_dir, mut target) = build(RULES, declared, routed)?;
++        assert!(matches!(
++            target.try_import_state(&processor.export_state().ok_or(Error::MissingSnapshot)?),
++            Err(SnapshotImportError::InputMismatch)
++        ));
++        processor.try_import_state(&valid)?;
++        let filter = |v| vec![v];
++        processor.process_batch_with_filter_identity_detailed(
++            &[LINE.into()],
++            &InputFormat::Json,
++            Some(&filter),
++            Some(&custom("different")),
++        );
++        assert!(matches!(
++            target.try_import_state(&processor.export_state().ok_or(Error::MissingSnapshot)?),
++            Err(SnapshotImportError::InputMismatch)
++        ));
++        processor.try_import_state(&valid)?;
++        assert_eq!(
++            counts(&processor.process_batch_with_format(&[LINE.into()], &InputFormat::Json, None)),
++            [2.0]
++        );
++        target.try_import_state(&processor.export_state().ok_or(Error::MissingSnapshot)?)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn syslog_options_are_bound_and_actual_bom_drift_is_observed() -> Result<(), Error> {
++    use rsigma_runtime::input::SyslogConfig;
++    let format = InputFormat::Syslog(SyslogConfig::default());
++    let (_dir, source) = build(RULES, policy(&format, FilterIdentity::None), false)?;
++    let processor = LogProcessor::new(source, Arc::new(NoopMetrics));
++    let line =
++        "<13>1 2026-11-25T12:00:00Z host app 1 ID - \u{feff}{\"E\":\"match\",\"User\":\"alice\"}"
++            .to_owned();
++    assert_eq!(
++        counts(&processor.process_batch_with_format(std::slice::from_ref(&line), &format, None)),
++        [1.0]
++    );
++    let saved = processor.export_state().ok_or(Error::MissingSnapshot)?;
++    for changed in [
++        InputFormat::Syslog(SyslogConfig {
++            default_tz_offset_secs: 3600,
++            ..Default::default()
++        }),
++        InputFormat::Syslog(SyslogConfig {
++            strip_bom: false,
++            ..Default::default()
++        }),
++        InputFormat::Auto(SyslogConfig::default()),
++    ] {
++        let (_other_dir, mut other) = build(RULES, policy(&changed, FilterIdentity::None), false)?;
++        assert!(matches!(
++            other.try_import_state(&saved),
++            Err(SnapshotImportError::InputPolicyChanged)
++        ));
++    }
++    let changed = InputFormat::Syslog(SyslogConfig {
++        strip_bom: false,
++        ..Default::default()
++    });
++    assert!(counts(&processor.process_batch_with_format(&[line], &changed, None)).is_empty());
++    let (_target_dir, mut target) = build(RULES, policy(&format, FilterIdentity::None), false)?;
++    assert!(matches!(
++        target.try_import_state(&processor.export_state().ok_or(Error::MissingSnapshot)?),
++        Err(SnapshotImportError::InputMismatch)
++    ));
++    Ok(())
++}
++
++#[test]
++fn each_available_parser_preserves_a_real_window_across_restore() -> Result<(), Error> {
++    const KEYWORDS: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: [match], condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], timespan: 1h, condition: {gte: 1}}\n";
++    let formats = [
++        (InputFormat::Json, LINE),
++        (InputFormat::default(), LINE),
++        (
++            InputFormat::Syslog(Default::default()),
++            "<13>1 2026-11-25T12:00:00Z host app 1 ID - match",
++        ),
++        (InputFormat::Plain, "match"),
++        #[cfg(feature = "logfmt")]
++        (InputFormat::Logfmt, "E=match User=alice"),
++        #[cfg(feature = "cef")]
++        (
++            InputFormat::Cef,
++            "CEF:0|vendor|product|1|100|match|5|msg=match",
++        ),
++    ];
++    for (format, line) in formats {
++        for routed in [false, true] {
++            let declared = policy(&format, FilterIdentity::None);
++            let (_dir, source) = build(KEYWORDS, declared.clone(), routed)?;
++            let processor = LogProcessor::new(source, Arc::new(NoopMetrics));
++            assert_eq!(
++                counts(&processor.process_batch_with_format(&[line.into()], &format, None)),
++                [1.0]
++            );
++            let saved = processor.export_state().ok_or(Error::MissingSnapshot)?;
++            let (_target_dir, mut target) = build(KEYWORDS, declared, routed)?;
++            target.try_import_state(&serde_json::from_slice(&serde_json::to_vec(&saved)?)?)?;
++            let target = LogProcessor::new(target, Arc::new(NoopMetrics));
++            assert_eq!(
++                counts(&target.process_batch_with_format(&[line.into()], &format, None)),
++                [2.0]
++            );
++        }
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-runtime/tests/snapshot_restore.rs b/crates/rsigma-runtime/tests/snapshot_restore.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..40aba7004512e1856f44e59c487fd3020bdc8593
+--- /dev/null
++++ b/crates/rsigma-runtime/tests/snapshot_restore.rs
+@@ -0,0 +1,287 @@
++//! Snapshot refusals retain their typed cause through the runtime wrappers.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use std::sync::Arc;
++
++use rsigma_eval::{
++    CorrelationConfig, CorrelationSnapshot, JsonEvent, RoutingPlan, SchemaClassifier,
++    SnapshotImportError, SnapshotStateError,
++};
++use rsigma_runtime::{LogProcessor, NoopMetrics, RuntimeEngine, engine::RoutingSpec};
++use serde_json::json;
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Io(#[from] std::io::Error),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Import(#[from] SnapshotImportError),
++    #[error("fixture has no correlation snapshot")]
++    MissingSnapshot,
++    #[error("fixture has no retained window")]
++    MissingWindow,
++}
++
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 1}}\n";
++
++fn engine(rules: &str, routed: bool) -> Result<(tempfile::TempDir, RuntimeEngine), Error> {
++    let dir = tempfile::tempdir()?;
++    let path = dir.path().join("rules.yml");
++    std::fs::write(&path, rules)?;
++    let mut engine = RuntimeEngine::new(path, vec![], CorrelationConfig::default(), false);
++    engine.set_source_identity(Some(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    }));
++    engine.set_input_snapshot_policy(rsigma_eval::InputSnapshotPolicy::new([
++        rsigma_eval::InputIdentity::Decoded,
++        rsigma_eval::InputIdentity::Parsed {
++            parser: rsigma_eval::ParserIdentity::JsonV1,
++            filter: rsigma_eval::FilterIdentity::None,
++        },
++    ]));
++    if routed {
++        engine.set_routing(Some(RoutingSpec {
++            classifier: SchemaClassifier::new(vec![]),
++            plan: RoutingPlan::from_config(&Default::default()),
++            pipeline_sets: vec![vec![]],
++            partition_rules: false,
++        }));
++    }
++    let loaded = engine.load_rules();
++    assert!(loaded.is_ok(), "fixture load failed: {loaded:?}");
++    Ok((dir, engine))
++}
++
++fn feed(engine: &mut RuntimeEngine, user: &str) -> Vec<f64> {
++    let value = json!({"E":"match", "User": user});
++    engine
++        .process_batch(&[&JsonEvent::borrow(&value)])
++        .iter()
++        .flat_map(|result| result.iter())
++        .filter_map(|hit| hit.as_correlation().map(|c| c.aggregated_value))
++        .collect()
++}
++
++fn saved(engine: &RuntimeEngine) -> Result<CorrelationSnapshot, Error> {
++    engine.export_state().ok_or(Error::MissingSnapshot)
++}
++
++#[test]
++fn runtime_preserves_semantic_rejection_and_live_state() -> Result<(), Error> {
++    for routed in [false, true] {
++        let (_source_dir, mut source) = engine(RULES, routed)?;
++        assert_eq!(feed(&mut source, "alice"), [1.0]);
++        let (_target_dir, mut target) = engine(&RULES.replace("gte: 1", "gte: 2"), routed)?;
++        assert!(feed(&mut target, "bob").is_empty());
++        let before = serde_json::to_value(saved(&target)?)?;
++        assert!(matches!(
++            target.try_import_state(&saved(&source)?),
++            Err(SnapshotImportError::DefinitionChanged { .. })
++        ));
++        assert_eq!(serde_json::to_value(saved(&target)?)?, before);
++        assert_eq!(feed(&mut target, "bob"), [2.0]);
++    }
++    Ok(())
++}
++
++#[test]
++fn processor_preserves_nested_cause_and_valid_continuation() -> Result<(), Error> {
++    for routed in [false, true] {
++        let (_dir, mut engine) = engine(RULES, routed)?;
++        assert_eq!(feed(&mut engine, "alice"), [1.0]);
++        let snapshot = saved(&engine)?;
++        let processor = LogProcessor::new(engine, Arc::new(NoopMetrics));
++        let mut corrupt = snapshot.clone();
++        let groups = corrupt
++            .windows
++            .values_mut()
++            .next()
++            .ok_or(Error::MissingWindow)?;
++        let duplicate = groups.first().cloned().ok_or(Error::MissingWindow)?;
++        groups.push(duplicate);
++        let result = processor.try_import_state(&corrupt);
++        assert!(matches!(
++            &result,
++            Err(SnapshotImportError::State {
++                source: SnapshotStateError::DuplicateGroup { .. },
++                ..
++            })
++        ));
++        if let Err(error) = result {
++            assert!(std::error::Error::source(&error).is_some());
++        }
++        assert_eq!(
++            serde_json::to_value(processor.export_state())?,
++            serde_json::to_value(Some(&snapshot))?
++        );
++        processor.try_import_state(&snapshot)?;
++        let results = processor.process_batch_lines_with_filter_identity(
++            &[r#"{"E":"match","User":"alice"}"#.to_owned()],
++            &|v| vec![v.clone()],
++            &rsigma_eval::FilterIdentity::None,
++        );
++        let metrics: Vec<_> = results
++            .iter()
++            .flat_map(|r| r.iter())
++            .filter_map(|r| r.as_correlation().map(|c| c.aggregated_value))
++            .collect();
++        assert_eq!(metrics, [2.0]);
++        let mut old = snapshot;
++        old.version = 0;
++        assert!(matches!(
++            processor.try_import_state(&old),
++            Err(SnapshotImportError::Version { actual: 0, .. })
++        ));
++    }
++    Ok(())
++}
++
++#[test]
++fn configured_logsource_is_carried_through_reload_and_checked_on_import() -> Result<(), Error> {
++    for routed in [false, true] {
++        let (_source_dir, mut source) = engine(RULES, routed)?;
++        source.set_logsource_extractor(Some(rsigma_eval::LogSourceExtractor::new()));
++        assert!(source.load_rules().is_ok());
++        assert_eq!(feed(&mut source, "alice"), [1.0]);
++        assert!(source.load_rules().is_ok());
++        assert_eq!(feed(&mut source, "alice"), [2.0]);
++        let (_target_dir, mut target) = engine(RULES, routed)?;
++        target.set_logsource_extractor(Some(
++            rsigma_eval::LogSourceExtractor::new().with_field_names("vendor", "svc", "cat"),
++        ));
++        assert!(target.load_rules().is_ok());
++        assert!(matches!(
++            target.try_import_state(&saved(&source)?),
++            Err(SnapshotImportError::LogSourceChanged)
++        ));
++        let processor = LogProcessor::new(source, Arc::new(NoopMetrics));
++        assert!(processor.reload_rules().is_ok());
++        let results = processor.process_batch_lines_with_filter_identity(
++            &[r#"{"E":"match","User":"alice"}"#.to_owned()],
++            &|v| vec![v.clone()],
++            &rsigma_eval::FilterIdentity::None,
++        );
++        let metrics: Vec<_> = results
++            .iter()
++            .flat_map(|r| r.iter())
++            .filter_map(|hit| hit.as_correlation().map(|c| c.aggregated_value))
++            .collect();
++        assert_eq!(metrics, [3.0]);
++    }
++    Ok(())
++}
++
++#[test]
++fn event_accessor_policy_survives_reload_and_rejects_a_different_contract() -> Result<(), Error> {
++    for routed in [false, true] {
++        let (_dir, mut source) = engine(RULES, routed)?;
++        source.set_event_snapshot_policy(rsigma_eval::EventSnapshotPolicy::new([
++            rsigma_eval::EventIdentity::JsonV1,
++        ]));
++        assert!(source.load_rules().is_ok());
++        assert_eq!(feed(&mut source, "alice"), [1.0]);
++        let (_other_dir, mut other) = engine(RULES, routed)?;
++        assert!(matches!(
++            other.try_import_state(&saved(&source)?),
++            Err(SnapshotImportError::EventAccessorChanged)
++        ));
++        let processor = LogProcessor::new(source, Arc::new(NoopMetrics));
++        assert!(processor.reload_rules().is_ok());
++        let results = processor.process_batch_lines_with_filter_identity(
++            &[r#"{"E":"match","User":"alice"}"#.to_owned()],
++            &|v| vec![v.clone()],
++            &rsigma_eval::FilterIdentity::None,
++        );
++        let values: Vec<_> = results
++            .iter()
++            .flat_map(|r| r.iter())
++            .filter_map(|h| h.as_correlation().map(|c| c.aggregated_value))
++            .collect();
++        assert_eq!(values, [2.0]);
++    }
++    Ok(())
++}
++
++#[test]
++fn decoded_json_kv_and_plain_adapters_are_covered_by_the_runtime_policy() -> Result<(), Error> {
++    use rsigma_runtime::input::EventInputDecoded;
++    for routed in [false, true] {
++        let (_dir, mut source) = engine(RULES, routed)?;
++        let json = EventInputDecoded::Json(JsonEvent::owned(json!({"E":"match","User":"alice"})));
++        let kv = EventInputDecoded::Kv(rsigma_eval::KvEvent::new(vec![
++            ("E".into(), "match".into()),
++            ("User".into(), "alice".into()),
++        ]));
++        let plain = EventInputDecoded::Plain(rsigma_eval::PlainEvent::new("match".into()));
++        // These fixture values are constructed directly, without a raw decoder.
++        let identity = rsigma_eval::InputIdentity::Decoded;
++        let inputs =
++            [&json, &kv, &plain].map(|event| rsigma_eval::InputEvent::new(event, Some(&identity)));
++        let refs: Vec<_> = inputs.iter().collect();
++        source.process_batch(&refs);
++        let (_target_dir, mut target) = engine(RULES, routed)?;
++        target.try_import_state(&saved(&source)?)?;
++        assert_eq!(feed(&mut target, "alice"), [3.0]);
++    }
++    Ok(())
++}
++
++#[test]
++fn source_identity_survives_reload_and_changed_stream_starts_fresh() -> Result<(), Error> {
++    for routed in [false, true] {
++        let (_dir, mut source) = engine(RULES, routed)?;
++        assert_eq!(feed(&mut source, "alice"), [1.0]);
++        let snapshot = saved(&source)?;
++        let identity = source.source_identity().cloned();
++        let processor = LogProcessor::new(source, Arc::new(NoopMetrics));
++        assert!(processor.reload_rules().is_ok());
++        {
++            let guard = processor.engine_snapshot();
++            let mut current = guard.write();
++            assert_eq!(current.source_identity(), identity.as_ref());
++            assert_eq!(feed(&mut current, "alice"), [2.0]);
++            current.set_source_identity(Some(rsigma_eval::SourceIdentity {
++                namespace: "other-tenant".into(),
++                stream: "events".into(),
++                generation: "1".into(),
++            }));
++            // The pending configuration must not relabel the still-active engine.
++            current.try_import_state(&snapshot)?;
++            assert!(current.load_rules().is_ok());
++            assert_eq!(feed(&mut current, "alice"), [1.0]);
++            let before = serde_json::to_value(saved(&current)?)?;
++            assert!(matches!(
++                current.try_import_state(&snapshot),
++                Err(SnapshotImportError::SourceChanged)
++            ));
++            assert_eq!(serde_json::to_value(saved(&current)?)?, before);
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn an_unbound_runtime_source_can_evaluate_but_cannot_restore_retained_state() -> Result<(), Error> {
++    for routed in [false, true] {
++        let (_dir, mut source) = engine(RULES, routed)?;
++        assert_eq!(feed(&mut source, "alice"), [1.0]);
++        let (_target_dir, mut target) = engine(RULES, routed)?;
++        target.set_source_identity(None);
++        assert!(target.load_rules().is_ok());
++        assert_eq!(feed(&mut target, "bob"), [1.0]);
++        let before = serde_json::to_value(saved(&target)?)?;
++        assert!(matches!(
++            target.try_import_state(&saved(&source)?),
++            Err(SnapshotImportError::UnboundSource)
++        ));
++        assert_eq!(serde_json::to_value(saved(&target)?)?, before);
++        assert!(matches!(
++            source.try_import_state(&saved(&target)?),
++            Err(SnapshotImportError::UnboundSource)
++        ));
++    }
++    Ok(())
++}

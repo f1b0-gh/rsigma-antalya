@@ -562,7 +562,11 @@ fn approximate_distinct_is_prepared_with_explicit_provenance() -> Result<(), Tes
             .replace("type: event_count", "type: value_count")
             .replace("condition: {gte: 2}", "condition: {field: Value, gte: 2}"),
     )?;
-    let prepared = prepare(&rules, backend(), BTreeMap::new())?;
+    let defaults = prepare(&rules, backend(), BTreeMap::new())?;
+    assert!(defaults.iter().any(|q| q.sql().contains("uniqExact(")));
+    let mut estimate = backend();
+    estimate.distinct_mode = rsigma_antalya_runner::DistinctMode::Hll;
+    let prepared = prepare(&rules, estimate, BTreeMap::new())?;
     let query = prepared
         .iter()
         .find(|q| q.rule_id() == "49f487da-7466-4025-9ee0-55ac847e418d")
@@ -585,7 +589,9 @@ fn approximate_distinct_qualification_keeps_supported_contracts() -> Result<(), 
         ("timestamp".into(), "DateTime64(6, 'UTC')".into()),
         ("event_id".into(), "String".into()),
     ]);
-    let qualified = rsigma_data::qualify(&contract, &rules, &columns, backend())?;
+    let mut estimate = backend();
+    estimate.distinct_mode = rsigma_antalya_runner::DistinctMode::Hll;
+    let qualified = rsigma_data::qualify(&contract, &rules, &columns, estimate)?;
     assert!(
         qualified.report().is_compatible(),
         "{:?}",

@@ -1,0 +1,742 @@
+diff --git a/crates/rsigma-mcp/src/tools/convert_rules.rs b/crates/rsigma-mcp/src/tools/convert_rules.rs
+index 4c26066f4e527c78856d56dab36941fa49b92c80..4394f4fbcbbdd08d4f99f685e9947976d349c8ec 100644
+--- a/crates/rsigma-mcp/src/tools/convert_rules.rs
++++ b/crates/rsigma-mcp/src/tools/convert_rules.rs
+@@ -1,6 +1,6 @@
+ //! The `convert_rules` tool: convert Sigma rules to backend-native queries.
+ //!
+-//! Dispatch is native-first: the three native backends convert in-process via
++//! Dispatch is native-first: the native backends convert in-process via
+ //! [`convert_collection`]. Any other target is delegated to an external
+ //! [sigma-cli](https://github.com/SigmaHQ/sigma-cli) subprocess, but only when
+ //! the server was started with `--allow-sigma-cli`; the default posture stays
+@@ -41,8 +41,9 @@ pub struct ConvertInput {
+     /// Path to a Sigma file or directory. Mutually exclusive with `yaml`.
+     #[serde(default)]
+     pub path: Option<String>,
+-    /// Backend target: `postgres` (aliases `postgresql`, `pg`), `lynxdb`, or
+-    /// `fibratus` convert natively; any other target is delegated to an
++    /// Backend target: `postgres` (aliases `postgresql`, `pg`), `clickhouse`
++    /// (aliases `ch`, `antalya`), `lynxdb`, or `fibratus` convert natively;
++    /// any other target is delegated to an
+     /// installed sigma-cli when the server runs with `--allow-sigma-cli`.
+     pub target: String,
+     /// Backend-specific output format. Defaults to `default`.
+@@ -63,7 +64,7 @@ pub struct ConvertInput {
+ impl RsigmaMcp {
+     /// Convert Sigma rules to backend-native queries.
+     #[tool(
+-        description = "Convert Sigma rules to backend-native queries. `target` is one of postgres/lynxdb/fibratus (native); when the server runs with --allow-sigma-cli, any other target is delegated to an installed sigma-cli, reaching the full pySigma backend set. Accepts inline `yaml` or a file/directory `path`, optional `pipelines`, `format`, backend `options`, and `skip_unsupported`."
++        description = "Convert Sigma rules to backend-native queries. `target` is one of postgres/clickhouse/lynxdb/fibratus (native); when the server runs with --allow-sigma-cli, any other target is delegated to an installed sigma-cli, reaching the full pySigma backend set. Accepts inline `yaml` or a file/directory `path`, optional `pipelines`, `format`, backend `options`, and `skip_unsupported`."
+     )]
+     async fn convert_rules(
+         &self,
+@@ -366,6 +367,66 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn clickhouse_native_json_options_reach_conversion_and_refuse_bad_descriptors()
++    -> Result<(), McpError> {
++        for storage in ["json", "text", "invalid"] {
++            let mut input = convert_input("antalya");
++            input.yaml = Some("title: Native\nlogsource: {category: test}\ndetection: {sel: {S: needle}, condition: sel}".into());
++            input
++                .options
++                .insert("json_string_field".into(), "payload".into());
++            input
++                .options
++                .insert("tagged_json_storage".into(), storage.into());
++            input.options.insert(
++                "tagged_json_schema".into(),
++                json!({"contract_id":"a".repeat(64),"fields":{"S":{"type":"string"}}}).to_string(),
++            );
++            let result = handler().run_convert_rules(input)?;
++            assert_eq!(result["ok"], storage != "invalid");
++            if storage == "invalid" {
++                assert_eq!(result["queries"], json!([]));
++            } else {
++                let sql = result["queries"][0]["query"]
++                    .as_str()
++                    .ok_or_else(|| McpError::internal_error("missing SQL query", None))?;
++                assert!(sql.contains("invalid native JSON envelope or contract identity"));
++                assert!(sql.contains("output_format_json_quote_64bit_integers = 0"));
++                let physical_type = if storage == "json" { "JSON" } else { "String" };
++                assert!(sql.contains(&format!("toTypeName(`payload`) != '{physical_type}'")));
++            }
++        }
++        for storage in ["json", "text"] {
++            let mut input = convert_input("antalya");
++            input
++                .options
++                .insert("tagged_json_storage".into(), storage.into());
++            input
++                .options
++                .insert("tagged_json_schema".into(), "{broken".into());
++            let result = handler().run_convert_rules(input)?;
++            assert_eq!(result["ok"], false);
++            assert_eq!(result["queries"], json!([]));
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn clickhouse_reports_unsupported_regex_without_a_query() -> Result<(), McpError> {
++        let mut input = convert_input("antalya");
++        input.yaml = Some("title: Boundary\nlogsource: {category: test}\ndetection: {sel: {Field|re: '\\bfoo\\b'}, condition: sel}".into());
++        let result = handler().run_convert_rules(input)?;
++        assert_eq!(result["ok"], false);
++        assert_eq!(result["queries"], json!([]));
++        assert!(
++            result["errors"][0]["error"]
++                .as_str()
++                .is_some_and(|s| s.contains("WordUnicode"))
++        );
++        Ok(())
++    }
++
+     #[test]
+     fn convert_rules_postgres_and_unknown_target() {
+         let v = handler()
+diff --git a/crates/rsigma-mcp/src/tools/list_backends.rs b/crates/rsigma-mcp/src/tools/list_backends.rs
+index 68db5155ae403965799c07d7f847e4fc85b98657..ed5b385e713bcbfd63b9ff8272b86559d5b19d27 100644
+--- a/crates/rsigma-mcp/src/tools/list_backends.rs
++++ b/crates/rsigma-mcp/src/tools/list_backends.rs
+@@ -73,6 +73,7 @@ pub(crate) fn run_list_backends() -> Result<Value, McpError> {
+     let mut backends = Vec::new();
+     for (target, aliases) in [
+         ("postgres", &["postgresql", "pg"][..]),
++        ("clickhouse", &["ch", "antalya"][..]),
+         ("lynxdb", &[][..]),
+         ("fibratus", &[][..]),
+     ] {
+@@ -130,6 +131,7 @@ mod tests {
+             .map(|b| b["target"].as_str().unwrap())
+             .collect();
+         assert!(targets.contains(&"postgres"));
++        assert!(targets.contains(&"clickhouse"));
+         assert!(targets.contains(&"fibratus"));
+     }
+ 
+diff --git a/crates/rsigma-mcp/src/tools/shared.rs b/crates/rsigma-mcp/src/tools/shared.rs
+index b0d02b5269534fa42f5e3165f24ba5c29e66e304..3d270bf8e46694a34c30aa42e4ba8ac0674e2e8a 100644
+--- a/crates/rsigma-mcp/src/tools/shared.rs
++++ b/crates/rsigma-mcp/src/tools/shared.rs
+@@ -91,7 +91,7 @@ pub(crate) fn parse_match_detail(level: Option<&str>) -> Result<MatchDetailLevel
+ 
+ /// Canonical names of the natively supported conversion targets, for error
+ /// messages and the sigma-cli install hint.
+-pub(crate) const NATIVE_TARGETS: &[&str] = &["postgres", "lynxdb", "fibratus"];
++pub(crate) const NATIVE_TARGETS: &[&str] = &["postgres", "clickhouse", "lynxdb", "fibratus"];
+ 
+ /// Return the native backend for `target`, or `None` when rsigma has no native
+ /// backend for it (the delegation dispatch point). Test-only backends are
+@@ -104,6 +104,9 @@ pub(crate) fn try_native_backend(
+         "postgres" | "postgresql" | "pg" => Some(Box::new(
+             rsigma_convert::backends::postgres::PostgresBackend::from_options(options),
+         )),
++        "clickhouse" | "ch" | "antalya" => Some(Box::new(
++            rsigma_convert::backends::clickhouse::ClickHouseBackend::from_options(options),
++        )),
+         "lynxdb" => Some(Box::new(
+             rsigma_convert::backends::lynxdb::LynxDbBackend::new(),
+         )),
+diff --git a/crates/rstix/src/model/bundle.rs b/crates/rstix/src/model/bundle.rs
+index 2e0a4a1ca9f92c11b98047caf902f5c8ede5d71b..275f9a5954e14558eac0e3fbcf9701da81c661a4 100644
+--- a/crates/rstix/src/model/bundle.rs
++++ b/crates/rstix/src/model/bundle.rs
+@@ -223,6 +223,41 @@ impl Bundle {
+         }
+     }
+ 
++    /// Select source objects with their side properties and parsing policies.
++    /// Duplicate requested IDs are retained once, in first-requested order.
++    ///
++    /// # Errors
++    /// Returns [`ModelError::BundleReferenceMissing`] for an unknown ID rather
++    /// than silently omitting a requested object. References are not revalidated.
++    pub fn select_objects(
++        &self,
++        id: StixId,
++        object_ids: impl IntoIterator<Item = StixId>,
++    ) -> Result<Self, ModelError> {
++        let mut objects = Vec::new();
++        let mut properties = HashMap::new();
++        let mut seen = HashSet::new();
++        for object_id in object_ids {
++            if !seen.insert(object_id.clone()) {
++                continue;
++            }
++            let object =
++                self.get(&object_id)
++                    .ok_or_else(|| ModelError::BundleReferenceMissing {
++                        ref_id: object_id.as_str().to_owned(),
++                    })?;
++            objects.push(object.clone());
++            if let Some(extra) = self.extra_properties(&object_id) {
++                properties.insert(object_id.as_str().to_owned(), extra.clone());
++            }
++        }
++        let mut selected = Self::from_objects(id, objects);
++        selected.extra_properties = properties;
++        selected.allow_custom = self.allow_custom;
++        selected.exempt_predefined_tlp_marking_refs = self.exempt_predefined_tlp_marking_refs;
++        Ok(selected)
++    }
++
+     fn custom_object_in_bundle(&self, id: &StixId) -> bool {
+         self.get(id)
+             .is_some_and(|object| matches!(object, StixObject::Custom(_)))
+diff --git a/crates/rstix/src/store/error.rs b/crates/rstix/src/store/error.rs
+index b12f1349201e499b0c069197dbe2c5f449c57bf8..eab98d05b1c9ad6c371207d4efcadd07d221805a 100644
+--- a/crates/rstix/src/store/error.rs
++++ b/crates/rstix/src/store/error.rs
+@@ -7,6 +7,12 @@ use std::path::Path;
+ #[non_exhaustive]
+ #[derive(Debug, thiserror::Error, PartialEq, Eq)]
+ pub enum StoreError {
++    /// A custom object's raw payload cannot hold its retained properties.
++    #[error("custom STIX object {object_id} must have an object payload")]
++    InvalidCustomObject {
++        /// Identifier of the malformed object.
++        object_id: String,
++    },
+     /// Internal lock poisoned.
+     #[error("store lock poisoned")]
+     LockPoisoned,
+diff --git a/crates/rstix/src/store/fs.rs b/crates/rstix/src/store/fs.rs
+index 822ca453abfeaad687dd25e2801374ce94761ba8..b2c67a5df50bec2f5bfb936bfc8bc7b6b8eefbe6 100644
+--- a/crates/rstix/src/store/fs.rs
++++ b/crates/rstix/src/store/fs.rs
+@@ -105,8 +105,9 @@ impl FsStore {
+             let envelope: StoredEnvelope =
+                 serde_json::from_str(&contents).map_err(|err| StoreError::Json(err.to_string()))?;
+             for value in envelope.versions {
+-                let (object, _extra) = deserialize_stix_object_from_value(value, parse_options)
++                let (mut object, extra) = deserialize_stix_object_from_value(value, parse_options)
+                     .map_err(|err| StoreError::Json(err.to_string()))?;
++                super::retain_custom_properties(&mut object, &extra)?;
+                 memory.upsert(&object)?;
+             }
+         }
+diff --git a/crates/rstix/src/store/memory.rs b/crates/rstix/src/store/memory.rs
+index 88607807d0b067657d808c91e0a556bcf950db29..9cb5e699a682078294de7c6715b9e168ca18bfcb 100644
+--- a/crates/rstix/src/store/memory.rs
++++ b/crates/rstix/src/store/memory.rs
+@@ -1,5 +1,6 @@
+ //! In-memory STIX object store.
+ 
++use std::borrow::Cow;
+ use std::collections::{HashMap, HashSet};
+ use std::sync::RwLock;
+ 
+@@ -303,25 +304,21 @@ impl StixStore for MemoryStore {
+             .iter()
+             .map(|object| object.id().clone())
+             .collect();
+-        let mut report = self.import_objects(bundle.objects())?;
++        let objects = bundle.objects().iter().map(|object| {
++            let Some(properties) = bundle.extra_properties(object.id()) else {
++                return Ok(Cow::Borrowed(object));
++            };
++            let mut retained = object.clone();
++            super::retain_custom_properties(&mut retained, properties)?;
++            Ok(Cow::Owned(retained))
++        });
++        let mut report = import_iter(self, objects)?;
+         report.unresolved_references = audit_unresolved_refs(self, &source_ids)?;
+         Ok(report)
+     }
+ 
+     fn import_objects(&self, objects: &[StixObject]) -> Result<ImportReport, StoreError> {
+-        let mut report = ImportReport::default();
+-        for object in objects {
+-            let existed = self.get(object.id())?.is_some();
+-            match upsert_tracked(self, object)? {
+-                UpsertOutcome::Added => report.objects_added += 1,
+-                UpsertOutcome::Updated => report.objects_updated += 1,
+-                UpsertOutcome::Deduplicated => report.objects_deduplicated += 1,
+-                UpsertOutcome::Unchanged if existed => report.objects_deduplicated += 1,
+-                UpsertOutcome::Unchanged => report.objects_added += 1,
+-            }
+-        }
+-        report.fingerprint_conflicts = collect_fingerprint_conflicts(self)?;
+-        Ok(report)
++        import_iter(self, objects.iter().map(|object| Ok(Cow::Borrowed(object))))
+     }
+ 
+     fn delete(&self, id: &StixId) -> Result<bool, StoreError> {
+@@ -333,6 +330,26 @@ impl StixStore for MemoryStore {
+     }
+ }
+ 
++fn import_iter<'a>(
++    store: &MemoryStore,
++    objects: impl Iterator<Item = Result<Cow<'a, StixObject>, StoreError>>,
++) -> Result<ImportReport, StoreError> {
++    let mut report = ImportReport::default();
++    for object in objects {
++        let object = object?;
++        let existed = store.get(object.id())?.is_some();
++        match upsert_tracked(store, &object)? {
++            UpsertOutcome::Added => report.objects_added += 1,
++            UpsertOutcome::Updated => report.objects_updated += 1,
++            UpsertOutcome::Deduplicated => report.objects_deduplicated += 1,
++            UpsertOutcome::Unchanged if existed => report.objects_deduplicated += 1,
++            UpsertOutcome::Unchanged => report.objects_added += 1,
++        }
++    }
++    report.fingerprint_conflicts = collect_fingerprint_conflicts(store)?;
++    Ok(report)
++}
++
+ enum UpsertOutcome {
+     Added,
+     Updated,
+diff --git a/crates/rstix/src/store/mod.rs b/crates/rstix/src/store/mod.rs
+index 0da6c821ca0dde3a056a3c7d957cd28e4025008a..5fa9b4116485ba3c428cad1e2e1383cfa33945d8 100644
+--- a/crates/rstix/src/store/mod.rs
++++ b/crates/rstix/src/store/mod.rs
+@@ -16,6 +16,43 @@ use crate::model::Bundle;
+ use crate::model::ref_paths::collect_ref_paths;
+ use crate::model::stix_object::StixObject;
+ 
++// Bundle parsing holds top-level x_* properties beside the typed objects.
++// Store values must own these properties so queries and disk roundtrips retain
++// MITRE references, flags and guidance. Hoisted non-x_* extension properties
++// have separate wire semantics and are outside this restoration.
++fn retain_custom_properties(
++    object: &mut StixObject,
++    properties: &std::collections::BTreeMap<String, serde_json::Value>,
++) -> Result<(), StoreError> {
++    use crate::model::meta::MetaObject;
++    let properties = properties
++        .iter()
++        .filter(|(key, _)| key.starts_with("x_"))
++        .map(|(key, value)| (key.clone(), value.clone()));
++    match object {
++        StixObject::Sdo(inner) => inner.common_props_mut().extra.extend(properties),
++        StixObject::Sro(inner) => inner.common_props_mut().extra.extend(properties),
++        StixObject::Sco(inner) => inner.common_props_mut().extra.extend(properties),
++        StixObject::Meta(MetaObject::MarkingDefinition(inner)) => inner.extra.extend(properties),
++        StixObject::Meta(MetaObject::ExtensionDefinition(inner)) => {
++            inner.common.extra.extend(properties)
++        }
++        StixObject::Meta(MetaObject::LanguageContent(inner)) => {
++            inner.common.extra.extend(properties)
++        }
++        StixObject::Custom(inner) => {
++            let map = inner
++                .raw
++                .as_object_mut()
++                .ok_or_else(|| StoreError::InvalidCustomObject {
++                    object_id: inner.id.as_str().to_owned(),
++                })?;
++            map.extend(properties);
++        }
++    }
++    Ok(())
++}
++
+ /// Cross-producer SCO fingerprint collision.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct FingerprintConflict {
+@@ -58,6 +95,15 @@ pub struct QueryResult {
+     pub next_cursor: Option<QueryCursor>,
+ }
+ 
++/// Exact producer-scoped external-reference identity.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ExternalReferenceFilter {
++    /// Exact external-reference producer name.
++    pub source_name: String,
++    /// Exact external identifier belonging to that producer.
++    pub external_id: String,
++}
++
+ /// Typed store query parameters.
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct StixQuery {
+@@ -71,6 +117,8 @@ pub struct StixQuery {
+     pub labels_include: Option<Vec<String>>,
+     /// Case-insensitive substring match against indexed searchable text.
+     pub text_search: Option<String>,
++    /// Match a complete external reference before sorting and pagination.
++    pub external_reference: Option<ExternalReferenceFilter>,
+     /// Maximum number of results.
+     pub max_results: Option<usize>,
+     /// Pagination cursor.
+@@ -113,6 +161,19 @@ impl StixQuery {
+         self
+     }
+ 
++    /// Match source name and external ID on the same reference, case-sensitively.
++    pub fn external_reference(
++        mut self,
++        source_name: impl Into<String>,
++        external_id: impl Into<String>,
++    ) -> Self {
++        self.external_reference = Some(ExternalReferenceFilter {
++            source_name: source_name.into(),
++            external_id: external_id.into(),
++        });
++        self
++    }
++
+     /// Limit the number of returned objects.
+     pub fn max_results(mut self, max: usize) -> Self {
+         self.max_results = Some(max);
+diff --git a/crates/rstix/src/store/search.rs b/crates/rstix/src/store/search.rs
+index a887b666601a73f849a9a249cb511c6cae57c760..c0edfeb3719de3be29974f4bba520dcb918f3003 100644
+--- a/crates/rstix/src/store/search.rs
++++ b/crates/rstix/src/store/search.rs
+@@ -6,7 +6,7 @@ use crate::model::meta::MetaObject;
+ use crate::model::sdo::SdoObject;
+ use crate::model::stix_object::StixObject;
+ 
+-use super::StixQuery;
++use super::{ExternalReferenceFilter, StixQuery};
+ 
+ /// Build a lowercase searchable blob for `obj`.
+ pub(crate) fn object_search_text(obj: &StixObject) -> String {
+@@ -131,6 +131,11 @@ fn push_json_strings(value: &serde_json::Value, parts: &mut Vec<String>) {
+ }
+ 
+ pub(crate) fn query_matches(q: &StixQuery, obj: &StixObject, search_text: &str) -> bool {
++    if let Some(reference) = &q.external_reference
++        && !external_reference_matches(obj, reference)
++    {
++        return false;
++    }
+     if let Some(types) = &q.type_filter {
+         let kind = crate::core::StixObjectKind::from_type_str(obj.type_name());
+         if !kind.is_some_and(|k| types.contains(&k)) {
+@@ -158,6 +163,43 @@ pub(crate) fn query_matches(q: &StixQuery, obj: &StixObject, search_text: &str)
+     true
+ }
+ 
++fn external_reference_matches(obj: &StixObject, filter: &ExternalReferenceFilter) -> bool {
++    let references = match obj {
++        StixObject::Sdo(sdo) => &sdo.common_props().external_references,
++        StixObject::Sro(sro) => &sro.common_props().external_references,
++        StixObject::Meta(MetaObject::MarkingDefinition(marking)) => &marking.external_references,
++        StixObject::Meta(MetaObject::LanguageContent(content)) => {
++            &content.common.external_references
++        }
++        StixObject::Meta(MetaObject::ExtensionDefinition(extension)) => {
++            &extension.common.external_references
++        }
++        StixObject::Custom(custom) => {
++            return custom
++                .raw
++                .get("external_references")
++                .and_then(serde_json::Value::as_array)
++                .is_some_and(|references| {
++                    references.iter().any(|reference| {
++                        reference
++                            .get("source_name")
++                            .and_then(serde_json::Value::as_str)
++                            == Some(filter.source_name.as_str())
++                            && reference
++                                .get("external_id")
++                                .and_then(serde_json::Value::as_str)
++                                == Some(filter.external_id.as_str())
++                    })
++                });
++        }
++        _ => return false,
++    };
++    references.iter().any(|reference| {
++        reference.source_name == filter.source_name
++            && reference.external_id.as_deref() == Some(filter.external_id.as_str())
++    })
++}
++
+ fn object_labels(obj: &StixObject) -> Vec<String> {
+     match obj {
+         StixObject::Sdo(sdo) => sdo.common_props().labels.clone(),
+diff --git a/crates/rstix/tests/store_external_reference.rs b/crates/rstix/tests/store_external_reference.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2169a0a0cd358150ed162452c5395d52d9cf30a8
+--- /dev/null
++++ b/crates/rstix/tests/store_external_reference.rs
+@@ -0,0 +1,129 @@
++#![cfg(feature = "store")]
++
++use rstix::model::{Bundle, ParseOptions};
++use rstix::store::{MemoryStore, StixQuery, StixStore};
++
++#[derive(Debug, thiserror::Error)]
++enum TestError {
++    #[error("fixture JSON")]
++    Json(#[from] serde_json::Error),
++    #[error("fixture STIX")]
++    Parse(#[from] rstix::ParseError),
++    #[error("store operation")]
++    Store(#[from] rstix::store::StoreError),
++    #[error("expected another result page")]
++    MissingCursor,
++}
++
++fn store() -> Result<MemoryStore, TestError> {
++    let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
++        "fixtures/store/attack-pattern-powershell-t1059.json"
++    ))?;
++    let template = fixture["objects"][0].clone();
++    let mut objects = Vec::new();
++    for (index, references) in [
++        serde_json::json!([{"source_name": "mitre-attack", "external_id": "T1059.001"}]),
++        // The right source and ID on separate references must not match.
++        serde_json::json!([
++            {"source_name": "mitre-attack", "external_id": "T1999"},
++            {"source_name": "other", "external_id": "T1059"}
++        ]),
++        serde_json::json!([{"source_name": "mitre-attack", "external_id": "T1059"}]),
++        serde_json::json!([{"source_name": "mitre-attack", "external_id": "T1059"}]),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let mut object = template.clone();
++        object["id"] = serde_json::json!(format!(
++            "attack-pattern--{:08}-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
++            index + 1
++        ));
++        object["external_references"] = references;
++        objects.push(object);
++    }
++    objects.push(serde_json::json!({
++        "type": "x-reference", "id": "x-reference--00000005-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
++        "spec_version": "2.1", "created": "2020-01-01T00:00:00.000Z",
++        "modified": "2020-01-01T00:00:00.000Z", "name": "custom reference",
++        "external_references": [{"source_name": "custom-producer", "external_id": "example"}]
++    }));
++    fixture["objects"] = serde_json::Value::Array(objects);
++    let bundle = Bundle::parse_with_options(
++        &serde_json::to_string(&fixture)?,
++        &ParseOptions::default().allow_custom(true),
++    )?;
++    let store = MemoryStore::new();
++    store.import_bundle(&bundle)?;
++    Ok(store)
++}
++
++#[test]
++fn complete_reference_is_matched_before_pagination() -> Result<(), TestError> {
++    let store = store()?;
++    let query = StixQuery::new()
++        .external_reference("mitre-attack", "T1059")
++        .max_results(1);
++    let first = store.query(&query)?;
++    assert_eq!(first.objects.len(), 1);
++    assert_eq!(
++        first.objects[0].id().as_str(),
++        "attack-pattern--00000003-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
++    );
++    let second = store.query(&query.cursor(first.next_cursor.ok_or(TestError::MissingCursor)?))?;
++    assert_eq!(second.objects.len(), 1);
++    assert_eq!(
++        second.objects[0].id().as_str(),
++        "attack-pattern--00000004-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
++    );
++    assert!(second.next_cursor.is_none());
++    Ok(())
++}
++
++#[test]
++fn external_identity_is_exact_and_combines_with_text_search() -> Result<(), TestError> {
++    let store = store()?;
++    for (source, id) in [
++        ("MITRE-ATTACK", "T1059"),
++        ("mitre-attack", "t1059"),
++        ("mitre", "T1059"),
++    ] {
++        assert!(
++            store
++                .query(&StixQuery::new().external_reference(source, id))?
++                .objects
++                .is_empty()
++        );
++    }
++    assert!(
++        store
++            .query(
++                &StixQuery::new()
++                    .external_reference("mitre-attack", "T1059")
++                    .text_search("not present")
++            )?
++            .objects
++            .is_empty()
++    );
++    // Generic substring search remains available and includes the confounders.
++    assert_eq!(
++        store
++            .query(&StixQuery::new().text_search("1059"))?
++            .objects
++            .len(),
++        4
++    );
++    Ok(())
++}
++
++#[test]
++fn custom_objects_can_match_their_external_reference() -> Result<(), TestError> {
++    let result =
++        store()?.query(&StixQuery::new().external_reference("custom-producer", "example"))?;
++    assert_eq!(result.objects.len(), 1);
++    assert_eq!(
++        result.objects[0].id().as_str(),
++        "x-reference--00000005-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
++    );
++    Ok(())
++}
+diff --git a/crates/rstix/tests/store_properties.rs b/crates/rstix/tests/store_properties.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..58ea51a104df6e35e94a071502fcc9a8740bf5d0
+--- /dev/null
++++ b/crates/rstix/tests/store_properties.rs
+@@ -0,0 +1,144 @@
++//! Store imports and disk reloads retain top-level x_* custom properties.
++#![cfg(all(feature = "store", feature = "serde"))]
++use rstix::model::{Bundle, ParseOptions};
++use rstix::store::{MemoryStore, StixStore};
++use serde_json::{Value, json};
++
++#[derive(Debug, thiserror::Error)]
++enum TestError {
++    #[error(transparent)]
++    Parse(#[from] rstix::ParseError),
++    #[error(transparent)]
++    Model(#[from] rstix::model::ModelError),
++    #[error(transparent)]
++    Store(#[from] rstix::store::StoreError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Io(#[from] std::io::Error),
++    #[error("expected stored SCO")]
++    MissingSco,
++}
++fn fixture() -> Result<Bundle, TestError> {
++    let mut values = vec![
++        json!({"type":"attack-pattern","id":"attack-pattern--00000000-0000-4000-8000-000000000001","name":"fixture", "x_mitre_deprecated":true}),
++        json!({"type":"x-mitre-analytic","id":"x-mitre-analytic--00000000-0000-4000-8000-000000000002","name":"fixture", "x_mitre_platforms":["Windows"], "x_mitre_log_source_references":[{"name":"PowerShell","channel":"4104"}]}),
++        json!({"type":"relationship","id":"relationship--00000000-0000-4000-8000-000000000003","relationship_type":"related-to","source_ref":"attack-pattern--00000000-0000-4000-8000-000000000001","target_ref":"x-mitre-analytic--00000000-0000-4000-8000-000000000002"}),
++        json!({"type":"ipv4-addr","id":"ipv4-addr--00000000-0000-4000-8000-000000000004","value":"192.0.2.1"}),
++        json!({"type":"marking-definition","id":"marking-definition--00000000-0000-4000-8000-000000000005","definition_type":"statement","definition":{"statement":"Synthetic fixture"}}),
++    ];
++    for (index, value) in values.iter_mut().enumerate() {
++        value["spec_version"] = json!("2.1");
++        if value["type"] != "ipv4-addr" {
++            value["created"] = json!("2026-01-01T00:00:00.000Z");
++            if value["type"] != "marking-definition" {
++                value["modified"] = json!("2026-01-01T00:00:00.000Z");
++            }
++        }
++        value["x_fixture"] = json!({"index":index,"nested":[false,null,"exact"]});
++    }
++    Ok(Bundle::parse_with_options(
++        &json!({"type":"bundle","id":"bundle--00000000-0000-4000-8000-000000000010","objects":values}).to_string(),
++        &ParseOptions::default().allow_custom(true),
++    )?)
++}
++fn check_values(store: &dyn StixStore, bundle: &Bundle) -> Result<(), TestError> {
++    for original in bundle.objects() {
++        let stored = store.get(original.id())?;
++        assert!(stored.is_some());
++        let value = serde_json::to_value(stored)?;
++        if let Some(extra) = bundle.extra_properties(original.id()) {
++            for (key, expected) in extra {
++                if key.starts_with("x_") {
++                    assert_eq!(value.get(key), Some(expected), "{} {key}", original.id());
++                }
++            }
++        }
++    }
++    Ok(())
++}
++fn check(store: &dyn StixStore, bundle: &Bundle) -> Result<(), TestError> {
++    check_values(store, bundle)?;
++    let exported: Value = serde_json::to_value(store.export_bundle(bundle.id().clone())?)?;
++    assert_eq!(exported["objects"].as_array().map(Vec::len), Some(5));
++    let parsed = Bundle::parse_with_options(
++        &exported.to_string(),
++        &ParseOptions::default().allow_custom(true),
++    )?;
++    let imported = MemoryStore::new();
++    imported.import_bundle(&parsed)?;
++    check_values(&imported, bundle)
++}
++#[test]
++fn memory_import_preserves_custom_properties() -> Result<(), TestError> {
++    let bundle = fixture()?;
++    let store = MemoryStore::new();
++    store.import_bundle(&bundle)?;
++    check(&store, &bundle)
++}
++#[test]
++fn bundle_selection_preserves_side_properties_and_refuses_unknown_ids() -> Result<(), TestError> {
++    let bundle = fixture()?;
++    let id = bundle.objects()[1].id().clone();
++    let selected = bundle.select_objects(bundle.id().clone(), [id.clone(), id.clone()])?;
++    assert_eq!(selected.objects().len(), 1);
++    assert_eq!(selected.extra_properties(&id), bundle.extra_properties(&id));
++    assert!(matches!(
++        bundle.select_objects(bundle.id().clone(), [bundle.id().clone()]),
++        Err(rstix::model::ModelError::BundleReferenceMissing { .. })
++    ));
++    Ok(())
++}
++#[test]
++fn custom_updates_preserve_sco_identity_and_fingerprint() -> Result<(), TestError> {
++    let bundle = fixture()?;
++    let store = MemoryStore::new();
++    assert_eq!(store.import_bundle(&bundle)?.objects_added, 5);
++    let same = store.import_bundle(&bundle)?;
++    assert_eq!(same.objects_deduplicated, 5);
++    assert_eq!(same.objects_updated, 0);
++    let sco_id = bundle.objects()[3].id();
++    let before = store.get_sco(sco_id)?.ok_or(TestError::MissingSco)?;
++    assert!(before.computed_fingerprint_id.is_some());
++    let mut changed = serde_json::to_value(&bundle)?;
++    changed["objects"][3]["x_fixture"]["index"] = json!(999);
++    let changed = Bundle::parse_with_options(
++        &changed.to_string(),
++        &ParseOptions::default().allow_custom(true),
++    )?;
++    let report = store.import_bundle(&changed)?;
++    assert_eq!(report.objects_updated, 1);
++    assert_eq!(report.objects_deduplicated, 4);
++    let after = store.get_sco(sco_id)?.ok_or(TestError::MissingSco)?;
++    assert_eq!(after.asserted_id, before.asserted_id);
++    assert_eq!(
++        after.computed_fingerprint_id,
++        before.computed_fingerprint_id
++    );
++    check(&store, &changed)
++}
++#[cfg(feature = "store-fs")]
++struct TempRoot(std::path::PathBuf);
++#[cfg(feature = "store-fs")]
++impl Drop for TempRoot {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++#[cfg(feature = "store-fs")]
++#[test]
++fn filesystem_import_reopen_and_reload_preserve_custom_properties() -> Result<(), TestError> {
++    let bundle = fixture()?;
++    let root =
++        TempRoot(std::env::temp_dir().join(format!("rstix-properties-{}", uuid::Uuid::new_v4())));
++    std::fs::create_dir(&root.0)?;
++    let options = ParseOptions::default().allow_custom(true);
++    let store = rstix::store::FsStore::open_with_parse_options(&root.0, options.clone())?;
++    store.import_bundle(&bundle)?;
++    check(&store, &bundle)?;
++    drop(store);
++    let reopened = rstix::store::FsStore::open_with_parse_options(&root.0, options)?;
++    check(&reopened, &bundle)?;
++    reopened.reload_from_disk()?;
++    check(&reopened, &bundle)
++}

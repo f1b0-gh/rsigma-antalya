@@ -25,7 +25,7 @@ share a scan with complete contributions. [Snapshot eligibility](iceberg-read-pi
 
 ## Distinct cardinality policy
 
-Approximate counting (`distinct_mode=hll`) is the default for `value_count`.
+`value_count` defaults to exact counting. Set `distinct_mode=hll` to use estimates.
 On Antalya 26.6.8.20004, `uniqCombined64(17)` stores up to 16 distinct 64-bit
 hashes per group in an array. The 17th distinct hash moves the state to a hash
 table. Once the table holds 4,096 distinct hashes, the next insertion switches

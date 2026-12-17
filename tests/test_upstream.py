@@ -123,16 +123,27 @@ class UpstreamTests(unittest.TestCase):
         self.prepare()
         (self.destination / 'value').write_text('improved\n')
         (self.destination / 'added').write_text('new functionality\n')
+        parser = Path('crates/rsigma-parser/src/new file.rs')
+        (self.destination / parser).parent.mkdir(parents=True)
+        (self.destination / parser).write_text('// parser change\n')
         output = self.root / 'exported'
         result = subprocess.run(['python3', str(SCRIPT), 'export', '--lock', str(self.lock),
                                  '--checkout', str(self.destination), '--revision', self.base,
                                  '--output', str(output)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.lock = output / 'upstream.lock.json'
+        patches = json.loads(self.lock.read_text())['patches']
+        self.assertEqual([Path(entry['path']).stem for entry in patches],
+                         ['0001-workspace', '0010-parser-and-ir'])
         self.destination = self.root / 'replayed'
         self.prepare()
         self.assertEqual((self.destination / 'value').read_text(), 'improved\n')
         self.assertEqual((self.destination / 'added').read_text(), 'new functionality\n')
+        self.assertEqual((self.destination / parser).read_text(), '// parser change\n')
+        commits = subprocess.check_output(
+            ['git', '-C', self.destination, 'log', '--reverse', '--format=%s',
+             self.base + '..rsigma-antalya'], text=True)
+        self.assertEqual(commits.splitlines(), ['0001-workspace', '0010-parser-and-ir'])
 
     def test_export_refuses_existing_output(self):
         self.prepare()

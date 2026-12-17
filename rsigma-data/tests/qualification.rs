@@ -927,13 +927,21 @@ fn same_titles_do_not_transfer_estimate_provenance() -> TestResult {
     let yaml = format!(
         "{RULE}---\ntitle: shared\nname: distinct\ncorrelation: {{type: value_count, rules: [a], timespan: 10s, condition: {{field: User, gte: 1}}}}\n---\ntitle: shared\nname: independent\nlogsource: {{category: test}}\ndetection: {{s: {{E: attack}}, condition: s}}\n"
     );
+    let mut estimate = backend();
+    estimate.distinct_mode = DistinctMode::Hll;
     let q = qualify(
         &contract(false)?,
         &rsigma_parser::parse_sigma_yaml(&yaml)?,
         &schema(),
-        backend(),
+        estimate,
     )?;
     assert!(q.report().is_compatible(), "{:?}", q.report());
+    assert!(
+        q.report()
+            .rules
+            .iter()
+            .any(|row| { row.rule == "distinct" && row.distinct_mode == DistinctMode::Hll })
+    );
     let independent = q
         .report()
         .rules

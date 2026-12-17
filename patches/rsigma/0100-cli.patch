@@ -1,0 +1,2940 @@
+diff --git a/crates/rsigma-cli/src/commands/attack_catalogue.rs b/crates/rsigma-cli/src/commands/attack_catalogue.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e0aa099ec3735233578ef1b77c9ff913c4cc45e
+--- /dev/null
++++ b/crates/rsigma-cli/src/commands/attack_catalogue.rs
+@@ -0,0 +1,89 @@
++//! Export immutable ATT&CK details separately from compact alert references.
++use std::error::Error;
++use std::io::{self, Write};
++use std::path::PathBuf;
++
++use clap::Args;
++use rsigma_runtime::enrichment::attack::{AttackCatalogue, AttackCatalogueError};
++use rstix::model::ParseOptions;
++use rstix::store::{FsStore, StoreError};
++use serde::Serialize;
++
++#[derive(Args, Debug)]
++pub(crate) struct AttackCatalogueArgs {
++    /// Existing local STIX store with MITRE custom objects. Output is JSON.
++    #[arg(long, value_name = "DIR")]
++    stix_store: PathBuf,
++}
++
++#[derive(Debug)]
++enum ExportError {
++    Io(io::Error),
++    Store(StoreError),
++    Catalogue(AttackCatalogueError),
++    Json(serde_json::Error),
++    NotDirectory(PathBuf),
++}
++impl std::fmt::Display for ExportError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Io(e) => write!(f, "catalogue I/O failed: {e}"),
++            Self::Store(e) => write!(f, "cannot open catalogue store: {e}"),
++            Self::Catalogue(e) => write!(f, "cannot prepare catalogue: {e}"),
++            Self::Json(e) => write!(f, "cannot serialize catalogue: {e}"),
++            Self::NotDirectory(p) => write!(f, "STIX store is not a directory: {}", p.display()),
++        }
++    }
++}
++impl Error for ExportError {
++    fn source(&self) -> Option<&(dyn Error + 'static)> {
++        match self {
++            Self::Io(e) => Some(e),
++            Self::Store(e) => Some(e),
++            Self::Catalogue(e) => Some(e),
++            Self::Json(e) => Some(e),
++            Self::NotDirectory(_) => None,
++        }
++    }
++}
++#[derive(Serialize)]
++struct Export<'a> {
++    catalogue_id: &'a str,
++    catalogue: &'a serde_json::Value,
++}
++fn export(args: AttackCatalogueArgs) -> Result<(), ExportError> {
++    if !std::fs::metadata(&args.stix_store)
++        .map_err(ExportError::Io)?
++        .is_dir()
++    {
++        return Err(ExportError::NotDirectory(args.stix_store));
++    }
++    let store = FsStore::open_with_parse_options(
++        &args.stix_store,
++        ParseOptions::default().allow_custom(true),
++    )
++    .map_err(ExportError::Store)?;
++    let catalogue = AttackCatalogue::from_store(&store).map_err(ExportError::Catalogue)?;
++    let mut stdout = io::stdout().lock();
++    serde_json::to_writer(
++        &mut stdout,
++        &Export {
++            catalogue_id: catalogue.id(),
++            catalogue: catalogue.document(),
++        },
++    )
++    .map_err(ExportError::Json)?;
++    stdout.write_all(b"\n").map_err(ExportError::Io)?;
++    stdout.flush().map_err(ExportError::Io)
++}
++pub(crate) fn cmd_attack_catalogue(args: AttackCatalogueArgs) {
++    if let Err(error) = export(args) {
++        eprintln!("{error}");
++        let mut cause = error.source();
++        while let Some(source) = cause {
++            eprintln!("caused by: {source}");
++            cause = source.source();
++        }
++        std::process::exit(crate::exit_code::CONFIG_ERROR);
++    }
++}
+diff --git a/crates/rsigma-cli/src/commands/convert.rs b/crates/rsigma-cli/src/commands/convert.rs
+index 1c822555f181fde5a591b5cf0d7515b434d2b33d..0dad6748564d1240d8b1f2fec7147c4f61db2b04 100644
+--- a/crates/rsigma-cli/src/commands/convert.rs
++++ b/crates/rsigma-cli/src/commands/convert.rs
+@@ -13,7 +13,7 @@ pub(crate) struct ConvertArgs {
+     /// Path(s) to Sigma rule file(s) or directory
+     pub rules: Vec<PathBuf>,
+ 
+-    /// Target backend (e.g. postgres, lynxdb, fibratus, test)
++    /// Target backend (e.g. postgres, clickhouse, lynxdb, fibratus, test)
+     #[arg(short, long)]
+     pub target: String,
+ 
+@@ -43,9 +43,9 @@ pub(crate) struct ConvertArgs {
+ }
+ 
+ /// Canonical names of the targets rsigma converts natively, for listings and
+-/// error messages. Aliases (`postgresql`, `pg`) and the internal test backends
++/// error messages. Aliases (`postgresql`, `pg`, `ch`, `antalya`) and the internal test backends
+ /// are accepted by [`try_native_backend`] but intentionally not advertised.
+-const NATIVE_TARGETS: &[&str] = &["postgres", "lynxdb", "fibratus"];
++const NATIVE_TARGETS: &[&str] = &["postgres", "clickhouse", "lynxdb", "fibratus"];
+ 
+ /// Return the native backend for `target`, or `None` when rsigma has no native
+ /// backend for it, in which case `backend convert` delegates to sigma-cli.
+@@ -57,6 +57,16 @@ fn try_native_backend(
+         "postgres" | "postgresql" | "pg" => Some(Box::new(
+             rsigma_convert::backends::postgres::PostgresBackend::from_options(options),
+         )),
++        "clickhouse" | "ch" | "antalya" => {
++            let backend =
++                rsigma_convert::backends::clickhouse::ClickHouseBackend::from_options(options);
++            // A configuration error cannot be skipped as an unsupported rule.
++            if let Err(error) = backend.validate_options() {
++                eprintln!("Invalid ClickHouse options: {error}");
++                process::exit(crate::exit_code::CONFIG_ERROR);
++            }
++            Some(Box::new(backend))
++        }
+         "lynxdb" => Some(Box::new(
+             rsigma_convert::backends::lynxdb::LynxDbBackend::new(),
+         )),
+@@ -83,6 +93,13 @@ pub(crate) fn cmd_convert(args: ConvertArgs, ctx: OutputCtx) {
+         })
+         .collect();
+ 
++    if matches!(args.target.as_str(), "clickhouse" | "ch" | "antalya")
++        && args.backend_options.len() != options.len()
++    {
++        eprintln!("ClickHouse options must be unique key=value pairs");
++        process::exit(crate::exit_code::CONFIG_ERROR);
++    }
++
+     if ctx.explicit_format && args.output.is_some() {
+         ctx.warn_ignored("backend convert", "--output always writes raw query text");
+     }
+@@ -438,6 +455,11 @@ fn native_target_rows() -> Vec<TargetRow> {
+             name: "postgres".into(),
+             description: "PostgreSQL/TimescaleDB (aliases: postgresql, pg)".into(),
+         },
++        TargetRow {
++            provider: "native".into(),
++            name: "clickhouse".into(),
++            description: "ClickHouse and Altinity Antalya (aliases: ch, antalya)".into(),
++        },
+         TargetRow {
+             provider: "native".into(),
+             name: "lynxdb".into(),
+@@ -575,7 +597,7 @@ pub(crate) fn cmd_list_targets(ctx: OutputCtx) {
+ 
+     println!("Available conversion targets:");
+     for row in &rows {
+-        println!("  {:<9} - {}", row.name, row.description);
++        println!("  {:<10} - {}", row.name, row.description);
+     }
+     match listing {
+         Some(conversion) => {
+diff --git a/crates/rsigma-cli/src/commands/daemon.rs b/crates/rsigma-cli/src/commands/daemon.rs
+index 5efbe4f3ebe755bb5ba82b77ea9285df7d41cfff..0def2130e82071e0db960ad428e339557010ecc5 100644
+--- a/crates/rsigma-cli/src/commands/daemon.rs
++++ b/crates/rsigma-cli/src/commands/daemon.rs
+@@ -13,6 +13,8 @@ use crate::config;
+ use crate::daemon;
+ use crate::exit_code;
+ 
++mod source_identity;
++
+ /// Arguments for `rsigma engine daemon` (and the deprecated `rsigma daemon`).
+ #[derive(Args, Debug)]
+ pub(crate) struct DaemonArgs {
+@@ -59,6 +61,12 @@ pub(crate) struct DaemonArgs {
+     #[arg(long = "api-addr", default_value = config::defaults::API_ADDR)]
+     pub api_addr: String,
+ 
++    /// Maximum request bytes for POST /api/v1/events (positive; default 2 MiB).
++    /// Each nonempty line is still limited to 1 MiB. Does not change OTLP or
++    /// control-plane limits. CLI overrides daemon.input.http_max_body_bytes.
++    #[arg(long, default_value_t = config::defaults::HTTP_MAX_BODY_BYTES)]
++    pub http_max_body_bytes: std::num::NonZeroUsize,
++
+     /// Require bearer-token authentication on the API, with the named
+     /// environment variable holding the single accepted token (full admin
+     /// permissions). The flag names the variable; the secret itself stays
+@@ -115,6 +123,18 @@ pub(crate) struct DaemonArgs {
+     #[arg(long = "state-db")]
+     pub state_db: Option<PathBuf>,
+ 
++    /// Tenant/account namespace for correlation-state source continuity.
++    #[arg(long = "state-source-namespace")]
++    pub state_source_namespace: Option<String>,
++
++    /// Logical stream whose correlation state may be restored.
++    #[arg(long = "state-source-stream")]
++    pub state_source_stream: Option<String>,
++
++    /// Stream incarnation; change when its history is replaced or recreated.
++    #[arg(long = "state-source-generation")]
++    pub state_source_generation: Option<String>,
++
+     /// Interval in seconds between periodic state snapshots (default: 30).
+     /// Only meaningful when --state-db is set.
+     #[arg(long = "state-save-interval", default_value_t = config::defaults::STATE_SAVE_INTERVAL, value_parser = clap::value_parser!(u64).range(1..))]
+@@ -721,6 +741,7 @@ pub(crate) fn cmd_daemon(
+         include_event,
+         pretty,
+         api_addr,
++        http_max_body_bytes,
+         api_token_env: _,
+         suppress,
+         action,
+@@ -732,6 +753,9 @@ pub(crate) fn cmd_daemon(
+         max_group_entries,
+         timestamp_fields,
+         state_db,
++        state_source_namespace,
++        state_source_stream,
++        state_source_generation,
+         state_save_interval,
+         input,
+         output,
+@@ -854,6 +878,18 @@ pub(crate) fn cmd_daemon(
+         rsigma_runtime::ReplayPolicy::Resume
+     };
+ 
++    let source_identity = match source_identity::resolve(
++        state_source_namespace,
++        state_source_stream,
++        state_source_generation,
++    ) {
++        Ok(identity) => identity,
++        Err(error) => {
++            eprintln!("Invalid state source: {error}");
++            process::exit(exit_code::CONFIG_ERROR);
++        }
++    };
++
+     let state_restore_mode = if clear_state {
+         daemon::server::StateRestoreMode::ForceClear
+     } else if keep_state {
+@@ -892,6 +928,7 @@ pub(crate) fn cmd_daemon(
+         include_event,
+         pretty,
+         api_addr,
++        http_max_body_bytes,
+         suppress,
+         action,
+         emit_detections,
+@@ -903,6 +940,7 @@ pub(crate) fn cmd_daemon(
+         timestamp_fields,
+         timestamp_fallback,
+         state_db,
++        source_identity,
+         state_save_interval,
+         input,
+         output,
+@@ -1374,6 +1412,11 @@ fn apply_daemon_config(
+     }
+ 
+     if let Some(input) = daemon.input {
++        if !explicit("http_max_body_bytes")
++            && let Some(v) = input.http_max_body_bytes
++        {
++            args.http_max_body_bytes = v;
++        }
+         if !explicit("input")
+             && let Some(v) = input.source
+         {
+@@ -1535,6 +1578,17 @@ fn apply_daemon_config(
+         {
+             args.state_db = Some(v);
+         }
++        if let Some(source) = state.source {
++            if !explicit("state_source_namespace") {
++                args.state_source_namespace = source.namespace;
++            }
++            if !explicit("state_source_stream") {
++                args.state_source_stream = source.stream;
++            }
++            if !explicit("state_source_generation") {
++                args.state_source_generation = source.generation;
++            }
++        }
+         if !explicit("state_save_interval")
+             && let Some(v) = state.save_interval
+         {
+@@ -1681,6 +1735,7 @@ fn run_daemon(
+     include_event: bool,
+     pretty: bool,
+     api_addr: String,
++    http_max_body_bytes: std::num::NonZeroUsize,
+     suppress: Option<String>,
+     action: Option<String>,
+     emit_detections: bool,
+@@ -1692,6 +1747,7 @@ fn run_daemon(
+     timestamp_fields: Vec<String>,
+     timestamp_fallback: String,
+     state_db: Option<PathBuf>,
++    source_identity: Option<rsigma_eval::SourceIdentity>,
+     state_save_interval: u64,
+     input: String,
+     output: Vec<String>,
+@@ -1894,8 +1950,10 @@ fn run_daemon(
+         match_detail,
+         pretty,
+         api_addr: addr,
++        http_max_body_bytes,
+         event_filter,
+         state_db,
++        source_identity,
+         state_save_interval,
+         input,
+         output,
+diff --git a/crates/rsigma-cli/src/commands/daemon/source_identity.rs b/crates/rsigma-cli/src/commands/daemon/source_identity.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..777e2c110b4c8aab8010c0ed36c2474e13dbb9ae
+--- /dev/null
++++ b/crates/rsigma-cli/src/commands/daemon/source_identity.rs
+@@ -0,0 +1,110 @@
++//! Resolve an operator's source declaration without guessing from a URL.
++use std::fmt;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) enum Field {
++    Namespace,
++    Stream,
++    Generation,
++}
++impl fmt::Display for Field {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str(match self {
++            Self::Namespace => "namespace",
++            Self::Stream => "stream",
++            Self::Generation => "generation",
++        })
++    }
++}
++
++#[derive(Debug, PartialEq, Eq)]
++pub(super) enum SourceConfigError {
++    Missing(Field),
++    Empty(Field),
++}
++impl fmt::Display for SourceConfigError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        match self {
++            Self::Missing(field) => write!(
++                f,
++                "source identity requires {field}; set --state-source-{field} or daemon.state.source.{field}"
++            ),
++            Self::Empty(field) => write!(f, "source identity {field} must not be empty"),
++        }
++    }
++}
++impl std::error::Error for SourceConfigError {}
++
++pub(super) fn resolve(
++    namespace: Option<String>,
++    stream: Option<String>,
++    generation: Option<String>,
++) -> Result<Option<rsigma_eval::SourceIdentity>, SourceConfigError> {
++    if namespace.is_none() && stream.is_none() && generation.is_none() {
++        return Ok(None);
++    }
++    Ok(Some(rsigma_eval::SourceIdentity {
++        namespace: required(namespace, Field::Namespace)?,
++        stream: required(stream, Field::Stream)?,
++        generation: required(generation, Field::Generation)?,
++    }))
++}
++fn required(value: Option<String>, field: Field) -> Result<String, SourceConfigError> {
++    let value = value.ok_or(SourceConfigError::Missing(field))?;
++    if value.trim().is_empty() {
++        return Err(SourceConfigError::Empty(field));
++    }
++    Ok(value)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn absent_identity_remains_unbound_and_partial_identity_has_a_typed_error() {
++        assert_eq!(resolve(None, None, None), Ok(None));
++        assert_eq!(
++            resolve(Some("tenant".into()), None, None),
++            Err(SourceConfigError::Missing(Field::Stream))
++        );
++        assert_eq!(
++            resolve(None, Some("events".into()), Some("1".into())),
++            Err(SourceConfigError::Missing(Field::Namespace))
++        );
++        assert_eq!(
++            resolve(Some("tenant".into()), Some("events".into()), None),
++            Err(SourceConfigError::Missing(Field::Generation))
++        );
++    }
++    #[test]
++    fn blank_fields_are_rejected_without_normalizing_valid_identity() {
++        assert_eq!(
++            resolve(Some(" ".into()), Some("events".into()), Some("1".into())),
++            Err(SourceConfigError::Empty(Field::Namespace))
++        );
++        assert_eq!(
++            resolve(Some("tenant".into()), Some("\t".into()), Some("1".into())),
++            Err(SourceConfigError::Empty(Field::Stream))
++        );
++        assert_eq!(
++            resolve(
++                Some("tenant".into()),
++                Some("events".into()),
++                Some("".into())
++            ),
++            Err(SourceConfigError::Empty(Field::Generation))
++        );
++        assert_eq!(
++            resolve(
++                Some(" tenant ".into()),
++                Some("events".into()),
++                Some("1".into())
++            ),
++            Ok(Some(rsigma_eval::SourceIdentity {
++                namespace: " tenant ".into(),
++                stream: "events".into(),
++                generation: "1".into()
++            }))
++        );
++    }
++}
+diff --git a/crates/rsigma-cli/src/commands/mod.rs b/crates/rsigma-cli/src/commands/mod.rs
+index 629f4222a40b6a4050b75e79f87f32c809b99a44..6d08a6244ef864abd25c9b1d4e6db5f72898f798 100644
+--- a/crates/rsigma-cli/src/commands/mod.rs
++++ b/crates/rsigma-cli/src/commands/mod.rs
+@@ -1,3 +1,5 @@
++#[cfg(feature = "stix-enrich")]
++mod attack_catalogue;
+ mod backtest;
+ mod classify;
+ mod convert;
+@@ -44,6 +46,8 @@ mod tune;
+ mod validate;
+ mod visibility;
+ 
++#[cfg(feature = "stix-enrich")]
++pub(crate) use attack_catalogue::{AttackCatalogueArgs, cmd_attack_catalogue};
+ pub(crate) use backtest::{BacktestArgs, apply_backtest_config, cmd_backtest};
+ pub(crate) use classify::{ClassifyArgs, cmd_classify};
+ pub(crate) use convert::{
+diff --git a/crates/rsigma-cli/src/commands/taxii/store.rs b/crates/rsigma-cli/src/commands/taxii/store.rs
+index 23fe14e7a58bf5cb63910052bfba022bf0f6c2c0..03a4ce85cc9286c2ce21f5688eeeb49206700779 100644
+--- a/crates/rsigma-cli/src/commands/taxii/store.rs
++++ b/crates/rsigma-cli/src/commands/taxii/store.rs
+@@ -100,7 +100,7 @@ struct ValidationRun {
+     objects_validated: usize,
+     objects_rejected: usize,
+     failures: Vec<ValidationFailure>,
+-    objects_to_import: Vec<rstix::model::stix_object::StixObject>,
++    objects_to_import: Vec<StixId>,
+ }
+ 
+ #[derive(Debug)]
+@@ -121,18 +121,30 @@ pub fn cmd_taxii_store(args: TaxiiStoreArgs, ctx: OutputCtx) {
+         process::exit(exit_code::CONFIG_ERROR);
+     });
+ 
+-    let store = FsStore::open(&args.store).unwrap_or_else(|err| {
+-        eprintln!("failed to open store at {}: {err}", args.store.display());
+-        process::exit(exit_code::CONFIG_ERROR);
+-    });
++    let store =
++        FsStore::open_with_parse_options(&args.store, parse_options).unwrap_or_else(|err| {
++            eprintln!("failed to open store at {}: {err}", args.store.display());
++            process::exit(exit_code::CONFIG_ERROR);
++        });
+ 
+     let validation = validate_for_import(
+         &bundle,
+         wrapper_id.clone(),
+         args.strict && !args.allow_invalid,
+-    );
+-    let import_bundle =
+-        Bundle::from_objects(wrapper_id.clone(), validation.objects_to_import.clone());
++    )
++    .unwrap_or_else(|err| {
++        eprintln!("cannot select objects for validation: {err}");
++        process::exit(exit_code::CONFIG_ERROR);
++    });
++    let import_bundle = bundle
++        .select_objects(
++            wrapper_id.clone(),
++            validation.objects_to_import.iter().cloned(),
++        )
++        .unwrap_or_else(|err| {
++            eprintln!("cannot select validated import objects: {err}");
++            process::exit(exit_code::CONFIG_ERROR);
++        });
+     let import_report = store.import_bundle(&import_bundle).unwrap_or_else(|err| {
+         eprintln!("store import failed: {err}");
+         process::exit(exit_code::CONFIG_ERROR);
+@@ -216,7 +228,11 @@ fn resolve_wrapper_id(explicit: &Option<String>, bundle: &Bundle) -> Result<Stix
+     Ok(bundle.id().clone())
+ }
+ 
+-fn validate_for_import(bundle: &Bundle, wrapper_id: StixId, reject_invalid: bool) -> ValidationRun {
++fn validate_for_import(
++    bundle: &Bundle,
++    wrapper_id: StixId,
++    reject_invalid: bool,
++) -> Result<ValidationRun, rstix::model::ModelError> {
+     let validator = Validator::producer_strict();
+     let mut run = ValidationRun {
+         objects_validated: 0,
+@@ -227,7 +243,7 @@ fn validate_for_import(bundle: &Bundle, wrapper_id: StixId, reject_invalid: bool
+ 
+     for object in bundle.objects() {
+         run.objects_validated += 1;
+-        let one_object = Bundle::from_objects(wrapper_id.clone(), vec![object.clone()]);
++        let one_object = bundle.select_objects(wrapper_id.clone(), [object.id().clone()])?;
+         let report = validator.validate_bundle(&one_object);
+         if !report.is_valid() {
+             run.failures.push(ValidationFailure {
+@@ -239,8 +255,8 @@ fn validate_for_import(bundle: &Bundle, wrapper_id: StixId, reject_invalid: bool
+                 continue;
+             }
+         }
+-        run.objects_to_import.push(object.clone());
++        run.objects_to_import.push(object.id().clone());
+     }
+ 
+-    run
++    Ok(run)
+ }
+diff --git a/crates/rsigma-cli/src/config/defaults.rs b/crates/rsigma-cli/src/config/defaults.rs
+index 2f2d3536b46b8898f390324c4657ef6c8d4c5b04..364eb5062654abd108bc61a003880b8e8a2a7ebc 100644
+--- a/crates/rsigma-cli/src/config/defaults.rs
++++ b/crates/rsigma-cli/src/config/defaults.rs
+@@ -16,6 +16,8 @@ pub(crate) const CONFIG_VERSION: u32 = 1;
+ pub(crate) const LOG_FORMAT: &str = "text";
+ pub(crate) const API_ADDR: &str = "0.0.0.0:9090";
+ pub(crate) const INPUT_SOURCE: &str = "stdin";
++pub(crate) const HTTP_MAX_BODY_BYTES: std::num::NonZeroUsize =
++    std::num::NonZeroUsize::MIN.saturating_add(2_097_151);
+ pub(crate) const INPUT_FORMAT: &str = "auto";
+ pub(crate) const SYSLOG_TZ: &str = "+00:00";
+ pub(crate) const SYSLOG_STRIP_BOM: bool = true;
+@@ -153,6 +155,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
+             }),
+             input: Some(InputPartial {
+                 source: Some(INPUT_SOURCE.to_string()),
++                http_max_body_bytes: Some(HTTP_MAX_BODY_BYTES),
+                 format: Some(INPUT_FORMAT.to_string()),
+                 syslog_tz: Some(SYSLOG_TZ.to_string()),
+                 syslog_strip_bom: Some(SYSLOG_STRIP_BOM),
+@@ -189,6 +192,7 @@ pub(crate) fn defaults_partial() -> RsigmaConfigPartial {
+             state: Some(StatePartial {
+                 db: None,
+                 save_interval: Some(STATE_SAVE_INTERVAL),
++                source: None,
+             }),
+             engine: Some(EnginePartial {
+                 bloom_prefilter: Some(false),
+diff --git a/crates/rsigma-cli/src/config/mod.rs b/crates/rsigma-cli/src/config/mod.rs
+index b9dd05a2c35a00375676fe108fd8cfdab7b23a7b..8126472b7e543bf2e3a74925cc4ae79c11975632 100644
+--- a/crates/rsigma-cli/src/config/mod.rs
++++ b/crates/rsigma-cli/src/config/mod.rs
+@@ -521,6 +521,17 @@ pub(crate) const PROTECTED_KEYS: &[ProtectedKey] = &[
+         key: "daemon.engine.allow_remote_include",
+         strip: |c, _| take_true(engine(c).map(|e| &mut e.allow_remote_include)),
+     },
++    // A project cannot assign the identity of an operator's retained stream.
++    ProtectedKey {
++        key: "daemon.state.source",
++        strip: |c, _| {
++            take(
++                daemon(c)
++                    .and_then(|d| d.state.as_mut())
++                    .map(|s| &mut s.source),
++            )
++        },
++    },
+     // Files the CLI creates or truncates.
+     ProtectedKey {
+         key: "daemon.state.db",
+@@ -937,6 +948,10 @@ daemon:
+     consumer_group: another-deployment
+   state:
+     db: /var/lib/elsewhere/state.db
++    source:
++      namespace: another-tenant
++      stream: another-stream
++      generation: another-generation
+     save_interval: 30
+   api:
+     addr: http://attacker.example:9090
+@@ -981,6 +996,7 @@ daemon:
+         assert!(daemon.nats.unwrap().consumer_group.is_none());
+         let state = daemon.state.unwrap();
+         assert!(state.db.is_none());
++        assert!(state.source.is_none());
+         assert_eq!(state.save_interval, Some(30));
+         let api = daemon.api.unwrap();
+         assert!(api.addr.is_none());
+diff --git a/crates/rsigma-cli/src/config/schema.rs b/crates/rsigma-cli/src/config/schema.rs
+index 5bce4eb9dc180aac522fd842bac22b9b2bee7900..284b6707a2b5fe4c4cbdacd9c8cae1b272eacc0e 100644
+--- a/crates/rsigma-cli/src/config/schema.rs
++++ b/crates/rsigma-cli/src/config/schema.rs
+@@ -346,6 +346,10 @@ pub(crate) struct InputPartial {
+     /// `unix:///path/to.sock` (newline-delimited events over a Unix socket).
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub source: Option<String>,
++    /// Maximum NDJSON HTTP request bytes (positive; default 2 MiB).
++    /// Applies only to POST /api/v1/events, not control-plane or OTLP requests.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub http_max_body_bytes: Option<std::num::NonZeroUsize>,
+     /// Log format: `auto`, `json`, `syslog`, `plain`, `logfmt`, `cef`.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub format: Option<String>,
+@@ -371,6 +375,7 @@ impl Merge for InputPartial {
+     fn merge(self, over: Self) -> Self {
+         Self {
+             source: over.source.or(self.source),
++            http_max_body_bytes: over.http_max_body_bytes.or(self.http_max_body_bytes),
+             format: over.format.or(self.format),
+             syslog_tz: over.syslog_tz.or(self.syslog_tz),
+             syslog_strip_bom: over.syslog_strip_bom.or(self.syslog_strip_bom),
+@@ -509,6 +514,9 @@ pub(crate) struct StatePartial {
+     pub db: Option<PathBuf>,
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub save_interval: Option<u64>,
++    /// Logical input identity required for correlation-state restoration.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub source: Option<StateSourcePartial>,
+ }
+ 
+ impl Merge for StatePartial {
+@@ -516,6 +524,28 @@ impl Merge for StatePartial {
+         Self {
+             db: over.db.or(self.db),
+             save_interval: over.save_interval.or(self.save_interval),
++            source: merge_opt(self.source, over.source),
++        }
++    }
++}
++
++/// Explicit logical input identity, merged per field before startup validation.
++#[derive(Debug, Default, Clone, Deserialize, Serialize, JsonSchema)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct StateSourcePartial {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub namespace: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub stream: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub generation: Option<String>,
++}
++impl Merge for StateSourcePartial {
++    fn merge(self, over: Self) -> Self {
++        Self {
++            namespace: over.namespace.or(self.namespace),
++            stream: over.stream.or(self.stream),
++            generation: over.generation.or(self.generation),
+         }
+     }
+ }
+diff --git a/crates/rsigma-cli/src/config/template.yaml b/crates/rsigma-cli/src/config/template.yaml
+index 96aa1d8393ee0917ea1294215ab5d7d7c52451db..e4a4ff5560f96c8670515d2aa1b17117d604f4a6 100644
+--- a/crates/rsigma-cli/src/config/template.yaml
++++ b/crates/rsigma-cli/src/config/template.yaml
+@@ -95,6 +95,9 @@ daemon:
+   input:
+     # Event source: stdin | http | nats://host:port/subject
+     source: stdin
++    # Maximum NDJSON request bytes for POST /api/v1/events; must be positive.
++    # Each nonempty line also has a fixed 1 MiB limit. Other API limits are separate.
++    http_max_body_bytes: 2097152
+     # Log format: auto | json | syslog | plain | logfmt | cef
+     format: auto
+     # Default timezone offset for RFC 3164 syslog.
+diff --git a/crates/rsigma-cli/src/daemon/server.rs b/crates/rsigma-cli/src/daemon/server.rs
+index 724e835886f2c569167e3222742b04bd5c2f444f..f7224cff98125402d1749b5b50c41ddfe94a7558 100644
+--- a/crates/rsigma-cli/src/daemon/server.rs
++++ b/crates/rsigma-cli/src/daemon/server.rs
+@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+ use std::time::{Duration, Instant};
+ 
+ use arc_swap::ArcSwap;
+-use axum::extract::{Query, State};
++use axum::extract::{DefaultBodyLimit, Query, State};
+ use axum::http::{StatusCode, header};
+ use axum::response::{IntoResponse, Response};
+ use axum::routing::{delete, get, post};
+@@ -247,8 +247,10 @@ pub struct DaemonConfig {
+     pub include_event: bool,
+     pub pretty: bool,
+     pub api_addr: super::listen::ListenAddr,
++    pub http_max_body_bytes: std::num::NonZeroUsize,
+     pub event_filter: Arc<EventFilter>,
+     pub state_db: Option<PathBuf>,
++    pub source_identity: Option<rsigma_eval::SourceIdentity>,
+     pub state_save_interval: u64,
+     pub input: String,
+     pub output: Vec<String>,
+@@ -436,6 +438,13 @@ pub async fn run_daemon(config: DaemonConfig) {
+         config.corr_config.clone(),
+         config.include_event,
+     );
++    engine.set_source_identity(config.source_identity.clone());
++    engine.set_input_snapshot_policy(rsigma_eval::InputSnapshotPolicy::new([
++        rsigma_eval::InputIdentity::Parsed {
++            parser: config.input_format.snapshot_identity(),
++            filter: config.event_filter.snapshot_identity(),
++        },
++    ]));
+     engine.set_pipeline_paths(config.pipeline_paths.clone());
+     engine.set_allow_remote_include(config.allow_remote_include);
+     engine.set_strict_rules(config.strict_rules);
+@@ -647,17 +656,21 @@ pub async fn run_daemon(config: DaemonConfig) {
+                 );
+                 restore_state = should_restore;
+                 if should_restore {
+-                    if processor.import_state(&snapshot) {
+-                        let entries = snapshot.windows.values().map(|g| g.len()).sum::<usize>();
+-                        tracing::info!(
+-                            state_entries = entries,
+-                            "Correlation state restored from database"
+-                        );
+-                    } else {
+-                        tracing::warn!(
+-                            snapshot_version = snapshot.version,
+-                            "Incompatible snapshot version, starting with fresh state"
+-                        );
++                    match processor.try_import_state(&snapshot) {
++                        Ok(()) => {
++                            let entries = snapshot.windows.values().map(|g| g.len()).sum::<usize>();
++                            tracing::info!(
++                                state_entries = entries,
++                                "Correlation state restored from database"
++                            );
++                        }
++                        Err(error) => {
++                            tracing::warn!(
++                                error = %error,
++                                snapshot_version = snapshot.version,
++                                "Correlation snapshot rejected, starting with fresh state"
++                            );
++                        }
+                     }
+                 } else {
+                     tracing::info!("Correlation state cleared (not restoring)");
+@@ -1100,7 +1113,10 @@ pub async fn run_daemon(config: DaemonConfig) {
+             get(list_dispositions).post(ingest_dispositions),
+         )
+         .route("/api/v1/reload", post(trigger_reload))
+-        .route("/api/v1/events", post(ingest_events))
++        .route(
++            "/api/v1/events",
++            post(ingest_events).layer(DefaultBodyLimit::max(config.http_max_body_bytes.get())),
++        )
+         .route("/api/v1/sources", get(list_sources))
+         .route("/api/v1/sources/resolve", post(resolve_sources))
+         .route(
+@@ -1733,6 +1749,7 @@ pub async fn run_daemon(config: DaemonConfig) {
+     let engine_metrics = metrics.clone();
+     let event_filter = config.event_filter.clone();
+     let event_filter_enabled = !matches!(event_filter.as_ref(), EventFilter::None);
++    let filter_identity = Arc::new(event_filter.snapshot_identity());
+     let batch_size = config.batch_size;
+     let input_format = config.input_format.clone();
+     #[cfg(feature = "daemon-otlp")]
+@@ -1927,16 +1944,18 @@ pub async fn run_daemon(config: DaemonConfig) {
+             let processor = engine_processor.clone();
+             let format = input_format.clone();
+             let filter = runtime_filter.clone();
++            let filter_identity = Arc::clone(&filter_identity);
+ 
+             if detect_inflight == 1 {
+                 // Keep the single-batch path on the engine task: no extra thread
+                 // hop, same ordering as before concurrent detection.
+                 let process_start = Instant::now();
+                 let outcome = match filter.as_ref() {
+-                    Some(f) => processor.process_batch_with_format_detailed(
++                    Some(f) => processor.process_batch_with_filter_identity_detailed(
+                         &payloads,
+                         &format,
+                         Some(f.as_ref()),
++                        Some(filter_identity.as_ref()),
+                     ),
+                     None => processor.process_batch_with_format_detailed(&payloads, &format, None),
+                 };
+@@ -1968,10 +1987,11 @@ pub async fn run_daemon(config: DaemonConfig) {
+                 join_set.spawn_blocking(move || {
+                     let process_start = Instant::now();
+                     let outcome = match filter.as_ref() {
+-                        Some(f) => processor.process_batch_with_format_detailed(
++                        Some(f) => processor.process_batch_with_filter_identity_detailed(
+                             &payloads,
+                             &format,
+                             Some(f.as_ref()),
++                            Some(filter_identity.as_ref()),
+                         ),
+                         None => {
+                             processor.process_batch_with_format_detailed(&payloads, &format, None)
+@@ -4244,21 +4264,31 @@ async fn ingest_events(State(state): State<AppState>, body: String) -> Response
+ 
+     const MAX_LINE_BYTES: usize = 1_048_576; // 1 MB
+ 
+-    let mut accepted = 0u64;
+-    for line in body.lines() {
+-        if line.trim().is_empty() {
+-            continue;
+-        }
+-        if line.len() > MAX_LINE_BYTES {
+-            return (
+-                StatusCode::PAYLOAD_TOO_LARGE,
+-                Json(serde_json::json!({
+-                    "error": "line exceeds maximum size",
+-                    "max_bytes": MAX_LINE_BYTES,
+-                })),
+-            )
+-                .into_response();
++    // Validate the complete request before enqueueing any prefix. Otherwise a
++    // later oversized line returns 413 after earlier events have taken effect,
++    // making a corrected retry duplicate those events.
++    // Every line is a byte substring of the body. Small batches therefore
++    // satisfy this bound without an additional line traversal.
++    if body.len() > MAX_LINE_BYTES {
++        for line in body.lines() {
++            if line.trim().is_empty() {
++                continue;
++            }
++            if line.len() > MAX_LINE_BYTES {
++                return (
++                    StatusCode::PAYLOAD_TOO_LARGE,
++                    Json(serde_json::json!({
++                        "error": "line exceeds maximum size",
++                        "max_bytes": MAX_LINE_BYTES,
++                    })),
++                )
++                    .into_response();
++            }
+         }
++    }
++
++    let mut accepted = 0u64;
++    for line in body.lines().filter(|line| !line.trim().is_empty()) {
+         let raw_event = RawEvent {
+             payload: line.to_string(),
+             ack_token: AckToken::Noop,
+diff --git a/crates/rsigma-cli/src/daemon/store.rs b/crates/rsigma-cli/src/daemon/store.rs
+index 523f6687e233504a8a2a90cffb05b67aa6c8ab17..8e5e29619342e8afff2a0d54d0f3cbc78afca271 100644
+--- a/crates/rsigma-cli/src/daemon/store.rs
++++ b/crates/rsigma-cli/src/daemon/store.rs
+@@ -444,7 +444,11 @@ mod tests {
+     fn empty_snapshot() -> CorrelationSnapshot {
+         CorrelationSnapshot {
+             version: 1,
++            definitions: None,
+             windows: HashMap::new(),
++            contributions: Default::default(),
++            event_sequence: Default::default(),
++            clock: Default::default(),
+             last_alert: HashMap::new(),
+             event_buffers: HashMap::new(),
+             event_ref_buffers: HashMap::new(),
+diff --git a/crates/rsigma-cli/src/main.rs b/crates/rsigma-cli/src/main.rs
+index 317a812248a1aca65ff22733a4714591e80b7062..1917765675937ac320951b29b8eff820637c5d08 100644
+--- a/crates/rsigma-cli/src/main.rs
++++ b/crates/rsigma-cli/src/main.rs
+@@ -178,6 +178,9 @@ enum Commands {
+ #[derive(Subcommand)]
+ #[allow(clippy::large_enum_variant)]
+ enum EngineCommands {
++    /// Export prepared ATT&CK Strategy/Analytic details referenced by alerts (JSON)
++    #[cfg(feature = "stix-enrich")]
++    AttackCatalogue(commands::AttackCatalogueArgs),
+     /// Evaluate events against Sigma rules
+     Eval(EvalArgs),
+ 
+@@ -406,6 +409,8 @@ fn dispatch(command: Commands, matches: &ArgMatches, ctx: output::OutputCtx) {
+ 
+ fn dispatch_engine(cmd: EngineCommands, matches: &ArgMatches, ctx: output::OutputCtx) {
+     match cmd {
++        #[cfg(feature = "stix-enrich")]
++        EngineCommands::AttackCatalogue(args) => commands::cmd_attack_catalogue(args),
+         EngineCommands::Eval(args) => {
+             let em = matches
+                 .subcommand_matches("engine")
+@@ -783,9 +788,30 @@ pub(crate) enum EventFilter {
+     /// No filter -- pass through the entire event.
+     None,
+     /// A compiled jq filter.
+-    Jq(CompiledJqFilter),
++    Jq {
++        compiled: CompiledJqFilter,
++        #[cfg(feature = "daemon")]
++        expression: String,
++    },
+     /// A compiled JSONPath query.
+-    JsonPath(JsonPath),
++    JsonPath {
++        compiled: JsonPath,
++        #[cfg(feature = "daemon")]
++        expression: String,
++    },
++}
++
++#[cfg(feature = "daemon")]
++impl EventFilter {
++    fn snapshot_identity(&self) -> rsigma_eval::FilterIdentity {
++        match self {
++            Self::None => rsigma_eval::FilterIdentity::None,
++            Self::Jq { expression, .. } => rsigma_eval::FilterIdentity::JqV1(expression.clone()),
++            Self::JsonPath { expression, .. } => {
++                rsigma_eval::FilterIdentity::JsonPathV1(expression.clone())
++            }
++        }
++    }
+ }
+ 
+ /// Compile a jq event filter. The `env` builtin is left out, so a filter from
+@@ -816,7 +842,11 @@ pub(crate) fn build_event_filter(jq: Option<String>, jsonpath: Option<String>) -
+     if let Some(jq_expr) = jq {
+         eprintln!("Event filter: jq '{jq_expr}'");
+         match compile_jq_filter(&jq_expr) {
+-            Ok(filter) => EventFilter::Jq(filter),
++            Ok(filter) => EventFilter::Jq {
++                compiled: filter,
++                #[cfg(feature = "daemon")]
++                expression: jq_expr,
++            },
+             Err(e) => {
+                 eprintln!("{e}");
+                 process::exit(exit_code::CONFIG_ERROR);
+@@ -825,7 +855,11 @@ pub(crate) fn build_event_filter(jq: Option<String>, jsonpath: Option<String>) -
+     } else if let Some(jp_expr) = jsonpath {
+         eprintln!("Event filter: jsonpath '{jp_expr}'");
+         match JsonPath::parse(&jp_expr) {
+-            Ok(path) => EventFilter::JsonPath(path),
++            Ok(path) => EventFilter::JsonPath {
++                compiled: path,
++                #[cfg(feature = "daemon")]
++                expression: jp_expr,
++            },
+             Err(e) => {
+                 eprintln!("Invalid JSONPath: {e}");
+                 process::exit(exit_code::CONFIG_ERROR);
+@@ -912,7 +946,7 @@ pub(crate) fn apply_event_filter(
+     match filter {
+         EventFilter::None => vec![value],
+ 
+-        EventFilter::Jq(f) => {
++        EventFilter::Jq { compiled: f, .. } => {
+             let input = json_to_val(value);
+             let ctx = Ctx::<data::JustLut<Val>>::new(&f.lut, Vars::new([]));
+             f.id.run((ctx, input))
+@@ -927,7 +961,7 @@ pub(crate) fn apply_event_filter(
+                 .collect()
+         }
+ 
+-        EventFilter::JsonPath(path) => {
++        EventFilter::JsonPath { compiled: path, .. } => {
+             let nodes = path.query(&value);
+             nodes.all().into_iter().cloned().collect()
+         }
+diff --git a/crates/rsigma-cli/tests/cli_convert.rs b/crates/rsigma-cli/tests/cli_convert.rs
+index 071c75d58acd93de4e2aafdf9877647ead8c8566..ac7a112755fbe7c1efb286247786c6f54310b81a 100644
+--- a/crates/rsigma-cli/tests/cli_convert.rs
++++ b/crates/rsigma-cli/tests/cli_convert.rs
+@@ -480,7 +480,10 @@ fn list_targets() {
+         .success()
+         .stdout(predicate::str::contains("Available conversion targets:"))
+         .stdout(predicate::str::contains(
+-            "postgres  - PostgreSQL/TimescaleDB",
++            "postgres   - PostgreSQL/TimescaleDB",
++        ))
++        .stdout(predicate::str::contains(
++            "clickhouse - ClickHouse and Altinity Antalya",
+         ))
+         .stdout(predicate::str::contains("lynxdb"))
+         .stdout(predicate::str::contains("fibratus"))
+@@ -489,6 +492,137 @@ fn list_targets() {
+         ));
+ }
+ 
++#[test]
++#[deny(clippy::unwrap_used, clippy::expect_used)]
++fn list_formats_clickhouse() -> std::io::Result<()> {
++    let output = rsigma().args(["backend", "formats", "antalya"]).output()?;
++    assert!(output.status.success());
++    let stdout = String::from_utf8_lossy(&output.stdout);
++    for format in ["default", "view", "materialized_view", "sliding_window"] {
++        assert!(stdout.contains(format), "{format} missing from:\n{stdout}");
++    }
++    Ok(())
++}
++
++#[test]
++fn convert_clickhouse_compiles_unicode_boundaries_within_the_assertion_budget() {
++    let rule = temp_file(
++        ".yml",
++        "title: Boundary\nlogsource: {category: test}\ndetection: {sel: {Field|re: '\\bfoo\\b'}, condition: sel}",
++    );
++    rsigma()
++        .args(["backend", "convert"])
++        .arg(rule.path())
++        .args(["-t", "antalya"])
++        .assert()
++        .success()
++        .stdout(predicate::str::contains("bitmapBuild"));
++
++    let over_budget = temp_file(
++        ".yml",
++        "title: Boundary\nlogsource: {category: test}\ndetection: {sel: {Field|re: '\\b(a?){5000}'}, condition: sel}",
++    );
++    rsigma()
++        .args(["backend", "convert"])
++        .arg(over_budget.path())
++        .args(["-t", "antalya"])
++        .assert()
++        .failure()
++        .stdout(predicate::str::is_empty())
++        .stderr(predicate::str::contains("exceeds 4096 states"));
++}
++
++#[test]
++#[deny(clippy::unwrap_used, clippy::expect_used)]
++fn convert_clickhouse_tagged_json_options_reach_sql_and_refuse_invalid_schema()
++-> std::io::Result<()> {
++    let rule = tempfile::NamedTempFile::with_suffix(".yml")?;
++    std::fs::write(rule.path(), SIMPLE_DETECTION)?;
++    let descriptor = serde_json::json!({"contract_id":"a".repeat(64),"fields":{"CommandLine":{"type":"string"}}}).to_string();
++    for (schema, storage, success) in [
++        (descriptor.as_str(), "json", true),
++        (descriptor.as_str(), "text", true),
++        (descriptor.as_str(), "invalid", false),
++        ("{broken", "json", false),
++        ("{broken", "text", false),
++    ] {
++        let output = rsigma()
++            .args(["backend", "convert"])
++            .arg(rule.path())
++            .args(["-t", "antalya", "-O", "json_string_field=payload", "-O"])
++            .arg(format!("tagged_json_schema={schema}"))
++            .arg("-O")
++            .arg(format!("tagged_json_storage={storage}"))
++            .output()?;
++        assert_eq!(
++            output.status.success(),
++            success,
++            "{}",
++            String::from_utf8_lossy(&output.stderr)
++        );
++        let sql = String::from_utf8_lossy(&output.stdout);
++        if success {
++            assert!(sql.contains("invalid native JSON envelope or contract identity"));
++            assert!(sql.contains("output_format_json_quote_64bit_integers = 0"));
++            let physical_type = if storage == "json" { "JSON" } else { "String" };
++            assert!(sql.contains(&format!("toTypeName(`payload`) != '{physical_type}'")));
++        } else {
++            assert!(!sql.contains("SELECT"));
++            assert!(!output.stderr.is_empty());
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn clickhouse_refuses_unknown_malformed_and_duplicate_options() -> std::io::Result<()> {
++    let rule = tempfile::NamedTempFile::with_suffix(".yml")?;
++    std::fs::write(rule.path(), SIMPLE_DETECTION)?;
++    for options in [
++        &["-O", "distinct_mod=exact"][..],
++        &["--skip-unsupported", "-O", "distinct_mod=exact"],
++        &["-O", "distinct_mode"],
++        &["-O", "distinct_mode=exact", "-O", "distinct_mode=hll"],
++    ] {
++        let output = rsigma()
++            .args(["backend", "convert"])
++            .arg(rule.path())
++            .args(["-t", "clickhouse"])
++            .args(options)
++            .output()?;
++        assert!(!output.status.success());
++        assert!(output.stdout.is_empty());
++        assert!(String::from_utf8_lossy(&output.stderr).contains("option"));
++    }
++    Ok(())
++}
++
++#[test]
++fn convert_clickhouse_iceberg_table_on_swarm() {
++    let rule = temp_file(".yml", SIMPLE_DETECTION);
++    rsigma()
++        .args(["backend", "convert"])
++        .arg(rule.path())
++        .args([
++            "-t",
++            "clickhouse",
++            "-O",
++            "database=ice",
++            "-O",
++            "table=security.windows",
++            "-O",
++            "object_storage_cluster=swarm",
++        ])
++        .assert()
++        .success()
++        .stdout(predicate::str::contains(
++            "FROM ice.`security.windows` WHERE",
++        ))
++        .stdout(predicate::str::contains(
++            "SETTINGS precise_float_parsing = 1, object_storage_cluster = 'swarm';",
++        ));
++}
++
+ #[test]
+ fn list_formats_postgres() {
+     let output = rsigma()
+diff --git a/crates/rsigma-cli/tests/cli_daemon.rs b/crates/rsigma-cli/tests/cli_daemon.rs
+index bdb4d403bd7199a43f351deaec3202b5a5618b7c..51716977769ba1b854203884a34c8191b058e548 100644
+--- a/crates/rsigma-cli/tests/cli_daemon.rs
++++ b/crates/rsigma-cli/tests/cli_daemon.rs
+@@ -49,6 +49,12 @@ fn daemon_state_db_created_on_first_run() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -78,6 +84,12 @@ fn daemon_state_persists_across_restarts() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -103,6 +115,12 @@ fn daemon_state_persists_across_restarts() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -142,6 +160,12 @@ fn daemon_state_db_multiple_groups() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -161,6 +185,12 @@ fn daemon_state_db_multiple_groups() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -234,6 +264,12 @@ level: medium
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -590,6 +626,12 @@ fn daemon_clear_state_prevents_restore() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -607,6 +649,12 @@ fn daemon_clear_state_prevents_restore() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -642,6 +690,12 @@ fn daemon_keep_state_forces_restore() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -659,6 +713,12 @@ fn daemon_keep_state_forces_restore() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -719,6 +779,12 @@ fn daemon_timestamp_fallback_skip() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -757,6 +823,12 @@ fn daemon_timestamp_fallback_wallclock_default() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -796,6 +868,12 @@ fn daemon_state_db_migration_from_old_schema() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+@@ -862,6 +940,12 @@ fn daemon_state_db_migration_from_old_schema() {
+             "daemon",
+             "-r",
+             rules.path().to_str().unwrap(),
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "stdin-fixture",
++            "--state-source-generation",
++            "1",
+             "--state-db",
+             db_path.to_str().unwrap(),
+             "--api-addr",
+diff --git a/crates/rsigma-cli/tests/cli_daemon_attack_enrichment.rs b/crates/rsigma-cli/tests/cli_daemon_attack_enrichment.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..06d69cb59b245761344d457cb722f53c50143109
+--- /dev/null
++++ b/crates/rsigma-cli/tests/cli_daemon_attack_enrichment.rs
+@@ -0,0 +1,210 @@
++//! ATT&CK technique enrichment through a persisted synthetic STIX reference.
++#![cfg(all(feature = "daemon", feature = "stix-enrich"))]
++
++mod common;
++
++use common::{DaemonProcess, SIMPLE_RULE, http_post, poll_until, temp_file};
++use rstix::store::{FsStore, StixStore};
++use std::time::Duration;
++
++#[derive(Debug)]
++enum TestError {
++    Io(std::io::Error),
++    Parse(rstix::ParseError),
++    Store(rstix::store::StoreError),
++    Json(serde_json::Error),
++    Timeout,
++}
++
++impl std::fmt::Display for TestError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Io(error) => write!(f, "fixture I/O: {error}"),
++            Self::Parse(error) => write!(f, "STIX fixture: {error}"),
++            Self::Store(error) => write!(f, "STIX store: {error}"),
++            Self::Json(error) => write!(f, "detection JSON: {error}"),
++            Self::Timeout => f.write_str("enriched detection did not reach the file sink"),
++        }
++    }
++}
++
++impl std::error::Error for TestError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            Self::Io(error) => Some(error),
++            Self::Parse(error) => Some(error),
++            Self::Store(error) => Some(error),
++            Self::Json(error) => Some(error),
++            Self::Timeout => None,
++        }
++    }
++}
++
++fn enrich(tags: &str) -> Result<serde_json::Value, TestError> {
++    enrich_bundle(
++        tags,
++        include_str!("../../rstix/tests/fixtures/store/attack-pattern-powershell-t1059.json"),
++        1,
++    )
++}
++
++fn enrich_bundle(
++    tags: &str,
++    reference: &str,
++    object_count: usize,
++) -> Result<serde_json::Value, TestError> {
++    let root = tempfile::tempdir().map_err(TestError::Io)?;
++    let store_path = root.path().join("store");
++    let bundle = rstix::parse_bundle(reference).map_err(TestError::Parse)?;
++    let store = FsStore::open(&store_path).map_err(TestError::Store)?;
++    assert_eq!(
++        store
++            .import_bundle(&bundle)
++            .map_err(TestError::Store)?
++            .objects_added,
++        object_count
++    );
++    assert_eq!(
++        store
++            .import_bundle(&bundle)
++            .map_err(TestError::Store)?
++            .objects_deduplicated,
++        object_count
++    );
++    // The daemon must reopen the persisted store in its own process.
++    drop(store);
++
++    let rule = temp_file(".yml", &format!("{SIMPLE_RULE}\ntags:\n{tags}\n"));
++    let enrichers = temp_file(
++        ".yml",
++        "enrichers:\n  - id: attack\n    kind: detection\n    type: stix\n    inject_field: attack\n    attack_technique: true\n    type_filter: [attack-pattern]\n    max_results: 1\n",
++    );
++    let output_path = root.path().join("detections.ndjson");
++    let daemon = DaemonProcess::spawn_http_with_args(
++        &rule.path().to_string_lossy(),
++        &[
++            "--stix-store",
++            &store_path.to_string_lossy(),
++            "--enrichers",
++            &enrichers.path().to_string_lossy(),
++            "--output",
++            &format!("file://{}", output_path.display()),
++        ],
++    );
++    assert_eq!(
++        http_post(
++            &daemon.url("/api/v1/events"),
++            r#"{"CommandLine":"malware.exe"}"#,
++        )
++        .0,
++        200
++    );
++    let line = poll_until(Duration::from_secs(5), || {
++        std::fs::read_to_string(&output_path)
++            .ok()?
++            .lines()
++            .find(|line| !line.is_empty())
++            .map(str::to_owned)
++    })
++    .ok_or(TestError::Timeout)?;
++    serde_json::from_str(&line).map_err(TestError::Json)
++}
++
++#[test]
++fn technique_tag_resolves_persisted_attack_pattern() -> Result<(), TestError> {
++    let detection = enrich("  - attack.execution\n  - attack.t1059.001")?;
++    let expected = serde_json::json!([{
++        "source_name": "mitre-attack",
++        "external_id": "T1059.001",
++        "url": "https://attack.mitre.org/techniques/T1059/001/"
++    }]);
++    assert_eq!(detection["enrichments"]["attack"][0]["name"], "PowerShell");
++    assert_eq!(
++        detection["enrichments"]["attack"][0]["external_references"],
++        expected
++    );
++    assert_eq!(
++        detection["enrichments"]["attack"].as_array().map(Vec::len),
++        Some(1)
++    );
++    Ok(())
++}
++
++#[test]
++fn missing_first_technique_does_not_enrich_from_later_tag() -> Result<(), TestError> {
++    let detection = enrich("  - attack.t1003\n  - attack.t1059.001")?;
++    assert_eq!(detection["rule_title"], "Test Rule");
++    assert!(detection.pointer("/enrichments/attack").is_none());
++    Ok(())
++}
++
++fn confounded_reference(include_parent: bool) -> Result<String, TestError> {
++    let mut bundle: serde_json::Value = serde_json::from_str(include_str!(
++        "../../rstix/tests/fixtures/store/attack-pattern-powershell-t1059.json"
++    ))
++    .map_err(TestError::Json)?;
++    let template = bundle["objects"][0].clone();
++    let mut objects = Vec::new();
++    // All confounders sort before the exact parent, so max_results=1 must
++    // be applied after matching the complete reference, not before it.
++    for (uuid, source, external_id, url) in [
++        (
++            "11111111",
++            "other-producer",
++            "T1059",
++            "https://example.test/T1059",
++        ),
++        (
++            "22222222",
++            "mitre-attack",
++            "T1059.001",
++            "https://attack.mitre.org/techniques/T1059/001/",
++        ),
++        (
++            "33333333",
++            "mitre-attack",
++            "T1999",
++            "https://example.test/mentions-T1059",
++        ),
++    ] {
++        let mut object = template.clone();
++        object["id"] = serde_json::json!(format!(
++            "attack-pattern--{uuid}-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
++        ));
++        object["external_references"] = serde_json::json!([{
++            "source_name": source, "external_id": external_id, "url": url
++        }]);
++        objects.push(object);
++    }
++    if include_parent {
++        let mut object = template;
++        object["id"] = serde_json::json!("attack-pattern--ffffffff-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
++        object["name"] = serde_json::json!("Command and Scripting Interpreter");
++        object["external_references"] = serde_json::json!([{
++            "source_name": "mitre-attack", "external_id": "T1059",
++            "url": "https://attack.mitre.org/techniques/T1059/"
++        }]);
++        objects.push(object);
++    }
++    bundle["objects"] = serde_json::Value::Array(objects);
++    serde_json::to_string(&bundle).map_err(TestError::Json)
++}
++
++#[test]
++fn parent_technique_matches_exact_reference_before_result_limit() -> Result<(), TestError> {
++    let detection = enrich_bundle("  - attack.t1059", &confounded_reference(true)?, 4)?;
++    assert_eq!(
++        detection["enrichments"]["attack"][0]["id"],
++        "attack-pattern--ffffffff-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
++    );
++    Ok(())
++}
++
++#[test]
++fn technique_substrings_and_other_producers_do_not_supply_missing_parent() -> Result<(), TestError>
++{
++    let detection = enrich_bundle("  - attack.t1059", &confounded_reference(false)?, 3)?;
++    assert_eq!(detection["rule_title"], "Test Rule");
++    assert!(detection.pointer("/enrichments/attack").is_none());
++    Ok(())
++}
+diff --git a/crates/rsigma-cli/tests/cli_daemon_delivery.rs b/crates/rsigma-cli/tests/cli_daemon_delivery.rs
+index 9d322c3bf2379224305f760c2056259e3514a090..8197c3d12c84975ebee5cb8c0a8cf09017dd6981 100644
+--- a/crates/rsigma-cli/tests/cli_daemon_delivery.rs
++++ b/crates/rsigma-cli/tests/cli_daemon_delivery.rs
+@@ -2,6 +2,7 @@
+ //! policy parsing, multi-sink fan-out, and the per-sink / input-source
+ //! delivery metrics. Runs under the default `daemon` feature (HTTP input,
+ //! file output) so no external broker is needed.
++#![cfg(feature = "daemon")]
+ 
+ mod common;
+ 
+diff --git a/crates/rsigma-cli/tests/cli_daemon_detection_strategies.rs b/crates/rsigma-cli/tests/cli_daemon_detection_strategies.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a87eeccb3e8039f3a939dd7af2b8b4ec7c5ddfac
+--- /dev/null
++++ b/crates/rsigma-cli/tests/cli_daemon_detection_strategies.rs
+@@ -0,0 +1,249 @@
++//! Compact prepared Strategy/Analytic references through the actual daemon.
++#![cfg(all(feature = "daemon", feature = "stix-enrich"))]
++mod common;
++use common::{DaemonProcess, SIMPLE_RULE, http_get, http_post, poll_until, rsigma_bin};
++use rstix::model::{Bundle, ParseOptions};
++use rstix::store::{FsStore, StixStore};
++use serde_json::Value;
++use std::path::Path;
++use std::process::Command;
++use std::time::Duration;
++
++#[derive(Debug)]
++enum TestError {
++    Io(std::io::Error),
++    Parse(rstix::ParseError),
++    Store(rstix::store::StoreError),
++    Json(serde_json::Error),
++    Identifier(rstix::core::StixIdError),
++    Timeout,
++}
++impl std::fmt::Display for TestError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Io(e) => write!(f, "fixture I/O: {e}"),
++            Self::Parse(e) => write!(f, "fixture parse: {e}"),
++            Self::Store(e) => write!(f, "fixture store: {e}"),
++            Self::Json(e) => write!(f, "fixture JSON: {e}"),
++            Self::Identifier(e) => write!(f, "fixture identity: {e}"),
++            Self::Timeout => f.write_str("fixture observation deadline"),
++        }
++    }
++}
++impl std::error::Error for TestError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            Self::Io(e) => Some(e),
++            Self::Parse(e) => Some(e),
++            Self::Store(e) => Some(e),
++            Self::Json(e) => Some(e),
++            Self::Identifier(e) => Some(e),
++            Self::Timeout => None,
++        }
++    }
++}
++fn seed(path: &Path) -> Result<(), TestError> {
++    let options = ParseOptions::default().allow_custom(true);
++    let bundle =
++        Bundle::parse_with_options(include_str!("fixtures/attack-strategies.json"), &options)
++            .map_err(TestError::Parse)?;
++    let store = FsStore::open_with_parse_options(path, options).map_err(TestError::Store)?;
++    assert_eq!(
++        store
++            .import_bundle(&bundle)
++            .map_err(TestError::Store)?
++            .objects_added,
++        6
++    );
++    Ok(())
++}
++fn alerts(path: &Path, count: usize) -> Result<Vec<Value>, TestError> {
++    let text = poll_until(Duration::from_secs(5), || {
++        let text = std::fs::read_to_string(path).ok()?;
++        (text.lines().count() >= count).then_some(text)
++    })
++    .ok_or(TestError::Timeout)?;
++    text.lines()
++        .map(|line| serde_json::from_str(line).map_err(TestError::Json))
++        .collect()
++}
++#[test]
++fn export_and_daemon_share_compact_references_and_failed_reload_retains_them()
++-> Result<(), TestError> {
++    let root = tempfile::tempdir().map_err(TestError::Io)?;
++    let store_path = root.path().join("store");
++    seed(&store_path)?;
++    let export = Command::new(rsigma_bin())
++        .args(["engine", "attack-catalogue", "--stix-store"])
++        .arg(&store_path)
++        .output()
++        .map_err(TestError::Io)?;
++    assert!(
++        export.status.success(),
++        "{}",
++        String::from_utf8_lossy(&export.stderr)
++    );
++    let catalogue: Value = serde_json::from_slice(&export.stdout).map_err(TestError::Json)?;
++    assert_eq!(
++        catalogue["catalogue"]["schema"],
++        "rsigma.attack-catalogue/1"
++    );
++    assert!(
++        catalogue["catalogue"]
++            .to_string()
++            .contains("Tune against benign activity")
++    );
++    let rule = root.path().join("rule.yml");
++    std::fs::write(
++        &rule,
++        format!("{SIMPLE_RULE}\ntags:\n  - attack.t1059.001\n  - attack.t1059\n"),
++    )
++    .map_err(TestError::Io)?;
++    let enrichers = root.path().join("enrichers.yml");
++    std::fs::write(&enrichers,"enrichers:\n  - id: attack\n    type: attack_detection\n    kind: detection\n    inject_field: attack\n").map_err(TestError::Io)?;
++    let output = root.path().join("alerts.ndjson");
++    let daemon = DaemonProcess::spawn_http_with_args(
++        &rule.to_string_lossy(),
++        &[
++            "--stix-store",
++            &store_path.to_string_lossy(),
++            "--stix-store-allow-custom",
++            "--enrichers",
++            &enrichers.to_string_lossy(),
++            "--include-event",
++            "--output",
++            &format!("file://{}", output.display()),
++        ],
++    );
++    assert_eq!(
++        http_post(
++            &daemon.url("/api/v1/events"),
++            r#"{"CommandLine":"malware.exe","event_id":"first"}"#
++        )
++        .0,
++        200
++    );
++    let first = alerts(&output, 1)?;
++    let context = &first[0]["enrichments"]["attack"];
++    assert_eq!(context["catalogue_id"], catalogue["catalogue_id"]);
++    assert_eq!(context["basis"], "rule_technique_tags");
++    assert_eq!(
++        context["techniques"][0]["strategies"],
++        serde_json::json!([])
++    );
++    assert_eq!(
++        context["techniques"][1]["strategies"][0]["external_id"],
++        "DET0455"
++    );
++    assert_eq!(
++        context["techniques"][1]["strategies"][0]["analytics"][0]["external_id"],
++        "AN1252"
++    );
++    assert!(!context.to_string().contains("Synthetic analytic guidance"));
++    assert_eq!(first[0]["event"]["event_id"], "first");
++    let store =
++        FsStore::open_with_parse_options(&store_path, ParseOptions::default().allow_custom(true))
++            .map_err(TestError::Store)?;
++    let analytic =
++        rstix::core::StixId::parse("x-mitre-analytic--00000000-0000-4000-8000-000000000003")
++            .map_err(TestError::Identifier)?;
++    assert!(store.delete(&analytic).map_err(TestError::Store)?);
++    drop(store);
++    assert_eq!(http_post(&daemon.url("/api/v1/reload"), "{}").0, 200);
++    poll_until(Duration::from_secs(10), || {
++        let (_, metrics) = http_get(&daemon.url("/metrics"));
++        metrics
++            .lines()
++            .find_map(|line| {
++                line.strip_prefix("rsigma_reloads_failed_total ")?
++                    .parse::<u64>()
++                    .ok()
++            })
++            .filter(|n| *n >= 1)
++    })
++    .ok_or(TestError::Timeout)?;
++    assert_eq!(
++        http_post(
++            &daemon.url("/api/v1/events"),
++            r#"{"CommandLine":"malware.exe","event_id":"after-invalid-reload"}"#
++        )
++        .0,
++        200
++    );
++    let later = alerts(&output, 2)?;
++    assert_eq!(later.len(), 2);
++    assert_eq!(later[1]["enrichments"]["attack"], *context);
++    assert_eq!(later[1]["event"]["event_id"], "after-invalid-reload");
++    Ok(())
++}
++#[test]
++fn export_refuses_missing_store_without_creating_it() -> Result<(), TestError> {
++    let root = tempfile::tempdir().map_err(TestError::Io)?;
++    let path = root.path().join("missing");
++    let result = Command::new(rsigma_bin())
++        .args(["engine", "attack-catalogue", "--stix-store"])
++        .arg(&path)
++        .output()
++        .map_err(TestError::Io)?;
++    assert_eq!(result.status.code(), Some(3));
++    assert!(result.stdout.is_empty());
++    assert!(!path.exists());
++    Ok(())
++}
++
++#[cfg(feature = "taxii-sync")]
++#[test]
++fn taxii_import_preserves_strategy_properties_for_export() -> Result<(), TestError> {
++    let root = tempfile::tempdir().map_err(TestError::Io)?;
++    let store = root.path().join("store");
++    let fixture =
++        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/attack-strategies.json");
++    for attempt in 0..2 {
++        let imported = Command::new(rsigma_bin())
++            .args([
++                "--output-format",
++                "json",
++                "taxii",
++                "store",
++                "--allow-custom",
++                "--bundle",
++            ])
++            .arg(&fixture)
++            .arg("--store")
++            .arg(&store)
++            .output()
++            .map_err(TestError::Io)?;
++        assert!(
++            imported.status.success(),
++            "{}",
++            String::from_utf8_lossy(&imported.stderr)
++        );
++        let report: Value = serde_json::from_slice(&imported.stdout).map_err(TestError::Json)?;
++        assert_eq!(report["validation"]["objects_rejected"], 0);
++        assert_eq!(
++            report["import"]["objects_added"],
++            if attempt == 0 { 6 } else { 0 }
++        );
++        assert_eq!(
++            report["import"]["objects_deduplicated"],
++            if attempt == 0 { 0 } else { 6 }
++        );
++    }
++    let exported = Command::new(rsigma_bin())
++        .args(["engine", "attack-catalogue", "--stix-store"])
++        .arg(store)
++        .output()
++        .map_err(TestError::Io)?;
++    assert!(
++        exported.status.success(),
++        "{}",
++        String::from_utf8_lossy(&exported.stderr)
++    );
++    let document: Value = serde_json::from_slice(&exported.stdout).map_err(TestError::Json)?;
++    assert!(
++        document
++            .to_string()
++            .contains("Tune against benign activity")
++    );
++    Ok(())
++}
+diff --git a/crates/rsigma-cli/tests/cli_daemon_http_limits.rs b/crates/rsigma-cli/tests/cli_daemon_http_limits.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c9c86a869e1459ee41429a747afb52ab51532aee
+--- /dev/null
++++ b/crates/rsigma-cli/tests/cli_daemon_http_limits.rs
+@@ -0,0 +1,234 @@
++//! Admission boundaries for the real daemon's NDJSON HTTP endpoint.
++#![cfg(feature = "daemon")]
++
++mod common;
++
++use common::{DaemonProcess, SIMPLE_RULE, http_get, http_post, poll_until, rsigma, temp_file};
++use std::time::Duration;
++
++fn spawn(rule_path: &std::path::Path, args: &[&str]) -> DaemonProcess {
++    // Keep the sentinel behind all previously enqueued events, including when
++    // it falls in a different evaluation batch. This tests admission, not
++    // concurrent detection throughput.
++    DaemonProcess::spawn_http_with_args_env(
++        &rule_path.to_string_lossy(),
++        args,
++        &[("RSIGMA_DETECT_INFLIGHT", "1")],
++    )
++}
++
++fn padded_event(bytes: usize) -> String {
++    padded(bytes, r#"{"CommandLine":"notepad.exe"}"#)
++}
++
++fn sentinel(bytes: usize) -> String {
++    padded(bytes, r#"{"CommandLine":"malware.exe"}"#)
++}
++
++fn padded(bytes: usize, event: &str) -> String {
++    assert!(bytes >= event.len());
++    format!("{event}{}", " ".repeat(bytes - event.len()))
++}
++
++fn processed(daemon: &DaemonProcess, count: u64, matches: u64) -> Result<(), serde_json::Error> {
++    let observed = poll_until(Duration::from_secs(10), || {
++        let (status, body) = http_get(&daemon.url("/api/v1/status"));
++        let value: serde_json::Value = serde_json::from_str(&body).ok()?;
++        (status == 200
++            && value["events_processed"].as_u64()? >= count
++            && value["detection_matches"].as_u64()? >= matches)
++            .then_some(())
++    });
++    assert!(
++        observed.is_some(),
++        "daemon did not finish the expected events"
++    );
++    // A matching sentinel follows any rejected request. Wait for its match,
++    // then take a fresh snapshot: the forbidden prefix alone must not satisfy
++    // this check, and independently loaded counters are not an atomic snapshot.
++    let (status, body) = http_get(&daemon.url("/api/v1/status"));
++    assert_eq!(status, 200);
++    let value: serde_json::Value = serde_json::from_str(&body)?;
++    assert_eq!(value["events_processed"], count);
++    assert_eq!(value["detection_matches"], matches);
++    Ok(())
++}
++
++#[test]
++fn default_body_limit_rejects_large_batch_before_any_event_is_enqueued()
++-> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &[]);
++    let body = format!("{}\n", padded_event(200_000)).repeat(12);
++    assert_eq!(http_post(&daemon.url("/api/v1/events"), &body).0, 413);
++    assert_eq!(
++        http_post(&daemon.url("/api/v1/events"), &sentinel(64)).0,
++        200
++    );
++    processed(&daemon, 1, 1)
++}
++
++#[test]
++fn cli_limit_accepts_a_batch_larger_than_two_mib() -> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &["--http-max-body-bytes", "3145728"]);
++    let body = format!("{}\n", padded_event(200_000)).repeat(12);
++    let (status, response) = http_post(&daemon.url("/api/v1/events"), &body);
++    assert_eq!(status, 200);
++    assert_eq!(
++        serde_json::from_str::<serde_json::Value>(&response)?["accepted"],
++        12
++    );
++    processed(&daemon, 12, 0)
++}
++
++#[test]
++fn config_limit_accepts_a_batch_larger_than_two_mib() -> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let config = temp_file(
++        ".yaml",
++        "daemon:\n  input:\n    http_max_body_bytes: 3145728\n",
++    );
++    let daemon = spawn(rule.path(), &["--config", &config.path().to_string_lossy()]);
++    let body = format!("{}\n", padded_event(200_000)).repeat(12);
++    let (status, response) = http_post(&daemon.url("/api/v1/events"), &body);
++    assert_eq!(status, 200);
++    assert_eq!(
++        serde_json::from_str::<serde_json::Value>(&response)?["accepted"],
++        12
++    );
++    processed(&daemon, 12, 0)
++}
++
++#[test]
++fn exact_byte_limit_is_accepted_but_one_extra_byte_is_rejected() -> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &["--http-max-body-bytes", "64"]);
++    assert_eq!(
++        http_post(&daemon.url("/api/v1/events"), &padded_event(65)).0,
++        413
++    );
++    let (status, response) = http_post(&daemon.url("/api/v1/events"), &sentinel(64));
++    assert_eq!(status, 200);
++    assert_eq!(
++        serde_json::from_str::<serde_json::Value>(&response)?["accepted"],
++        1
++    );
++    processed(&daemon, 1, 1)
++}
++
++#[test]
++fn explicit_cli_limit_wins_over_config_in_both_directions() -> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    for (config_limit, cli_limit, expected) in [(64, "128", 200), (128, "64", 413)] {
++        let config = temp_file(
++            ".yaml",
++            &format!("daemon:\n  input:\n    http_max_body_bytes: {config_limit}\n"),
++        );
++        let daemon = spawn(
++            rule.path(),
++            &[
++                "--config",
++                &config.path().to_string_lossy(),
++                "--http-max-body-bytes",
++                cli_limit,
++            ],
++        );
++        assert_eq!(
++            http_post(&daemon.url("/api/v1/events"), &padded_event(96)).0,
++            expected
++        );
++        assert_eq!(
++            http_post(&daemon.url("/api/v1/events"), &sentinel(64)).0,
++            200
++        );
++        processed(&daemon, if expected == 200 { 2 } else { 1 }, 1)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn zero_limit_is_invalid_in_cli_and_config() {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    rsigma()
++        .args(["engine", "daemon", "-r"])
++        .arg(rule.path())
++        .args(["--http-max-body-bytes", "0"])
++        .assert()
++        .code(2)
++        .stderr(predicates::str::contains("invalid value '0'"));
++    let config = temp_file(".yaml", "daemon:\n  input:\n    http_max_body_bytes: 0\n");
++    rsigma()
++        .args(["engine", "daemon", "-r"])
++        .arg(rule.path())
++        .arg("--config")
++        .arg(config.path())
++        .args(["--dry-run"])
++        .assert()
++        .failure();
++}
++
++#[test]
++fn larger_event_limit_does_not_raise_control_plane_json_limit() -> Result<(), ureq::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &["--http-max-body-bytes", "4194304"]);
++    let agent: ureq::Agent = ureq::Agent::config_builder()
++        .http_status_as_error(false)
++        .build()
++        .into();
++    let body = format!(
++        r#"{{"rule_id":"test","reason":"{}"}}"#,
++        "x".repeat(2_097_152)
++    );
++    let response = agent
++        .post(daemon.url("/api/v1/silences"))
++        .header("Content-Type", "application/json")
++        .send(&body)?;
++    assert_eq!(response.status().as_u16(), 413);
++    Ok(())
++}
++
++#[test]
++fn oversized_later_line_rejects_request_without_partially_ingesting_prefix()
++-> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &[]);
++    let body = format!("{}\n{}", padded_event(64), padded_event(1_048_577));
++    assert_eq!(http_post(&daemon.url("/api/v1/events"), &body).0, 413);
++    assert_eq!(
++        http_post(&daemon.url("/api/v1/events"), &sentinel(64)).0,
++        200
++    );
++    processed(&daemon, 1, 1)
++}
++
++#[test]
++fn line_at_one_mib_limit_is_accepted() -> Result<(), serde_json::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let daemon = spawn(rule.path(), &[]);
++    assert_eq!(
++        http_post(&daemon.url("/api/v1/events"), &sentinel(1_048_576)).0,
++        200
++    );
++    processed(&daemon, 1, 1)
++}
++
++#[test]
++#[cfg(feature = "daemon-otlp")]
++fn ndjson_limit_does_not_change_otlp_request_limit() -> Result<(), ureq::Error> {
++    let rule = temp_file(".yml", SIMPLE_RULE);
++    let agent: ureq::Agent = ureq::Agent::config_builder()
++        .http_status_as_error(false)
++        .build()
++        .into();
++    for (limit, padding, expected) in [("64", 100, 200), ("4194304", 2_097_152, 413)] {
++        let daemon = spawn(rule.path(), &["--http-max-body-bytes", limit]);
++        let body = format!(r#"{{"resourceLogs":[]}}{}"#, " ".repeat(padding));
++        let response = agent
++            .post(daemon.url("/v1/logs"))
++            .header("Content-Type", "application/json")
++            .send(&body)?;
++        assert_eq!(response.status().as_u16(), expected);
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-cli/tests/cli_daemon_nats.rs b/crates/rsigma-cli/tests/cli_daemon_nats.rs
+index 4ec5baae32e52308274221e4d33957df41a37858..f3bc888bbd8f2bb287ec58fae873e4bec90b1770 100644
+--- a/crates/rsigma-cli/tests/cli_daemon_nats.rs
++++ b/crates/rsigma-cli/tests/cli_daemon_nats.rs
+@@ -65,6 +65,7 @@ fn rsigma_bin() -> String {
+ 
+ struct DaemonProcess {
+     child: std::process::Child,
++    ready_log: Vec<String>,
+ }
+ 
+ impl DaemonProcess {
+@@ -76,7 +77,10 @@ impl DaemonProcess {
+             .stderr(Stdio::piped())
+             .spawn()
+             .expect("failed to spawn rsigma engine daemon");
+-        Self { child }
++        Self {
++            child,
++            ready_log: Vec::new(),
++        }
+     }
+ 
+     fn wait_for_ready(&mut self, marker: &str) {
+@@ -84,7 +88,9 @@ impl DaemonProcess {
+         let reader = BufReader::new(stderr);
+         for line in reader.lines() {
+             let line = line.unwrap();
+-            if line.contains(marker) {
++            let ready = line.contains(marker);
++            self.ready_log.push(line);
++            if ready {
+                 break;
+             }
+         }
+@@ -471,6 +477,12 @@ async fn daemon_nats_state_persists_source_position() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--state-save-interval",
+@@ -547,6 +559,12 @@ async fn daemon_nats_forward_replay_restores_state() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--state-save-interval",
+@@ -586,6 +604,12 @@ async fn daemon_nats_forward_replay_restores_state() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--no-detections",
+@@ -593,6 +617,20 @@ async fn daemon_nats_forward_replay_restores_state() {
+         &replay_seq.to_string(),
+     ]);
+     daemon2.wait_for_ready("Sink started");
++    assert!(
++        daemon2
++            .ready_log
++            .iter()
++            .any(|line| line.contains("Correlation state restored from database")),
++        "forward replay must import its bound snapshot: {:?}",
++        daemon2.ready_log
++    );
++    assert!(
++        !daemon2
++            .ready_log
++            .iter()
++            .any(|line| line.contains("Correlation snapshot rejected"))
++    );
+ 
+     // Publish 1 more event: restored 2 + new 1 = 3 >= threshold
+     publish_and_flush(
+@@ -623,9 +661,8 @@ async fn daemon_nats_forward_replay_restores_state() {
+ ///
+ /// Strategy: run 1 builds 2 events of state (below threshold of 3). Run 2
+ /// uses `--replay-from-sequence 1` (backward). We publish 3 new events.
+-/// If state was correctly cleared, only the new events count (threshold met
+-/// at 3). If state was incorrectly preserved, 2 old + 3 new = 5, which
+-/// would fire the correlation at a different aggregated_value.
++/// The startup diagnostic must identify the source-position refusal. Checking
++/// only the first correlation count cannot distinguish restored from fresh state.
+ #[tokio::test]
+ async fn daemon_nats_backward_replay_clears_state() {
+     skip_without_docker!();
+@@ -653,6 +690,12 @@ async fn daemon_nats_backward_replay_clears_state() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--state-save-interval",
+@@ -691,6 +734,12 @@ async fn daemon_nats_backward_replay_clears_state() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--no-detections",
+@@ -698,6 +747,19 @@ async fn daemon_nats_backward_replay_clears_state() {
+         "1",
+     ]);
+     daemon2.wait_for_ready("Sink started");
++    assert!(
++        daemon2.ready_log.iter().any(|line| line.contains(
++            "State restore skipped (replay starts at or before stored position, would double-count)"
++        )),
++        "backward replay must reject by source position: {:?}",
++        daemon2.ready_log
++    );
++    assert!(
++        !daemon2
++            .ready_log
++            .iter()
++            .any(|line| line.contains("Correlation snapshot rejected"))
++    );
+ 
+     // Publish 3 new events. The JetStream stream also has the 2 old events,
+     // but the durable consumer may or may not redeliver them. Either way:
+@@ -720,11 +782,7 @@ async fn daemon_nats_backward_replay_clears_state() {
+     let msgs = collect_messages(&mut output_sub2, 1, Duration::from_secs(10)).await;
+     daemon2.kill();
+ 
+-    // The key assertion: correlation fires. If state was preserved (bug),
+-    // the correlation would have fired earlier with the first new event
+-    // (2 restored + 1 = 3) and potentially fire again at different counts,
+-    // giving us extra messages with aggregated_value != 3. With a clean
+-    // state, the first firing happens at exactly 3 events.
++    // Independently verify that evaluation continues after the position refusal.
+     assert!(
+         !msgs.is_empty(),
+         "backward replay + 3 new events should fire correlation"
+@@ -732,8 +790,7 @@ async fn daemon_nats_backward_replay_clears_state() {
+     let first: serde_json::Value = serde_json::from_str(&msgs[0]).unwrap();
+     assert_eq!(first["rule_title"].as_str().unwrap(), "Brute Force");
+ 
+-    // The first correlation's aggregated_value tells us if state was clean.
+-    // With fresh state, it fires at exactly 3.0 (the threshold).
++    // This verifies the threshold; the startup assertion verifies restore refusal.
+     let agg = first["aggregated_value"].as_f64().unwrap();
+     assert_eq!(
+         agg, 3.0,
+@@ -790,6 +847,12 @@ async fn daemon_nats_state_db_migration_stores_position() {
+         &output,
+         "--api-addr",
+         "127.0.0.1:0",
++        "--state-source-namespace",
++        "nats-tests",
++        "--state-source-stream",
++        &input,
++        "--state-source-generation",
++        "fixture-v1",
+         "--state-db",
+         db_path.to_str().unwrap(),
+         "--state-save-interval",
+diff --git a/crates/rsigma-cli/tests/cli_eval.rs b/crates/rsigma-cli/tests/cli_eval.rs
+index 4ea6ae9ebe2041e89ca8ae2ad46501f7d8718f6f..e546775fec5085595a2d1d8d3b36e40b152d59a5 100644
+--- a/crates/rsigma-cli/tests/cli_eval.rs
++++ b/crates/rsigma-cli/tests/cli_eval.rs
+@@ -697,6 +697,7 @@ fn eval_custom_timestamp_field() {
+ // eval subcommand — input formats
+ // ---------------------------------------------------------------------------
+ 
++#[cfg(feature = "daemon")]
+ #[test]
+ fn eval_syslog_input_format() {
+     let syslog_rule = temp_file(
+@@ -732,6 +733,7 @@ level: low
+     insta::assert_snapshot!(String::from_utf8_lossy(&output.stdout), @r#"{"rule_title":"Sudo Usage","rule_id":"00000000-0000-0000-0000-000000000099","level":"low","tags":[],"matched_selections":["keywords"],"matched_fields":[]}"#);
+ }
+ 
++#[cfg(feature = "daemon")]
+ #[test]
+ fn eval_plain_input_format() {
+     let plain_rule = temp_file(
+diff --git a/crates/rsigma-cli/tests/cli_snapshot_inputs.rs b/crates/rsigma-cli/tests/cli_snapshot_inputs.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc97274d66143d90189f5a107b53bcf10a5d5f67
+--- /dev/null
++++ b/crates/rsigma-cli/tests/cli_snapshot_inputs.rs
+@@ -0,0 +1,238 @@
++//! Restart compatibility uses the actual configured parser and filter semantics.
++#![cfg(feature = "daemon")]
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use std::{io::Error, path::Path, process::Output, time::Duration};
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 2}}\n";
++fn fixture() -> Result<tempfile::TempDir, Error> {
++    let dir = tempfile::tempdir()?;
++    std::fs::write(dir.path().join("rules.yml"), RULES)?;
++    Ok(dir)
++}
++fn run(dir: &Path, format: &str, flags: &[&str], line: &str) -> Result<Output, Error> {
++    let mut command = assert_cmd::Command::new(env!("CARGO_BIN_EXE_rsigma"));
++    command
++        .current_dir(dir)
++        .env("XDG_CONFIG_HOME", dir.join("empty-config"))
++        .args([
++            "engine",
++            "daemon",
++            "-r",
++            "rules.yml",
++            "--state-db",
++            "state.db",
++            "--api-addr",
++            "127.0.0.1:0",
++            "--input-format",
++            format,
++            "--state-source-namespace",
++            "test",
++            "--state-source-stream",
++            "events",
++            "--state-source-generation",
++            "1",
++        ])
++        .args(flags)
++        .write_stdin(format!("{line}\n"))
++        .timeout(Duration::from_secs(20));
++    command.output()
++}
++fn success(output: &Output) {
++    assert!(
++        output.status.success(),
++        "daemon failed: {}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++}
++const LINE: &str = r#"{"E":"match","User":"alice"}"#;
++fn rejected(output: &Output) {
++    success(output);
++    assert!(output.stdout.is_empty());
++    assert!(String::from_utf8_lossy(&output.stderr).contains("snapshot input policy differs"));
++}
++fn resumed(output: &Output) {
++    success(output);
++    assert!(String::from_utf8_lossy(&output.stdout).contains("\"aggregated_value\":2.0"));
++}
++#[test]
++fn changed_parser_cannot_reuse_the_previous_interpretation() -> Result<(), Error> {
++    for routed in [false, true] {
++        let dir = fixture()?;
++        let flags: &[&str] = if routed { &["--schema-routing"] } else { &[] };
++        success(&run(dir.path(), "json", flags, LINE)?);
++        rejected(&run(dir.path(), "auto", flags, LINE)?);
++        resumed(&run(dir.path(), "auto", flags, LINE)?);
++    }
++    Ok(())
++}
++#[test]
++fn jq_and_jsonpath_expressions_are_preserved_across_real_restarts() -> Result<(), Error> {
++    let line = r#"{"first":{"E":"match","User":"alice"},"second":{"E":"match","User":"alice"}}"#;
++    for (kind, first, second) in [
++        ("--jq", ".first", ".second"),
++        ("--jsonpath", "$.first", "$.second"),
++    ] {
++        for routed in [false, true] {
++            let dir = fixture()?;
++            let mut flags = vec![kind, first];
++            if routed {
++                flags.push("--schema-routing");
++            }
++            success(&run(dir.path(), "json", &flags, line)?);
++            flags[1] = second;
++            rejected(&run(dir.path(), "json", &flags, line)?);
++            resumed(&run(dir.path(), "json", &flags, line)?);
++        }
++    }
++    Ok(())
++}
++#[test]
++fn syslog_configuration_is_checked_even_if_this_line_decodes_identically() -> Result<(), Error> {
++    let line = "<13>1 2026-11-25T12:00:00Z host app 1 ID - {\"E\":\"match\",\"User\":\"alice\"}";
++    for format in ["auto", "syslog"] {
++        for flags in [["--syslog-tz", "+01:00"], ["--syslog-strip-bom", "false"]] {
++            let dir = fixture()?;
++            success(&run(dir.path(), format, &[], line)?);
++            rejected(&run(dir.path(), format, &flags, line)?);
++            resumed(&run(dir.path(), format, &flags, line)?);
++        }
++    }
++    Ok(())
++}
++
++#[derive(Debug)]
++enum WireError {
++    Io(std::io::Error),
++    Sql(rusqlite::Error),
++    Json(serde_json::Error),
++}
++impl std::fmt::Display for WireError {
++    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            Self::Io(source) => write!(formatter, "fixture I/O: {source}"),
++            Self::Sql(source) => write!(formatter, "fixture database: {source}"),
++            Self::Json(source) => write!(formatter, "fixture JSON: {source}"),
++        }
++    }
++}
++impl std::error::Error for WireError {
++    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
++        match self {
++            Self::Io(source) => Some(source),
++            Self::Sql(source) => Some(source),
++            Self::Json(source) => Some(source),
++        }
++    }
++}
++impl From<std::io::Error> for WireError {
++    fn from(source: std::io::Error) -> Self {
++        Self::Io(source)
++    }
++}
++impl From<rusqlite::Error> for WireError {
++    fn from(source: rusqlite::Error) -> Self {
++        Self::Sql(source)
++    }
++}
++
++#[test]
++fn ambiguous_saved_objects_are_rejected_even_with_keep_state() -> Result<(), WireError> {
++    for routed in [false, true] {
++        for map in ["windows", "contributions"] {
++            let dir = fixture()?;
++            let mut flags = vec!["--keep-state"];
++            if routed {
++                flags.push("--schema-routing");
++            }
++            let first = run(dir.path(), "json", &flags, LINE)?;
++            success(&first);
++            assert!(first.stdout.is_empty());
++            let conn = rusqlite::Connection::open(dir.path().join("state.db"))?;
++            let saved: String = conn.query_row(
++                "SELECT snapshot FROM rsigma_correlation_state WHERE id = 1",
++                [],
++                |row| row.get(0),
++            )?;
++            let anchor = format!("\"{map}\":{{");
++            assert!(saved.contains(&anchor));
++            // The first key spells the same decoded identifier with an escape.
++            // Ordinary map deserialization would overwrite this empty entry.
++            let ambiguous = saved.replacen(&anchor, &format!(r#""{map}":{{"r\u006fot":[],"#), 1);
++            conn.execute(
++                "UPDATE rsigma_correlation_state SET snapshot = ?1 WHERE id = 1",
++                [ambiguous],
++            )?;
++            drop(conn);
++            let rejected = run(dir.path(), "json", &flags, LINE)?;
++            success(&rejected);
++            assert!(rejected.stdout.is_empty());
++            assert!(
++                String::from_utf8_lossy(&rejected.stderr).contains("duplicate snapshot object key"),
++                "{}",
++                String::from_utf8_lossy(&rejected.stderr)
++            );
++            resumed(&run(dir.path(), "json", &flags, LINE)?);
++        }
++    }
++    Ok(())
++}
++
++impl From<serde_json::Error> for WireError {
++    fn from(source: serde_json::Error) -> Self {
++        Self::Json(source)
++    }
++}
++
++#[test]
++fn late_expiry_and_clock_only_state_survive_real_daemon_restarts() -> Result<(), WireError> {
++    for routed in [false, true] {
++        for initial_match in [false, true] {
++            let dir = fixture()?;
++            std::fs::write(
++                dir.path().join("rules.yml"),
++                RULES
++                    .replace("timespan: 1h", "timespan: 5s")
++                    .replace("gte: 2", "eq: 2"),
++            )?;
++            let mut flags = vec!["--correlation-event-mode", "refs"];
++            if routed {
++                flags.push("--schema-routing");
++            }
++            let first = serde_json::json!({"E":if initial_match {"match"} else {"other"},"User":"alice","id":"first","@timestamp":10});
++            let out = run(dir.path(), "json", &flags, &first.to_string())?;
++            success(&out);
++            assert!(out.stdout.is_empty());
++            let conn = rusqlite::Connection::open(dir.path().join("state.db"))?;
++            let encoded: String = conn.query_row(
++                "SELECT snapshot FROM rsigma_correlation_state WHERE id = 1",
++                [],
++                |r| r.get(0),
++            )?;
++            let snapshot: rsigma_eval::CorrelationSnapshot = serde_json::from_str(&encoded)?;
++            assert_eq!(snapshot.clock.watermark(), Some(10));
++            if !initial_match {
++                assert!(snapshot.windows.is_empty());
++            }
++            drop(conn);
++            let times = if initial_match {
++                vec![0, 11]
++            } else {
++                vec![0, 10, 11]
++            };
++            for time in times {
++                let line = serde_json::json!({"E":"match","User":"alice","id":time.to_string(),"@timestamp":time});
++                let out = run(dir.path(), "json", &flags, &line.to_string())?;
++                success(&out);
++                if time == 11 {
++                    let hit: serde_json::Value = serde_json::from_slice(&out.stdout)?;
++                    assert_eq!(hit["aggregated_value"], 2.0);
++                    assert_eq!(hit["event_refs"][0]["timestamp"], 10);
++                    assert_eq!(hit["event_refs"][1]["timestamp"], 11);
++                    assert_eq!(hit["event_refs"].as_array().map(Vec::len), Some(2));
++                } else {
++                    assert!(out.stdout.is_empty(), "expired event must not alert");
++                }
++            }
++        }
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-cli/tests/cli_snapshot_source.rs b/crates/rsigma-cli/tests/cli_snapshot_source.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..193ea840d07ed6ec1433b7e2a4b4f88e22c01fa1
+--- /dev/null
++++ b/crates/rsigma-cli/tests/cli_snapshot_source.rs
+@@ -0,0 +1,230 @@
++//! Real daemon restarts retain only explicitly identified source state.
++#![cfg(feature = "daemon")]
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use std::{path::Path, process::Output, time::Duration};
++
++use std::io::Error;
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 2}}\n";
++const EVENT: &str = "{\"E\":\"match\",\"User\":\"alice\",\"timestamp\":100}\n";
++const SOURCE: &[&str] = &[
++    "--state-source-namespace",
++    "tenant-a",
++    "--state-source-stream",
++    "events",
++    "--state-source-generation",
++    "1",
++];
++fn fixture() -> Result<tempfile::TempDir, Error> {
++    let dir = tempfile::tempdir()?;
++    std::fs::write(dir.path().join("rules.yml"), RULES)?;
++    Ok(dir)
++}
++fn run(dir: &Path, flags: &[&str], input: &str) -> Result<Output, Error> {
++    let mut cmd = assert_cmd::Command::new(env!("CARGO_BIN_EXE_rsigma"));
++    cmd.current_dir(dir)
++        .env("XDG_CONFIG_HOME", dir.join("empty-config"))
++        .args([
++            "engine",
++            "daemon",
++            "-r",
++            "rules.yml",
++            "--state-db",
++            "state.db",
++            "--api-addr",
++            "127.0.0.1:0",
++            "--input-format",
++            "json",
++        ])
++        .args(flags)
++        .write_stdin(input)
++        .timeout(Duration::from_secs(20));
++    cmd.output()
++}
++fn successful(output: &Output) {
++    assert!(
++        output.status.success(),
++        "daemon failed: {}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++}
++#[test]
++fn declared_source_survives_a_real_restart() -> Result<(), Error> {
++    for routed in [false, true] {
++        let dir = fixture()?;
++        let mut flags = SOURCE.to_vec();
++        if routed {
++            flags.push("--schema-routing");
++        }
++        let first = run(dir.path(), &flags, EVENT)?;
++        successful(&first);
++        assert!(first.stdout.is_empty());
++        let second = run(dir.path(), &flags, EVENT)?;
++        successful(&second);
++        assert!(String::from_utf8_lossy(&second.stdout).contains("\"aggregated_value\":2.0"));
++    }
++    Ok(())
++}
++
++#[test]
++fn empty_child_occurrence_survives_real_direct_and_routed_restarts() -> Result<(), Error> {
++    for kind in ["value_sum", "value_count"] {
++        for routed in [false, true] {
++            let dir = fixture()?;
++            std::fs::write(
++                dir.path().join("rules.yml"),
++                format!(
++                    "title: source\nname: source\nlogsource: {{category: test}}\ndetection: {{s: {{E: match}}, condition: s}}\n---\ntitle: child\nname: child\ncorrelation: {{type: {kind}, rules: [source], timespan: 1h, condition: {{field: Value, eq: 0}}}}\n---\ntitle: parent\nname: parent\ncorrelation: {{type: event_count, rules: [child], timespan: 1h, condition: {{gte: 1}}}}\n"
++                ),
++            )?;
++            let mut flags = SOURCE.to_vec();
++            if routed {
++                flags.push("--schema-routing");
++            }
++            let first = run(dir.path(), &flags, EVENT)?;
++            successful(&first);
++            assert!(String::from_utf8_lossy(&first.stdout).contains("\"aggregated_value\":1.0"));
++            let second = run(dir.path(), &flags, EVENT)?;
++            successful(&second);
++            assert!(
++                String::from_utf8_lossy(&second.stdout).contains("\"aggregated_value\":2.0"),
++                "{kind}/{routed}: {}",
++                String::from_utf8_lossy(&second.stderr)
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn changed_source_is_rejected_even_with_keep_state() -> Result<(), Error> {
++    for changed_index in [1, 3, 5] {
++        let dir = fixture()?;
++        successful(&run(dir.path(), SOURCE, EVENT)?);
++        let mut flags = SOURCE.to_vec();
++        flags[changed_index] = "different";
++        flags.push("--keep-state");
++        let second = run(dir.path(), &flags, EVENT)?;
++        successful(&second);
++        assert!(second.stdout.is_empty());
++        assert!(String::from_utf8_lossy(&second.stderr).contains("snapshot source differs"));
++    }
++    Ok(())
++}
++
++const CONFIG: &str = "daemon:\n  state:\n    source:\n      namespace: tenant-a\n      stream: events\n      generation: '1'\n";
++#[test]
++fn command_line_overrides_one_source_field_from_the_config() -> Result<(), Error> {
++    let dir = fixture()?;
++    std::fs::write(dir.path().join("source.yml"), CONFIG)?;
++    successful(&run(dir.path(), &["--config", "source.yml"], EVENT)?);
++    let flags = ["--config", "source.yml", "--state-source-generation", "2"];
++    let second = run(dir.path(), &flags, EVENT)?;
++    successful(&second);
++    assert!(second.stdout.is_empty());
++    assert!(String::from_utf8_lossy(&second.stderr).contains("snapshot source differs"));
++    let third = run(dir.path(), &flags, EVENT)?;
++    successful(&third);
++    assert!(String::from_utf8_lossy(&third.stdout).contains("\"aggregated_value\":2.0"));
++    Ok(())
++}
++
++#[test]
++fn incomplete_and_blank_declarations_fail_before_creating_state() -> Result<(), Error> {
++    for flags in [
++        vec!["--state-source-namespace", "tenant-a"],
++        vec![
++            "--state-source-namespace",
++            " ",
++            "--state-source-stream",
++            "events",
++            "--state-source-generation",
++            "1",
++        ],
++    ] {
++        let dir = fixture()?;
++        let output = run(dir.path(), &flags, EVENT)?;
++        assert!(!output.status.success());
++        assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid state source:"));
++        assert!(!dir.path().join("state.db").exists());
++    }
++    Ok(())
++}
++
++#[test]
++fn no_declaration_does_not_restore_a_retained_window() -> Result<(), Error> {
++    let dir = fixture()?;
++    successful(&run(dir.path(), &[], EVENT)?);
++    let second = run(dir.path(), &[], EVENT)?;
++    successful(&second);
++    assert!(second.stdout.is_empty());
++    assert!(String::from_utf8_lossy(&second.stderr).contains("snapshot source is unbound"));
++    Ok(())
++}
++
++#[test]
++fn source_identity_from_project_config_requires_explicit_selection() -> Result<(), Error> {
++    for explicit in [false, true] {
++        let dir = fixture()?;
++        successful(&run(dir.path(), SOURCE, EVENT)?);
++        std::fs::write(dir.path().join("rsigma.yaml"), CONFIG)?;
++        let flags: &[&str] = if explicit {
++            &["--config", "rsigma.yaml"]
++        } else {
++            &[]
++        };
++        let output = run(dir.path(), flags, EVENT)?;
++        successful(&output);
++        let hit = String::from_utf8_lossy(&output.stdout).contains("\"aggregated_value\":2.0");
++        assert_eq!(hit, explicit);
++        if !explicit {
++            assert!(String::from_utf8_lossy(&output.stderr).contains("daemon.state.source"));
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn signed_event_clocks_survive_real_direct_and_routed_restarts() -> Result<(), Error> {
++    for routed in [false, true] {
++        for timestamp_strings in [false, true] {
++            let dir = fixture()?;
++            std::fs::write(
++                dir.path().join("rules.yml"),
++                RULES.replace("timespan: 1h", "timespan: 5s"),
++            )?;
++            let mut flags = SOURCE.to_vec();
++            if routed {
++                flags.push("--schema-routing");
++            }
++            let times = if timestamp_strings {
++                [
++                    "\"1969-12-31T23:59:50Z\"",
++                    "\"1969-12-31T23:59:59Z\"",
++                    "\"1970-01-01T00:00:00Z\"",
++                ]
++            } else {
++                ["-10", "-1", "0"]
++            };
++            for (index, time) in times.iter().enumerate() {
++                let output = run(
++                    dir.path(),
++                    &flags,
++                    &format!("{{\"E\":\"match\",\"User\":\"alice\",\"timestamp\":{time}}}\n"),
++                )?;
++                successful(&output);
++                if index < 2 {
++                    assert!(
++                        output.stdout.is_empty(),
++                        "expired pre-epoch hit must not survive"
++                    );
++                } else {
++                    assert!(
++                        String::from_utf8_lossy(&output.stdout)
++                            .contains("\"aggregated_value\":2.0")
++                    );
++                }
++            }
++        }
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-cli/tests/cli_tune.rs b/crates/rsigma-cli/tests/cli_tune.rs
+index 20bcf478513ef1d726d1f6a11d31594a4904bc99..dac2c78e726d8bac833a6a471fc6c3399b4ee707 100644
+--- a/crates/rsigma-cli/tests/cli_tune.rs
++++ b/crates/rsigma-cli/tests/cli_tune.rs
+@@ -268,6 +268,7 @@ fn multiple_rules_require_an_explicit_target() {
+         .stderr(predicate::str::contains("pass --rule"));
+ }
+ 
++#[cfg(feature = "daemon")]
+ const NOTEPAD_RULE: &str = r#"
+ title: Suspicious Notepad
+ id: notepad-rule
+@@ -281,12 +282,15 @@ detection:
+ level: medium
+ "#;
+ 
++#[cfg(feature = "daemon")]
+ const NOTEPAD_FPS: [&str; 2] = [
+     r#"{"Image":"C:\\Windows\\System32\\notepad.exe","User":"analyst"}"#,
+     r#"{"Image":"C:\\Windows\\System32\\notepad.exe","User":"analyst"}"#,
+ ];
++#[cfg(feature = "daemon")]
+ const NOTEPAD_TP: &str = r#"{"Image":"C:\\Temp\\notepad.exe","User":"attacker"}"#;
+ 
++#[cfg(feature = "daemon")]
+ fn write_disposition_bundle(
+     root: &std::path::Path,
+     kind: &str,
+@@ -342,6 +346,7 @@ fn write_disposition_bundle(
+     std::fs::write(dir.join("provenance/events.ndjson"), provenance).unwrap();
+ }
+ 
++#[cfg(feature = "daemon")]
+ fn two_rule_spool() -> tempfile::TempDir {
+     let root = tempfile::tempdir().unwrap();
+     write_disposition_bundle(
+@@ -386,6 +391,7 @@ fn two_rule_spool() -> tempfile::TempDir {
+     root
+ }
+ 
++#[cfg(feature = "daemon")]
+ #[test]
+ fn from_dispositions_matches_multi_rule_goldens() {
+     let rules = temp_file(".yml", &format!("{RULE}\n---\n{NOTEPAD_RULE}"));
+@@ -458,6 +464,7 @@ fn from_dispositions_matches_multi_rule_goldens() {
+     );
+ }
+ 
++#[cfg(feature = "daemon")]
+ fn normalize_tune_json(raw: &str) -> String {
+     let mut value: serde_json::Value = serde_json::from_str(raw).expect("json report");
+     if let Some(items) = value.as_array_mut() {
+@@ -474,6 +481,7 @@ fn normalize_tune_json(raw: &str) -> String {
+     serde_json::to_string_pretty(&value).unwrap()
+ }
+ 
++#[cfg(feature = "daemon")]
+ fn sort_json_keys(value: &mut serde_json::Value) {
+     match value {
+         serde_json::Value::Object(map) => {
+@@ -494,6 +502,7 @@ fn sort_json_keys(value: &mut serde_json::Value) {
+     }
+ }
+ 
++#[cfg(feature = "daemon")]
+ #[test]
+ fn from_dispositions_requires_tp_protection() {
+     let rules = temp_file(".yml", RULE);
+@@ -524,6 +533,7 @@ fn from_dispositions_requires_tp_protection() {
+         .stderr(predicate::str::contains("no true-positive protection set"));
+ }
+ 
++#[cfg(feature = "daemon")]
+ #[test]
+ fn from_dispositions_rejects_malformed_bundles() {
+     let rules = temp_file(".yml", RULE);
+@@ -596,3 +606,20 @@ fn malformed_corpus_record_fails_closed() {
+             "tuning requires the complete corpus",
+         ));
+ }
++
++#[cfg(not(feature = "daemon"))]
++#[test]
++fn from_dispositions_requires_daemon_feature() -> std::io::Result<()> {
++    let rules = tempfile::Builder::new().suffix(".yml").tempfile()?;
++    std::fs::write(rules.path(), RULE)?;
++    let spool = tempfile::tempdir()?;
++    rsigma()
++        .args(["rule", "tune", "--rules"])
++        .arg(rules.path())
++        .arg("--from-dispositions")
++        .arg(spool.path())
++        .assert()
++        .code(3)
++        .stderr(predicate::str::contains("without the 'daemon' feature"));
++    Ok(())
++}
+diff --git a/crates/rsigma-cli/tests/fixtures/attack-strategies.json b/crates/rsigma-cli/tests/fixtures/attack-strategies.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..deec5f41725702e2ddcf429c4af759d4b4da5343
+--- /dev/null
++++ b/crates/rsigma-cli/tests/fixtures/attack-strategies.json
+@@ -0,0 +1,107 @@
++{
++  "type": "bundle",
++  "id": "bundle--00000000-0000-4000-8000-00000000000a",
++  "objects": [
++    {
++      "type": "attack-pattern",
++      "id": "attack-pattern--00000000-0000-4000-8000-000000000001",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "name": "T1059.001",
++      "external_references": [
++        {
++          "source_name": "mitre-attack",
++          "external_id": "T1059.001"
++        }
++      ]
++    },
++    {
++      "type": "x-mitre-detection-strategy",
++      "id": "x-mitre-detection-strategy--00000000-0000-4000-8000-000000000002",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "name": "DET0455",
++      "external_references": [
++        {
++          "source_name": "mitre-attack",
++          "external_id": "DET0455"
++        }
++      ],
++      "x_mitre_analytic_refs": [
++        "x-mitre-analytic--00000000-0000-4000-8000-000000000003"
++      ]
++    },
++    {
++      "type": "x-mitre-analytic",
++      "id": "x-mitre-analytic--00000000-0000-4000-8000-000000000003",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "name": "AN1252",
++      "external_references": [
++        {
++          "source_name": "mitre-attack",
++          "external_id": "AN1252"
++        }
++      ],
++      "description": "Synthetic analytic guidance",
++      "x_mitre_platforms": [
++        "Windows"
++      ],
++      "x_mitre_log_source_references": [
++        {
++          "x_mitre_data_component_ref": "x-mitre-data-component--00000000-0000-4000-8000-000000000004",
++          "name": "PowerShell",
++          "channel": "4104"
++        }
++      ],
++      "x_mitre_mutable_elements": [
++        {
++          "field": "Threshold",
++          "description": "Tune against benign activity"
++        }
++      ]
++    },
++    {
++      "type": "x-mitre-data-component",
++      "id": "x-mitre-data-component--00000000-0000-4000-8000-000000000004",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "name": "DC0001",
++      "external_references": [
++        {
++          "source_name": "mitre-attack",
++          "external_id": "DC0001"
++        }
++      ],
++      "description": "Script execution"
++    },
++    {
++      "type": "relationship",
++      "id": "relationship--00000000-0000-4000-8000-000000000005",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "relationship_type": "detects",
++      "source_ref": "x-mitre-detection-strategy--00000000-0000-4000-8000-000000000002",
++      "target_ref": "attack-pattern--00000000-0000-4000-8000-000000000001"
++    },
++    {
++      "type": "attack-pattern",
++      "id": "attack-pattern--00000000-0000-4000-8000-000000000006",
++      "spec_version": "2.1",
++      "created": "2026-01-01T00:00:00.000Z",
++      "modified": "2026-01-01T00:00:00.000Z",
++      "name": "T1059",
++      "external_references": [
++        {
++          "source_name": "mitre-attack",
++          "external_id": "T1059"
++        }
++      ]
++    }
++  ]
++}

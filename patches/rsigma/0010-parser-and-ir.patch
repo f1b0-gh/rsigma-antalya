@@ -1,0 +1,745 @@
+diff --git a/crates/rsigma-ir/src/cache.rs b/crates/rsigma-ir/src/cache.rs
+index ff97bb2de932a2b0f389d2a4bc56852033db3bb3..9631b16c5266cc5a31eef8f9508c8a6dbc31d31b 100644
+--- a/crates/rsigma-ir/src/cache.rs
++++ b/crates/rsigma-ir/src/cache.rs
+@@ -22,7 +22,7 @@ use crate::hir::IrRule;
+ 
+ /// Schema version of the serialized HIR. Bump on any breaking change to the
+ /// HIR types or the embedded `rsigma-parser` types they contain.
+-pub const HIR_SCHEMA_VERSION: u32 = 4;
++pub const HIR_SCHEMA_VERSION: u32 = 5;
+ 
+ /// Header prefixed to a serialized HIR blob.
+ #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+diff --git a/crates/rsigma-ir/src/hir.rs b/crates/rsigma-ir/src/hir.rs
+index 79317ce92b53a63956b6ed5166e68efcd2736b5f..1c35f0c3d1a6c93cff016f86197a21e9a9a0d41d 100644
+--- a/crates/rsigma-ir/src/hir.rs
++++ b/crates/rsigma-ir/src/hir.rs
+@@ -294,11 +294,12 @@ pub enum IrNumber {
+ 
+ /// A numeric literal that keeps integers exact.
+ ///
+-/// A rule integer stays an `i64` so values above 2^53, which an `f64` cannot
+-/// represent, match, compare, and render exactly.
++/// Rule integers retain their signed or unsigned 64-bit value, so values above
++/// 2^53, which an `f64` cannot represent, match, compare, and render exactly.
+ #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+ pub enum NumericLiteral {
+     Integer(i64),
++    Unsigned(u64),
+     Float(f64),
+ }
+ 
+@@ -308,6 +309,7 @@ impl NumericLiteral {
+         s.parse::<i64>()
+             .map(Self::Integer)
+             .ok()
++            .or_else(|| s.parse::<u64>().ok().map(Self::Unsigned))
+             .or_else(|| s.parse::<f64>().ok().map(Self::Float))
+     }
+ 
+@@ -315,6 +317,7 @@ impl NumericLiteral {
+     pub fn as_f64(self) -> f64 {
+         match self {
+             Self::Integer(n) => n as f64,
++            Self::Unsigned(n) => n as f64,
+             Self::Float(f) => f,
+         }
+     }
+@@ -325,6 +328,7 @@ impl std::fmt::Display for NumericLiteral {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         match *self {
+             Self::Integer(n) => write!(f, "{n}"),
++            Self::Unsigned(n) => write!(f, "{n}"),
+             Self::Float(v)
+                 if v.fract() == 0.0 && (i64::MIN as f64..=i64::MAX as f64).contains(&v) =>
+             {
+@@ -341,6 +345,12 @@ impl From<i64> for NumericLiteral {
+     }
+ }
+ 
++impl From<u64> for NumericLiteral {
++    fn from(n: u64) -> Self {
++        Self::Unsigned(n)
++    }
++}
++
+ impl From<f64> for NumericLiteral {
+     fn from(f: f64) -> Self {
+         Self::Float(f)
+diff --git a/crates/rsigma-ir/src/lower/helpers.rs b/crates/rsigma-ir/src/lower/helpers.rs
+index 1d5d7bf4edd37f440e41cff1de8c1c9ad319f816..c19d000ee2b0562513e5edee827bd8399cdbd6f7 100644
+--- a/crates/rsigma-ir/src/lower/helpers.rs
++++ b/crates/rsigma-ir/src/lower/helpers.rs
+@@ -58,6 +58,7 @@ pub(super) fn value_to_plain_string(value: &SigmaValue) -> Result<String> {
+     match value {
+         SigmaValue::String(s) => Ok(s.as_plain().unwrap_or_else(|| s.original.clone())),
+         SigmaValue::Integer(n) => Ok(n.to_string()),
++        SigmaValue::Unsigned(n) => Ok(n.to_string()),
+         SigmaValue::Float(n) => Ok(n.to_string()),
+         SigmaValue::Bool(b) => Ok(b.to_string()),
+         SigmaValue::Null => Err(IrError::IncompatibleValue(
+@@ -69,6 +70,7 @@ pub(super) fn value_to_plain_string(value: &SigmaValue) -> Result<String> {
+ pub(super) fn value_to_number(value: &SigmaValue) -> Result<NumericLiteral> {
+     match value {
+         SigmaValue::Integer(n) => Ok(NumericLiteral::Integer(*n)),
++        SigmaValue::Unsigned(n) => Ok(NumericLiteral::Unsigned(*n)),
+         SigmaValue::Float(n) => Ok(NumericLiteral::Float(*n)),
+         SigmaValue::String(s) => {
+             let plain = s.as_plain().unwrap_or_else(|| s.original.clone());
+diff --git a/crates/rsigma-ir/src/lower/value.rs b/crates/rsigma-ir/src/lower/value.rs
+index 0447c9920d8e048ebea6683db5b7f979557db197..9e3a7e68ca29a2b142881557c59a387ab3325fe2 100644
+--- a/crates/rsigma-ir/src/lower/value.rs
++++ b/crates/rsigma-ir/src/lower/value.rs
+@@ -103,6 +103,7 @@ pub(super) fn lower_value(value: &SigmaValue, ctx: &ModCtx) -> Result<IrMatcher>
+     if let Some(part) = ctx.timestamp_part {
+         let inner = match value {
+             SigmaValue::Integer(n) => IrMatcher::NumericEq(IrNumber::Literal((*n).into())),
++            SigmaValue::Unsigned(n) => IrMatcher::NumericEq(IrNumber::Literal((*n).into())),
+             SigmaValue::Float(n) => IrMatcher::NumericEq(IrNumber::Literal((*n).into())),
+             SigmaValue::String(s) => {
+                 let plain = s.as_plain().unwrap_or_else(|| s.original.clone());
+@@ -174,6 +175,12 @@ pub(super) fn lower_value(value: &SigmaValue, ctx: &ModCtx) -> Result<IrMatcher>
+             }
+             return Ok(IrMatcher::NumericEq(IrNumber::Literal((*n).into())));
+         }
++        SigmaValue::Unsigned(n) => {
++            if ctx.contains || ctx.startswith || ctx.endswith {
++                return Ok(lower_str(plain_pattern(&n.to_string()), ctx));
++            }
++            return Ok(IrMatcher::NumericEq(IrNumber::Literal((*n).into())));
++        }
+         SigmaValue::Float(n) => {
+             if ctx.contains || ctx.startswith || ctx.endswith {
+                 return Ok(lower_str(plain_pattern(&n.to_string()), ctx));
+@@ -313,6 +320,7 @@ pub(super) fn lower_value_keywords(value: &SigmaValue) -> Result<IrMatcher> {
+             case_insensitive: ci,
+         }),
+         SigmaValue::Integer(n) => Ok(IrMatcher::NumericEq(IrNumber::Literal((*n).into()))),
++        SigmaValue::Unsigned(n) => Ok(IrMatcher::NumericEq(IrNumber::Literal((*n).into()))),
+         SigmaValue::Float(n) => Ok(IrMatcher::NumericEq(IrNumber::Literal((*n).into()))),
+         // Keywords search text, so a YAML boolean is the word `true`/`false`.
+         SigmaValue::Bool(b) => Ok(IrMatcher::Str {
+diff --git a/crates/rsigma-ir/src/raise.rs b/crates/rsigma-ir/src/raise.rs
+index 78bdf33b928d62470474b200a99fc885e614cf75..7095078264ed1e7296e305635438c531aee5f3c0 100644
+--- a/crates/rsigma-ir/src/raise.rs
++++ b/crates/rsigma-ir/src/raise.rs
+@@ -408,6 +408,7 @@ fn time_modifier(part: IrTimePart) -> Modifier {
+ fn number_value(number: &IrNumber) -> Result<SigmaValue> {
+     match number {
+         IrNumber::Literal(NumericLiteral::Integer(n)) => Ok(SigmaValue::Integer(*n)),
++        IrNumber::Literal(NumericLiteral::Unsigned(n)) => Ok(SigmaValue::Unsigned(*n)),
+         IrNumber::Literal(NumericLiteral::Float(f)) => Ok(SigmaValue::Float(*f)),
+         IrNumber::DynamicSourceRef { source_id, .. } => Err(IrError::Lowering(format!(
+             "cannot raise a dynamic source reference (${{source.{source_id}}}) to a static value"
+diff --git a/crates/rsigma-ir/tests/unsigned_numeric.rs b/crates/rsigma-ir/tests/unsigned_numeric.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c83fc9782ffef3f1cc7ea420181b240b18cf0ae
+--- /dev/null
++++ b/crates/rsigma-ir/tests/unsigned_numeric.rs
+@@ -0,0 +1,174 @@
++use rsigma_ir::NumericLiteral;
++use rsigma_parser::SigmaValue;
++
++#[test]
++fn unsigned_literals_keep_their_exact_decimal_spelling() -> Result<(), yaml_serde::Error> {
++    for text in [
++        "9223372036854775808",
++        "18446744073709551614",
++        "18446744073709551615",
++    ] {
++        let yaml = yaml_serde::from_str(text)?;
++        assert_eq!(SigmaValue::from_yaml(&yaml).to_string(), text);
++        assert_eq!(
++            NumericLiteral::parse(text).map(|n| n.to_string()),
++            Some(text.to_owned())
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn unsigned_events_roundtrip_without_becoming_floats() {
++    for value in [
++        i64::MAX as u64,
++        (i64::MAX as u64) + 1,
++        u64::MAX - 1,
++        u64::MAX,
++    ] {
++        let original = serde_json::json!(value);
++        let event = rsigma_eval::event::EventValue::from(&original);
++        assert_eq!(event.to_json(), original);
++        assert_eq!(event.as_str().as_deref(), Some(value.to_string().as_str()));
++    }
++}
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Parser(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Ir(#[from] rsigma_ir::IrError),
++    #[error(transparent)]
++    Cache(#[from] rsigma_ir::CacheError),
++    #[error("fixture has no rule")]
++    Missing,
++}
++
++#[test]
++fn unsigned_rules_compare_exactly_and_survive_ir_roundtrips() -> Result<(), Error> {
++    use rsigma_eval::{Engine, JsonEvent, compile_rule, evaluate_rule};
++    let values = [
++        serde_json::json!(-1),
++        serde_json::json!(i64::MAX),
++        serde_json::json!(9223372036854775808u64),
++        serde_json::json!(18446744073709551614u64),
++        serde_json::json!(u64::MAX),
++        serde_json::json!("18446744073709551615"),
++        serde_json::json!("18446744073709551614"),
++        serde_json::json!(18446744073709551616.0),
++        serde_json::Value::Null,
++    ];
++    for (selection, expected) in [
++        ("Value|gte: 9223372036854775808", vec![2, 3, 4, 5, 6, 7]),
++        ("Value: 18446744073709551615", vec![4, 5]),
++        ("Value|lt: 18446744073709551615", vec![0, 1, 2, 3, 6]),
++        ("Value|gt: 18446744073709551615", vec![7]),
++        ("Value|lte: 18446744073709551615", vec![0, 1, 2, 3, 4, 5, 6]),
++        ("Value|contains: '18446744073709551615'", vec![4, 5]),
++        (
++            "Value|all: [18446744073709551614,18446744073709551615]",
++            vec![],
++        ),
++    ] {
++        let yaml = format!(
++            "title: unsigned
++logsource: {{category: test}}
++detection:
++  s: {{{selection}}}
++  condition: s
++"
++        );
++        let collection = rsigma_parser::parse_sigma_yaml(&yaml)?;
++        assert!(
++            collection.diagnostics.is_empty(),
++            "{:?}",
++            collection.diagnostics
++        );
++        let rule = collection.rules.first().ok_or(Error::Missing)?;
++        let ir = rsigma_ir::lower_rule(rule, &rsigma_ir::LowerOptions::default())?;
++        let encoded = rsigma_ir::encode_rules(std::slice::from_ref(&ir))?;
++        let restored = rsigma_ir::decode_rules(&encoded)?;
++        assert_eq!(restored, std::slice::from_ref(&ir));
++        let raised = rsigma_ir::raise_rule(&ir, &rsigma_ir::RaiseOptions::default())?;
++        let emitted = rsigma_parser::emit::emit_rule_yaml(&raised);
++        let reparsed = rsigma_parser::parse_sigma_yaml(&emitted)?;
++        assert_eq!(
++            rsigma_ir::lower_rule(
++                reparsed.rules.first().ok_or(Error::Missing)?,
++                &rsigma_ir::LowerOptions::default()
++            )?,
++            ir
++        );
++        let mut engine = Engine::new();
++        engine.add_collection(&collection)?;
++        let compiled = compile_rule(rule)?;
++        let mut found = Vec::new();
++        for (index, value) in values.iter().enumerate() {
++            let event = serde_json::json!({"Value":value});
++            let event = JsonEvent::borrow(&event);
++            let matched = evaluate_rule(&compiled, &event).is_some();
++            assert_eq!(!engine.evaluate(&event).is_empty(), matched);
++            if matched {
++                found.push(index);
++            }
++        }
++        assert_eq!(found, expected, "{selection}");
++    }
++    Ok(())
++}
++
++#[test]
++fn integer_extraction_rejects_out_of_range_floats_and_unsigned_values() {
++    use rsigma_eval::EventValue;
++    assert_eq!(EventValue::UInt(u64::MAX).as_i64(), None);
++    assert_eq!(EventValue::UInt(42).as_i64(), Some(42));
++    assert_eq!(EventValue::Float(9223372036854775808.0).as_i64(), None);
++    assert_eq!(
++        EventValue::Float(-9223372036854775808.0).as_i64(),
++        Some(i64::MIN)
++    );
++    assert_eq!(EventValue::Float(f64::NAN).as_i64(), None);
++}
++
++#[test]
++fn pipeline_numeric_and_string_conversions_keep_unsigned_precision() -> Result<(), Error> {
++    use rsigma_eval::{Engine, JsonEvent, parse_pipeline};
++    for (index, transformations) in [
++        "  - type: convert_type\n    target_type: int\n",
++        "  - type: set_value\n    value: '18446744073709551615'\n    force_type: num\n",
++        "  - type: convert_type\n    target_type: int\n  - type: convert_type\n    target_type: str\n",
++    ].into_iter().enumerate() {
++        let pipeline = parse_pipeline(&format!(
++            "name: unsigned\ntransformations:\n{transformations}"
++        ))?;
++        let collection = rsigma_parser::parse_sigma_yaml(
++            "title: unsigned\nlogsource: {category: test}\ndetection: {s: {Value: '18446744073709551615'}, condition: s}\n",
++        )?;
++        let mut engine = Engine::new_with_pipeline(pipeline);
++        engine.add_collection(&collection)?;
++        for value in [u64::MAX - 1, u64::MAX] {
++            assert_eq!(
++                !engine
++                    .evaluate(&JsonEvent::borrow(&serde_json::json!({"Value": value})))
++                    .is_empty(),
++                value == u64::MAX,
++                "{transformations}: {value}"
++            );
++        }
++        for (value, expected) in [
++            ("+00018446744073709551615", index < 2),
++            ("+00018446744073709551614", false),
++        ] {
++            let event = serde_json::json!({"Value": value});
++            assert_eq!(
++                !engine.evaluate(&JsonEvent::borrow(&event)).is_empty(),
++                expected,
++                "{transformations}: {value}"
++            );
++        }
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-parser/src/ast.rs b/crates/rsigma-parser/src/ast.rs
+index b2478d1208cc5fdec3008b997b032d21441ffae0..803eea2fcbd1fbb9359b55091866c203497ec511 100644
+--- a/crates/rsigma-parser/src/ast.rs
++++ b/crates/rsigma-parser/src/ast.rs
+@@ -741,6 +741,10 @@ pub struct CorrelationRule {
+ 
+     // Correlation-specific fields
+     pub correlation_type: CorrelationType,
++    /// Names of the emitted numeric metric after field-mapping pipelines.
++    /// None uses the type name and `sigma_metric`; emitted groups take precedence.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub metric_fields: Option<Vec<String>>,
+     pub rules: Vec<String>,
+     pub group_by: Vec<String>,
+     pub timespan: Timespan,
+@@ -752,6 +756,11 @@ pub struct CorrelationRule {
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub gap: Option<Timespan>,
+     pub condition: CorrelationCondition,
++    /// True when the source omitted a temporal condition. The threshold above
++    /// then means all distinct references, and must be recomputed after resolving
++    /// rule identities. Set this to false when assigning an explicit condition.
++    #[serde(skip_serializing_if = "condition_is_explicit")]
++    pub condition_is_default: bool,
+     pub aliases: Vec<FieldAlias>,
+     pub generate: bool,
+ 
+@@ -766,6 +775,16 @@ pub struct CorrelationRule {
+     pub custom_attributes: HashMap<String, yaml_serde::Value>,
+ }
+ 
++impl CorrelationRule {
++    /// Whether an emitted summary exposes its numeric metric under this field.
++    pub fn emits_metric_field(&self, field: &str) -> bool {
++        self.metric_fields.as_ref().map_or_else(
++            || field == self.correlation_type.as_str() || field == "sigma_metric",
++            |names| names.iter().any(|name| name == field),
++        )
++    }
++}
++
+ // =============================================================================
+ // Filter Rule
+ // =============================================================================
+@@ -918,3 +937,7 @@ impl Default for SigmaCollection {
+         Self::new()
+     }
+ }
++
++fn condition_is_explicit(is_default: &bool) -> bool {
++    !is_default
++}
+diff --git a/crates/rsigma-parser/src/emit.rs b/crates/rsigma-parser/src/emit.rs
+index 0dcddf72064c6e6f9f1d931e525a3c3669443c24..18b19f421b0bb6f67a9f59c196cc324271799ca6 100644
+--- a/crates/rsigma-parser/src/emit.rs
++++ b/crates/rsigma-parser/src/emit.rs
+@@ -408,6 +408,7 @@ fn push_value(
+         other => {
+             let token = match other {
+                 SigmaValue::Integer(n) => n.to_string(),
++                SigmaValue::Unsigned(n) => n.to_string(),
+                 SigmaValue::Float(f) => float_token(*f),
+                 SigmaValue::Bool(b) => b.to_string(),
+                 SigmaValue::Null => "null".to_string(),
+diff --git a/crates/rsigma-parser/src/fmt/range.rs b/crates/rsigma-parser/src/fmt/range.rs
+index 9e20ae5a9cfacf05c51c141729bc6f3be0fe6ed8..938e09e47cfcb9879e1abb2e90b63d2eafe642d1 100644
+--- a/crates/rsigma-parser/src/fmt/range.rs
++++ b/crates/rsigma-parser/src/fmt/range.rs
+@@ -458,9 +458,7 @@ mod tests {
+         spliced.push_str(&source[edit.end..]);
+         assert_eq!(
+             spliced,
+-            format!(
+-                "\u{FEFF}title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    condition: selection\n"
+-            )
++            "\u{FEFF}title: Test\nlogsource:\n    category: test\ndetection:\n    selection:\n        Field: value\n    condition: selection\n"
+         );
+     }
+ 
+diff --git a/crates/rsigma-parser/src/parser/correlation.rs b/crates/rsigma-parser/src/parser/correlation.rs
+index db4a8d050816bb6e31e942e0d878e735500ff814..f985c46418377e23c40cc8970d3b401b4d9dbb4a 100644
+--- a/crates/rsigma-parser/src/parser/correlation.rs
++++ b/crates/rsigma-parser/src/parser/correlation.rs
+@@ -200,12 +200,14 @@ pub(super) fn parse_correlation_rule(
+         level: parse_enum_with_warn(get_str(m, "level"), "level", warnings),
+         scope: get_str_list(m, "scope"),
+         correlation_type,
++        metric_fields: None,
+         rules,
+         group_by,
+         timespan,
+         window,
+         gap,
+         condition,
++        condition_is_default: !corr.contains_key(val_key("condition")),
+         aliases,
+         generate,
+         custom_attributes,
+diff --git a/crates/rsigma-parser/src/parser/detection.rs b/crates/rsigma-parser/src/parser/detection.rs
+index 44cfd1b9a1a340521458031e42a4842de2c15652..31c8929dab025ca99255c556018506c57dada126 100644
+--- a/crates/rsigma-parser/src/parser/detection.rs
++++ b/crates/rsigma-parser/src/parser/detection.rs
+@@ -298,12 +298,12 @@ fn build_item(field: FieldSpec, value: &Value) -> Result<DetectionItem> {
+ // converters. Keys with no `any`/`all` selector parse exactly as before.
+ 
+ /// A parsed field-path segment: a name plus an optional array selector. At most
+-/// one of `index` / `quantifier` is set (a segment carries one `[...]`).
++/// one of `index` / `quantifier` is set; `name` may include positional prefixes.
+ struct PathSegment {
+     name: String,
+     /// Positional `[N]` index, possibly negative (`[-1]` is the last element).
+-    /// Stays in the literal field path.
+-    index: Option<i64>,
++    /// Validated as i64 but retains source spelling for exact-key precedence.
++    index: Option<String>,
+     /// `[any]`/`[all]` quantifier (a desugaring point for object-scope blocks).
+     quantifier: Option<ArrayQuantifier>,
+ }
+@@ -313,7 +313,7 @@ impl PathSegment {
+     /// positional `[N]` marker (but not the `any`/`all` quantifier, which is
+     /// consumed when a block is opened).
+     fn path_str(&self) -> String {
+-        match self.index {
++        match &self.index {
+             Some(i) => format!("{}[{i}]", self.name),
+             None => self.name.clone(),
+         }
+@@ -559,9 +559,25 @@ fn parse_field_path(field_part: &str) -> Result<Vec<PathSegment>> {
+         if let Some(open) = first_unescaped(raw, b'[')
+             && ends_with_unescaped(raw, b']')
+         {
+-            let name = &raw[..open];
+-            let token = &raw[open + 1..raw.len() - 1];
+-            if name.is_empty() {
++            // Positional prefixes stay in the field path. The final group
++            // may select another index or open a quantified member scope.
++            let mut selector = open;
++            let mut remaining = &raw[open..];
++            while let Some(rest) = remaining.strip_prefix('[') {
++                let Some(close) = rest.find(']') else { break };
++                let tail = &rest[close + 1..];
++                if tail.is_empty()
++                    || !tail.starts_with('[')
++                    || rest[..close].parse::<i64>().is_err()
++                {
++                    break;
++                }
++                selector += close + 2;
++                remaining = tail;
++            }
++            let name = &raw[..selector];
++            let token = &raw[selector + 1..raw.len() - 1];
++            if open == 0 {
+                 return Err(SigmaParserError::InvalidFieldSpec(format!(
+                     "array selector without a field name in '{field_part}'"
+                 )));
+@@ -572,7 +588,7 @@ fn parse_field_path(field_part: &str) -> Result<Vec<PathSegment>> {
+                 "all_or_empty" => (None, Some(ArrayQuantifier::AllOrEmpty)),
+                 "none" => (None, Some(ArrayQuantifier::None)),
+                 _ => match token.parse::<i64>() {
+-                    Ok(n) => (Some(n), None),
++                    Ok(_) => (Some(token.to_owned()), None),
+                     Err(_) => {
+                         return Err(SigmaParserError::InvalidFieldSpec(format!(
+                             "unknown array selector '[{token}]' in field '{field_part}'; \
+diff --git a/crates/rsigma-parser/src/parser/filter.rs b/crates/rsigma-parser/src/parser/filter.rs
+index 061e6839bf7c481d5d4871076c9e81d438efc8a5..262b4c8e960f28c30ade3e62fa82e1bf8ddcfbcf 100644
+--- a/crates/rsigma-parser/src/parser/filter.rs
++++ b/crates/rsigma-parser/src/parser/filter.rs
+@@ -40,19 +40,33 @@ pub(super) fn parse_filter_rule(
+     let rules = match filter_mapping {
+         Some(fm) => match fm.get(val_key("rules")) {
+             Some(Value::String(s)) if s.eq_ignore_ascii_case("any") => FilterRuleTarget::Any,
+-            Some(Value::String(s)) => FilterRuleTarget::Specific(vec![s.clone()]),
++            Some(Value::String(s)) if !s.trim().is_empty() => {
++                FilterRuleTarget::Specific(vec![s.clone()])
++            }
++            // Preserve the upstream shorthand for all compatible rules.
++            Some(Value::Sequence(seq)) if seq.is_empty() => FilterRuleTarget::Any,
+             Some(Value::Sequence(seq)) => {
+-                let list: Vec<String> = seq
++                let list = seq
+                     .iter()
+-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+-                    .collect();
+-                if list.is_empty() {
+-                    FilterRuleTarget::Any
+-                } else {
+-                    FilterRuleTarget::Specific(list)
+-                }
++                    .map(|v| {
++                        v.as_str()
++                            .filter(|s| !s.trim().is_empty())
++                            .map(str::to_owned)
++                            .ok_or_else(|| {
++                                SigmaParserError::InvalidRule(
++                                    "filter.rules requires nonempty string references".into(),
++                                )
++                            })
++                    })
++                    .collect::<Result<Vec<_>>>()?;
++                FilterRuleTarget::Specific(list)
++            }
++            None => FilterRuleTarget::Any,
++            _ => {
++                return Err(SigmaParserError::InvalidRule(
++                    "filter.rules requires any or nonempty string references".into(),
++                ));
+             }
+-            _ => FilterRuleTarget::Any,
+         },
+         _ => FilterRuleTarget::Any,
+     };
+@@ -75,10 +89,29 @@ pub(super) fn parse_filter_rule(
+         return Err(SigmaParserError::MissingField("filter".into()));
+     };
+ 
+-    let logsource = Some(parse_logsource(
+-        m.get(val_key("logsource"))
+-            .ok_or_else(|| SigmaParserError::MissingField("logsource".into()))?,
+-    )?);
++    // Validate semantic dimensions before the permissive shared parser could
++    // erase malformed values and broaden a filter's target set.
++    let raw_source = m
++        .get(val_key("logsource"))
++        .ok_or_else(|| SigmaParserError::MissingField("logsource".into()))?;
++    let source_map = raw_source.as_mapping().ok_or_else(|| {
++        SigmaParserError::InvalidRule("filter.logsource requires a mapping".into())
++    })?;
++    if source_map.iter().any(|(key, value)| {
++        key.as_str().is_none() || value.as_str().is_none_or(|s| s.trim().is_empty())
++    }) {
++        return Err(SigmaParserError::InvalidRule(
++            "filter.logsource requires nonempty string dimensions".into(),
++        ));
++    }
++    if m.get(val_key("taxonomy"))
++        .is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty()))
++    {
++        return Err(SigmaParserError::InvalidRule(
++            "filter.taxonomy requires a nonempty string".into(),
++        ));
++    }
++    let logsource = Some(parse_logsource(raw_source)?);
+ 
+     let standard_filter_keys: &[&str] = &[
+         "author",
+diff --git a/crates/rsigma-parser/src/validate.rs b/crates/rsigma-parser/src/validate.rs
+index fdb37d0330794d89da90fe6de7e40443a4eae6cc..add731177ab35ee5cc509a4779ee561638b6ca53 100644
+--- a/crates/rsigma-parser/src/validate.rs
++++ b/crates/rsigma-parser/src/validate.rs
+@@ -217,6 +217,7 @@ pub fn exists_flag(value: &SigmaValue) -> Option<bool> {
+         SigmaValue::Bool(b) => Some(*b),
+         SigmaValue::String(_)
+         | SigmaValue::Integer(_)
++        | SigmaValue::Unsigned(_)
+         | SigmaValue::Float(_)
+         | SigmaValue::Null => None,
+     }
+@@ -313,7 +314,10 @@ pub fn check_detection_item(item: &DetectionItem) -> Result<()> {
+ }
+ 
+ fn is_numeric(value: &SigmaValue) -> bool {
+-    matches!(value, SigmaValue::Integer(_) | SigmaValue::Float(_))
++    matches!(
++        value,
++        SigmaValue::Integer(_) | SigmaValue::Unsigned(_) | SigmaValue::Float(_)
++    )
+ }
+ 
+ fn describe(value: &SigmaValue) -> String {
+diff --git a/crates/rsigma-parser/src/value.rs b/crates/rsigma-parser/src/value.rs
+index 77de5dfb0ecb06ffb65964321a6907b7ab6911d2..b4fa08716bc25cf4b2b7108b1536cc94f3faf0eb 100644
+--- a/crates/rsigma-parser/src/value.rs
++++ b/crates/rsigma-parser/src/value.rs
+@@ -164,6 +164,8 @@ pub enum SigmaValue {
+     String(SigmaString),
+     /// Integer value
+     Integer(i64),
++    /// Unsigned integer outside the signed domain
++    Unsigned(u64),
+     /// Floating point value
+     Float(f64),
+     /// Boolean value
+@@ -180,6 +182,8 @@ impl SigmaValue {
+             yaml_serde::Value::Number(n) => {
+                 if let Some(i) = n.as_i64() {
+                     SigmaValue::Integer(i)
++                } else if let Some(u) = n.as_u64() {
++                    SigmaValue::Unsigned(u)
+                 } else if let Some(f) = n.as_f64() {
+                     SigmaValue::Float(f)
+                 } else {
+@@ -203,6 +207,7 @@ impl fmt::Display for SigmaValue {
+         match self {
+             SigmaValue::String(s) => write!(f, "{s}"),
+             SigmaValue::Integer(n) => write!(f, "{n}"),
++            SigmaValue::Unsigned(n) => write!(f, "{n}"),
+             SigmaValue::Float(n) => write!(f, "{n}"),
+             SigmaValue::Bool(b) => write!(f, "{b}"),
+             SigmaValue::Null => write!(f, "null"),
+diff --git a/crates/rsigma-parser/tests/filter_validation.rs b/crates/rsigma-parser/tests/filter_validation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a39eeaa5dea1352d61f759fb458e16b11d93a928
+--- /dev/null
++++ b/crates/rsigma-parser/tests/filter_validation.rs
+@@ -0,0 +1,43 @@
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_parser::{SigmaParserError, parse_sigma_yaml};
++#[test]
++fn malformed_filter_semantics_are_diagnostics_instead_of_wildcards() -> Result<(), SigmaParserError>
++{
++    for target in ["42", "[42]", "[input, 42]", "''", "{}", "null"] {
++        let yaml = format!(
++            "title: exclude\nlogsource: {{category: test}}\nfilter: {{rules: {target}, sel: {{E: a}}, condition: not sel}}"
++        );
++        let c = parse_sigma_yaml(&yaml)?;
++        assert!(!c.diagnostics.is_empty(), "{target}");
++        assert!(c.filters.is_empty());
++    }
++    for source in [
++        "{category: test, product: [bad]}",
++        "{category: test, 42: value}",
++        "{category: test, product: null}",
++    ] {
++        let c = parse_sigma_yaml(&format!(
++            "title: exclude\nlogsource: {source}\nfilter: {{rules: any, sel: {{E: a}}, condition: not sel}}"
++        ))?;
++        assert!(!c.diagnostics.is_empty());
++        assert!(c.filters.is_empty());
++    }
++    Ok(())
++}
++#[test]
++fn intentional_wildcards_and_stable_filter_targets_remain_valid() -> Result<(), SigmaParserError> {
++    for target in [
++        "rules: any, ",
++        "rules: input, ",
++        "rules: [input], ",
++        "rules: [], ",
++        "",
++    ] {
++        let c = parse_sigma_yaml(&format!(
++            "title: exclude\nlogsource: {{category: test}}\nfilter: {{{target}sel: {{E: a}}, condition: not sel}}"
++        ))?;
++        assert!(c.diagnostics.is_empty());
++        assert_eq!(c.filters.len(), 1);
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-parser/tests/recursive_indices.rs b/crates/rsigma-parser/tests/recursive_indices.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..73a21beeac91d3914f0b6e033b5e28e679603c4d
+--- /dev/null
++++ b/crates/rsigma-parser/tests/recursive_indices.rs
+@@ -0,0 +1,55 @@
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_parser::{SigmaParserError, parse_sigma_yaml};
++
++#[test]
++fn chained_indices_and_indexed_quantifier_prefixes_parse() -> Result<(), SigmaParserError> {
++    for key in ["A[0][-1]", "A[-9223372036854775808][0].x", "A[0][any].x"] {
++        let collection = parse_sigma_yaml(&format!(
++            "title: recursive\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  s:\n    '{key}': 7\n  condition: s\n"
++        ))?;
++        assert!(
++            collection.diagnostics.is_empty(),
++            "{key}: {:?}",
++            collection.diagnostics
++        );
++        assert_eq!(collection.rules.len(), 1);
++    }
++    for key in [
++        "[0][1]",
++        "A[bad][0]",
++        "A[0][bad]",
++        "A[9223372036854775808][0]",
++        "A[any][0]",
++    ] {
++        let collection = parse_sigma_yaml(&format!(
++            "title: recursive\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  s:\n    '{key}': 7\n  condition: s\n"
++        ))?;
++        assert!(
++            !collection.diagnostics.is_empty(),
++            "invalid selector accepted: {key}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn indexed_mapping_blocks_preserve_literal_index_spelling() -> Result<(), SigmaParserError> {
++    for prefix in ["A[00][01]", "A[+0][-01]", "A[01]"] {
++        let parse = |selection: &str| {
++            parse_sigma_yaml(&format!(
++                "title: recursive\nsigma-version: 3\nlogsource: {{category: test}}\ndetection:\n  s:\n    {selection}\n  condition: s\n"
++            ))
++        };
++        let scalar = parse(&format!("'{prefix}.x': 7"))?;
++        let block = parse(&format!("'{prefix}': {{x: 7}}"))?;
++        assert!(scalar.diagnostics.is_empty());
++        assert!(block.diagnostics.is_empty());
++        assert_eq!(scalar.rules.len(), 1);
++        assert_eq!(block.rules.len(), 1);
++        assert_eq!(
++            scalar.rules.first().map(|rule| &rule.detection),
++            block.rules.first().map(|rule| &rule.detection)
++        );
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-parser/tests/snapshots/ast_snapshots__correlation_event_count.snap b/crates/rsigma-parser/tests/snapshots/ast_snapshots__correlation_event_count.snap
+index 8bef1808e39df97a6eb79c07e4976d9608b24c23..bae6cb42f7447d0bdbd187e728232e1ed1992f12 100644
+--- a/crates/rsigma-parser/tests/snapshots/ast_snapshots__correlation_event_count.snap
++++ b/crates/rsigma-parser/tests/snapshots/ast_snapshots__correlation_event_count.snap
+@@ -28,6 +28,7 @@ CorrelationRule {
+     ),
+     scope: [],
+     correlation_type: EventCount,
++    metric_fields: None,
+     rules: [
+         "Base Rule",
+     ],
+@@ -52,6 +53,7 @@ CorrelationRule {
+         field: None,
+         percentile: None,
+     },
++    condition_is_default: false,
+     aliases: [],
+     generate: false,
+     custom_attributes: {},

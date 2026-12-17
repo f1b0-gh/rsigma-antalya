@@ -1,0 +1,4891 @@
+diff --git a/crates/rsigma-eval/src/correlation_engine/snapshot.rs b/crates/rsigma-eval/src/correlation_engine/snapshot.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8186bd2c3efe04fdd8c6343e98bd3dd1a784aa0
+--- /dev/null
++++ b/crates/rsigma-eval/src/correlation_engine/snapshot.rs
+@@ -0,0 +1,487 @@
++mod definitions;
++pub(crate) use definitions::RoutedSnapshotDefinition;
++pub use definitions::{SnapshotDefinitions, SnapshotRuleKind};
++// Validate restored state before changing any live engine map.
++use std::collections::{HashMap, HashSet};
++
++use rsigma_parser::CorrelationType;
++use thiserror::Error;
++
++use super::contributions::OriginalEvent;
++use super::{CorrelationEngine, CorrelationSnapshot, EventSequence, SNAPSHOT_VERSION};
++use crate::correlation::{CompiledCorrelation, GroupKey, WindowState};
++
++/// Collection containing an invalid restored group.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum SnapshotMap {
++    Windows,
++    Contributions,
++    LastAlert,
++    Events,
++    EventRefs,
++}
++
++/// Physical aggregation representation in a snapshot.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum SnapshotWindowKind {
++    EventCount,
++    ValueCount,
++    Temporal,
++    Numeric,
++}
++
++/// Structural errors within one restored correlation group.
++#[derive(Debug, Error)]
++#[non_exhaustive]
++pub enum SnapshotStateError {
++    #[error("retained timestamp {timestamp} is outside the admitted timestamp range")]
++    InvalidTimestamp { timestamp: i64 },
++    #[error("retained timestamp {timestamp} is beyond evaluation watermark {watermark:?}")]
++    ClockAhead {
++        timestamp: i64,
++        watermark: Option<i64>,
++    },
++    #[error(
++        "historical field {field} was not captured for original event {identity:?}; replay or reset the affected history"
++    )]
++    MissingHistoricalField {
++        identity: EventSequence,
++        field: String,
++    },
++    #[error(
++        "cached field {field} disagrees with complete lookup data for original event {identity:?}"
++    )]
++    ConflictingCapturedField {
++        identity: EventSequence,
++        field: String,
++    },
++    #[error("duplicate group in {map:?}")]
++    DuplicateGroup { map: SnapshotMap },
++    #[error("invalid {map:?} buffer: {source}")]
++    Buffer {
++        map: SnapshotMap,
++        #[source]
++        source: crate::correlation::EventBufferError,
++    },
++    #[error("group in {map:?} has {actual} fields; expected {expected}")]
++    GroupArity {
++        map: SnapshotMap,
++        expected: usize,
++        actual: usize,
++    },
++    #[error("missing group value in {map:?} at position {position}")]
++    MissingGroupValue { map: SnapshotMap, position: usize },
++    #[error("expected a window for {expected:?}, found {actual:?}")]
++    WindowKind {
++        expected: CorrelationType,
++        actual: SnapshotWindowKind,
++    },
++    #[error("computational contributions have no corresponding window")]
++    OrphanContributions,
++    #[error("window timestamps and computational contributions disagree")]
++    ContributionWindowMismatch,
++    #[error("undeclared contribution reference {reference}")]
++    UnknownReference { reference: String },
++    #[error("contribution input {input} has no original events")]
++    EmptyContribution { input: usize },
++    #[error("original event identity is not canonical: {identity:?}")]
++    InvalidOriginalIdentity { identity: EventSequence },
++    #[error("original event identity exceeds the allocated sequence: {identity:?}")]
++    UnallocatedOriginal { identity: EventSequence },
++    #[error("conflicting original event payloads for identity {identity:?}")]
++    ConflictingOriginal { identity: EventSequence },
++}
++
++/// A rejected import leaves every live state map and original-event sequence intact.
++#[derive(Debug, Error)]
++#[non_exhaustive]
++pub enum SnapshotImportError {
++    #[error("snapshot evaluation watermark {watermark} is outside the admitted timestamp range")]
++    InvalidWatermark { watermark: i64 },
++    #[error("snapshot has allocated event identities without an evaluation clock")]
++    MissingClock,
++    #[error("snapshot contains input with an opaque decoder or filter")]
++    UnboundInput,
++    #[error("snapshot input policy differs from the loaded decoder/filter policy")]
++    InputPolicyChanged,
++    #[error("snapshot accumulated input outside its declared decoder/filter policy")]
++    InputMismatch,
++    #[error("snapshot input policy changed after state was accumulated")]
++    InputPolicyChangedDuringProcessing,
++    #[error("snapshot source is unbound; declare SourceIdentity before processing")]
++    UnboundSource,
++    #[error("snapshot source differs from the loaded source identity")]
++    SourceChanged,
++    #[error("snapshot source identity changed after state was accumulated")]
++    SourceChangedDuringProcessing,
++    #[error("snapshot accumulated external detections without a declared producer contract")]
++    UnboundDetectionProducer,
++    #[error("snapshot external detection producer differs from the loaded contract")]
++    DetectionProducerChanged,
++    #[error("snapshot external detection producer changed after state was accumulated")]
++    DetectionProducerChangedDuringProcessing,
++    #[error(
++        "snapshot event accessors are unbound; declare an EventSnapshotPolicy before processing"
++    )]
++    UnboundEventAccessor,
++    #[error("snapshot event accessor policy differs from the loaded policy")]
++    EventAccessorChanged,
++    #[error("snapshot accumulated events outside its declared accessor policy")]
++    EventAccessorMismatch,
++    #[error("snapshot logsource policy is unbound; bind SnapshotLogSource before processing")]
++    UnboundLogSource,
++    #[error("snapshot logsource extraction policy differs from the loaded policy")]
++    LogSourceChanged,
++    #[error("schema regex options for {field} are opaque; use a ConfiguredMatches predicate")]
++    UnboundClassifierRegex { field: String },
++    #[error("snapshot classifier, routing plan or field mapping differs from the loaded routing")]
++    RoutingChanged,
++    #[error("effective routed detection changed for {reference} in pipeline set {pipeline_set}")]
++    RoutedDefinitionChanged {
++        pipeline_set: usize,
++        reference: String,
++    },
++    #[error("snapshot has no effective rule definitions")]
++    MissingDefinitions,
++    #[error("snapshot rules or runtime settings changed after state was accumulated")]
++    DefinitionsChangedDuringProcessing,
++    #[error("snapshot runtime configuration differs from the loaded configuration")]
++    ConfigurationChanged,
++    #[error("snapshot lacks {kind:?} definition {rule_id}")]
++    MissingDefinition {
++        kind: SnapshotRuleKind,
++        rule_id: String,
++    },
++    #[error("ambiguous snapshot definition reference {reference}")]
++    AmbiguousDefinition { reference: String },
++    #[error("snapshot lacks dependency definition {reference}")]
++    MissingDependencyDefinition { reference: String },
++    #[error("effective {kind:?} definition changed for {rule_id}")]
++    DefinitionChanged {
++        kind: SnapshotRuleKind,
++        rule_id: String,
++    },
++    #[error("dependency identity changed for {reference}")]
++    DependencyChanged { reference: String },
++    #[error("incompatible snapshot version {actual}; expected {expected}")]
++    Version { expected: u32, actual: u32 },
++    #[error("duplicate loaded correlation identity {rule_id}")]
++    DuplicateCorrelation { rule_id: String },
++    #[error("snapshot event sequence is not canonical: {identity:?}")]
++    EventSequence { identity: EventSequence },
++    #[error("invalid snapshot state for {rule_id}, group {group:?}: {source}")]
++    State {
++        rule_id: String,
++        group: GroupKey,
++        #[source]
++        source: SnapshotStateError,
++    },
++}
++
++pub(super) fn state_error(
++    rule_id: &str,
++    group: &GroupKey,
++    source: SnapshotStateError,
++) -> SnapshotImportError {
++    SnapshotImportError::State {
++        rule_id: rule_id.to_owned(),
++        group: group.clone(),
++        source,
++    }
++}
++
++fn groups<'a, T>(
++    entries: &'a HashMap<String, Vec<(GroupKey, T)>>,
++    ids: &HashMap<String, usize>,
++    correlations: &[CompiledCorrelation],
++    map: SnapshotMap,
++) -> Result<HashMap<(usize, GroupKey), &'a T>, SnapshotImportError> {
++    let mut result = HashMap::new();
++    for (rule_id, groups) in entries {
++        let Some(&index) = ids.get(rule_id) else {
++            continue;
++        };
++        let expected = correlations[index].group_by.len();
++        for (group, value) in groups {
++            if group.0.len() != expected {
++                return Err(state_error(
++                    rule_id,
++                    group,
++                    SnapshotStateError::GroupArity {
++                        map,
++                        expected,
++                        actual: group.0.len(),
++                    },
++                ));
++            }
++            if let Some(position) = group.0.iter().position(Option::is_none) {
++                return Err(state_error(
++                    rule_id,
++                    group,
++                    SnapshotStateError::MissingGroupValue { map, position },
++                ));
++            }
++            if result.insert((index, group.clone()), value).is_some() {
++                return Err(state_error(
++                    rule_id,
++                    group,
++                    SnapshotStateError::DuplicateGroup { map },
++                ));
++            }
++        }
++    }
++    Ok(result)
++}
++
++impl<L> CorrelationEngine<L> {
++    pub(super) fn validate_snapshot(
++        &self,
++        snapshot: &CorrelationSnapshot,
++        definitions: &SnapshotDefinitions,
++    ) -> Result<HashMap<String, usize>, SnapshotImportError> {
++        if snapshot.version != SNAPSHOT_VERSION {
++            return Err(SnapshotImportError::Version {
++                expected: SNAPSHOT_VERSION,
++                actual: snapshot.version,
++            });
++        }
++        if let Some(watermark) = snapshot.clock.watermark()
++            && !(super::MIN_TIMESTAMP..=super::MAX_TIMESTAMP).contains(&watermark)
++        {
++            return Err(SnapshotImportError::InvalidWatermark { watermark });
++        }
++        if snapshot.clock.watermark().is_none()
++            && snapshot.event_sequence != EventSequence::default()
++        {
++            return Err(SnapshotImportError::MissingClock);
++        }
++        let mut ids = HashMap::new();
++        for index in 0..self.correlations.len() {
++            let rule_id = self.correlation_stable_id(index);
++            if ids.insert(rule_id.clone(), index).is_some() {
++                return Err(SnapshotImportError::DuplicateCorrelation { rule_id });
++            }
++        }
++        let roots = snapshot
++            .windows
++            .keys()
++            .chain(snapshot.contributions.keys())
++            .chain(snapshot.last_alert.keys())
++            .chain(snapshot.event_buffers.keys())
++            .chain(snapshot.event_ref_buffers.keys())
++            .filter(|id| ids.contains_key(*id))
++            .cloned()
++            .collect::<Vec<_>>();
++        if !roots.is_empty() || snapshot.clock.watermark().is_some() {
++            snapshot
++                .definitions
++                .as_ref()
++                .ok_or(SnapshotImportError::MissingDefinitions)?
++                .validate(definitions, roots)?;
++        }
++        if !snapshot.event_sequence.is_canonical() {
++            return Err(SnapshotImportError::EventSequence {
++                identity: snapshot.event_sequence.clone(),
++            });
++        }
++        let windows = groups(
++            &snapshot.windows,
++            &ids,
++            &self.correlations,
++            SnapshotMap::Windows,
++        )?;
++        let contributions = groups(
++            &snapshot.contributions,
++            &ids,
++            &self.correlations,
++            SnapshotMap::Contributions,
++        )?;
++        // Display buffers and suppression can outlive an evicted computational
++        // window. Validate their group identities without inventing a dependency.
++        groups(
++            &snapshot.last_alert,
++            &ids,
++            &self.correlations,
++            SnapshotMap::LastAlert,
++        )?;
++        for ((index, group), buffer) in groups(
++            &snapshot.event_buffers,
++            &ids,
++            &self.correlations,
++            SnapshotMap::Events,
++        )? {
++            buffer.validate_snapshot().map_err(|source| {
++                state_error(
++                    &self.correlation_stable_id(index),
++                    &group,
++                    SnapshotStateError::Buffer {
++                        map: SnapshotMap::Events,
++                        source,
++                    },
++                )
++            })?;
++        }
++        for ((index, group), buffer) in groups(
++            &snapshot.event_ref_buffers,
++            &ids,
++            &self.correlations,
++            SnapshotMap::EventRefs,
++        )? {
++            buffer.validate_snapshot().map_err(|source| {
++                state_error(
++                    &self.correlation_stable_id(index),
++                    &group,
++                    SnapshotStateError::Buffer {
++                        map: SnapshotMap::EventRefs,
++                        source,
++                    },
++                )
++            })?;
++        }
++        let required = super::history::requirements(&self.correlations);
++        let child_references: HashSet<_> = self
++            .correlations
++            .iter()
++            .flat_map(|rule| rule.id.iter().chain(rule.name.iter()).map(String::as_str))
++            .collect();
++        let mut originals: HashMap<&EventSequence, &OriginalEvent> = HashMap::new();
++        for ((index, group), contribution) in &contributions {
++            let rule_id = self.correlation_stable_id(*index);
++            if !windows.contains_key(&(*index, group.clone())) {
++                return Err(state_error(
++                    &rule_id,
++                    group,
++                    SnapshotStateError::OrphanContributions,
++                ));
++            }
++            contribution
++                .validate_originals(
++                    &snapshot.event_sequence,
++                    &self.correlations[*index].rule_refs,
++                    &child_references,
++                    &mut originals,
++                )
++                .map_err(|source| state_error(&rule_id, group, source))?;
++        }
++        for ((index, group), contribution) in &contributions {
++            contribution
++                .validate_fields(&required[*index])
++                .map_err(|source| {
++                    state_error(&self.correlation_stable_id(*index), group, source)
++                })?;
++        }
++        for (key @ (index, group), window) in &windows {
++            let corr = &self.correlations[*index];
++            let rule_id = self.correlation_stable_id(*index);
++            validate_kind(window, corr.correlation_type)
++                .map_err(|source| state_error(&rule_id, group, source))?;
++            if let WindowState::Temporal { rule_hits } = window {
++                for reference in rule_hits.keys() {
++                    if !corr.rule_refs.contains(reference) {
++                        return Err(state_error(
++                            &rule_id,
++                            group,
++                            SnapshotStateError::UnknownReference {
++                                reference: reference.clone(),
++                            },
++                        ));
++                    }
++                }
++            }
++            let matches = contributions.get(key).map_or_else(
++                || window.is_empty(),
++                |contribution| contribution.matches_window(window),
++            );
++            if !matches {
++                return Err(state_error(
++                    &rule_id,
++                    group,
++                    SnapshotStateError::ContributionWindowMismatch,
++                ));
++            }
++        }
++        let watermark = snapshot.clock.watermark();
++        let validate_time = |rule_id: &str, group: &GroupKey, timestamp: Option<i64>| {
++            if let Some(timestamp) = timestamp
++                && !(super::MIN_TIMESTAMP..=super::MAX_TIMESTAMP).contains(&timestamp)
++            {
++                return Err(state_error(
++                    rule_id,
++                    group,
++                    SnapshotStateError::InvalidTimestamp { timestamp },
++                ));
++            }
++            if let Some(timestamp) = timestamp
++                && watermark.is_none_or(|bound| timestamp > bound)
++            {
++                return Err(state_error(
++                    rule_id,
++                    group,
++                    SnapshotStateError::ClockAhead {
++                        timestamp,
++                        watermark,
++                    },
++                ));
++            }
++            Ok(())
++        };
++        for (id, groups) in &snapshot.windows {
++            for (group, window) in groups {
++                validate_time(id, group, window.earliest_timestamp())?;
++                validate_time(id, group, window.latest_timestamp())?;
++            }
++        }
++        for (id, groups) in &snapshot.contributions {
++            for (group, window) in groups {
++                validate_time(id, group, window.earliest_timestamp())?;
++                validate_time(id, group, window.latest_timestamp())?;
++            }
++        }
++        for (id, groups) in &snapshot.last_alert {
++            for (group, time) in groups {
++                validate_time(id, group, Some(*time))?;
++            }
++        }
++        for (id, groups) in &snapshot.event_buffers {
++            for (group, buffer) in groups {
++                validate_time(id, group, buffer.earliest_timestamp())?;
++                validate_time(id, group, buffer.latest_timestamp())?;
++            }
++        }
++        for (id, groups) in &snapshot.event_ref_buffers {
++            for (group, buffer) in groups {
++                validate_time(id, group, buffer.earliest_timestamp())?;
++                validate_time(id, group, buffer.latest_timestamp())?;
++            }
++        }
++        Ok(ids)
++    }
++}
++
++fn validate_kind(
++    window: &WindowState,
++    expected: CorrelationType,
++) -> Result<(), SnapshotStateError> {
++    let actual = match window {
++        WindowState::EventCount { .. } => SnapshotWindowKind::EventCount,
++        WindowState::ValueCount { .. } => SnapshotWindowKind::ValueCount,
++        WindowState::Temporal { .. } => SnapshotWindowKind::Temporal,
++        WindowState::NumericAgg { .. } => SnapshotWindowKind::Numeric,
++    };
++    let compatible = match expected {
++        CorrelationType::EventCount => actual == SnapshotWindowKind::EventCount,
++        CorrelationType::ValueCount => actual == SnapshotWindowKind::ValueCount,
++        CorrelationType::Temporal | CorrelationType::TemporalOrdered => {
++            actual == SnapshotWindowKind::Temporal
++        }
++        CorrelationType::ValueSum
++        | CorrelationType::ValueAvg
++        | CorrelationType::ValueMedian
++        | CorrelationType::ValuePercentile => actual == SnapshotWindowKind::Numeric,
++    };
++    if compatible {
++        Ok(())
++    } else {
++        Err(SnapshotStateError::WindowKind { expected, actual })
++    }
++}
+diff --git a/crates/rsigma-eval/src/correlation_engine/snapshot/definitions.rs b/crates/rsigma-eval/src/correlation_engine/snapshot/definitions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..be18fb54eab2c1217bbd1c3bdc5710f4daa5b632
+--- /dev/null
++++ b/crates/rsigma-eval/src/correlation_engine/snapshot/definitions.rs
+@@ -0,0 +1,627 @@
++//! Persist effective semantics without serializing compiler caches or Debug output.
++use std::collections::{BTreeMap, BTreeSet, HashSet};
++
++mod routing;
++use crate::logsource::snapshot::ExtractorPolicy;
++use routing::RoutingDefinitions;
++
++pub(crate) struct RoutedSnapshotDefinition {
++    routing: RoutingDefinitions,
++    extractor: ExtractorPolicy,
++    reusable: bool,
++    events: crate::event::snapshot::EventBinding,
++}
++
++impl RoutedSnapshotDefinition {
++    pub(crate) fn capture(
++        classifier: &crate::SchemaClassifier,
++        plan: &crate::RoutingPlan,
++        field_maps: &[std::collections::HashMap<String, Vec<String>>],
++        engines: &[crate::Engine],
++        extractor: ExtractorPolicy,
++        reusable: bool,
++        events: crate::event::snapshot::EventBinding,
++    ) -> Self {
++        Self {
++            routing: RoutingDefinitions::capture(classifier, plan, field_maps, engines),
++            extractor,
++            reusable,
++            events,
++        }
++    }
++}
++
++use rsigma_ir::{IrStrOp, NumericLiteral};
++use rsigma_parser::{
++    ArrayQuantifier, ConditionExpr, ConditionOperator, CorrelationType, Level, LogSource,
++    WindowMode,
++};
++use serde::{Deserialize, Serialize};
++
++use super::SnapshotImportError;
++use crate::compiler::{CompiledDetection, CompiledRule};
++use crate::correlation::{CompiledCorrelation, GroupByField};
++use crate::correlation_engine::{
++    CorrelationAction, CorrelationConfig, CorrelationEngine, CorrelationEventMode,
++};
++use crate::matcher::{CompiledMatcher, ExpandPart, GroupMode, TimePart};
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
++pub enum SnapshotRuleKind {
++    Detection,
++    Correlation,
++}
++
++/// Opaque semantic definitions needed to validate retained state and its ancestors.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct SnapshotDefinitions {
++    reusable: bool,
++    config: CorrelationConfig,
++    rules: Vec<Rule>,
++    #[serde(default)]
++    routing: Option<RoutingDefinitions>,
++    #[serde(default)]
++    extractor: ExtractorPolicy,
++    #[serde(default)]
++    events: crate::event::snapshot::EventBinding,
++    producer: super::super::producer::ProducerBinding,
++    source: super::super::source::SourceBinding,
++    input: crate::event::input::InputBinding,
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Header {
++    id: Option<String>,
++    name: Option<String>,
++    title: String,
++    level: Option<Level>,
++    tags: Vec<String>,
++    description: Option<String>,
++    falsepositives: Vec<String>,
++    custom_attributes: BTreeMap<String, serde_json::Value>,
++}
++impl Header {
++    fn stable_id(&self) -> &str {
++        self.id
++            .as_deref()
++            .or(self.name.as_deref())
++            .unwrap_or(&self.title)
++    }
++    fn referenced_by(&self, reference: &str) -> bool {
++        self.id.as_deref() == Some(reference) || self.name.as_deref() == Some(reference)
++    }
++}
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++enum Rule {
++    Detection(Box<Detection>),
++    Correlation(Box<Correlation>),
++}
++impl Rule {
++    fn header(&self) -> &Header {
++        match self {
++            Self::Detection(rule) => &rule.header,
++            Self::Correlation(rule) => &rule.header,
++        }
++    }
++    fn kind(&self) -> SnapshotRuleKind {
++        match self {
++            Self::Detection(_) => SnapshotRuleKind::Detection,
++            Self::Correlation(_) => SnapshotRuleKind::Correlation,
++        }
++    }
++}
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Detection {
++    header: Header,
++    logsource: LogSource,
++    detections: BTreeMap<String, DetectionBody>,
++    conditions: Vec<ConditionExpr>,
++    include_event: bool,
++}
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++enum DetectionBody {
++    AllOf(Vec<(Option<String>, Matcher, Option<bool>)>),
++    AnyOf(Vec<Self>),
++    Keywords(Matcher),
++    Array {
++        field: String,
++        quantifier: ArrayQuantifier,
++        body: Box<Self>,
++    },
++    And(Vec<Self>),
++    Conditional {
++        named: BTreeMap<String, Self>,
++        condition: ConditionExpr,
++    },
++}
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++enum Number {
++    Integer(i64),
++    Unsigned(u64),
++    FloatBits(u64),
++}
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++enum NumericOp {
++    Eq,
++    Gt,
++    Gte,
++    Lt,
++    Lte,
++}
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++enum Matcher {
++    String {
++        op: IrStrOp,
++        value: String,
++        case_insensitive: bool,
++    },
++    Regex(String),
++    Aho {
++        needles: Vec<String>,
++        case_insensitive: bool,
++    },
++    RegexSet {
++        patterns: Vec<String>,
++        mode: GroupMode,
++    },
++    Cidr(String),
++    Numeric {
++        op: NumericOp,
++        value: Number,
++    },
++    Exists(bool),
++    FieldRef {
++        field: String,
++        op: IrStrOp,
++        case_insensitive: bool,
++    },
++    Null,
++    Bool(bool),
++    Expand {
++        template: Vec<ExpandPart>,
++        op: IrStrOp,
++        case_insensitive: bool,
++    },
++    Timestamp {
++        part: TimePart,
++        inner: Box<Self>,
++    },
++    Not(Box<Self>),
++    AnyOf(Vec<Self>),
++    AllOf(Vec<Self>),
++    CaseInsensitive {
++        children: Vec<Self>,
++        mode: GroupMode,
++    },
++}
++impl From<&NumericLiteral> for Number {
++    fn from(value: &NumericLiteral) -> Self {
++        match value {
++            NumericLiteral::Integer(n) => Self::Integer(*n),
++            NumericLiteral::Unsigned(n) => Self::Unsigned(*n),
++            NumericLiteral::Float(n) => Self::FloatBits(n.to_bits()),
++        }
++    }
++}
++impl From<&CompiledMatcher> for Matcher {
++    fn from(matcher: &CompiledMatcher) -> Self {
++        use CompiledMatcher as C;
++        match matcher {
++            C::Exact {
++                value,
++                case_insensitive,
++            } => Self::String {
++                op: IrStrOp::Exact,
++                value: value.clone(),
++                case_insensitive: *case_insensitive,
++            },
++            C::Contains {
++                value,
++                case_insensitive,
++            } => Self::String {
++                op: IrStrOp::Contains,
++                value: value.clone(),
++                case_insensitive: *case_insensitive,
++            },
++            C::StartsWith {
++                value,
++                case_insensitive,
++            } => Self::String {
++                op: IrStrOp::StartsWith,
++                value: value.clone(),
++                case_insensitive: *case_insensitive,
++            },
++            C::EndsWith {
++                value,
++                case_insensitive,
++            } => Self::String {
++                op: IrStrOp::EndsWith,
++                value: value.clone(),
++                case_insensitive: *case_insensitive,
++            },
++            C::Regex(regex) => Self::Regex(regex.as_str().to_owned()),
++            C::AhoCorasickSet {
++                needles,
++                case_insensitive,
++                ..
++            } => Self::Aho {
++                needles: needles.clone(),
++                case_insensitive: *case_insensitive,
++            },
++            C::RegexSetMatch { set, mode } => Self::RegexSet {
++                patterns: set.patterns().to_vec(),
++                mode: *mode,
++            },
++            C::Cidr(network) => Self::Cidr(network.to_string()),
++            C::NumericEq(value) => Self::Numeric {
++                op: NumericOp::Eq,
++                value: value.into(),
++            },
++            C::NumericGt(value) => Self::Numeric {
++                op: NumericOp::Gt,
++                value: value.into(),
++            },
++            C::NumericGte(value) => Self::Numeric {
++                op: NumericOp::Gte,
++                value: value.into(),
++            },
++            C::NumericLt(value) => Self::Numeric {
++                op: NumericOp::Lt,
++                value: value.into(),
++            },
++            C::NumericLte(value) => Self::Numeric {
++                op: NumericOp::Lte,
++                value: value.into(),
++            },
++            C::Exists(value) => Self::Exists(*value),
++            C::FieldRef {
++                field,
++                op,
++                case_insensitive,
++            } => Self::FieldRef {
++                field: field.clone(),
++                op: *op,
++                case_insensitive: *case_insensitive,
++            },
++            C::Null => Self::Null,
++            C::BoolEq(value) => Self::Bool(*value),
++            C::Expand {
++                template,
++                op,
++                case_insensitive,
++            } => Self::Expand {
++                template: template.clone(),
++                op: *op,
++                case_insensitive: *case_insensitive,
++            },
++            C::TimestampPart { part, inner } => Self::Timestamp {
++                part: *part,
++                inner: Box::new(inner.as_ref().into()),
++            },
++            C::Not(inner) => Self::Not(Box::new(inner.as_ref().into())),
++            C::AnyOf(children) => Self::AnyOf(children.iter().map(Into::into).collect()),
++            C::AllOf(children) => Self::AllOf(children.iter().map(Into::into).collect()),
++            C::CaseInsensitiveGroup { children, mode } => Self::CaseInsensitive {
++                children: children.iter().map(Into::into).collect(),
++                mode: *mode,
++            },
++        }
++    }
++}
++impl From<&CompiledDetection> for DetectionBody {
++    fn from(detection: &CompiledDetection) -> Self {
++        use CompiledDetection as D;
++        match detection {
++            D::AllOf(items) => Self::AllOf(
++                items
++                    .iter()
++                    .map(|item| (item.field.clone(), (&item.matcher).into(), item.exists))
++                    .collect(),
++            ),
++            D::AnyOf(items) => Self::AnyOf(items.iter().map(Into::into).collect()),
++            D::Keywords(matcher) => Self::Keywords(matcher.into()),
++            D::ArrayMatch {
++                field,
++                quantifier,
++                body,
++            } => Self::Array {
++                field: field.clone(),
++                quantifier: *quantifier,
++                body: Box::new(body.as_ref().into()),
++            },
++            D::And(items) => Self::And(items.iter().map(Into::into).collect()),
++            D::Conditional { named, condition } => Self::Conditional {
++                named: named
++                    .iter()
++                    .map(|(name, body)| (name.clone(), body.into()))
++                    .collect(),
++                condition: condition.clone(),
++            },
++        }
++    }
++}
++impl From<&CompiledRule> for Detection {
++    fn from(rule: &CompiledRule) -> Self {
++        Self {
++            header: Header {
++                id: rule.id.clone(),
++                name: rule.name.clone(),
++                title: rule.title.clone(),
++                level: rule.level,
++                tags: rule.tags.clone(),
++                description: rule.description.clone(),
++                falsepositives: rule.falsepositives.clone(),
++                custom_attributes: rule
++                    .custom_attributes
++                    .iter()
++                    .map(|(k, v)| (k.clone(), v.clone()))
++                    .collect(),
++            },
++            logsource: rule.logsource.clone(),
++            detections: rule
++                .detections
++                .iter()
++                .map(|(name, body)| (name.clone(), body.into()))
++                .collect(),
++            conditions: rule.conditions.clone(),
++            include_event: rule.include_event,
++        }
++    }
++}
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++enum Group {
++    Direct(String),
++    Aliased {
++        alias: String,
++        mapping: BTreeMap<String, String>,
++    },
++}
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Correlation {
++    header: Header,
++    kind: CorrelationType,
++    metric_fields: Vec<String>,
++    rule_refs: Vec<String>,
++    group_by: Vec<Group>,
++    timespan: u64,
++    window: WindowMode,
++    gap: Option<u64>,
++    fields: Option<Vec<String>>,
++    predicates: Vec<(ConditionOperator, u64)>,
++    percentile: Option<u64>,
++    expression: Option<ConditionExpr>,
++    selector_references: Vec<(String, String)>,
++    generate: bool,
++    suppress: Option<u64>,
++    action: Option<CorrelationAction>,
++    event_mode: Option<CorrelationEventMode>,
++    max_events: Option<usize>,
++    max_group_entries: Option<usize>,
++}
++impl From<&CompiledCorrelation> for Correlation {
++    fn from(rule: &CompiledCorrelation) -> Self {
++        Self {
++            header: Header {
++                id: rule.id.clone(),
++                name: rule.name.clone(),
++                title: rule.title.clone(),
++                level: rule.level,
++                tags: rule.tags.clone(),
++                description: rule.description.clone(),
++                falsepositives: rule.falsepositives.clone(),
++                custom_attributes: rule
++                    .custom_attributes
++                    .iter()
++                    .map(|(k, v)| (k.clone(), v.clone()))
++                    .collect(),
++            },
++            kind: rule.correlation_type,
++            metric_fields: rule.metric_fields.to_vec(),
++            rule_refs: rule.rule_refs.clone(),
++            group_by: rule
++                .group_by
++                .iter()
++                .map(|field| match field {
++                    GroupByField::Direct(name) => Group::Direct(name.clone()),
++                    GroupByField::Aliased { alias, mapping } => Group::Aliased {
++                        alias: alias.clone(),
++                        mapping: mapping
++                            .iter()
++                            .map(|(k, v)| (k.clone(), v.clone()))
++                            .collect(),
++                    },
++                })
++                .collect(),
++            timespan: rule.timespan_secs,
++            window: rule.window_mode,
++            gap: rule.gap_secs,
++            fields: rule.condition.field.clone(),
++            predicates: rule
++                .condition
++                .predicates
++                .iter()
++                .map(|(op, n)| (*op, n.to_bits()))
++                .collect(),
++            percentile: rule.condition.percentile,
++            expression: rule.extended_expr.clone(),
++            selector_references: rule.temporal_references.snapshot_references(),
++            generate: rule.generate,
++            suppress: rule.suppress_secs,
++            action: rule.action,
++            event_mode: rule.event_mode,
++            max_events: rule.max_events,
++            max_group_entries: rule.max_group_entries,
++        }
++    }
++}
++impl SnapshotDefinitions {
++    pub(crate) fn capture<L>(engine: &CorrelationEngine<L>) -> Self {
++        let extractor = engine
++            .logsource_binding
++            .policy(engine.engine.logsource_extractor());
++        Self {
++            reusable: !engine.snapshot_definitions_stale
++                && engine.logsource_binding.reusable(&extractor),
++            extractor,
++            events: engine.event_binding.clone(),
++            producer: engine.producer_binding.clone(),
++            source: engine.source_binding.clone(),
++            input: engine.input_binding.clone(),
++            config: engine.config.clone(),
++            routing: None,
++            rules: engine
++                .engine
++                .rules()
++                .iter()
++                .map(|r| Rule::Detection(Box::new(r.into())))
++                .chain(
++                    engine
++                        .correlations
++                        .iter()
++                        .map(|r| Rule::Correlation(Box::new(r.into()))),
++                )
++                .collect(),
++        }
++    }
++    pub(crate) fn bind_routing(&mut self, context: RoutedSnapshotDefinition) {
++        self.routing = Some(context.routing);
++        self.extractor = context.extractor;
++        self.reusable &= context.reusable;
++        self.events = context.events;
++    }
++
++    fn rule_index(&self, kind: SnapshotRuleKind, id: &str) -> Result<usize, SnapshotImportError> {
++        let mut matches = self
++            .rules
++            .iter()
++            .enumerate()
++            .filter(|(_, rule)| rule.kind() == kind && rule.header().stable_id() == id);
++        let (index, _) = matches
++            .next()
++            .ok_or_else(|| SnapshotImportError::MissingDefinition {
++                kind,
++                rule_id: id.to_owned(),
++            })?;
++        if matches.next().is_some() {
++            return Err(SnapshotImportError::AmbiguousDefinition {
++                reference: id.to_owned(),
++            });
++        }
++        Ok(index)
++    }
++
++    fn resolve(&self, reference: &str) -> Result<usize, SnapshotImportError> {
++        let mut matches = self
++            .rules
++            .iter()
++            .enumerate()
++            .filter(|(_, rule)| rule.header().referenced_by(reference));
++        let (index, _) =
++            matches
++                .next()
++                .ok_or_else(|| SnapshotImportError::MissingDependencyDefinition {
++                    reference: reference.to_owned(),
++                })?;
++        if matches.next().is_some() {
++            return Err(SnapshotImportError::AmbiguousDefinition {
++                reference: reference.to_owned(),
++            });
++        }
++        Ok(index)
++    }
++
++    /// Loading may preserve retained windows when their effective dependency
++    /// graph and settings are unchanged. Historical-field admission for new
++    /// descendants runs separately, before each correlation is committed.
++    pub(crate) fn preserves_retained_definitions(
++        &self,
++        current: &Self,
++        roots: Vec<String>,
++    ) -> bool {
++        self.validate_rules(current, roots).is_ok()
++    }
++
++    pub(crate) fn validate(
++        &self,
++        current: &Self,
++        roots: Vec<String>,
++    ) -> Result<(), SnapshotImportError> {
++        if !self.reusable {
++            return Err(SnapshotImportError::DefinitionsChangedDuringProcessing);
++        }
++        if self.extractor == ExtractorPolicy::Unbound
++            || current.extractor == ExtractorPolicy::Unbound
++        {
++            return Err(SnapshotImportError::UnboundLogSource);
++        }
++        if self.extractor != current.extractor {
++            return Err(SnapshotImportError::LogSourceChanged);
++        }
++        self.events.validate(&current.events)?;
++        self.producer.validate(&current.producer)?;
++        self.source.validate(&current.source)?;
++        self.input.validate(&current.input)?;
++        self.validate_rules(current, roots)
++    }
++
++    fn validate_rules(
++        &self,
++        current: &Self,
++        roots: Vec<String>,
++    ) -> Result<(), SnapshotImportError> {
++        if self.config != current.config {
++            return Err(SnapshotImportError::ConfigurationChanged);
++        }
++        let mut queue = roots
++            .into_iter()
++            .map(|id| {
++                Ok((
++                    self.rule_index(SnapshotRuleKind::Correlation, &id)?,
++                    current.rule_index(SnapshotRuleKind::Correlation, &id)?,
++                ))
++            })
++            .collect::<Result<Vec<_>, SnapshotImportError>>()?;
++        let mut visited = HashSet::new();
++        let mut detection_references = BTreeSet::new();
++        while let Some(pair @ (saved_index, current_index)) = queue.pop() {
++            if !visited.insert(pair) {
++                continue;
++            }
++            // Indices are produced by lookups in these immutable definition lists.
++            // Keep the resolved declaration instead of looking it up again through
++            // a possibly non-unique, unused alternate identifier.
++            let saved = &self.rules[saved_index];
++            let loaded = &current.rules[current_index];
++            if saved != loaded {
++                return Err(SnapshotImportError::DefinitionChanged {
++                    kind: loaded.kind(),
++                    rule_id: loaded.header().stable_id().to_owned(),
++                });
++            }
++            if let Rule::Correlation(corr) = loaded {
++                for reference in &corr.rule_refs {
++                    let old = self.resolve(reference)?;
++                    let new = current.resolve(reference)?;
++                    if self.rules[old].kind() != current.rules[new].kind() {
++                        return Err(SnapshotImportError::DependencyChanged {
++                            reference: reference.clone(),
++                        });
++                    }
++                    if matches!(current.rules[new], Rule::Detection(_)) {
++                        detection_references.insert(reference.clone());
++                    }
++                    queue.push((old, new));
++                }
++            }
++        }
++        match (&self.routing, &current.routing) {
++            (None, None) => Ok(()),
++            (Some(saved), Some(loaded)) => saved.validate(loaded, &detection_references),
++            _ => Err(SnapshotImportError::RoutingChanged),
++        }
++    }
++}
+diff --git a/crates/rsigma-eval/src/correlation_engine/snapshot/definitions/routing.rs b/crates/rsigma-eval/src/correlation_engine/snapshot/definitions/routing.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..42df93aec08bf8d74910ed755e7c69c8dd952110
+--- /dev/null
++++ b/crates/rsigma-eval/src/correlation_engine/snapshot/definitions/routing.rs
+@@ -0,0 +1,88 @@
++use std::collections::{BTreeMap, BTreeSet, HashMap};
++
++use serde::{Deserialize, Serialize};
++
++use super::Detection;
++use crate::schema::snapshot::{ClassifierSnapshot, RoutingPlanSnapshot};
++use crate::{Engine, RoutingPlan, SchemaClassifier, SnapshotImportError};
++
++/// Actual routed detection semantics: the shared store's logical detections
++/// alone cannot establish which original events contributed to its windows.
++#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct RoutingDefinitions {
++    classifier: ClassifierSnapshot,
++    plan: RoutingPlanSnapshot,
++    field_maps: Vec<BTreeMap<String, Vec<String>>>,
++    engines: Vec<Vec<Detection>>,
++}
++
++impl RoutingDefinitions {
++    pub(crate) fn capture(
++        classifier: &SchemaClassifier,
++        plan: &RoutingPlan,
++        field_maps: &[HashMap<String, Vec<String>>],
++        engines: &[Engine],
++    ) -> Self {
++        Self {
++            classifier: classifier.into(),
++            plan: plan.into(),
++            field_maps: field_maps
++                .iter()
++                .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
++                .collect(),
++            engines: engines
++                .iter()
++                .map(|engine| engine.rules().iter().map(Detection::from).collect())
++                .collect(),
++        }
++    }
++
++    pub(super) fn validate(
++        &self,
++        current: &Self,
++        references: &BTreeSet<String>,
++    ) -> Result<(), SnapshotImportError> {
++        self.classifier.validate_bound()?;
++        current.classifier.validate_bound()?;
++        if self.classifier != current.classifier
++            || self.plan != current.plan
++            || self.field_maps != current.field_maps
++            || self.engines.len() != current.engines.len()
++        {
++            return Err(SnapshotImportError::RoutingChanged);
++        }
++        for (pipeline_set, (saved, loaded)) in self.engines.iter().zip(&current.engines).enumerate()
++        {
++            for reference in references {
++                let old = resolve(saved, reference)?;
++                let new = resolve(loaded, reference)?;
++                if old != new {
++                    return Err(SnapshotImportError::RoutedDefinitionChanged {
++                        pipeline_set,
++                        reference: reference.clone(),
++                    });
++                }
++            }
++        }
++        Ok(())
++    }
++}
++
++fn resolve<'a>(
++    rules: &'a [Detection],
++    reference: &str,
++) -> Result<Option<&'a Detection>, SnapshotImportError> {
++    let mut matches = rules
++        .iter()
++        .filter(|rule| rule.header.referenced_by(reference));
++    let first = matches.next();
++    if matches.next().is_some() {
++        return Err(SnapshotImportError::AmbiguousDefinition {
++            reference: reference.to_owned(),
++        });
++    }
++    // A partitioned engine can legitimately lack a detection. Its absence must
++    // be the same in both snapshots; adding an unrelated rule is still allowed.
++    Ok(first)
++}
+diff --git a/crates/rsigma-eval/src/snapshot_wire.rs b/crates/rsigma-eval/src/snapshot_wire.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..40ee5a9c18e70a21cbb3c7124f20f4d8332d2a71
+--- /dev/null
++++ b/crates/rsigma-eval/src/snapshot_wire.rs
+@@ -0,0 +1,229 @@
++//! Streaming ambiguity checks for the snapshot's string-keyed object protocol.
++//! Values keep their native serde visits; no intermediate JSON tree is built.
++use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
++use serde::{Deserialize, Deserializer};
++use std::collections::HashSet;
++use std::fmt;
++
++#[derive(Debug, thiserror::Error)]
++#[error("duplicate snapshot object key {key:?}")]
++struct DuplicateKey {
++    key: String,
++}
++
++pub(crate) struct Checked<D>(pub(crate) D);
++struct Visit<V>(V);
++struct Seed<S>(S);
++struct Sequence<A>(A);
++struct Object<A> {
++    inner: A,
++    seen: HashSet<String>,
++}
++struct Enum<A>(A);
++struct Variant<A>(A);
++
++/// Validate complete compressed event JSON without retaining its value tree.
++pub(crate) fn validate_json(reader: impl std::io::Read) -> Result<(), serde_json::Error> {
++    let mut deserializer = serde_json::Deserializer::from_reader(reader);
++    de::IgnoredAny::deserialize(Checked(&mut deserializer))?;
++    deserializer.end()
++}
++
++macro_rules! forward_deserialize {
++    ($method:ident $(, $arg:ident : $ty:ty)*) => {
++        fn $method<V>(self, $($arg: $ty,)* visitor: V) -> Result<V::Value, Self::Error>
++        where V: Visitor<'de> {
++            self.0.$method($($arg,)* Visit(visitor))
++        }
++    };
++}
++impl<'de, D: Deserializer<'de>> Deserializer<'de> for Checked<D> {
++    type Error = D::Error;
++    forward_deserialize!(deserialize_any);
++    forward_deserialize!(deserialize_bool);
++    forward_deserialize!(deserialize_i8);
++    forward_deserialize!(deserialize_i16);
++    forward_deserialize!(deserialize_i32);
++    forward_deserialize!(deserialize_i64);
++    forward_deserialize!(deserialize_i128);
++    forward_deserialize!(deserialize_u8);
++    forward_deserialize!(deserialize_u16);
++    forward_deserialize!(deserialize_u32);
++    forward_deserialize!(deserialize_u64);
++    forward_deserialize!(deserialize_u128);
++    forward_deserialize!(deserialize_f32);
++    forward_deserialize!(deserialize_f64);
++    forward_deserialize!(deserialize_char);
++    forward_deserialize!(deserialize_str);
++    forward_deserialize!(deserialize_string);
++    forward_deserialize!(deserialize_bytes);
++    forward_deserialize!(deserialize_byte_buf);
++    forward_deserialize!(deserialize_option);
++    forward_deserialize!(deserialize_unit);
++    forward_deserialize!(deserialize_unit_struct, name: &'static str);
++    forward_deserialize!(deserialize_newtype_struct, name: &'static str);
++    forward_deserialize!(deserialize_seq);
++    forward_deserialize!(deserialize_tuple, len: usize);
++    forward_deserialize!(deserialize_tuple_struct, name: &'static str, len: usize);
++    forward_deserialize!(deserialize_map);
++    forward_deserialize!(deserialize_struct, name: &'static str, fields: &'static [&'static str]);
++    forward_deserialize!(deserialize_enum, name: &'static str, variants: &'static [&'static str]);
++    forward_deserialize!(deserialize_identifier);
++    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
++        // Format-specific skip paths may never visit nested objects. Walk them
++        // even for ignored fields, so discarded data cannot hide an ambiguity.
++        self.0.deserialize_any(Visit(visitor))
++    }
++    fn is_human_readable(&self) -> bool {
++        self.0.is_human_readable()
++    }
++}
++macro_rules! forward_visit {
++    ($method:ident, $ty:ty) => {
++        fn $method<E: de::Error>(self, value: $ty) -> Result<Self::Value, E> {
++            self.0.$method(value)
++        }
++    };
++}
++impl<'de, V: Visitor<'de>> Visitor<'de> for Visit<V> {
++    type Value = V::Value;
++    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        self.0.expecting(f)
++    }
++    forward_visit!(visit_bool, bool);
++    forward_visit!(visit_i8, i8);
++    forward_visit!(visit_i16, i16);
++    forward_visit!(visit_i32, i32);
++    forward_visit!(visit_i64, i64);
++    forward_visit!(visit_i128, i128);
++    forward_visit!(visit_u8, u8);
++    forward_visit!(visit_u16, u16);
++    forward_visit!(visit_u32, u32);
++    forward_visit!(visit_u64, u64);
++    forward_visit!(visit_u128, u128);
++    forward_visit!(visit_f32, f32);
++    forward_visit!(visit_f64, f64);
++    forward_visit!(visit_char, char);
++    forward_visit!(visit_str, &str);
++    forward_visit!(visit_borrowed_str, &'de str);
++    forward_visit!(visit_string, String);
++    forward_visit!(visit_bytes, &[u8]);
++    forward_visit!(visit_borrowed_bytes, &'de [u8]);
++    forward_visit!(visit_byte_buf, Vec<u8>);
++    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
++        self.0.visit_unit()
++    }
++    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
++        self.0.visit_none()
++    }
++    fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
++        self.0.visit_some(Checked(d))
++    }
++    fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
++        self.0.visit_newtype_struct(Checked(d))
++    }
++    fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<Self::Value, A::Error> {
++        self.0.visit_seq(Sequence(a))
++    }
++    fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<Self::Value, A::Error> {
++        self.0.visit_map(Object {
++            inner: a,
++            seen: HashSet::new(),
++        })
++    }
++    fn visit_enum<A: EnumAccess<'de>>(self, a: A) -> Result<Self::Value, A::Error> {
++        self.0.visit_enum(Enum(a))
++    }
++}
++impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Seed<S> {
++    type Value = S::Value;
++    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
++        self.0.deserialize(Checked(d))
++    }
++}
++impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Sequence<A> {
++    type Error = A::Error;
++    fn next_element_seed<T: DeserializeSeed<'de>>(
++        &mut self,
++        seed: T,
++    ) -> Result<Option<T::Value>, Self::Error> {
++        self.0.next_element_seed(Seed(seed))
++    }
++    fn size_hint(&self) -> Option<usize> {
++        self.0.size_hint()
++    }
++}
++impl<'de, A: MapAccess<'de>> MapAccess<'de> for Object<A> {
++    type Error = A::Error;
++    fn next_key_seed<K: DeserializeSeed<'de>>(
++        &mut self,
++        seed: K,
++    ) -> Result<Option<K::Value>, Self::Error> {
++        let Some(key) = self.inner.next_key::<String>()? else {
++            return Ok(None);
++        };
++        if !self.seen.insert(key.clone()) {
++            return Err(de::Error::custom(DuplicateKey { key }));
++        }
++        seed.deserialize(de::value::StringDeserializer::<Self::Error>::new(key))
++            .map(Some)
++    }
++    fn next_value_seed<V: DeserializeSeed<'de>>(
++        &mut self,
++        seed: V,
++    ) -> Result<V::Value, Self::Error> {
++        self.inner.next_value_seed(Seed(seed))
++    }
++    fn size_hint(&self) -> Option<usize> {
++        self.inner.size_hint()
++    }
++}
++impl<'de, A: EnumAccess<'de>> EnumAccess<'de> for Enum<A> {
++    type Error = A::Error;
++    type Variant = Variant<A::Variant>;
++    fn variant_seed<V: DeserializeSeed<'de>>(
++        self,
++        seed: V,
++    ) -> Result<(V::Value, Self::Variant), Self::Error> {
++        self.0
++            .variant_seed(Seed(seed))
++            .map(|(value, variant)| (value, Variant(variant)))
++    }
++}
++impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Variant<A> {
++    type Error = A::Error;
++    fn unit_variant(self) -> Result<(), Self::Error> {
++        self.0.unit_variant()
++    }
++    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
++        self,
++        seed: T,
++    ) -> Result<T::Value, Self::Error> {
++        self.0.newtype_variant_seed(Seed(seed))
++    }
++    fn tuple_variant<V: Visitor<'de>>(
++        self,
++        len: usize,
++        visitor: V,
++    ) -> Result<V::Value, Self::Error> {
++        self.0.tuple_variant(len, Visit(visitor))
++    }
++    fn struct_variant<V: Visitor<'de>>(
++        self,
++        fields: &'static [&'static str],
++        visitor: V,
++    ) -> Result<V::Value, Self::Error> {
++        self.0.struct_variant(fields, Visit(visitor))
++    }
++}
++
++// Standalone field recipes also use checked decoding on their map leaves. Do
++// not wrap the recursively nested FieldSnapshot itself: recursively stacking
++// generic Checked types would produce unbounded monomorphization.
++pub(crate) fn unique_map<'de, D, T>(d: D) -> Result<T, D::Error>
++where
++    D: Deserializer<'de>,
++    T: Deserialize<'de>,
++{
++    T::deserialize(Checked(d))
++}
+diff --git a/crates/rsigma-eval/tests/snapshot_definitions.rs b/crates/rsigma-eval/tests/snapshot_definitions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3204f091a670956e193cbe8b2178c0e54af994d4
+--- /dev/null
++++ b/crates/rsigma-eval/tests/snapshot_definitions.rs
+@@ -0,0 +1,484 @@
++//! Stable IDs alone cannot establish correlation-state compatibility.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{CorrelationConfig, CorrelationEngine, CorrelationEventMode, JsonEvent};
++use serde_json::json;
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error("missing fixture correlation")]
++    MissingFixture,
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Import(#[from] rsigma_eval::SnapshotImportError),
++}
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 10s, condition: {gte: 1}}\n";
++
++fn engine(rules: &str, config: CorrelationConfig) -> Result<CorrelationEngine, Error> {
++    let collection = rsigma_parser::parse_sigma_yaml(rules)?;
++    assert!(
++        collection.diagnostics.is_empty(),
++        "{:?}",
++        collection.diagnostics
++    );
++    assert!(!collection.correlations.is_empty());
++    let mut engine = json_engine(config);
++    engine.add_collection(&collection)?;
++    Ok(engine)
++}
++fn feed(engine: &mut CorrelationEngine, t: i64) -> Vec<f64> {
++    engine
++        .process_event_at(
++            &JsonEvent::borrow(
++                &json!({"E":"match","User":"alice","Host":"host","Value":2,"Other":7}),
++            ),
++            t,
++        )
++        .iter()
++        .filter_map(|h| h.as_correlation().map(|c| c.aggregated_value))
++        .collect()
++}
++fn reject(original: &str, changed: &str, config: CorrelationConfig) -> Result<(), Error> {
++    let mut source = engine(original, CorrelationConfig::default())?;
++    feed(&mut source, 100);
++    let saved = serde_json::from_slice(&serde_json::to_vec(&source.export_state())?)?;
++    let mut target = engine(changed, config)?;
++    feed(&mut target, 200);
++    let before = serde_json::to_value(target.export_state())?;
++    assert!(
++        target.try_import_state(saved).is_err(),
++        "accepted incompatible definitions: {changed}"
++    );
++    assert_eq!(serde_json::to_value(target.export_state())?, before);
++    Ok(())
++}
++
++#[test]
++fn changed_correlation_semantics_cannot_reuse_the_same_id() -> Result<(), Error> {
++    for changed in [
++        RULES.replace("gte: 1", "gte: 2"),
++        RULES.replace("timespan: 10s", "timespan: 20s"),
++        RULES.replace("timespan: 10s", "timespan: 10s, window: tumbling"),
++        RULES.replace("group-by: [User]", "group-by: [Host]"),
++    ] {
++        reject(RULES, &changed, CorrelationConfig::default())?;
++    }
++    Ok(())
++}
++
++#[test]
++fn numeric_kinds_and_fields_need_more_than_matching_window_shapes() -> Result<(), Error> {
++    let sum = RULES
++        .replace("event_count", "value_sum")
++        .replace("condition: {gte: 1}", "condition: {field: Value, gte: 1}");
++    reject(
++        &sum,
++        &sum.replace("value_sum", "value_avg"),
++        CorrelationConfig::default(),
++    )?;
++    reject(
++        &sum,
++        &sum.replace("field: Value", "field: Other"),
++        CorrelationConfig::default(),
++    )
++}
++
++#[test]
++fn changed_detection_or_effective_filter_invalidates_dependent_state() -> Result<(), Error> {
++    reject(
++        RULES,
++        &RULES.replace("E: match", "E: other"),
++        CorrelationConfig::default(),
++    )?;
++    let filtered = format!(
++        "{RULES}---\ntitle: filter\nlogsource: {{category: test}}\nfilter: {{rules: [source], excluded: {{User: root}}, condition: not excluded}}\n"
++    );
++    reject(RULES, &filtered, CorrelationConfig::default())?;
++    reject(
++        &filtered,
++        &filtered.replace("User: root", "User: daemon"),
++        CorrelationConfig::default(),
++    )
++}
++
++#[test]
++fn changed_ancestor_is_checked_even_without_its_own_restored_window() -> Result<(), Error> {
++    let rules = RULES.replace("title: root\nname: root", "title: child\nname: child")
++        + "---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [child], group-by: [User], timespan: 10s, condition: {gte: 1}}\n";
++    let mut original = engine(&rules, CorrelationConfig::default())?;
++    feed(&mut original, 100);
++    let mut snapshot = original.export_state();
++    snapshot.windows.remove("child");
++    snapshot.contributions.remove("child");
++    snapshot.last_alert.remove("child");
++    let changed = rules.replacen("gte: 1", "gte: 2", 1);
++    let mut target = engine(&changed, CorrelationConfig::default())?;
++    assert!(target.try_import_state(snapshot).is_err());
++    Ok(())
++}
++
++#[test]
++fn runtime_configuration_is_part_of_state_compatibility() -> Result<(), Error> {
++    for config in [
++        CorrelationConfig {
++            suppress: Some(20),
++            ..CorrelationConfig::default()
++        },
++        CorrelationConfig {
++            max_group_entries: Some(2),
++            ..CorrelationConfig::default()
++        },
++        CorrelationConfig {
++            correlation_event_mode: CorrelationEventMode::Full,
++            ..CorrelationConfig::default()
++        },
++        CorrelationConfig {
++            timestamp_fields: vec!["clock".into()],
++            ..CorrelationConfig::default()
++        },
++    ] {
++        reject(RULES, RULES, config)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn a_runtime_change_cannot_relabel_already_computed_state() -> Result<(), Error> {
++    let mut original = engine(RULES, CorrelationConfig::default())?;
++    feed(&mut original, 100);
++    original.set_correlation_event_mode(CorrelationEventMode::Full);
++    feed(&mut original, 101);
++    let mut target = engine(
++        RULES,
++        CorrelationConfig {
++            correlation_event_mode: CorrelationEventMode::Full,
++            ..CorrelationConfig::default()
++        },
++    )?;
++    assert!(target.try_import_state(original.export_state()).is_err());
++    Ok(())
++}
++
++#[test]
++fn independent_rule_order_does_not_change_compatibility() -> Result<(), Error> {
++    let second = "title: other\nname: other\nlogsource: {category: test}\ndetection: {s: {E: other}, condition: s}\n";
++    let mut original = engine(
++        &format!("{second}---\n{RULES}"),
++        CorrelationConfig::default(),
++    )?;
++    feed(&mut original, 100);
++    let mut target = engine(
++        &format!("{RULES}---\n{second}"),
++        CorrelationConfig::default(),
++    )?;
++    target.try_import_state(serde_json::from_slice(&serde_json::to_vec(
++        &original.export_state(),
++    )?)?)?;
++    assert_eq!(feed(&mut target, 101), [2.0]);
++    Ok(())
++}
++
++#[test]
++fn effective_pipeline_and_filter_changes_have_typed_reasons() -> Result<(), Error> {
++    use rsigma_eval::{SnapshotImportError, SnapshotRuleKind};
++    let mut source = engine(RULES, CorrelationConfig::default())?;
++    feed(&mut source, 100);
++    let rules = rsigma_parser::parse_sigma_yaml(RULES)?;
++    let mut target = json_engine(CorrelationConfig::default());
++    target.add_pipeline(rsigma_eval::parse_pipeline("name: mapped\ntransformations:\n  - type: field_name_mapping\n    mapping: {E: PhysicalEvent}\n")?);
++    target.add_collection(&rules)?;
++    assert!(matches!(target.try_import_state(source.export_state()),
++        Err(SnapshotImportError::DefinitionChanged { kind:SnapshotRuleKind::Detection, rule_id }) if rule_id=="source"));
++    Ok(())
++}
++
++#[test]
++fn complete_matcher_definitions_survive_roundtrip_and_detect_changes() -> Result<(), Error> {
++    use rsigma_eval::{SnapshotImportError, SnapshotRuleKind};
++    let event = json!({"E":"match","User":"alice","Value":2,"IP":"10.1.2.3","Flag":true,"Empty":null,"OtherE":"match","Alternate":"match"});
++    let long_old = format!("{{'E|re': '^(match|{}x)$'}}", "z".repeat(300));
++    let long_new = format!("{{'E|re': '^(match|{}y)$'}}", "z".repeat(300));
++    let mut cases = vec![
++        ("{E: match}".to_owned(), "{E: other}".to_owned()),
++        (
++            "{'E|contains': [ma,a0,a1,a2,a3,a4,a5,a6]}".into(),
++            "{'E|contains': [ma,a0,a1,a2,a3,a4,a5,a7]}".into(),
++        ),
++        (
++            "{'E|re': ['^match$','^a$','^b$']}".into(),
++            "{'E|re': ['^match$','^a$','^c$']}".into(),
++        ),
++        (
++            "{'E|contains|all': [ma,at]}".into(),
++            "{'E|contains|all': [ma,zz]}".into(),
++        ),
++        ("{'Value|gte': 2}".into(), "{'Value|gte': 3}".into()),
++        (
++            "{'IP|cidr': '10.0.0.0/8'}".into(),
++            "{'IP|cidr': '10.0.0.0/16'}".into(),
++        ),
++        ("{Flag: true}".into(), "{Flag: false}".into()),
++        ("{Empty: null}".into(), "{Empty: x}".into()),
++        (
++            "{'E|fieldref': OtherE}".into(),
++            "{'E|fieldref': Alternate}".into(),
++        ),
++    ];
++    cases.push((long_old, long_new));
++    for (before, after) in cases {
++        let original_rules = RULES.replace("{E: match}", &before);
++        let mut original = engine(&original_rules, CorrelationConfig::default())?;
++        assert_eq!(
++            original
++                .process_event_at(&JsonEvent::borrow(&event), 100)
++                .iter()
++                .filter(|h| h.as_correlation().is_some())
++                .count(),
++            1,
++            "{before}"
++        );
++        let saved = serde_json::from_slice(&serde_json::to_vec(&original.export_state())?)?;
++        let mut identical = engine(&original_rules, CorrelationConfig::default())?;
++        identical.try_import_state(saved)?;
++        assert_eq!(
++            identical
++                .process_event_at(&JsonEvent::borrow(&event), 101)
++                .iter()
++                .filter_map(|h| h.as_correlation().map(|c| c.aggregated_value))
++                .collect::<Vec<_>>(),
++            [2.0]
++        );
++        let mut changed = engine(
++            &RULES.replace("{E: match}", &after),
++            CorrelationConfig::default(),
++        )?;
++        assert!(
++            matches!(
++                changed.try_import_state(original.export_state()),
++                Err(SnapshotImportError::DefinitionChanged {
++                    kind: SnapshotRuleKind::Detection,
++                    ..
++                })
++            ),
++            "{before} -> {after}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn missing_definition_metadata_is_rejected_before_live_state_changes() -> Result<(), Error> {
++    let mut original = engine(RULES, CorrelationConfig::default())?;
++    feed(&mut original, 100);
++    let mut snapshot = original.export_state();
++    snapshot.definitions = None;
++    let before = serde_json::to_value(original.export_state())?;
++    assert!(matches!(
++        original.try_import_state(snapshot),
++        Err(rsigma_eval::SnapshotImportError::MissingDefinitions)
++    ));
++    assert_eq!(serde_json::to_value(original.export_state())?, before);
++    Ok(())
++}
++
++#[test]
++fn unique_detection_names_restore_even_when_an_unused_id_is_shared() -> Result<(), Error> {
++    let rules = RULES
++        .replace("name: source", "name: source\nid: unused-id")
++        .replace("---\ntitle: root", "---\ntitle: second\nname: second\nid: unused-id\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root")
++        .replace("rules: [source]", "rules: [source,second]");
++    let mut original = engine(&rules, CorrelationConfig::default())?;
++    assert_eq!(feed(&mut original, 100), [1.0, 2.0]);
++    let mut restored = engine(&rules, CorrelationConfig::default())?;
++    restored.try_import_state(serde_json::from_slice(&serde_json::to_vec(
++        &original.export_state(),
++    )?)?)?;
++    assert_eq!(feed(&mut restored, 101), [3.0, 4.0]);
++    Ok(())
++}
++
++// These fixtures process JSON unless a test explicitly declares another adapter.
++fn json_engine(config: CorrelationConfig) -> CorrelationEngine {
++    let mut engine = CorrelationEngine::new(config);
++    engine.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    engine.bind_event_snapshot(rsigma_eval::EventSnapshotPolicy::new([
++        rsigma_eval::EventIdentity::JsonV1,
++    ]));
++    engine
++}
++
++const INDEPENDENT: &str = "title: other\nname: other\nlogsource: {category: test}\ndetection: {s: {E: other}, condition: s}\n---\ntitle: independent\nname: independent\ncorrelation: {type: event_count, rules: [other], timespan: 10s, condition: {gte: 1}}\n";
++
++#[test]
++fn live_independent_additions_preserve_retained_windows() -> Result<(), Error> {
++    let addition = rsigma_parser::parse_sigma_yaml(INDEPENDENT)?;
++    for collection in [false, true] {
++        let mut original = engine(RULES, CorrelationConfig::default())?;
++        assert_eq!(feed(&mut original, 100), [1.0]);
++        if collection {
++            original.add_collection(&addition)?;
++        } else {
++            for rule in &addition.rules {
++                original.add_rule(rule)?;
++            }
++            for rule in &addition.correlations {
++                original.add_correlation(rule)?;
++            }
++        }
++        assert_eq!(feed(&mut original, 101), [2.0]);
++        let mut target = engine(
++            &format!("{RULES}---\n{INDEPENDENT}"),
++            CorrelationConfig::default(),
++        )?;
++        target.try_import_state(serde_json::from_slice(&serde_json::to_vec(
++            &original.export_state(),
++        )?)?)?;
++        assert_eq!(feed(&mut target, 102), [3.0]);
++    }
++    Ok(())
++}
++
++#[test]
++fn failed_detection_compilation_does_not_change_identity_or_configuration() -> Result<(), Error> {
++    let invalid = rsigma_parser::parse_sigma_yaml(
++        "title: invalid\nname: invalid\nlogsource: {category: test}\nrsigma.timestamp_field: alternate\ndetection: {s: {'E|re': '(?<=a)b'}, condition: s}\n",
++    )?;
++    assert_eq!(invalid.rules.len(), 1);
++    for collection in [false, true] {
++        let mut original = engine(RULES, CorrelationConfig::default())?;
++        feed(&mut original, 100);
++        let before = serde_json::to_value(original.export_state())?;
++        let result = if collection {
++            original.add_collection(&invalid)
++        } else {
++            original.add_rule(&invalid.rules[0])
++        };
++        assert!(result.is_err());
++        assert_eq!(serde_json::to_value(original.export_state())?, before);
++        // A subsequent successful detection must receive the right identity.
++        original.add_collection(&rsigma_parser::parse_sigma_yaml(INDEPENDENT)?)?;
++        let hits = original.process_event_at(&JsonEvent::borrow(&json!({"E":"other"})), 101);
++        assert!(hits.iter().any(|hit| hit.as_correlation().is_some()));
++        let mut target = engine(
++            &format!("{RULES}---\n{INDEPENDENT}"),
++            CorrelationConfig::default(),
++        )?;
++        target.try_import_state(original.export_state())?;
++    }
++    Ok(())
++}
++
++#[test]
++fn live_changes_to_retained_dependencies_stay_nonreusable() -> Result<(), Error> {
++    let filter = "title: filter\nlogsource: {category: test}\nfilter: {rules: [source], excluded: {User: root}, condition: not excluded}\n";
++    let collision = "title: collision\nname: source\nlogsource: {category: test}\ndetection: {s: {E: other}, condition: s}\n";
++    let global = "title: settings\nname: settings\nlogsource: {category: test}\nrsigma.timestamp_field: alternate\ndetection: {s: {E: other}, condition: s}\n";
++    for change in [filter, collision, global] {
++        let mut original = engine(RULES, CorrelationConfig::default())?;
++        feed(&mut original, 100);
++        original.add_collection(&rsigma_parser::parse_sigma_yaml(change)?)?;
++        // A later independent update cannot clear the mixed-history guard.
++        original.add_collection(&rsigma_parser::parse_sigma_yaml(INDEPENDENT)?)?;
++        let mut target = engine(RULES, CorrelationConfig::default())?;
++        assert!(matches!(
++            target.try_import_state(original.export_state()),
++            Err(rsigma_eval::SnapshotImportError::DefinitionsChangedDuringProcessing)
++        ));
++    }
++    Ok(())
++}
++
++#[test]
++fn live_additions_sharing_only_a_detection_start_their_own_windows() -> Result<(), Error> {
++    let addition = RULES
++        .split_once("---\n")
++        .map(|(_, corr)| corr)
++        .ok_or(Error::MissingFixture)?
++        .replace("root", "sibling");
++    let mut original = engine(RULES, CorrelationConfig::default())?;
++    assert_eq!(feed(&mut original, 100), [1.0]);
++    original.add_collection(&rsigma_parser::parse_sigma_yaml(&addition)?)?;
++    assert_eq!(feed(&mut original, 101), [2.0, 1.0]);
++    let mut target = engine(
++        &format!("{RULES}---\n{addition}"),
++        CorrelationConfig::default(),
++    )?;
++    target.try_import_state(original.export_state())?;
++    assert_eq!(feed(&mut target, 102), [3.0, 2.0]);
++    Ok(())
++}
++
++#[test]
++fn new_parents_can_distinguish_known_absence_from_uncaptured_history() -> Result<(), Error> {
++    let parent = "title: parent\nname: parent\ncorrelation: {type: value_sum, rules: [root], timespan: 10s, condition: {field: Uncaptured, gte: 1}}\n";
++    for collection in [false, true] {
++        let mut original = engine(RULES, CorrelationConfig::default())?;
++        feed(&mut original, 100);
++        let addition = rsigma_parser::parse_sigma_yaml(parent)?;
++        if collection {
++            original.add_collection(&addition)?;
++        } else {
++            for rule in &addition.correlations {
++                original.add_correlation(rule)?;
++            }
++        }
++        let mut target = engine(
++            &format!("{RULES}---\n{parent}"),
++            CorrelationConfig::default(),
++        )?;
++        target.try_import_state(original.export_state())?;
++    }
++    Ok(())
++}
++
++#[test]
++fn a_late_detection_failure_leaves_the_entire_detection_batch_uncommitted() -> Result<(), Error> {
++    let valid = "title: valid\nname: valid\nlogsource: {category: test}\nrsigma.timestamp_field: alternate\ndetection: {s: {E: valid}, condition: s}\n";
++    let invalid = "title: invalid\nname: invalid\nlogsource: {category: test}\ndetection: {s: {'E|re': '(?<=a)b'}, condition: s}\n";
++    for pipeline in [false, true] {
++        let mut original = engine(RULES, CorrelationConfig::default())?;
++        feed(&mut original, 100);
++        if pipeline {
++            original.add_pipeline(rsigma_eval::parse_pipeline("name: no-op\ntransformations:\n  - type: field_name_mapping\n    mapping: {E: E}\n")?);
++        }
++        let before = serde_json::to_value(original.export_state())?;
++        assert!(
++            original
++                .add_collection(&rsigma_parser::parse_sigma_yaml(&format!(
++                    "{valid}---\n{invalid}"
++                ))?)
++                .is_err()
++        );
++        assert_eq!(serde_json::to_value(original.export_state())?, before);
++        let mut target = engine(RULES, CorrelationConfig::default())?;
++        target.try_import_state(original.export_state())?;
++        assert_eq!(feed(&mut target, 101), [2.0]);
++    }
++    Ok(())
++}
++
++#[test]
++fn a_collection_failure_after_an_effective_filter_keeps_the_history_guard() -> Result<(), Error> {
++    let changes = "title: filter\nlogsource: {category: test}\nfilter: {rules: [source], excluded: {User: root}, condition: not excluded}\n---\ntitle: invalid-parent\nname: invalid-parent\ncorrelation: {type: event_count, rules: [nonexistent], timespan: 10s, condition: {gte: 1}}\n";
++    let mut original = engine(RULES, CorrelationConfig::default())?;
++    feed(&mut original, 100);
++    assert!(
++        original
++            .add_collection(&rsigma_parser::parse_sigma_yaml(changes)?)
++            .is_err()
++    );
++    let mut target = engine(RULES, CorrelationConfig::default())?;
++    assert!(matches!(
++        target.try_import_state(original.export_state()),
++        Err(rsigma_eval::SnapshotImportError::DefinitionsChangedDuringProcessing)
++    ));
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/snapshot_events.rs b/crates/rsigma-eval/tests/snapshot_events.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb07f5c53a1cc8b8368fa942b029b15c82140063
+--- /dev/null
++++ b/crates/rsigma-eval/tests/snapshot_events.rs
+@@ -0,0 +1,282 @@
++//! Identical JSON display does not prove identical event field access.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{CorrelationConfig, CorrelationEngine, Event, EventValue, JsonEvent};
++use rsigma_eval::{EventIdentity, EventSnapshotPolicy, SnapshotImportError};
++use serde_json::{Value, json};
++use std::borrow::Cow;
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Import(#[from] rsigma_eval::SnapshotImportError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error("fixture accessor has no identity")]
++    MissingIdentity,
++}
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 1}}\n";
++
++fn engine() -> Result<CorrelationEngine, Error> {
++    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
++    engine.add_collection(&rsigma_parser::parse_sigma_yaml(RULES)?)?;
++    Ok(engine)
++}
++
++struct Alternate<'a>(JsonEvent<'a>);
++impl Event for Alternate<'_> {
++    fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
++        self.0
++            .get_field(if path == "E" { "Alternate" } else { path })
++    }
++    fn any_string_value(&self, pred: &dyn Fn(&str) -> bool) -> bool {
++        self.0.any_string_value(pred)
++    }
++    fn all_string_values(&self) -> Vec<Cow<'_, str>> {
++        self.0.all_string_values()
++    }
++    fn to_json(&self) -> Value {
++        self.0.to_json()
++    }
++}
++
++#[test]
++fn an_opaque_accessor_cannot_restore_a_json_window() -> Result<(), Error> {
++    let value = json!({"E":"match","Alternate":"other","User":"alice"});
++    let mut source = engine()?;
++    source.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    source.bind_event_snapshot(EventSnapshotPolicy::new([EventIdentity::JsonV1]));
++    source.process_event_at(&JsonEvent::borrow(&value), 100);
++    let snapshot = source.export_state();
++    assert!(!snapshot.windows.is_empty());
++    let mut target = engine()?;
++    let alternate = Alternate(JsonEvent::borrow(&value));
++    assert_eq!(alternate.to_json(), value);
++    assert!(target.process_event_at(&alternate, 101).is_empty());
++    assert!(
++        matches!(
++            target.try_import_state(snapshot),
++            Err(SnapshotImportError::UnboundEventAccessor)
++        ),
++        "restored under different accessor semantics with identical JSON"
++    );
++    Ok(())
++}
++
++struct Configured<'a> {
++    inner: JsonEvent<'a>,
++    alternate: bool,
++}
++impl Event for Configured<'_> {
++    fn snapshot_identity(&self) -> Option<EventIdentity> {
++        Some(EventIdentity::Custom {
++            contract: "test/alternate-field".into(),
++            revision: "1".into(),
++            configuration: vec![u8::from(self.alternate)],
++        })
++    }
++    fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
++        self.inner.get_field(if self.alternate && path == "E" {
++            "Alternate"
++        } else {
++            path
++        })
++    }
++    fn any_string_value(&self, pred: &dyn Fn(&str) -> bool) -> bool {
++        self.inner.any_string_value(pred)
++    }
++    fn all_string_values(&self) -> Vec<Cow<'_, str>> {
++        self.inner.all_string_values()
++    }
++    fn to_json(&self) -> Value {
++        self.inner.to_json()
++    }
++}
++fn policy(event: &impl Event) -> Result<EventSnapshotPolicy, Error> {
++    Ok(EventSnapshotPolicy::new([event
++        .snapshot_identity()
++        .ok_or(Error::MissingIdentity)?]))
++}
++
++#[test]
++fn same_rust_type_with_different_configuration_is_not_equivalent() -> Result<(), Error> {
++    let value = json!({"E":"match","Alternate":"other","User":"alice"});
++    let original = Configured {
++        inner: JsonEvent::borrow(&value),
++        alternate: false,
++    };
++    let changed = Configured {
++        inner: JsonEvent::borrow(&value),
++        alternate: true,
++    };
++    assert_eq!(original.to_json(), changed.to_json());
++    let mut source = engine()?;
++    source.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    source.bind_event_snapshot(policy(&original)?);
++    source.process_event_at(&original, 100);
++    let saved = serde_json::from_slice(&serde_json::to_vec(&source.export_state())?)?;
++    let mut same = engine()?;
++    same.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    same.bind_event_snapshot(policy(&original)?);
++    same.try_import_state(saved)?;
++    let values: Vec<_> = same
++        .process_event_at(&original, 101)
++        .iter()
++        .filter_map(|h| h.as_correlation().map(|c| c.aggregated_value))
++        .collect();
++    assert_eq!(values, [2.0]);
++    let mut target = engine()?;
++    target.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    target.bind_event_snapshot(policy(&changed)?);
++    let before = serde_json::to_value(target.export_state())?;
++    assert!(matches!(
++        target.try_import_state(source.export_state()),
++        Err(SnapshotImportError::EventAccessorChanged)
++    ));
++    assert_eq!(serde_json::to_value(target.export_state())?, before);
++    Ok(())
++}
++
++#[test]
++fn actual_events_and_late_binding_cannot_relabel_history() -> Result<(), Error> {
++    let value = json!({"E":"match","Alternate":"match","User":"alice"});
++    let json = JsonEvent::borrow(&value);
++    let opaque = Alternate(JsonEvent::borrow(&value));
++    let declared = EventSnapshotPolicy::new([EventIdentity::JsonV1]);
++    let mut source = engine()?;
++    source.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    source.bind_event_snapshot(declared.clone());
++    source.process_event_at(&json, 100);
++    let clean = source.export_state();
++    source.process_event_at(&opaque, 101);
++    source.process_event_at(&json, 102);
++    let mut target = engine()?;
++    target.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    target.bind_event_snapshot(declared.clone());
++    assert!(matches!(
++        target.try_import_state(source.export_state()),
++        Err(SnapshotImportError::EventAccessorMismatch)
++    ));
++    source.try_import_state(clean)?;
++    target.try_import_state(source.export_state())?;
++    let mut late = engine()?;
++    late.process_event_at(&json, 100);
++    late.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    late.bind_event_snapshot(declared);
++    assert!(matches!(
++        target.try_import_state(late.export_state()),
++        Err(SnapshotImportError::EventAccessorMismatch)
++    ));
++    Ok(())
++}
++
++#[test]
++fn mapped_accessors_bind_their_mapping_and_inner_adapter() -> Result<(), Error> {
++    let value = json!({"E":"match","User":"alice","Account":"alice","Principal":"alice"});
++    let json = JsonEvent::borrow(&value);
++    let first = [("User".to_owned(), vec!["Account".to_owned()])].into();
++    let second = [("User".to_owned(), vec!["Principal".to_owned()])].into();
++    let original = rsigma_eval::MappedEvent::new(&json, &first);
++    let changed = rsigma_eval::MappedEvent::new(&json, &second);
++    let mut source = engine()?;
++    source.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    source.bind_event_snapshot(policy(&original)?);
++    source.process_event_at(&original, 100);
++    let mut same = engine()?;
++    same.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    same.bind_event_snapshot(policy(&original)?);
++    same.try_import_state(source.export_state())?;
++    let mut target = engine()?;
++    target.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    target.bind_event_snapshot(policy(&changed)?);
++    assert!(matches!(
++        target.try_import_state(source.export_state()),
++        Err(SnapshotImportError::EventAccessorChanged)
++    ));
++    Ok(())
++}
++
++#[test]
++fn declared_mixed_adapters_preserve_continuation() -> Result<(), Error> {
++    let declared = EventSnapshotPolicy::new([
++        EventIdentity::JsonV1,
++        EventIdentity::KvV1,
++        EventIdentity::MapV1,
++    ]);
++    let mut source = engine()?;
++    source.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    source.bind_event_snapshot(declared.clone());
++    let value = json!({"E":"match","User":"alice"});
++    source.process_event_at(&JsonEvent::borrow(&value), 100);
++    let fields = vec![
++        ("E".to_owned(), "match".to_owned()),
++        ("User".to_owned(), "alice".to_owned()),
++    ];
++    source.process_event_at(&rsigma_eval::KvEvent::new(fields.clone()), 101);
++    let mut target = engine()?;
++    target.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    target.bind_event_snapshot(declared);
++    let snapshot = serde_json::from_slice(&serde_json::to_vec(&source.export_state())?)?;
++    target.try_import_state(snapshot)?;
++    let values: Vec<_> = target
++        .process_event_at(
++            &rsigma_eval::MapEvent::new(fields.into_iter().collect()),
++            102,
++        )
++        .iter()
++        .filter_map(|h| h.as_correlation().map(|c| c.aggregated_value))
++        .collect();
++    assert_eq!(values, [3.0]);
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/snapshot_history.rs b/crates/rsigma-eval/tests/snapshot_history.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..32d17a39384fdf75faac82bd9882457beeff6f6a
+--- /dev/null
++++ b/crates/rsigma-eval/tests/snapshot_history.rs
+@@ -0,0 +1,434 @@
++//! New descendants must not reinterpret uncaptured fields as historical absence.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{
++    CorrelationConfig, CorrelationEngine, Event, EventIdentity, EventSnapshotPolicy, EventValue,
++    JsonEvent, SourceIdentity,
++};
++use serde_json::{Value, json};
++use std::borrow::Cow;
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error("missing fixture data")]
++    Fixture,
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Import(#[from] rsigma_eval::SnapshotImportError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++}
++const BASE: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [source], timespan: 1h, condition: {gte: 1}}\n";
++fn parent(field: &str) -> String {
++    format!(
++        "title: parent\nname: parent\ncorrelation: {{type: value_sum, rules: [child], timespan: 1h, condition: {{field: '{field}', gte: 1}}}}\n"
++    )
++}
++fn engine(rules: &str, identity: EventIdentity) -> Result<CorrelationEngine, Error> {
++    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
++    engine.bind_source_snapshot(SourceIdentity {
++        namespace: "history".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    engine.bind_event_snapshot(EventSnapshotPolicy::new([identity]));
++    let parsed = rsigma_parser::parse_sigma_yaml(rules)?;
++    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
++    engine.add_collection(&parsed)?;
++    Ok(engine)
++}
++fn sums(engine: &mut CorrelationEngine, event: &impl Event, t: i64) -> Vec<f64> {
++    engine
++        .process_event_at(event, t)
++        .iter()
++        .filter(|r| r.header.rule_title == "parent")
++        .filter_map(|r| r.as_correlation().map(|c| c.aggregated_value))
++        .collect()
++}
++#[test]
++fn restored_new_parent_reads_old_array_paths() -> Result<(), Error> {
++    for window in ["", "window: tumbling, ", "window: session, gap: 5s, "] {
++        let base = BASE.replace("timespan: 1h,", &format!("timespan: 1h, {window}"));
++        for field in ["items[-1].v", "items[1].v", "nested.values[0][1]"] {
++            let mut source = engine(&base, EventIdentity::JsonV1)?;
++            let old = json!({"E":"match","items":[{"v":2},{"v":3}],"nested":{"values":[[2,3]]}});
++            sums(&mut source, &JsonEvent::borrow(&old), 100);
++            let mut target = engine(
++                &format!("{base}---\n{}", parent(field)),
++                EventIdentity::JsonV1,
++            )?;
++            target.try_import_state(serde_json::from_slice(&serde_json::to_vec(
++                &source.export_state(),
++            )?)?)?;
++            let new = json!({"E":"match","items":[{"v":2},{"v":4}],"nested":{"values":[[2,4]]}});
++            assert_eq!(
++                sums(&mut target, &JsonEvent::borrow(&new), 101),
++                [7.0],
++                "{field}"
++            );
++        }
++    }
++    Ok(())
++}
++fn custom_identity() -> EventIdentity {
++    EventIdentity::Custom {
++        contract: "hidden-field".into(),
++        revision: "1".into(),
++        configuration: vec![],
++    }
++}
++struct Hidden {
++    value: i64,
++}
++impl Event for Hidden {
++    fn snapshot_identity(&self) -> Option<EventIdentity> {
++        Some(custom_identity())
++    }
++    fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
++        match path {
++            "E" => Some(EventValue::Str(Cow::Borrowed("match"))),
++            "Hidden" => Some(EventValue::Int(self.value)),
++            _ => None,
++        }
++    }
++    fn any_string_value(&self, p: &dyn Fn(&str) -> bool) -> bool {
++        p("match")
++    }
++    fn all_string_values(&self) -> Vec<Cow<'_, str>> {
++        vec![Cow::Borrowed("match")]
++    }
++    fn to_json(&self) -> Value {
++        json!({"E":"match"})
++    }
++}
++#[test]
++fn uncaptured_custom_fields_reject_import_before_any_live_change() -> Result<(), Error> {
++    let mut source = engine(BASE, custom_identity())?;
++    sums(&mut source, &Hidden { value: 2 }, 100);
++    let mut target = engine(
++        &format!("{BASE}---\n{}", parent("Hidden")),
++        custom_identity(),
++    )?;
++    sums(&mut target, &Hidden { value: 3 }, 200);
++    let before = serde_json::to_value(target.export_state())?;
++    assert!(matches!(target.try_import_state(source.export_state()),
++        Err(rsigma_eval::SnapshotImportError::State {source:rsigma_eval::SnapshotStateError::MissingHistoricalField {field,..},..}) if field=="Hidden"));
++    assert_eq!(serde_json::to_value(target.export_state())?, before);
++    Ok(())
++}
++#[test]
++fn live_new_parent_can_use_retained_fields_and_export_again() -> Result<(), Error> {
++    let mut source = engine(BASE, EventIdentity::JsonV1)?;
++    sums(
++        &mut source,
++        &JsonEvent::borrow(&json!({"E":"match","items":[{"v":2}]})),
++        100,
++    );
++    source.add_collection(&rsigma_parser::parse_sigma_yaml(&parent("items[0].v"))?)?;
++    let mut target = engine(
++        &format!("{BASE}---\n{}", parent("items[0].v")),
++        EventIdentity::JsonV1,
++    )?;
++    target.try_import_state(source.export_state())?;
++    assert_eq!(
++        sums(
++            &mut target,
++            &JsonEvent::borrow(&json!({"E":"match","items":[{"v":3}]})),
++            101
++        ),
++        [5.0]
++    );
++    Ok(())
++}
++#[test]
++fn live_new_parent_rejects_uncaptured_history_before_loading_it() -> Result<(), Error> {
++    let mut source = engine(BASE, custom_identity())?;
++    sums(&mut source, &Hidden { value: 2 }, 100);
++    let before = serde_json::to_value(source.export_state())?;
++    assert!(
++        matches!(source.add_collection(&rsigma_parser::parse_sigma_yaml(&parent("Hidden"))?),
++        Err(rsigma_eval::EvalError::HistoricalState(rsigma_eval::SnapshotImportError::State {
++            source:rsigma_eval::SnapshotStateError::MissingHistoricalField {field,..},..
++        })) if field=="Hidden")
++    );
++    assert_eq!(serde_json::to_value(source.export_state())?, before);
++    Ok(())
++}
++
++#[test]
++fn new_empty_intermediates_do_not_hide_ancestor_field_requirements() -> Result<(), Error> {
++    let middle = "title: middle\nname: middle\ncorrelation: {type: event_count, rules: [child], timespan: 1h, condition: {gte: 1}}\n";
++    for custom in [false, true] {
++        let identity = if custom {
++            custom_identity()
++        } else {
++            EventIdentity::JsonV1
++        };
++        let mut source = engine(BASE, identity.clone())?;
++        if custom {
++            sums(&mut source, &Hidden { value: 2 }, 100);
++        } else {
++            sums(
++                &mut source,
++                &JsonEvent::borrow(&json!({"E":"match","Hidden":2})),
++                100,
++            );
++        }
++        let additions = format!(
++            "{middle}---\n{}",
++            parent("Hidden").replace("rules: [child]", "rules: [middle]")
++        );
++        let mut target = engine(&format!("{BASE}---\n{additions}"), identity)?;
++        let imported = target.try_import_state(source.export_state());
++        if custom {
++            assert!(
++                matches!(imported,Err(rsigma_eval::SnapshotImportError::State {rule_id,source:rsigma_eval::SnapshotStateError::MissingHistoricalField {field,..},..}) if rule_id=="child" && field=="Hidden")
++            );
++            assert!(
++                source
++                    .add_collection(&rsigma_parser::parse_sigma_yaml(&additions)?)
++                    .is_err()
++            );
++            assert_eq!(source.correlation_rule_count(), 2); // safe intermediate remains, refused parent is not committed
++        } else {
++            imported?;
++            assert_eq!(
++                sums(
++                    &mut target,
++                    &JsonEvent::borrow(&json!({"E":"match","Hidden":3})),
++                    101
++                ),
++                [5.0]
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn summary_fields_do_not_require_uncaptured_physical_fields() -> Result<(), Error> {
++    let mut source = engine(BASE, custom_identity())?;
++    sums(&mut source, &Hidden { value: 2 }, 100);
++    let addition = parent("sigma_metric");
++    source.add_collection(&rsigma_parser::parse_sigma_yaml(&addition)?)?;
++    let mut target = engine(&format!("{BASE}---\n{addition}"), custom_identity())?;
++    target.try_import_state(source.export_state())?;
++    assert_eq!(sums(&mut target, &Hidden { value: 3 }, 101), [2.0]);
++    Ok(())
++}
++
++#[test]
++fn captured_custom_fields_are_usable_without_a_complete_recipe() -> Result<(), Error> {
++    // A previously loaded sibling made Hidden a captured required name for
++    // every contributing original, even though this sibling does not match.
++    let extra = "title: never\nname: never\nlogsource: {category: test}\ndetection: {s: {E: other}, condition: s}\n---\ntitle: sibling\nname: sibling\ncorrelation: {type: value_sum, rules: [never], timespan: 1h, condition: {field: Hidden, gte: 1}}\n";
++    let base = format!("{BASE}---\n{extra}");
++    let mut source = engine(&base, custom_identity())?;
++    sums(&mut source, &Hidden { value: 2 }, 100);
++    source.add_collection(&rsigma_parser::parse_sigma_yaml(&parent("Hidden"))?)?;
++    let mut target = engine(
++        &format!("{base}---\n{}", parent("Hidden")),
++        custom_identity(),
++    )?;
++    target.try_import_state(source.export_state())?;
++    assert_eq!(sums(&mut target, &Hidden { value: 3 }, 101), [5.0]);
++    Ok(())
++}
++
++#[test]
++fn mapped_history_keeps_physical_values_and_new_logical_lookups() -> Result<(), Error> {
++    let mapping = std::collections::HashMap::from([(
++        "Logical".into(),
++        vec!["absent".into(), "items[-1].v".into()],
++    )]);
++    let identity = EventIdentity::Mapped {
++        inner: Box::new(EventIdentity::JsonV1),
++        fields: mapping.clone().into_iter().collect(),
++    };
++    let mut source = engine(BASE, identity.clone())?;
++    let value = json!({"E":"match","items":[{"v":2}]});
++    let event = JsonEvent::borrow(&value);
++    sums(
++        &mut source,
++        &rsigma_eval::MappedEvent::new(&event, &mapping),
++        100,
++    );
++    source.add_collection(&rsigma_parser::parse_sigma_yaml(&parent("Logical"))?)?;
++    let mut target = engine(&format!("{BASE}---\n{}", parent("Logical")), identity)?;
++    target.try_import_state(serde_json::from_slice(&serde_json::to_vec(
++        &source.export_state(),
++    )?)?)?;
++    let value = json!({"E":"match","items":[{"v":3}]});
++    let event = JsonEvent::borrow(&value);
++    assert_eq!(
++        sums(
++            &mut target,
++            &rsigma_eval::MappedEvent::new(&event, &mapping),
++            101
++        ),
++        [5.0]
++    );
++    Ok(())
++}
++
++struct CompleteHidden(Hidden);
++impl Event for CompleteHidden {
++    fn snapshot_identity(&self) -> Option<EventIdentity> {
++        self.0.snapshot_identity()
++    }
++    fn snapshot_fields(&self) -> Option<rsigma_eval::FieldSnapshot> {
++        Some(rsigma_eval::FieldSnapshot::flat([
++            (Cow::Borrowed("E"), EventValue::Str(Cow::Borrowed("match"))),
++            (Cow::Borrowed("Hidden"), EventValue::Int(self.0.value)),
++        ]))
++    }
++    fn get_field(&self, path: &str) -> Option<EventValue<'_>> {
++        self.0.get_field(path)
++    }
++    fn any_string_value(&self, p: &dyn Fn(&str) -> bool) -> bool {
++        self.0.any_string_value(p)
++    }
++    fn all_string_values(&self) -> Vec<Cow<'_, str>> {
++        self.0.all_string_values()
++    }
++    fn to_json(&self) -> Value {
++        self.0.to_json()
++    }
++}
++#[test]
++fn explicit_custom_recipes_work_but_cannot_relabel_older_opaque_inputs() -> Result<(), Error> {
++    for older_opaque in [false, true] {
++        let mut source = engine(BASE, custom_identity())?;
++        if older_opaque {
++            sums(&mut source, &Hidden { value: 2 }, 100);
++        } else {
++            sums(&mut source, &CompleteHidden(Hidden { value: 2 }), 100);
++        }
++        sums(&mut source, &CompleteHidden(Hidden { value: 3 }), 101);
++        let mut target = engine(
++            &format!("{BASE}---\n{}", parent("Hidden")),
++            custom_identity(),
++        )?;
++        let imported = target.try_import_state(serde_json::from_slice(&serde_json::to_vec(
++            &source.export_state(),
++        )?)?);
++        if older_opaque {
++            assert!(
++                matches!(imported,Err(rsigma_eval::SnapshotImportError::State {source:rsigma_eval::SnapshotStateError::MissingHistoricalField {field,..},..}) if field=="Hidden")
++            );
++        } else {
++            imported?;
++            assert_eq!(
++                sums(&mut target, &CompleteHidden(Hidden { value: 4 }), 102),
++                [9.0]
++            );
++        }
++    }
++    Ok(())
++}
++#[test]
++fn cached_fields_cannot_disagree_with_complete_lookup_values() -> Result<(), Error> {
++    let rules = format!("{BASE}---\n{}", parent("items[0].v"));
++    let mut source = engine(&rules, EventIdentity::JsonV1)?;
++    sums(
++        &mut source,
++        &JsonEvent::borrow(&json!({"E":"match","items":[{"v":2}]})),
++        100,
++    );
++    let mut snapshot = serde_json::to_value(source.export_state())?;
++    // Keep all copies of the same original mutually equal, but make the cache
++    // disagree with its complete representation. Cross-copy checks alone miss it.
++    let contributions = snapshot
++        .get_mut("contributions")
++        .and_then(Value::as_object_mut)
++        .ok_or(Error::Fixture)?;
++    for groups in contributions.values_mut() {
++        for group in groups.as_array_mut().ok_or(Error::Fixture)? {
++            let inputs = group
++                .pointer_mut("/1/inputs")
++                .and_then(Value::as_array_mut)
++                .ok_or(Error::Fixture)?;
++            for input in inputs {
++                for event in input
++                    .get_mut("events")
++                    .and_then(Value::as_array_mut)
++                    .ok_or(Error::Fixture)?
++                {
++                    let field = event
++                        .pointer_mut("/fields/items[0].v")
++                        .ok_or(Error::Fixture)?;
++                    *field = json!({"Integer":99});
++                }
++            }
++        }
++    }
++    let before = serde_json::to_value(source.export_state())?;
++    assert!(
++        matches!(source.try_import_state(serde_json::from_value(snapshot)?),
++        Err(rsigma_eval::SnapshotImportError::State {source:rsigma_eval::SnapshotStateError::ConflictingCapturedField {field,..},..}) if field=="items[0].v")
++    );
++    assert_eq!(serde_json::to_value(source.export_state())?, before);
++    Ok(())
++}
++
++#[test]
++fn historical_group_aliases_require_the_resolved_physical_field() -> Result<(), Error> {
++    let addition = "title: parent\nname: parent\ncorrelation: {type: event_count, rules: [child], group-by: [Group], aliases: {Group: {child: Hidden}}, timespan: 1h, condition: {gte: 1}}\n";
++    let mut source = engine(BASE, custom_identity())?;
++    sums(&mut source, &Hidden { value: 2 }, 100);
++    let mut target = engine(&format!("{BASE}---\n{addition}"), custom_identity())?;
++    assert!(matches!(target.try_import_state(source.export_state()),
++        Err(rsigma_eval::SnapshotImportError::State {source:rsigma_eval::SnapshotStateError::MissingHistoricalField {field,..},..}) if field=="Hidden"));
++    let mut source = engine(BASE, EventIdentity::JsonV1)?;
++    sums(
++        &mut source,
++        &JsonEvent::borrow(&json!({"E":"match","Hidden":"alice"})),
++        100,
++    );
++    source.add_collection(&rsigma_parser::parse_sigma_yaml(addition)?)?;
++    let mut target = engine(&format!("{BASE}---\n{addition}"), EventIdentity::JsonV1)?;
++    target.try_import_state(source.export_state())?;
++    assert_eq!(
++        sums(
++            &mut target,
++            &JsonEvent::borrow(&json!({"E":"match","Hidden":"alice"})),
++            101
++        ),
++        [1.0]
++    );
++    Ok(())
++}
++
++#[test]
++fn explicitly_captured_absence_is_distinct_from_an_uncaptured_custom_name() -> Result<(), Error> {
++    let sibling = "title: never\nname: never\nlogsource: {category: test}\ndetection: {s: {E: other}, condition: s}\n---\ntitle: sibling\nname: sibling\ncorrelation: {type: value_sum, rules: [never], timespan: 1h, condition: {field: Missing, gte: 1}}\n";
++    for captured in [false, true] {
++        let base = if captured {
++            format!("{BASE}---\n{sibling}")
++        } else {
++            BASE.to_owned()
++        };
++        let mut source = engine(&base, custom_identity())?;
++        sums(&mut source, &Hidden { value: 2 }, 100);
++        let addition = rsigma_parser::parse_sigma_yaml(&parent("Missing"))?;
++        let result = source.add_collection(&addition);
++        if captured {
++            result?;
++            let mut target = engine(
++                &format!("{base}---\n{}", parent("Missing")),
++                custom_identity(),
++            )?;
++            target.try_import_state(source.export_state())?;
++            assert!(sums(&mut target, &Hidden { value: 3 }, 101).is_empty());
++        } else {
++            assert!(
++                matches!(result,Err(rsigma_eval::EvalError::HistoricalState(rsigma_eval::SnapshotImportError::State {
++                source:rsigma_eval::SnapshotStateError::MissingHistoricalField {field,..},..
++            })) if field=="Missing")
++            );
++        }
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/snapshot_inputs.rs b/crates/rsigma-eval/tests/snapshot_inputs.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e7e064869e9faa6a4104727cdc8fe25b09962b6f
+--- /dev/null
++++ b/crates/rsigma-eval/tests/snapshot_inputs.rs
+@@ -0,0 +1,114 @@
++//! Input contracts cannot be assigned retroactively or erased by event views.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{
++    CorrelationConfig, CorrelationEngine, EventIdentity, EventSnapshotPolicy, FilterIdentity,
++    InputEvent, InputIdentity, InputSnapshotPolicy, JsonEvent, MappedEvent, ParserIdentity,
++    SnapshotImportError, SourceIdentity,
++};
++use serde_json::json;
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Import(#[from] SnapshotImportError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++}
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 1}}\n";
++fn engine(policy: InputSnapshotPolicy) -> Result<CorrelationEngine, Error> {
++    let mut e = CorrelationEngine::new(CorrelationConfig::default());
++    e.add_collection(&rsigma_parser::parse_sigma_yaml(RULES)?)?;
++    e.bind_source_snapshot(SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    e.bind_event_snapshot(EventSnapshotPolicy::new([
++        EventIdentity::JsonV1,
++        EventIdentity::Mapped {
++            inner: Box::new(EventIdentity::JsonV1),
++            fields: Default::default(),
++        },
++    ]));
++    e.bind_input_snapshot(policy);
++    Ok(e)
++}
++fn parsed() -> InputIdentity {
++    InputIdentity::Parsed {
++        parser: ParserIdentity::JsonV1,
++        filter: FilterIdentity::None,
++    }
++}
++#[test]
++fn late_input_binding_cannot_relabel_history_and_compatible_replacement_resets_it()
++-> Result<(), Error> {
++    let value = json!({"E":"match","User":"alice"});
++    let event = JsonEvent::borrow(&value);
++    let mut original = engine(Default::default())?;
++    original.process_event_at(&event, 100);
++    let valid = original.export_state();
++    original.bind_input_snapshot(InputSnapshotPolicy::new([parsed()]));
++    original.bind_input_snapshot(Default::default());
++    let mut target = engine(Default::default())?;
++    assert!(matches!(
++        target.try_import_state(original.export_state()),
++        Err(SnapshotImportError::InputPolicyChangedDuringProcessing)
++    ));
++    original.try_import_state(valid)?;
++    target.try_import_state(original.export_state())?;
++    Ok(())
++}
++#[test]
++fn declared_mixed_inputs_continue_after_roundtrip() -> Result<(), Error> {
++    let policy = InputSnapshotPolicy::new([InputIdentity::Decoded, parsed()]);
++    let value = json!({"E":"match","User":"alice"});
++    let event = JsonEvent::borrow(&value);
++    let identity = parsed();
++    let mut original = engine(policy.clone())?;
++    original.process_event_at(&event, 100);
++    original.process_event_at(&InputEvent::new(&event, Some(&identity)), 101);
++    let mut target = engine(policy)?;
++    target.try_import_state(serde_json::from_slice(&serde_json::to_vec(
++        &original.export_state(),
++    )?)?)?;
++    let result = target.process_event_at(&event, 102);
++    let values: Vec<_> = result
++        .iter()
++        .filter_map(|h| h.as_correlation().map(|c| c.aggregated_value))
++        .collect();
++    assert_eq!(values, [3.0]);
++    Ok(())
++}
++#[test]
++fn references_and_mapped_views_cannot_erase_opaque_input() -> Result<(), Error> {
++    let value = json!({"E":"match","User":"alice"});
++    let event = JsonEvent::borrow(&value);
++    let opaque = InputEvent::new(&event, None);
++    let fields = Default::default();
++    let mapped = MappedEvent::new(&opaque, &fields);
++    let mut original = engine(Default::default())?;
++    original.process_event_at(&&mapped, 100);
++    assert!(!original.export_state().windows.is_empty());
++    let mut target = engine(Default::default())?;
++    assert!(matches!(
++        target.try_import_state(original.export_state()),
++        Err(SnapshotImportError::UnboundInput)
++    ));
++    Ok(())
++}
++#[test]
++fn input_metadata_cannot_be_omitted_on_the_wire() -> Result<(), Error> {
++    let value = json!({"E":"match","User":"alice"});
++    let mut original = engine(Default::default())?;
++    original.process_event_at(&JsonEvent::borrow(&value), 100);
++    let mut wire = serde_json::to_value(original.export_state())?;
++    assert!(wire["definitions"]["input"].is_object());
++    if let Some(definitions) = wire["definitions"].as_object_mut() {
++        definitions.remove("input");
++    }
++    assert!(serde_json::from_value::<rsigma_eval::CorrelationSnapshot>(wire).is_err());
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/snapshot_logsource.rs b/crates/rsigma-eval/tests/snapshot_logsource.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e0a2fc2981ee172f7a5861008cc7aabe5660b7f
+--- /dev/null
++++ b/crates/rsigma-eval/tests/snapshot_logsource.rs
+@@ -0,0 +1,312 @@
++//! Persist the extraction policy that actually governed accumulated detections.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{
++    CorrelationConfig, CorrelationEngine, JsonEvent, LogSourceExtractor, MatchDetailLevel,
++    RoutingPlan, SchemaClassifier, SchemaRouter,
++};
++use rsigma_eval::{ExtractLogSource, LogSourceIdentity, SnapshotImportError, SnapshotLogSource};
++use serde_json::json;
++use std::sync::{
++    Arc,
++    atomic::{AtomicBool, Ordering},
++};
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Import(#[from] rsigma_eval::SnapshotImportError),
++    #[error("fixture has no snapshot")]
++    MissingSnapshot,
++}
++
++const RULES: &str = "title: source\nname: source\nlogsource: {product: windows}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 1}}\n";
++
++fn engine(extractor: Option<LogSourceExtractor>) -> Result<CorrelationEngine, Error> {
++    let mut engine = json_engine(CorrelationConfig::default());
++    engine.set_logsource_extractor(extractor);
++    engine.add_collection(&rsigma_parser::parse_sigma_yaml(RULES)?)?;
++    Ok(engine)
++}
++fn event() -> serde_json::Value {
++    json!({"E":"match", "User":"alice", "product":"windows", "vendor":"windows"})
++}
++
++#[test]
++fn configured_extractor_changes_cannot_reuse_old_windows() -> Result<(), Error> {
++    let original = Some(LogSourceExtractor::new());
++    for changed in [
++        None,
++        Some(LogSourceExtractor::new().with_field_names("vendor", "svc", "cat")),
++        Some(
++            LogSourceExtractor::new().with_defaults(rsigma_parser::LogSource {
++                product: Some("linux".into()),
++                ..Default::default()
++            }),
++        ),
++        Some(
++            LogSourceExtractor::new()
++                .with_custom_fields(vec![("tenant".into(), "tenant.id".into())]),
++        ),
++    ] {
++        let mut source = engine(original.clone())?;
++        source.process_event_at(&JsonEvent::borrow(&event()), 100);
++        let saved = source.export_state();
++        assert!(!saved.windows.is_empty());
++        let mut target = engine(changed)?;
++        target.process_event_at(&JsonEvent::borrow(&event()), 200);
++        let before = serde_json::to_value(target.export_state())?;
++        assert!(
++            target.try_import_state(saved).is_err(),
++            "accepted a changed logsource policy"
++        );
++        assert_eq!(serde_json::to_value(target.export_state())?, before);
++    }
++    Ok(())
++}
++
++#[test]
++fn routed_extractor_changes_cannot_reuse_old_windows() -> Result<(), Error> {
++    let make = |extractor| -> Result<SchemaRouter, Error> {
++        let mut router = SchemaRouter::build(
++            &rsigma_parser::parse_sigma_yaml(RULES)?,
++            SchemaClassifier::builtin(),
++            RoutingPlan::from_config(&Default::default()),
++            vec![vec![]],
++            CorrelationConfig::default(),
++            false,
++            MatchDetailLevel::Off,
++            extractor,
++            false,
++        )?;
++        router.bind_source_snapshot(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "events".into(),
++            generation: "1".into(),
++        });
++        router.bind_event_snapshot(rsigma_eval::EventSnapshotPolicy::new([
++            rsigma_eval::EventIdentity::JsonV1,
++        ]));
++        Ok(router)
++    };
++    let mut source = make(Some(LogSourceExtractor::new()))?;
++    source.route(&JsonEvent::borrow(&event()));
++    let snapshot = source.export_state().ok_or(Error::MissingSnapshot)?;
++    assert!(!snapshot.windows.is_empty());
++    let mut target = make(None)?;
++    assert!(
++        target.try_import_state(snapshot).is_err(),
++        "router ignored its extractor policy"
++    );
++    Ok(())
++}
++
++#[test]
++fn identical_configured_extractor_preserves_continuation() -> Result<(), Error> {
++    let policy = Some(
++        LogSourceExtractor::new().with_custom_fields(vec![("tenant".into(), "tenant.id".into())]),
++    );
++    let mut source = engine(policy.clone())?;
++    source.process_event_at(&JsonEvent::borrow(&event()), 100);
++    let snapshot = serde_json::from_slice(&serde_json::to_vec(&source.export_state())?)?;
++    let mut target = engine(policy)?;
++    target.try_import_state(snapshot)?;
++    let metrics: Vec<_> = target
++        .process_event_at(&JsonEvent::borrow(&event()), 101)
++        .iter()
++        .filter_map(|hit| hit.as_correlation().map(|c| c.aggregated_value))
++        .collect();
++    assert_eq!(metrics, [2.0]);
++    Ok(())
++}
++
++#[derive(Clone)]
++struct CustomExtractor(Arc<AtomicBool>);
++
++impl<'a> ExtractLogSource<JsonEvent<'a>> for CustomExtractor {
++    fn extract(&self, _: &JsonEvent<'a>) -> rsigma_parser::LogSource {
++        rsigma_parser::LogSource {
++            product: Some(
++                if self.0.load(Ordering::SeqCst) {
++                    "linux"
++                } else {
++                    "windows"
++                }
++                .into(),
++            ),
++            ..Default::default()
++        }
++    }
++}
++impl SnapshotLogSource for CustomExtractor {
++    fn snapshot_identity(&self) -> LogSourceIdentity {
++        LogSourceIdentity::Custom {
++            contract: "test/product-extractor".into(),
++            revision: "1".into(),
++            configuration: vec![u8::from(self.0.load(Ordering::SeqCst))],
++        }
++    }
++}
++
++fn custom(
++    control: Arc<AtomicBool>,
++    bind: bool,
++) -> Result<CorrelationEngine<CustomExtractor>, Error> {
++    let mut engine = CorrelationEngine::with_logsource_extractor(
++        CorrelationConfig::default(),
++        CustomExtractor(control),
++    );
++    engine.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    engine.bind_event_snapshot(rsigma_eval::EventSnapshotPolicy::new([
++        rsigma_eval::EventIdentity::JsonV1,
++    ]));
++    if bind {
++        engine.bind_logsource_snapshot();
++    }
++    engine.add_collection(&rsigma_parser::parse_sigma_yaml(RULES)?)?;
++    Ok(engine)
++}
++
++#[test]
++fn custom_identity_supports_replay_and_distinguishes_configuration() -> Result<(), Error> {
++    let mut source = custom(Arc::new(AtomicBool::new(false)), true)?;
++    source.process_event_at(&JsonEvent::borrow(&event()), 100);
++    let snapshot = serde_json::from_slice(&serde_json::to_vec(&source.export_state())?)?;
++    let mut same = custom(Arc::new(AtomicBool::new(false)), true)?;
++    same.try_import_state(snapshot)?;
++    let metrics: Vec<_> = same
++        .process_event_at(&JsonEvent::borrow(&event()), 101)
++        .iter()
++        .filter_map(|hit| hit.as_correlation().map(|c| c.aggregated_value))
++        .collect();
++    assert_eq!(metrics, [2.0]);
++    let mut changed = custom(Arc::new(AtomicBool::new(true)), true)?;
++    assert!(matches!(
++        changed.try_import_state(source.export_state()),
++        Err(SnapshotImportError::LogSourceChanged)
++    ));
++    Ok(())
++}
++
++#[test]
++fn policy_changes_cannot_relabel_accumulated_state() -> Result<(), Error> {
++    let control = Arc::new(AtomicBool::new(false));
++    let mut source = custom(control.clone(), true)?;
++    source.process_event_at(&JsonEvent::borrow(&event()), 100);
++    let clean = source.export_state();
++    control.store(true, Ordering::SeqCst);
++    let mut target = custom(Arc::new(AtomicBool::new(true)), true)?;
++    assert!(matches!(
++        target.try_import_state(source.export_state()),
++        Err(SnapshotImportError::DefinitionsChangedDuringProcessing)
++    ));
++    source.process_event_at(&JsonEvent::borrow(&event()), 101);
++    control.store(false, Ordering::SeqCst);
++    source.process_event_at(&JsonEvent::borrow(&event()), 102);
++    let mut target = custom(Arc::new(AtomicBool::new(false)), true)?;
++    assert!(matches!(
++        target.try_import_state(source.export_state()),
++        Err(SnapshotImportError::DefinitionsChangedDuringProcessing)
++    ));
++    // Import replaces mixed state and resets its observation history.
++    source.try_import_state(clean)?;
++    target.try_import_state(source.export_state())?;
++    let metrics: Vec<_> = target
++        .process_event_at(&JsonEvent::borrow(&event()), 103)
++        .iter()
++        .filter_map(|hit| hit.as_correlation().map(|c| c.aggregated_value))
++        .collect();
++    assert_eq!(metrics, [2.0]);
++    Ok(())
++}
++
++#[test]
++fn opaque_or_late_bound_custom_policy_is_not_restorable() -> Result<(), Error> {
++    let mut source = custom(Arc::new(AtomicBool::new(false)), false)?;
++    source.process_event_at(&JsonEvent::borrow(&event()), 100);
++    let mut target = custom(Arc::new(AtomicBool::new(false)), true)?;
++    assert!(matches!(
++        target.try_import_state(source.export_state()),
++        Err(SnapshotImportError::UnboundLogSource)
++    ));
++    source.bind_logsource_snapshot();
++    assert!(matches!(
++        target.try_import_state(source.export_state()),
++        Err(SnapshotImportError::DefinitionsChangedDuringProcessing)
++    ));
++    Ok(())
++}
++
++#[test]
++fn routed_custom_policy_is_observed_across_events_and_batches() -> Result<(), Error> {
++    let make = |control| -> Result<SchemaRouter<CustomExtractor>, Error> {
++        let mut router = SchemaRouter::build_with_logsource_extractor(
++            &rsigma_parser::parse_sigma_yaml(RULES)?,
++            SchemaClassifier::builtin(),
++            RoutingPlan::from_config(&Default::default()),
++            vec![vec![]],
++            CorrelationConfig::default(),
++            false,
++            MatchDetailLevel::Off,
++            CustomExtractor(control),
++            false,
++        )?;
++        router.bind_logsource_snapshot();
++        router.bind_source_snapshot(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "events".into(),
++            generation: "1".into(),
++        });
++        router.bind_event_snapshot(rsigma_eval::EventSnapshotPolicy::new([
++            rsigma_eval::EventIdentity::JsonV1,
++        ]));
++        Ok(router)
++    };
++    let control = Arc::new(AtomicBool::new(false));
++    let mut source = make(control.clone())?;
++    source.route(&JsonEvent::borrow(&event()));
++    let clean = source.export_state().ok_or(Error::MissingSnapshot)?;
++    let mut target = make(Arc::new(AtomicBool::new(false)))?;
++    target.try_import_state(clean.clone())?;
++    control.store(true, Ordering::SeqCst);
++    source.process_batch(&[&JsonEvent::borrow(&event())]);
++    control.store(false, Ordering::SeqCst);
++    source.route(&JsonEvent::borrow(&event()));
++    assert!(matches!(
++        target.try_import_state(source.export_state().ok_or(Error::MissingSnapshot)?),
++        Err(SnapshotImportError::DefinitionsChangedDuringProcessing)
++    ));
++    source.try_import_state(clean)?;
++    target.try_import_state(source.export_state().ok_or(Error::MissingSnapshot)?)?;
++    let metrics: Vec<_> = target
++        .route(&JsonEvent::borrow(&event()))
++        .results
++        .iter()
++        .filter_map(|hit| hit.as_correlation().map(|c| c.aggregated_value))
++        .collect();
++    assert_eq!(metrics, [2.0]);
++    Ok(())
++}
++
++// These fixtures process JSON unless a test explicitly declares another adapter.
++fn json_engine(config: CorrelationConfig) -> CorrelationEngine {
++    let mut engine = CorrelationEngine::new(config);
++    engine.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    engine.bind_event_snapshot(rsigma_eval::EventSnapshotPolicy::new([
++        rsigma_eval::EventIdentity::JsonV1,
++    ]));
++    engine
++}
+diff --git a/crates/rsigma-eval/tests/snapshot_producers.rs b/crates/rsigma-eval/tests/snapshot_producers.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cfc099a1996c0c0fd8c10397e6791c08cb0a797f
+--- /dev/null
++++ b/crates/rsigma-eval/tests/snapshot_producers.rs
+@@ -0,0 +1,198 @@
++//! Precomputed results do not prove the semantics of their producer.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{
++    CorrelationConfig, CorrelationEngine, EventIdentity, EventSnapshotPolicy, JsonEvent,
++};
++use serde_json::json;
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Import(#[from] rsigma_eval::SnapshotImportError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++}
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 1}}\n";
++fn engine() -> Result<CorrelationEngine, Error> {
++    let mut engine = CorrelationEngine::new(CorrelationConfig::default());
++    engine.add_collection(&rsigma_parser::parse_sigma_yaml(RULES)?)?;
++    engine.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    engine.bind_event_snapshot(EventSnapshotPolicy::new([EventIdentity::JsonV1]));
++    Ok(engine)
++}
++#[test]
++fn opaque_external_results_cannot_be_restored_as_internal_detections() -> Result<(), Error> {
++    let matching = json!({"E":"match","User":"alice"});
++    let different = json!({"E":"other","User":"alice"});
++    let mut source = engine()?;
++    let detections = source.evaluate(&JsonEvent::borrow(&matching));
++    assert!(!detections.is_empty());
++    source.process_with_detections(&JsonEvent::borrow(&different), detections, 100);
++    let snapshot = source.export_state();
++    assert!(!snapshot.windows.is_empty());
++    let mut target = engine()?;
++    assert!(
++        matches!(
++            target.try_import_state(snapshot),
++            Err(rsigma_eval::SnapshotImportError::UnboundDetectionProducer)
++        ),
++        "unproven external detections were restored as internally evaluated state"
++    );
++    Ok(())
++}
++
++use rsigma_eval::{DetectionProducerIdentity, SnapshotImportError};
++fn identity(revision: &str, configuration: u8) -> DetectionProducerIdentity {
++    DetectionProducerIdentity {
++        contract: "test/external-detection".into(),
++        revision: revision.into(),
++        configuration: vec![configuration],
++    }
++}
++fn declared() -> Result<CorrelationEngine, Error> {
++    let mut e = engine()?;
++    e.bind_detection_producer_snapshot(identity("1", 0));
++    Ok(e)
++}
++fn count(result: &rsigma_eval::ProcessResult) -> Vec<f64> {
++    result
++        .iter()
++        .filter_map(|r| r.as_correlation().map(|c| c.aggregated_value))
++        .collect()
++}
++
++#[test]
++fn same_contract_replays_mixed_internal_and_external_paths() -> Result<(), Error> {
++    let value = json!({"E":"match","User":"alice","timestamp":100});
++    let event = JsonEvent::borrow(&value);
++    let mut source = declared()?;
++    source.process_event_at(&event, 100);
++    let detections = source.evaluate(&event);
++    assert_eq!(
++        count(&source.process_with_detections(&event, detections, 101)),
++        [2.0]
++    );
++    let saved = serde_json::from_slice(&serde_json::to_vec(&source.export_state())?)?;
++    let mut target = declared()?;
++    target.try_import_state(saved)?;
++    let detections = target.evaluate(&event);
++    assert_eq!(
++        count(&target.correlate_detections(&event, detections)),
++        [3.0]
++    );
++    let mut replay = declared()?;
++    replay.try_import_state(target.export_state())?;
++    assert_eq!(count(&replay.process_event(&event)), [4.0]);
++    let batch = replay.process_batch(&[&event]);
++    assert_eq!(batch.len(), 1);
++    assert_eq!(count(&batch[0]), [5.0]);
++    let mut final_replay = declared()?;
++    final_replay.try_import_state(replay.export_state())?;
++    Ok(())
++}
++
++#[test]
++fn producer_changes_are_typed_and_import_is_atomic() -> Result<(), Error> {
++    let value = json!({"E":"match","User":"alice","timestamp":100});
++    let event = JsonEvent::borrow(&value);
++    let mut source = declared()?;
++    let detections = source.evaluate(&event);
++    source.correlate_detections(&event, detections);
++    for policy in [None, Some(identity("2", 0)), Some(identity("1", 1))] {
++        let mut target = engine()?;
++        if let Some(policy) = policy {
++            target.bind_detection_producer_snapshot(policy);
++        }
++        target.process_event_at(&event, 90);
++        let before = serde_json::to_value(target.export_state())?;
++        assert!(matches!(
++            target.try_import_state(source.export_state()),
++            Err(SnapshotImportError::DetectionProducerChanged)
++        ));
++        assert_eq!(before, serde_json::to_value(target.export_state())?);
++    }
++    Ok(())
++}
++
++#[test]
++fn late_binding_and_change_then_return_cannot_relabel_history() -> Result<(), Error> {
++    let value = json!({"E":"match","User":"alice","timestamp":100});
++    let event = JsonEvent::borrow(&value);
++    let mut unbound = engine()?;
++    let detections = unbound.evaluate(&event);
++    unbound.correlate_detections(&event, detections);
++    unbound.bind_detection_producer_snapshot(identity("1", 0));
++    let mut target = declared()?;
++    assert!(matches!(
++        target.try_import_state(unbound.export_state()),
++        Err(SnapshotImportError::UnboundDetectionProducer)
++    ));
++    let mut source = declared()?;
++    source.process_event_at(&event, 100);
++    // An identical declaration does not change the contract.
++    source.bind_detection_producer_snapshot(identity("1", 0));
++    target.try_import_state(source.export_state())?;
++    source.bind_detection_producer_snapshot(identity("2", 0));
++    source.bind_detection_producer_snapshot(identity("1", 0));
++    assert!(matches!(
++        target.try_import_state(source.export_state()),
++        Err(SnapshotImportError::DetectionProducerChangedDuringProcessing)
++    ));
++    // A validated replacement discards the old observation history too.
++    source.try_import_state(target.export_state())?;
++    target.try_import_state(source.export_state())?;
++    unbound.try_import_state(target.export_state())?;
++    target.try_import_state(unbound.export_state())?;
++    Ok(())
++}
++
++#[test]
++fn skipped_external_results_do_not_contaminate_retained_internal_state() -> Result<(), Error> {
++    let config = CorrelationConfig {
++        timestamp_fallback: rsigma_eval::TimestampFallback::Skip,
++        ..CorrelationConfig::default()
++    };
++    let build = || -> Result<CorrelationEngine, Error> {
++        let mut e = CorrelationEngine::new(config.clone());
++        e.add_collection(&rsigma_parser::parse_sigma_yaml(RULES)?)?;
++        e.bind_source_snapshot(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "events".into(),
++            generation: "1".into(),
++        });
++        e.bind_event_snapshot(EventSnapshotPolicy::new([EventIdentity::JsonV1]));
++        Ok(e)
++    };
++    let value = json!({"E":"match","User":"alice"});
++    let event = JsonEvent::borrow(&value);
++    let mut source = build()?;
++    source.process_event_at(&event, 100);
++    let detections = source.evaluate(&event);
++    assert!(count(&source.correlate_detections(&event, detections)).is_empty());
++    let mut target = build()?;
++    target.try_import_state(source.export_state())?;
++    assert_eq!(count(&target.process_event_at(&event, 101)), [2.0]);
++    Ok(())
++}
++
++#[test]
++fn producer_metadata_cannot_be_omitted_on_the_wire() -> Result<(), Error> {
++    let value = json!({"E":"match","User":"alice"});
++    let mut source = declared()?;
++    source.process_event_at(&JsonEvent::borrow(&value), 100);
++    let mut serialized = serde_json::to_value(source.export_state())?;
++    assert!(serialized["definitions"]["producer"].is_object());
++    if let Some(definitions) = serialized["definitions"].as_object_mut() {
++        definitions.remove("producer");
++    }
++    assert!(serde_json::from_value::<rsigma_eval::CorrelationSnapshot>(serialized).is_err());
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/snapshot_routing.rs b/crates/rsigma-eval/tests/snapshot_routing.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e014d53b0589cfddd2969dca1fa64fb979873f3b
+--- /dev/null
++++ b/crates/rsigma-eval/tests/snapshot_routing.rs
+@@ -0,0 +1,594 @@
++//! Restored routed windows depend on the actual detection engines and routing.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{
++    CorrelationConfig, CorrelationEngine, CorrelationSnapshot, JsonEvent, MatchDetailLevel,
++    Pipeline, RoutingPlan, SchemaClassifier, SchemaRouter, SnapshotImportError,
++    pipeline::parse_pipeline,
++    schema::{
++        CompareOp, OnUnknown, RoutingConfig, SchemaBinding, SchemaLogsource, SchemaPredicate,
++        SchemaSignature,
++    },
++};
++use serde_json::{Value, json};
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Import(#[from] rsigma_eval::SnapshotImportError),
++    #[error(transparent)]
++    Regex(#[from] regex::Error),
++    #[error(transparent)]
++    Schema(#[from] rsigma_eval::SchemaError),
++    #[error("fixture has no correlation snapshot")]
++    MissingSnapshot,
++}
++
++const DETECTION: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n";
++const CORRELATION: &str = "title: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 1}}\n";
++
++fn rules() -> String {
++    format!("{DETECTION}---\n{CORRELATION}")
++}
++
++fn router(
++    rules: &str,
++    pipelines: Vec<Pipeline>,
++    classifier: SchemaClassifier,
++    config: RoutingConfig,
++) -> Result<SchemaRouter, Error> {
++    let collection = rsigma_parser::parse_sigma_yaml(rules)?;
++    assert!(collection.diagnostics.is_empty());
++    let mut router = SchemaRouter::build(
++        &collection,
++        classifier,
++        RoutingPlan::from_config(&config),
++        vec![pipelines],
++        CorrelationConfig::default(),
++        false,
++        MatchDetailLevel::Off,
++        None,
++        false,
++    )?;
++    router.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    router.bind_event_snapshot(rsigma_eval::EventSnapshotPolicy::new([
++        rsigma_eval::EventIdentity::JsonV1,
++    ]));
++    Ok(router)
++}
++
++fn plain(pipelines: Vec<Pipeline>) -> Result<SchemaRouter, Error> {
++    router(
++        &rules(),
++        pipelines,
++        SchemaClassifier::new(vec![]),
++        RoutingConfig::default(),
++    )
++}
++
++fn feed(router: &mut SchemaRouter, value: &str) -> Vec<f64> {
++    let event = json!({"E":value, "User":"alice", "Account":"alice", "Principal":"alice"});
++    router
++        .route(&JsonEvent::borrow(&event))
++        .results
++        .iter()
++        .filter_map(|hit| hit.as_correlation().map(|c| c.aggregated_value))
++        .collect()
++}
++
++fn saved(router: &SchemaRouter) -> Result<CorrelationSnapshot, Error> {
++    let snapshot = router.export_state().ok_or(Error::MissingSnapshot)?;
++    Ok(serde_json::from_slice(&serde_json::to_vec(&snapshot)?)?)
++}
++
++fn reject_unchanged(target: &mut SchemaRouter, snapshot: CorrelationSnapshot) -> Result<(), Error> {
++    let before: Value = serde_json::to_value(saved(target)?)?;
++    let result = target.try_import_state(snapshot);
++    assert!(
++        matches!(
++            result,
++            Err(SnapshotImportError::RoutingChanged
++                | SnapshotImportError::RoutedDefinitionChanged { .. })
++        ),
++        "expected a typed routing refusal: {result:?}"
++    );
++    assert_eq!(serde_json::to_value(saved(target)?)?, before);
++    Ok(())
++}
++
++#[test]
++fn changed_effective_detection_is_rejected_with_unchanged_logical_rules() -> Result<(), Error> {
++    let mut source = plain(vec![])?;
++    assert_eq!(feed(&mut source, "match"), [1.0]);
++    let pipeline = parse_pipeline(
++        "name: change\ntransformations:\n  - type: replace_string\n    regex: match\n    replacement: other\n",
++    )?;
++    let mut target = plain(vec![pipeline])?;
++    assert_eq!(feed(&mut target, "other"), [1.0]);
++    reject_unchanged(&mut target, saved(&source)?)?;
++    assert_eq!(feed(&mut target, "other"), [2.0]);
++    Ok(())
++}
++
++#[test]
++fn changed_correlation_field_mapping_is_rejected() -> Result<(), Error> {
++    let pipeline = |field| {
++        parse_pipeline(&format!(
++            "name: map\ntransformations:\n  - type: field_name_mapping\n    mapping: {{User: {field}}}\n"
++        ))
++    };
++    let mut source = plain(vec![pipeline("Account")?])?;
++    let mut target = plain(vec![pipeline("Principal")?])?;
++    assert_eq!(feed(&mut source, "match"), [1.0]);
++    assert_eq!(feed(&mut target, "match"), [1.0]);
++    reject_unchanged(&mut target, saved(&source)?)
++}
++
++#[test]
++fn changed_classifier_and_route_policy_are_rejected() -> Result<(), Error> {
++    let mut source = plain(vec![])?;
++    assert_eq!(feed(&mut source, "match"), [1.0]);
++    let classifier = SchemaClassifier::new(vec![SchemaSignature {
++        name: "custom".into(),
++        specificity: 1,
++        predicates: vec![SchemaPredicate::FieldPresent("E".into())],
++    }]);
++    let mut target = router(&rules(), vec![], classifier, RoutingConfig::default())?;
++    reject_unchanged(&mut target, saved(&source)?)?;
++    for config in [
++        RoutingConfig {
++            on_unknown: OnUnknown::Drop,
++            ..RoutingConfig::default()
++        },
++        RoutingConfig {
++            aliases: [("custom".into(), "ecs".into())].into(),
++            ..RoutingConfig::default()
++        },
++    ] {
++        let mut target = router(&rules(), vec![], SchemaClassifier::new(vec![]), config)?;
++        reject_unchanged(&mut target, saved(&source)?)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn direct_and_routed_contexts_cannot_be_interchanged() -> Result<(), Error> {
++    let mut source = plain(vec![])?;
++    assert_eq!(feed(&mut source, "match"), [1.0]);
++    let mut direct = json_engine(CorrelationConfig::default());
++    direct.add_collection(&rsigma_parser::parse_sigma_yaml(&rules())?)?;
++    let event = json!({"E":"match", "User":"alice"});
++    direct.process_event(&JsonEvent::borrow(&event));
++    assert!(direct.try_import_state(saved(&source)?).is_err());
++    reject_unchanged(&mut source, direct.export_state())
++}
++
++#[test]
++fn unrelated_rule_additions_and_declaration_order_preserve_routed_state() -> Result<(), Error> {
++    let mut source = plain(vec![])?;
++    assert_eq!(feed(&mut source, "match"), [1.0]);
++    let unrelated = "title: independent\nname: independent\nlogsource: {category: test}\ndetection: {s: {Other: match}, condition: s}\n";
++    let changed = format!("{CORRELATION}---\n{unrelated}---\n{DETECTION}");
++    let mut target = router(
++        &changed,
++        vec![parse_pipeline(
++            "name: equivalent\ntransformations:\n  - type: replace_string\n    regex: match\n    replacement: match\n",
++        )?],
++        SchemaClassifier::new(vec![]),
++        RoutingConfig::default(),
++    )?;
++    target.try_import_state(saved(&source)?)?;
++    assert_eq!(feed(&mut target, "match"), [2.0]);
++    Ok(())
++}
++
++#[test]
++fn classifier_predicates_survive_json_and_changes_are_detected() -> Result<(), Error> {
++    use SchemaPredicate as P;
++    let cases = vec![
++        (P::FieldPresent("E".into()), P::FieldPresent("Other".into())),
++        (P::FieldAbsent("E".into()), P::FieldAbsent("Other".into())),
++        (P::AnyOf(vec!["E".into()]), P::AnyOf(vec!["Other".into()])),
++        (
++            P::Equals {
++                field: "E".into(),
++                value: "match".into(),
++            },
++            P::Equals {
++                field: "E".into(),
++                value: "other".into(),
++            },
++        ),
++        (
++            P::ConfiguredMatches {
++                field: "E".into(),
++                regex: rsigma_eval::schema::SchemaRegex::new(&format!("{}a", "x".repeat(300)))?,
++            },
++            P::ConfiguredMatches {
++                field: "E".into(),
++                regex: rsigma_eval::schema::SchemaRegex::new(&format!("{}b", "x".repeat(300)))?,
++            },
++        ),
++        (
++            P::Compare {
++                field: "N".into(),
++                op: CompareOp::Gt,
++                value: f64::from_bits(0x7ff8_0000_0000_0001),
++            },
++            P::Compare {
++                field: "N".into(),
++                op: CompareOp::Gt,
++                value: f64::from_bits(0x7ff8_0000_0000_0002),
++            },
++        ),
++        (
++            P::Compare {
++                field: "N".into(),
++                op: CompareOp::Lt,
++                value: 1.0,
++            },
++            P::Compare {
++                field: "N".into(),
++                op: CompareOp::Lte,
++                value: 1.0,
++            },
++        ),
++        (
++            P::In {
++                field: "E".into(),
++                values: vec!["match".into()],
++            },
++            P::In {
++                field: "E".into(),
++                values: vec!["other".into()],
++            },
++        ),
++        (
++            P::FieldEqualsField {
++                left: "User".into(),
++                right: "Account".into(),
++            },
++            P::FieldEqualsField {
++                left: "User".into(),
++                right: "Principal".into(),
++            },
++        ),
++        (
++            P::Not(Box::new(P::FieldPresent("E".into()))),
++            P::Not(Box::new(P::FieldPresent("Other".into()))),
++        ),
++        (
++            P::Any(vec![P::FieldPresent("E".into()), P::HasAnyField]),
++            P::Any(vec![P::FieldPresent("Other".into()), P::HasAnyField]),
++        ),
++        (
++            P::All(vec![P::FieldPresent("E".into()), P::HasAnyField]),
++            P::All(vec![P::FieldPresent("Other".into()), P::HasAnyField]),
++        ),
++    ];
++    let make = |predicate| {
++        router(
++            &rules(),
++            vec![],
++            SchemaClassifier::new(vec![SchemaSignature {
++                name: "custom".into(),
++                specificity: 10,
++                predicates: vec![predicate],
++            }]),
++            RoutingConfig::default(),
++        )
++    };
++    for (original, changed) in cases {
++        let mut source = make(original.clone())?;
++        assert_eq!(feed(&mut source, "match"), [1.0]);
++        let snapshot = saved(&source)?;
++        let mut identical = make(original)?;
++        identical.try_import_state(snapshot.clone())?;
++        assert_eq!(feed(&mut identical, "match"), [2.0]);
++        reject_unchanged(&mut make(changed)?, snapshot)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn active_nondefault_engine_and_implied_logsource_are_bound() -> Result<(), Error> {
++    let make = |replacement: &str, product: &str| -> Result<SchemaRouter, Error> {
++        let classifier = SchemaClassifier::new(vec![SchemaSignature {
++            name: "custom".into(),
++            specificity: 10,
++            predicates: vec![SchemaPredicate::HasAnyField],
++        }]);
++        let config = RoutingConfig {
++            bindings: vec![SchemaBinding {
++                schema: "custom".into(),
++                pipelines: vec!["special".into()],
++                logsource: Some(SchemaLogsource {
++                    product: Some(product.into()),
++                    ..Default::default()
++                }),
++            }],
++            ..Default::default()
++        };
++        let mut router = SchemaRouter::build(
++            &rsigma_parser::parse_sigma_yaml(&rules())?,
++            classifier,
++            RoutingPlan::from_config(&config),
++            vec![
++                vec![],
++                vec![parse_pipeline(&format!(
++                    "name: special\ntransformations:\n  - type: replace_string\n    regex: match\n    replacement: {replacement}\n"
++                ))?],
++            ],
++            CorrelationConfig::default(),
++            false,
++            MatchDetailLevel::Off,
++            Some(rsigma_eval::LogSourceExtractor::new()),
++            true,
++        )?;
++        router.bind_source_snapshot(rsigma_eval::SourceIdentity {
++            namespace: "test".into(),
++            stream: "events".into(),
++            generation: "1".into(),
++        });
++        router.bind_event_snapshot(rsigma_eval::EventSnapshotPolicy::new([
++            rsigma_eval::EventIdentity::JsonV1,
++        ]));
++        Ok(router)
++    };
++    let mut source = make("old", "windows")?;
++    assert_eq!(feed(&mut source, "old"), [1.0]);
++    let snapshot = saved(&source)?;
++    let mut same = make("old", "windows")?;
++    same.try_import_state(snapshot.clone())?;
++    assert_eq!(feed(&mut same, "old"), [2.0]);
++    let mut changed = make("new", "windows")?;
++    assert_eq!(feed(&mut changed, "new"), [1.0]);
++    assert!(matches!(
++        changed.try_import_state(snapshot.clone()),
++        Err(SnapshotImportError::RoutedDefinitionChanged {
++            pipeline_set: 1,
++            ..
++        })
++    ));
++    reject_unchanged(&mut make("old", "linux")?, snapshot)?;
++    Ok(())
++}
++
++#[test]
++fn opaque_regex_builder_options_cannot_be_restored_as_pattern_only() -> Result<(), Error> {
++    let make = |insensitive| -> Result<SchemaRouter, Error> {
++        router(
++            &rules(),
++            vec![],
++            SchemaClassifier::new(vec![SchemaSignature {
++                name: "custom".into(),
++                specificity: 1,
++                predicates: vec![SchemaPredicate::Matches {
++                    field: "E".into(),
++                    regex: regex::RegexBuilder::new("match")
++                        .case_insensitive(insensitive)
++                        .build()?,
++                }],
++            }]),
++            RoutingConfig::default(),
++        )
++    };
++    let mut source = make(false)?;
++    assert_eq!(feed(&mut source, "match"), [1.0]);
++    assert!(
++        matches!(
++            make(true)?.try_import_state(saved(&source)?),
++            Err(SnapshotImportError::UnboundClassifierRegex { .. })
++        ),
++        "regex builder flags were erased"
++    );
++    Ok(())
++}
++
++#[test]
++fn configured_regex_options_are_executed_and_bound_to_restored_state() -> Result<(), Error> {
++    use rsigma_eval::schema::{SchemaRegex, SchemaRegexOptions as Options};
++    let cases = [
++        (
++            "match",
++            "MATCH",
++            Options {
++                case_insensitive: true,
++                ..Default::default()
++            },
++            false,
++            true,
++        ),
++        (
++            "^match$",
++            "x\nmatch\nx",
++            Options {
++                multi_line: true,
++                ..Default::default()
++            },
++            false,
++            true,
++        ),
++        (
++            "a.b",
++            "a\nb",
++            Options {
++                dot_matches_new_line: true,
++                ..Default::default()
++            },
++            false,
++            true,
++        ),
++        (
++            "(?m)^match$",
++            "match\r\n",
++            Options {
++                crlf: true,
++                ..Default::default()
++            },
++            false,
++            true,
++        ),
++        (
++            "(?m)^match$",
++            "x\0match\0x",
++            Options {
++                line_terminator: 0,
++                ..Default::default()
++            },
++            false,
++            true,
++        ),
++        (
++            "a+",
++            "aaa",
++            Options {
++                swap_greed: true,
++                ..Default::default()
++            },
++            true,
++            true,
++        ),
++        (
++            "m a t c h",
++            "match",
++            Options {
++                ignore_whitespace: true,
++                ..Default::default()
++            },
++            false,
++            true,
++        ),
++        (
++            r"\w",
++            "é",
++            Options {
++                unicode: false,
++                ..Default::default()
++            },
++            true,
++            false,
++        ),
++        (
++            "match",
++            "match",
++            Options {
++                octal: true,
++                ..Default::default()
++            },
++            true,
++            true,
++        ),
++    ];
++    for (pattern, input, options, default_match, configured_match) in cases {
++        assert_eq!(SchemaRegex::new(pattern)?.is_match(input), default_match);
++        assert_eq!(
++            SchemaRegex::with_options(pattern, options.clone())?.is_match(input),
++            configured_match
++        );
++        let make = |options| -> Result<SchemaRouter, Error> {
++            router(
++                &rules(),
++                vec![],
++                SchemaClassifier::new(vec![SchemaSignature {
++                    name: "custom".into(),
++                    specificity: 1,
++                    predicates: vec![SchemaPredicate::ConfiguredMatches {
++                        field: "E".into(),
++                        regex: SchemaRegex::with_options(pattern, options)?,
++                    }],
++                }]),
++                RoutingConfig::default(),
++            )
++        };
++        let mut source = make(options.clone())?;
++        assert_eq!(feed(&mut source, "match"), [1.0]);
++        let snapshot = saved(&source)?;
++        let mut same = make(options)?;
++        same.try_import_state(snapshot.clone())?;
++        assert_eq!(feed(&mut same, "match"), [2.0]);
++        reject_unchanged(&mut make(Options::default())?, snapshot)?;
++    }
++    assert!(SchemaRegex::new(r"\141").is_err());
++    assert!(
++        SchemaRegex::with_options(
++            r"\141",
++            Options {
++                octal: true,
++                ..Default::default()
++            }
++        )?
++        .is_match("a")
++    );
++    Ok(())
++}
++
++#[test]
++fn builtin_classifier_regexes_remain_restorable() -> Result<(), Error> {
++    let mut source = router(
++        &rules(),
++        vec![],
++        SchemaClassifier::builtin(),
++        RoutingConfig::default(),
++    )?;
++    assert_eq!(feed(&mut source, "match"), [1.0]);
++    let mut target = router(
++        &rules(),
++        vec![],
++        SchemaClassifier::builtin(),
++        RoutingConfig::default(),
++    )?;
++    target.try_import_state(saved(&source)?)?;
++    assert_eq!(feed(&mut target, "match"), [2.0]);
++    Ok(())
++}
++
++#[test]
++fn yaml_regex_policy_is_restorable_and_compile_errors_keep_their_source() -> Result<(), Error> {
++    let yaml =
++        "schemas:\n  - name: custom\n    match:\n      - matches: {field: E, value: '(?i)match'}\n";
++    let make = || -> Result<SchemaRouter, Error> {
++        router(
++            &rules(),
++            vec![],
++            SchemaClassifier::with_user_signatures(rsigma_eval::parse_schema_signatures(yaml)?),
++            RoutingConfig::default(),
++        )
++    };
++    let mut source = make()?;
++    assert_eq!(feed(&mut source, "match"), [1.0]);
++    let mut target = make()?;
++    target.try_import_state(saved(&source)?)?;
++    assert_eq!(feed(&mut target, "match"), [2.0]);
++    let result = rsigma_eval::parse_schema_signatures(&yaml.replace("(?i)match", "["));
++    match result {
++        Err(error @ rsigma_eval::SchemaError::InvalidRegex { .. }) => {
++            assert!(std::error::Error::source(&error).is_some());
++        }
++        other => panic!("expected a typed regex compilation error: {other:?}"),
++    }
++    Ok(())
++}
++
++// These fixtures process JSON unless a test explicitly declares another adapter.
++fn json_engine(config: CorrelationConfig) -> CorrelationEngine {
++    let mut engine = CorrelationEngine::new(config);
++    engine.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    engine.bind_event_snapshot(rsigma_eval::EventSnapshotPolicy::new([
++        rsigma_eval::EventIdentity::JsonV1,
++    ]));
++    engine
++}
+diff --git a/crates/rsigma-eval/tests/snapshot_sources.rs b/crates/rsigma-eval/tests/snapshot_sources.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ebcec8b0c14b4a3bc1b116bba47575b606c72a95
+--- /dev/null
++++ b/crates/rsigma-eval/tests/snapshot_sources.rs
+@@ -0,0 +1,144 @@
++//! Equivalent rule sets and accessors do not identify an event stream.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{
++    CorrelationConfig, CorrelationEngine, EventIdentity, EventSnapshotPolicy, JsonEvent,
++};
++use serde_json::json;
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Import(#[from] rsigma_eval::SnapshotImportError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++}
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 1}}\n";
++fn engine() -> Result<CorrelationEngine, Error> {
++    let mut e = CorrelationEngine::new(CorrelationConfig::default());
++    e.add_collection(&rsigma_parser::parse_sigma_yaml(RULES)?)?;
++    e.bind_event_snapshot(EventSnapshotPolicy::new([EventIdentity::JsonV1]));
++    Ok(e)
++}
++#[test]
++fn an_undeclared_stream_cannot_restore_another_window() -> Result<(), Error> {
++    let value = json!({"E":"match","User":"alice"});
++    let mut first = engine()?;
++    first.process_event_at(&JsonEvent::borrow(&value), 100);
++    let snapshot = first.export_state();
++    assert!(!snapshot.windows.is_empty());
++    let mut another = engine()?;
++    assert!(
++        matches!(
++            another.try_import_state(snapshot),
++            Err(rsigma_eval::SnapshotImportError::UnboundSource)
++        ),
++        "same rules/accessors incorrectly proved source identity"
++    );
++    Ok(())
++}
++
++use rsigma_eval::{SnapshotImportError, SourceIdentity};
++fn source(namespace: &str, stream: &str, generation: &str) -> SourceIdentity {
++    SourceIdentity {
++        namespace: namespace.into(),
++        stream: stream.into(),
++        generation: generation.into(),
++    }
++}
++fn bound() -> Result<CorrelationEngine, Error> {
++    let mut e = engine()?;
++    e.bind_source_snapshot(source("tenant-a", "events", "1"));
++    Ok(e)
++}
++fn value() -> serde_json::Value {
++    json!({"E":"match","User":"alice","timestamp":100})
++}
++
++#[test]
++fn changed_namespace_stream_or_generation_is_rejected_atomically() -> Result<(), Error> {
++    let value = value();
++    let event = JsonEvent::borrow(&value);
++    let mut original = bound()?;
++    original.process_event_at(&event, 100);
++    for identity in [
++        source("tenant-b", "events", "1"),
++        source("tenant-a", "other", "1"),
++        source("tenant-a", "events", "2"),
++    ] {
++        let mut target = engine()?;
++        target.bind_source_snapshot(identity);
++        target.process_event_at(&event, 90);
++        let before = serde_json::to_value(target.export_state())?;
++        assert!(matches!(
++            target.try_import_state(original.export_state()),
++            Err(SnapshotImportError::SourceChanged)
++        ));
++        assert_eq!(serde_json::to_value(target.export_state())?, before);
++    }
++    Ok(())
++}
++
++#[test]
++fn same_source_roundtrip_preserves_original_contributions() -> Result<(), Error> {
++    let value = value();
++    let event = JsonEvent::borrow(&value);
++    let mut original = bound()?;
++    original.process_event_at(&event, 100);
++    let saved = serde_json::from_slice(&serde_json::to_vec(&original.export_state())?)?;
++    let mut target = bound()?;
++    target.try_import_state(saved)?;
++    let counts: Vec<_> = target
++        .process_event_at(&event, 101)
++        .iter()
++        .filter_map(|h| h.as_correlation().map(|c| c.aggregated_value))
++        .collect();
++    assert_eq!(counts, [2.0]);
++    Ok(())
++}
++
++#[test]
++fn late_and_changed_bindings_require_replay_or_compatible_replacement() -> Result<(), Error> {
++    let value = value();
++    let event = JsonEvent::borrow(&value);
++    let mut late = engine()?;
++    late.process_event_at(&event, 100);
++    late.bind_source_snapshot(source("tenant-a", "events", "1"));
++    let mut target = bound()?;
++    assert!(matches!(
++        target.try_import_state(late.export_state()),
++        Err(SnapshotImportError::SourceChangedDuringProcessing)
++    ));
++    let mut original = bound()?;
++    original.process_event_at(&event, 100);
++    original.bind_source_snapshot(source("tenant-a", "events", "1"));
++    target.try_import_state(original.export_state())?;
++    original.bind_source_snapshot(source("tenant-b", "events", "1"));
++    original.bind_source_snapshot(source("tenant-a", "events", "1"));
++    assert!(matches!(
++        target.try_import_state(original.export_state()),
++        Err(SnapshotImportError::SourceChangedDuringProcessing)
++    ));
++    original.try_import_state(target.export_state())?;
++    target.try_import_state(original.export_state())?;
++    late.try_import_state(target.export_state())?;
++    target.try_import_state(late.export_state())?;
++    Ok(())
++}
++
++#[test]
++fn source_metadata_is_required_on_the_wire() -> Result<(), Error> {
++    let value = value();
++    let mut original = bound()?;
++    original.process_event_at(&JsonEvent::borrow(&value), 100);
++    let mut wire = serde_json::to_value(original.export_state())?;
++    assert!(wire["definitions"]["source"].is_object());
++    if let Some(definitions) = wire["definitions"].as_object_mut() {
++        definitions.remove("source");
++    }
++    assert!(serde_json::from_value::<rsigma_eval::CorrelationSnapshot>(wire).is_err());
++    Ok(())
++}
+diff --git a/crates/rsigma-eval/tests/snapshot_validation.rs b/crates/rsigma-eval/tests/snapshot_validation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4547543a2463a8d2f707bb502db410d6f0dd5573
+--- /dev/null
++++ b/crates/rsigma-eval/tests/snapshot_validation.rs
+@@ -0,0 +1,499 @@
++//! Invalid restored state must never replace a live correlation window.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{
++    CorrelationConfig, CorrelationEngine, CorrelationEventMode, CorrelationSnapshot, JsonEvent,
++};
++use serde_json::{Value, json};
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error("missing fixture path {0}")]
++    Path(&'static str),
++    #[error(transparent)]
++    Snapshot(#[from] rsigma_eval::SnapshotImportError),
++}
++
++const COUNT: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 10s, condition: {gte: 1}}\n";
++
++fn engine(yaml: &str, mode: CorrelationEventMode) -> Result<CorrelationEngine, Error> {
++    let mut engine = json_engine(CorrelationConfig {
++        correlation_event_mode: mode,
++        ..CorrelationConfig::default()
++    });
++    engine.add_collection(&rsigma_parser::parse_sigma_yaml(yaml)?)?;
++    Ok(engine)
++}
++
++fn feed(engine: &mut CorrelationEngine, user: &str, value: i64, time: i64) -> Vec<f64> {
++    engine
++        .process_event_at(
++            &JsonEvent::borrow(&json!({"E":"match","User":user,"Value":value})),
++            time,
++        )
++        .iter()
++        .filter_map(|hit| hit.as_correlation().map(|c| c.aggregated_value))
++        .collect()
++}
++
++fn snapshot(mode: CorrelationEventMode) -> Result<Value, Error> {
++    let mut engine = engine(COUNT, mode)?;
++    feed(&mut engine, "alice", 2, 100);
++    feed(&mut engine, "alice", 3, 101);
++    Ok(serde_json::to_value(engine.export_state())?)
++}
++
++fn at<'a>(value: &'a mut Value, path: &'static str) -> Result<&'a mut Value, Error> {
++    value.pointer_mut(path).ok_or(Error::Path(path))
++}
++
++fn reject_unchanged(mut engine: CorrelationEngine, snapshot: Value) -> Result<(), Error> {
++    feed(&mut engine, "bob", 5, 200);
++    let before = serde_json::to_value(engine.export_state())?;
++    let snapshot: CorrelationSnapshot = serde_json::from_value(snapshot)?;
++    assert!(engine.try_import_state(snapshot.clone()).is_err());
++    assert_eq!(serde_json::to_value(engine.export_state())?, before);
++    assert!(
++        !engine.import_state(snapshot),
++        "malformed snapshot was accepted"
++    );
++    assert_eq!(serde_json::to_value(engine.export_state())?, before);
++    assert_eq!(feed(&mut engine, "bob", 7, 201), [2.0]);
++    Ok(())
++}
++
++#[test]
++fn incompatible_window_kind_cannot_erase_live_state() -> Result<(), Error> {
++    let mut value = snapshot(CorrelationEventMode::None)?;
++    *at(&mut value, "/windows/root/0/1")? = json!({"ValueCount":{"entries":[[100,"a"],[101,"b"]]}});
++    reject_unchanged(engine(COUNT, CorrelationEventMode::None)?, value)
++}
++
++#[test]
++fn duplicate_groups_in_every_restored_map_are_rejected() -> Result<(), Error> {
++    for (path, mode) in [
++        ("/windows/root", CorrelationEventMode::None),
++        ("/contributions/root", CorrelationEventMode::None),
++        ("/last_alert/root", CorrelationEventMode::None),
++        ("/event_buffers/root", CorrelationEventMode::Full),
++        ("/event_ref_buffers/root", CorrelationEventMode::Refs),
++    ] {
++        let mut value = snapshot(mode)?;
++        let groups = at(&mut value, path)?
++            .as_array_mut()
++            .ok_or(Error::Path(path))?;
++        let duplicate = groups.first().ok_or(Error::Path(path))?.clone();
++        groups.push(duplicate);
++        reject_unchanged(engine(COUNT, mode)?, value)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn invalid_group_shape_is_rejected() -> Result<(), Error> {
++    for group in [json!([]), json!([null]), json!(["alice", "extra"])] {
++        let mut value = snapshot(CorrelationEventMode::None)?;
++        *at(&mut value, "/windows/root/0/0")? = group;
++        reject_unchanged(engine(COUNT, CorrelationEventMode::None)?, value)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn window_and_computational_contributions_must_agree() -> Result<(), Error> {
++    for edit in 0..4 {
++        let mut value = snapshot(CorrelationEventMode::None)?;
++        match edit {
++            0 => *at(&mut value, "/contributions")? = json!({}),
++            1 => *at(&mut value, "/windows")? = json!({}),
++            2 => *at(&mut value, "/contributions/root/0/1/inputs/0/timestamp")? = json!(99),
++            _ => {
++                *at(&mut value, "/contributions/root/0/1/inputs/0/reference")? = json!("unrelated")
++            }
++        }
++        reject_unchanged(engine(COUNT, CorrelationEventMode::None)?, value)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn original_identities_must_be_canonical_allocated_and_consistent() -> Result<(), Error> {
++    for (path, replacement) in [
++        ("/event_sequence", json!([2, 0])),
++        ("/event_sequence", json!([1])),
++        (
++            "/contributions/root/0/1/inputs/0/events/0/identity",
++            json!([]),
++        ),
++        (
++            "/contributions/root/0/1/inputs/0/events/0/identity",
++            json!([1, 0]),
++        ),
++        (
++            "/contributions/root/0/1/inputs/1/events/0/identity",
++            json!([1]),
++        ),
++    ] {
++        let mut value = snapshot(CorrelationEventMode::None)?;
++        *at(&mut value, path)? = replacement;
++        reject_unchanged(engine(COUNT, CorrelationEventMode::None)?, value)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn temporal_state_rejects_an_undeclared_rule_reference() -> Result<(), Error> {
++    let yaml = COUNT.replace("type: event_count", "type: temporal");
++    let mut original = engine(&yaml, CorrelationEventMode::None)?;
++    feed(&mut original, "alice", 2, 100);
++    let mut value = serde_json::to_value(original.export_state())?;
++    *at(&mut value, "/windows/root/0/1/Temporal/rule_hits")? = json!({"unknown":[100]});
++    let mut restored = engine(&yaml, CorrelationEventMode::None)?;
++    assert!(!restored.import_state(serde_json::from_value(value)?));
++    assert_eq!(restored.state_count(), 0);
++    Ok(())
++}
++
++#[test]
++fn valid_arrival_order_and_large_original_sequences_survive() -> Result<(), Error> {
++    let mut original = engine(COUNT, CorrelationEventMode::None)?;
++    feed(&mut original, "alice", 2, 100);
++    feed(&mut original, "alice", 3, 99);
++    let mut value = serde_json::to_value(original.export_state())?;
++    *at(&mut value, "/event_sequence")? = json!([0, 1]);
++    *at(
++        &mut value,
++        "/contributions/root/0/1/inputs/1/events/0/identity",
++    )? = json!([0, 1]);
++    let mut restored = engine(COUNT, CorrelationEventMode::None)?;
++    assert!(restored.import_state(serde_json::from_value(value)?));
++    assert_eq!(feed(&mut restored, "alice", 5, 101), [3.0]);
++    Ok(())
++}
++
++#[test]
++fn typed_import_retains_the_specific_failure_cause() -> Result<(), Error> {
++    use rsigma_eval::{SnapshotImportError, SnapshotStateError, SnapshotWindowKind};
++    let mut value = snapshot(CorrelationEventMode::None)?;
++    *at(&mut value, "/windows/root/0/1")? = json!({"ValueCount":{"entries":[[100,"a"],[101,"b"]]}});
++    let mut restored = engine(COUNT, CorrelationEventMode::None)?;
++    let failure = restored.try_import_state(serde_json::from_value(value)?);
++    assert!(matches!(
++        failure,
++        Err(SnapshotImportError::State {
++            source: SnapshotStateError::WindowKind {
++                expected: rsigma_parser::CorrelationType::EventCount,
++                actual: SnapshotWindowKind::ValueCount
++            },
++            ..
++        })
++    ));
++    if let Err(error) = failure {
++        assert!(std::error::Error::source(&error).is_some());
++    }
++    Ok(())
++}
++
++#[test]
++fn duplicate_loaded_identities_cannot_merge_restored_groups() -> Result<(), Error> {
++    use rsigma_eval::SnapshotImportError;
++    let mut restored = engine(COUNT, CorrelationEventMode::None)?;
++    let collection = rsigma_parser::parse_sigma_yaml(COUNT)?;
++    let corr = collection
++        .correlations
++        .first()
++        .ok_or(Error::Path("correlations"))?;
++    restored.add_correlation(corr)?;
++    assert!(
++        matches!(restored.try_import_state(serde_json::from_value(snapshot(CorrelationEventMode::None)?)?),
++        Err(SnapshotImportError::DuplicateCorrelation { rule_id }) if rule_id == "root")
++    );
++    Ok(())
++}
++
++#[test]
++fn conflicting_original_payloads_across_correlations_are_rejected() -> Result<(), Error> {
++    use rsigma_eval::{SnapshotImportError, SnapshotStateError};
++    let yaml = format!(
++        "{COUNT}---\ntitle: second\nname: second\ncorrelation: {{type: event_count, rules: [source], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n"
++    );
++    let mut original = engine(&yaml, CorrelationEventMode::None)?;
++    feed(&mut original, "alice", 2, 100);
++    let mut value = serde_json::to_value(original.export_state())?;
++    *at(
++        &mut value,
++        "/contributions/second/0/1/inputs/0/events/0/fields/User",
++    )? = json!({"String":"mallory"});
++    assert!(matches!(
++        original.try_import_state(serde_json::from_value(value)?),
++        Err(SnapshotImportError::State {
++            source: SnapshotStateError::ConflictingOriginal { .. },
++            ..
++        })
++    ));
++    Ok(())
++}
++
++#[test]
++fn damaged_compressed_event_payloads_are_rejected() -> Result<(), Error> {
++    let mut value = snapshot(CorrelationEventMode::Full)?;
++    *at(&mut value, "/event_buffers/root/0/1/entries/0/data")? = json!("YmFk");
++    reject_unchanged(engine(COUNT, CorrelationEventMode::Full)?, value)
++}
++
++#[test]
++fn restored_event_buffers_must_respect_their_capacity() -> Result<(), Error> {
++    for (mode, path) in [
++        (
++            CorrelationEventMode::Full,
++            "/event_buffers/root/0/1/max_events",
++        ),
++        (
++            CorrelationEventMode::Refs,
++            "/event_ref_buffers/root/0/1/max_events",
++        ),
++    ] {
++        let mut value = snapshot(mode)?;
++        *at(&mut value, path)? = json!(0);
++        reject_unchanged(engine(COUNT, mode)?, value)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn suppression_can_outlive_an_expired_computational_window() -> Result<(), Error> {
++    let rules = rsigma_parser::parse_sigma_yaml(COUNT)?;
++    let config = CorrelationConfig {
++        suppress: Some(30),
++        ..CorrelationConfig::default()
++    };
++    let mut original = json_engine(config.clone());
++    original.add_collection(&rules)?;
++    assert_eq!(feed(&mut original, "alice", 2, 100), [1.0]);
++    original.evict_expired(111);
++    assert_eq!(original.state_count(), 0);
++    let mut restored = json_engine(config);
++    restored.add_collection(&rules)?;
++    restored.try_import_state(serde_json::from_slice(&serde_json::to_vec(
++        &original.export_state(),
++    )?)?)?;
++    assert!(feed(&mut restored, "alice", 3, 112).is_empty());
++    assert_eq!(feed(&mut restored, "alice", 5, 131), [1.0]);
++    Ok(())
++}
++
++#[test]
++fn capped_temporal_windows_keep_their_per_reference_provenance() -> Result<(), Error> {
++    let base = COUNT.replace("---\ntitle: root", "---\ntitle: second\nname: second\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root")
++        .replace("type: event_count", "type: temporal")
++        .replace("rules: [source]", "rules: [source,second]");
++    for window in ["sliding", "tumbling", "session"] {
++        let gap = if window == "session" { ", gap: 3s" } else { "" };
++        let rules = rsigma_parser::parse_sigma_yaml(&base.replace(
++            "timespan: 10s",
++            &format!("timespan: 10s, window: {window}{gap}"),
++        ))?;
++        assert_eq!(rules.correlations.len(), 1);
++        let config = CorrelationConfig {
++            max_group_entries: Some(2),
++            ..CorrelationConfig::default()
++        };
++        let mut original = json_engine(config.clone());
++        original.add_collection(&rules)?;
++        for time in 100..104 {
++            feed(&mut original, "alice", 2, time);
++        }
++        let mut restored = json_engine(config);
++        restored.add_collection(&rules)?;
++        restored.try_import_state(serde_json::from_slice(&serde_json::to_vec(
++            &original.export_state(),
++        )?)?)?;
++        assert_eq!(feed(&mut restored, "alice", 3, 104), [2.0, 2.0], "{window}");
++    }
++    Ok(())
++}
++
++#[test]
++fn removing_an_unreferenced_correlation_drops_only_its_state() -> Result<(), Error> {
++    let yaml = format!(
++        "{COUNT}---\ntitle: removed\nname: removed\ncorrelation: {{type: event_count, rules: [source], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n"
++    );
++    let mut original = engine(&yaml, CorrelationEventMode::Full)?;
++    feed(&mut original, "alice", 2, 100);
++    feed(&mut original, "alice", 3, 101);
++    let mut restored = engine(COUNT, CorrelationEventMode::Full)?;
++    restored.try_import_state(serde_json::from_slice(&serde_json::to_vec(
++        &original.export_state(),
++    )?)?)?;
++    assert_eq!(restored.state_count(), 1);
++    assert_eq!(feed(&mut restored, "alice", 5, 102), [3.0]);
++    Ok(())
++}
++
++#[test]
++fn empty_numeric_child_occurrences_survive_import_and_live_migration() -> Result<(), Error> {
++    for kind in ["value_sum", "value_count"] {
++        for window in ["sliding", "tumbling", "session"] {
++            for mode in [
++                CorrelationEventMode::None,
++                CorrelationEventMode::Full,
++                CorrelationEventMode::Refs,
++            ] {
++                let gap = if window == "session" { ", gap: 5s" } else { "" };
++                let yaml = format!(
++                    "title: source\nname: source\nlogsource: {{category: test}}\ndetection: {{s: {{E: match}}, condition: s}}\n---\ntitle: child\nname: child\ncorrelation: {{type: {kind}, rules: [source], timespan: 10s, window: {window}{gap}, condition: {{field: Value, eq: 0}}}}\n---\ntitle: parent\nname: parent\ncorrelation: {{type: event_count, rules: [child], timespan: 10s, window: {window}{gap}, condition: {{gte: 1}}}}\n"
++                );
++                let mut original = engine(&yaml, mode)?;
++                let input = json!({"E":"match"});
++                let values = original
++                    .process_event_at(&JsonEvent::borrow(&input), 100)
++                    .iter()
++                    .filter_map(|hit| hit.as_correlation().map(|body| body.aggregated_value))
++                    .collect::<Vec<_>>();
++                assert_eq!(values, [1.0], "{kind}/{window}/{mode:?}");
++                let state = serde_json::from_slice(&serde_json::to_vec(&original.export_state())?)?;
++                let mut restored = engine(&yaml, mode)?;
++                restored.try_import_state(state)?;
++                let mut migrated = engine(&yaml, mode)?;
++                migrated.try_migrate_state(original.export_state_for_migration()?)?;
++                for engine in [&mut original, &mut restored, &mut migrated] {
++                    let values = engine
++                        .process_event_at(&JsonEvent::borrow(&input), 101)
++                        .iter()
++                        .filter_map(|hit| hit.as_correlation().map(|body| body.aggregated_value))
++                        .collect::<Vec<_>>();
++                    assert_eq!(values, [2.0], "{kind}/{window}/{mode:?}");
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn mixed_parent_still_requires_originals_for_direct_detection_inputs() -> Result<(), Error> {
++    let yaml = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: value_sum, rules: [source], timespan: 10s, condition: {field: Value, eq: 0}}\n---\ntitle: parent\nname: parent\ncorrelation: {type: event_count, rules: [source, child], timespan: 10s, condition: {gte: 1}}\n";
++    let mut original = engine(yaml, CorrelationEventMode::None)?;
++    original.process_event_at(&JsonEvent::borrow(&json!({"E":"match"})), 100);
++    let mut state = serde_json::to_value(original.export_state())?;
++    let mut restored = engine(yaml, CorrelationEventMode::None)?;
++    restored.try_import_state(serde_json::from_value(state.clone())?)?;
++    let before = serde_json::to_value(restored.export_state())?;
++    let inputs = at(&mut state, "/contributions/parent/0/1/inputs")?
++        .as_array_mut()
++        .ok_or(Error::Path("inputs"))?;
++    let input = inputs
++        .iter_mut()
++        .find(|input| input["reference"] == "source")
++        .ok_or(Error::Path("source"))?;
++    *input.get_mut("events").ok_or(Error::Path("events"))? = json!([]);
++    assert!(matches!(
++        restored.try_import_state(serde_json::from_value(state)?),
++        Err(rsigma_eval::SnapshotImportError::State {
++            source: rsigma_eval::SnapshotStateError::EmptyContribution { .. },
++            ..
++        })
++    ));
++    assert_eq!(serde_json::to_value(restored.export_state())?, before);
++    Ok(())
++}
++
++#[test]
++fn restored_clock_domain_rejects_out_of_range_interior_window_entries() -> Result<(), Error> {
++    for (kind, window_path, condition) in [
++        (
++            "event_count",
++            "/windows/root/0/1/EventCount/timestamps/0",
++            "gte: 1",
++        ),
++        (
++            "value_count",
++            "/windows/root/0/1/ValueCount/entries/0/0",
++            "field: Value, gte: 1",
++        ),
++        (
++            "value_sum",
++            "/windows/root/0/1/NumericAgg/entries/0/0",
++            "field: Value, gte: 1",
++        ),
++        (
++            "temporal",
++            "/windows/root/0/1/Temporal/rule_hits/source/0",
++            "gte: 1",
++        ),
++    ] {
++        let yaml = COUNT
++            .replace("type: event_count", &format!("type: {kind}"))
++            .replace("timespan: 10s", "timespan: 10s, window: session, gap: 5s")
++            .replace("gte: 1", condition);
++        for invalid in [i64::MIN, -i64::MAX / 2 - 1, i64::MAX / 2 + 1, i64::MAX] {
++            let mut original = engine(&yaml, CorrelationEventMode::None)?;
++            feed(&mut original, "alice", 2, 100);
++            feed(&mut original, "alice", 3, 101);
++            let mut state = serde_json::to_value(original.export_state())?;
++            *at(&mut state, window_path)? = json!(invalid);
++            *at(&mut state, "/contributions/root/0/1/inputs/0/timestamp")? = json!(invalid);
++            let before = serde_json::to_value(original.export_state())?;
++            assert!(
++                matches!(
++                    original.try_import_state(serde_json::from_value(state)?),
++                    Err(rsigma_eval::SnapshotImportError::State {
++                        source: rsigma_eval::SnapshotStateError::InvalidTimestamp { timestamp }, ..
++                    }) if timestamp == invalid
++                ),
++                "{kind}/{invalid}"
++            );
++            assert_eq!(serde_json::to_value(original.export_state())?, before);
++            original.process_event_at(
++                &JsonEvent::borrow(&json!({"E":"match","User":"alice","Value":4})),
++                102,
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn restored_clock_domain_covers_original_display_and_suppression_metadata() -> Result<(), Error> {
++    for (mode, path) in [
++        (
++            CorrelationEventMode::None,
++            "/contributions/root/0/1/inputs/0/events/0/display/timestamp",
++        ),
++        (
++            CorrelationEventMode::Full,
++            "/event_buffers/root/0/1/entries/0/ts",
++        ),
++        (
++            CorrelationEventMode::Refs,
++            "/event_ref_buffers/root/0/1/entries/0/timestamp",
++        ),
++        (CorrelationEventMode::None, "/last_alert/root/0/1"),
++    ] {
++        for invalid in [i64::MIN, -i64::MAX / 2 - 1, i64::MAX / 2 + 1, i64::MAX] {
++            let mut state = snapshot(mode)?;
++            *at(&mut state, path)? = json!(invalid);
++            reject_unchanged(engine(COUNT, mode)?, state)?;
++        }
++    }
++    Ok(())
++}
++
++// These fixtures process JSON unless a test explicitly declares another adapter.
++fn json_engine(config: CorrelationConfig) -> CorrelationEngine {
++    let mut engine = CorrelationEngine::new(config);
++    engine.bind_source_snapshot(rsigma_eval::SourceIdentity {
++        namespace: "test".into(),
++        stream: "events".into(),
++        generation: "1".into(),
++    });
++    engine.bind_event_snapshot(rsigma_eval::EventSnapshotPolicy::new([
++        rsigma_eval::EventIdentity::JsonV1,
++    ]));
++    engine
++}
+diff --git a/crates/rsigma-eval/tests/snapshot_wire.rs b/crates/rsigma-eval/tests/snapshot_wire.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8f0b63a266a387a95ce331e01445433fdb3bdd5
+--- /dev/null
++++ b/crates/rsigma-eval/tests/snapshot_wire.rs
+@@ -0,0 +1,315 @@
++//! Reject ambiguous wire objects before serde maps can overwrite entries.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use rsigma_eval::{
++    CorrelationConfig, CorrelationEngine, CorrelationEventMode, CorrelationSnapshot, EventIdentity,
++    EventSnapshotPolicy, FieldSnapshot, JsonEvent, SourceIdentity,
++};
++use serde_json::{Value, json};
++use std::io::Write;
++
++#[derive(Debug, thiserror::Error)]
++enum Error {
++    #[error(transparent)]
++    Parse(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::EvalError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Import(#[from] rsigma_eval::SnapshotImportError),
++    #[error(transparent)]
++    Io(#[from] std::io::Error),
++    #[error("missing fixture path {0}")]
++    Fixture(String),
++}
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test, tenant: alpha}\ncustom: {nested: {flag: true}}\ndetection: {s: {E: match}, condition: s}\n---\ntitle: root\nname: root\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1h, condition: {gte: 1}}\n";
++fn engine(mode: CorrelationEventMode) -> Result<CorrelationEngine, Error> {
++    let mut e = CorrelationEngine::new(CorrelationConfig {
++        correlation_event_mode: mode,
++        ..Default::default()
++    });
++    e.bind_source_snapshot(SourceIdentity {
++        namespace: "test".into(),
++        stream: "wire".into(),
++        generation: "1".into(),
++    });
++    e.bind_event_snapshot(EventSnapshotPolicy::new([EventIdentity::JsonV1]));
++    e.add_collection(&rsigma_parser::parse_sigma_yaml(RULES)?)?;
++    Ok(e)
++}
++fn snapshot(mode: CorrelationEventMode) -> Result<Value, Error> {
++    let mut e = engine(mode)?;
++    let event = json!({"E":"match","User":"alice","items":[{"value":2}],"big":18446744073709551615u64,"float":-0.0});
++    assert_eq!(e.process_event_at(&JsonEvent::borrow(&event), 100).len(), 1);
++    Ok(serde_json::to_value(e.export_state())?)
++}
++fn at<'a>(v: &'a mut Value, path: &str) -> Result<&'a mut Value, Error> {
++    v.pointer_mut(path)
++        .ok_or_else(|| Error::Fixture(path.into()))
++}
++fn escaped(key: &str) -> String {
++    key.replace('~', "~0").replace('/', "~1")
++}
++// Render an extra identical key at precisely the selected object. Do not
++// pass the result through Value before the typed snapshot deserializer sees it.
++fn duplicate(v: &Value, path: &str, target: &str, duplicate_key: &str) -> Result<String, Error> {
++    match v {
++        Value::Object(map) => {
++            let mut entries = Vec::new();
++            for (key, value) in map {
++                let entry = format!(
++                    "{}:{}",
++                    serde_json::to_string(key)?,
++                    duplicate(
++                        value,
++                        &format!("{path}/{}", escaped(key)),
++                        target,
++                        duplicate_key
++                    )?
++                );
++                if path == target && key == duplicate_key {
++                    entries.push(entry.clone());
++                }
++                entries.push(entry);
++            }
++            Ok(format!("{{{}}}", entries.join(",")))
++        }
++        Value::Array(values) => Ok(format!(
++            "[{}]",
++            values
++                .iter()
++                .enumerate()
++                .map(|(i, v)| duplicate(v, &format!("{path}/{i}"), target, duplicate_key))
++                .collect::<Result<Vec<_>, _>>()?
++                .join(",")
++        )),
++        _ => Ok(serde_json::to_string(v)?),
++    }
++}
++fn object_paths(v: &Value, path: &str, paths: &mut Vec<(String, String)>) {
++    match v {
++        Value::Object(map) => {
++            for (k, v) in map {
++                paths.push((path.into(), k.clone()));
++                object_paths(v, &format!("{path}/{}", escaped(k)), paths);
++            }
++        }
++        Value::Array(a) => {
++            for (i, v) in a.iter().enumerate() {
++                object_paths(v, &format!("{path}/{i}"), paths);
++            }
++        }
++        _ => {}
++    }
++}
++#[test]
++fn duplicate_objects_cannot_disappear_anywhere_in_a_snapshot() -> Result<(), Error> {
++    let mut accepted = Vec::new();
++    let mut checked = 0;
++    for mode in [
++        CorrelationEventMode::None,
++        CorrelationEventMode::Full,
++        CorrelationEventMode::Refs,
++    ] {
++        let v = snapshot(mode)?;
++        let mut paths = Vec::new();
++        object_paths(&v, "", &mut paths);
++        for (path, key) in paths {
++            let raw = duplicate(&v, "", &path, &key)?;
++            checked += 1;
++            if serde_json::from_str::<CorrelationSnapshot>(&raw).is_ok() {
++                accepted.push(format!("{mode}:{path}/{key}"));
++            }
++            assert_eq!(
++                serde_json::from_reader::<_, CorrelationSnapshot>(raw.as_bytes()).is_err(),
++                serde_json::from_str::<CorrelationSnapshot>(&raw).is_err()
++            );
++        }
++    }
++    assert!(checked > 300, "coverage: {checked}");
++    eprintln!("checked {checked} duplicate snapshot members through str and reader");
++    assert!(
++        accepted.is_empty(),
++        "duplicate keys silently overwritten: {accepted:?}"
++    );
++    Ok(())
++}
++#[test]
++fn lookup_objects_reject_duplicate_and_unknown_members() -> Result<(), Error> {
++    for raw in [
++        r#"{"Flat":{"x":{"Integer":1},"x":{"Integer":2}}}"#,
++        r#"{"Flat":{"x":{"Integer":1},"\u0078":{"Integer":2}}}"#,
++        r#"{"Mapped":{"inner":{"Mapped":{"inner":"Empty","fields":{"x":["a"],"x":["b"]}}},"fields":{}}}"#,
++        r#"{"Mapped":{"inner":"Empty","fields":{"x":["a"],"x":["b"]}}}"#,
++        r#"{"Mapped":{"inner":"Empty","fields":{},"discarded":true}}"#,
++    ] {
++        assert!(
++            serde_json::from_str::<FieldSnapshot>(raw).is_err(),
++            "accepted {raw}"
++        );
++    }
++    Ok(())
++}
++#[test]
++fn compressed_events_reject_duplicate_keys_before_import() -> Result<(), Error> {
++    use base64::Engine as _;
++    let mut v = snapshot(CorrelationEventMode::Full)?;
++    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
++    encoder.write_all(br#"{"nested":{"id":1,"id":2}}"#)?;
++    let bytes = encoder.finish()?;
++    *at(&mut v, "/event_buffers/root/0/1/entries/0/data")? =
++        json!(base64::engine::general_purpose::STANDARD.encode(bytes));
++    let mut target = engine(CorrelationEventMode::Full)?;
++    target.process_event_at(&JsonEvent::borrow(&json!({"E":"match","User":"bob"})), 200);
++    let before = serde_json::to_value(target.export_state())?;
++    let result = target.try_import_state(serde_json::from_value(v)?);
++    assert!(
++        matches!(
++            result,
++            Err(rsigma_eval::SnapshotImportError::State {
++                source: rsigma_eval::SnapshotStateError::Buffer {
++                    source: rsigma_eval::correlation::EventBufferError::Payload { .. },
++                    ..
++                },
++                ..
++            })
++        ),
++        "{result:?}"
++    );
++    assert_eq!(serde_json::to_value(target.export_state())?, before);
++    Ok(())
++}
++#[test]
++fn valid_snapshots_continue_after_reader_and_slice_roundtrip() -> Result<(), Error> {
++    for mode in [
++        CorrelationEventMode::None,
++        CorrelationEventMode::Full,
++        CorrelationEventMode::Refs,
++    ] {
++        let v = snapshot(mode)?;
++        let raw = serde_json::to_vec(&v)?;
++        let a: CorrelationSnapshot = serde_json::from_slice(&raw)?;
++        let b: CorrelationSnapshot = serde_json::from_reader(raw.as_slice())?;
++        assert_eq!(serde_json::to_value(a.clone())?, v);
++        assert_eq!(serde_json::to_value(b)?, v);
++        let mut target = engine(mode)?;
++        target.try_import_state(a)?;
++        let results = target.process_event_at(
++            &JsonEvent::borrow(&json!({"E":"match","User":"alice"})),
++            101,
++        );
++        let result = results
++            .iter()
++            .find_map(|r| r.as_correlation())
++            .ok_or_else(|| Error::Fixture("result".into()))?;
++        assert_eq!(result.aggregated_value, 2.0);
++    }
++    Ok(())
++}
++
++#[test]
++fn routed_maps_and_temporal_hits_reject_each_duplicate_member() -> Result<(), Error> {
++    use rsigma_eval::schema::{RoutingConfig, SchemaBinding, SchemaLogsource};
++    use rsigma_eval::{MatchDetailLevel, RoutingPlan, SchemaClassifier, SchemaRouter};
++    let rules = RULES.replace("type: event_count", "type: temporal");
++    let collection = rsigma_parser::parse_sigma_yaml(&rules)?;
++    let pipeline = rsigma_eval::parse_pipeline(
++        "name: map\ntransformations:\n  - type: field_name_mapping\n    mapping: {User: Principal}\n",
++    )?;
++    let config = RoutingConfig {
++        bindings: vec![SchemaBinding {
++            schema: "test".into(),
++            pipelines: vec![],
++            logsource: Some(SchemaLogsource {
++                category: Some("test".into()),
++                custom: std::collections::HashMap::from([("tenant".into(), "alpha".into())]),
++                ..Default::default()
++            }),
++        }],
++        ..Default::default()
++    };
++    let mut router = SchemaRouter::build(
++        &collection,
++        SchemaClassifier::new(vec![]),
++        RoutingPlan::from_config(&config),
++        vec![vec![pipeline]],
++        Default::default(),
++        false,
++        MatchDetailLevel::Off,
++        None,
++        false,
++    )?;
++    router.bind_source_snapshot(SourceIdentity {
++        namespace: "test".into(),
++        stream: "wire".into(),
++        generation: "1".into(),
++    });
++    router.bind_event_snapshot(EventSnapshotPolicy::new([EventIdentity::JsonV1]));
++    let event = json!({"E":"match","Principal":"alice","@timestamp":100});
++    assert_eq!(router.route(&JsonEvent::borrow(&event)).results.len(), 1);
++    let snapshot = router
++        .export_state()
++        .ok_or_else(|| Error::Fixture("routed state".into()))?;
++    let v = serde_json::to_value(snapshot)?;
++    let raw = serde_json::to_vec(&v)?;
++    let restored: CorrelationSnapshot = serde_json::from_slice(&raw)?;
++    router.try_import_state(restored)?;
++    let mut paths = Vec::new();
++    object_paths(&v, "", &mut paths);
++    let mut checked = 0;
++    for (path, key) in paths {
++        let raw = duplicate(&v, "", &path, &key)?;
++        assert!(
++            serde_json::from_str::<CorrelationSnapshot>(&raw).is_err(),
++            "accepted {path}/{key}"
++        );
++        checked += 1;
++    }
++    assert!(checked > 150, "coverage: {checked}");
++    eprintln!("checked {checked} routed/temporal duplicate members");
++    Ok(())
++}
++#[test]
++fn typed_recipe_lists_and_float_bits_keep_their_original_semantics() -> Result<(), Error> {
++    use rsigma_eval::EventValue;
++    use std::borrow::Cow;
++    let value = EventValue::Map(vec![
++        (Cow::Borrowed("x"), EventValue::Int(1)),
++        (Cow::Borrowed("x"), EventValue::Int(2)),
++        (
++            Cow::Borrowed("values"),
++            EventValue::Array(vec![EventValue::Int(2), EventValue::Int(2)]),
++        ),
++        (
++            Cow::Borrowed("float"),
++            EventValue::Float(f64::from_bits(0x7ff8000000000001)),
++        ),
++    ]);
++    let recipe = FieldSnapshot::nested(value).mapped(&std::collections::HashMap::from([(
++        "alias".into(),
++        vec!["absent".into(), "x".into()],
++    )]));
++    let raw = serde_json::to_vec(&recipe)?;
++    let restored: FieldSnapshot = serde_json::from_slice(&raw)?;
++    assert_eq!(restored, recipe);
++    assert!(matches!(
++        restored.get_field("alias"),
++        Some(EventValue::Int(1))
++    ));
++    assert!(matches!(restored.get_field("values"),Some(EventValue::Array(v)) if v.len()==2));
++    assert!(
++        matches!(restored.get_field("float"),Some(EventValue::Float(v)) if v.to_bits()==0x7ff8000000000001)
++    );
++    Ok(())
++}
++#[test]
++fn ignored_extensions_are_walked_and_escaped_equivalent_keys_are_duplicates() -> Result<(), Error> {
++    let mut v = snapshot(CorrelationEventMode::None)?;
++    v["extension"] = json!({"nested":[{"x":true}]});
++    let raw = duplicate(&v, "", "/extension/nested/0", "x")?
++        .replace("\"x\":true,\"x\":true", r#""x":true,"\u0078":true"#);
++    assert!(serde_json::from_str::<CorrelationSnapshot>(&raw).is_err());
++    let valid = serde_json::to_string(&v)?;
++    assert!(serde_json::from_str::<CorrelationSnapshot>(&valid).is_ok());
++    Ok(())
++}
