@@ -1,6 +1,6 @@
 use super::*;
 use lo_tasks::domain_task::{self as task, domain, model::*};
-use rsigma_antalya_runner::lo::{Error as IntakeError, SnapshotIntent};
+use rsigma_antalya_lo::{Error as IntakeError, SnapshotIntent};
 #[path = "../output/lo_host.rs"]
 pub(super) mod host;
 

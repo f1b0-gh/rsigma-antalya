@@ -1,6 +1,7 @@
 use super::*;
 #[path = "detection_batch/correlation.rs"]
 mod correlation;
+#[cfg(feature = "lo-test")]
 #[path = "detection_batch/dispatch.rs"]
 mod dispatch;
 use arrow_array::{StringArray, TimestampMicrosecondArray, UInt16Array};
@@ -207,24 +208,32 @@ async fn overlapping_members_and_empty_member_keep_identity_completion_and_budge
         .collect::<Result<Vec<_>, _>>()?;
     let id = runner.admit_batch(approved)?;
     let receipt = runner.prepare(id).await?;
-    let intent = rsigma_antalya_runner::lo::BatchRunIntent::new(&run, &receipt, "fixture:batch")?;
-    let arguments = intent.arguments()?;
-    assert!(rsigma_antalya_runner::lo::RunIntent::restore(&arguments).is_err());
-    let restored = rsigma_antalya_runner::lo::BatchRunIntent::restore(&arguments)?;
-    restored.validate(&run)?;
-    assert_eq!(restored.recovery_receipt()?.marker(), receipt.marker());
+    let binding = run.dispatch_binding();
+    assert_eq!(binding.logical_run, "batch-run");
+    assert_eq!(binding.query_id, receipt.query_id());
+    assert_eq!(binding.principal, receipt.principal());
     for member in run.members() {
-        assert!(
-            rsigma_antalya_runner::lo::RunIntent::new(member, &receipt, "fixture:member").is_err()
-        );
+        assert!(member.dispatch_binding().is_none());
     }
-    let mut substituted = arguments;
-    let byte = substituted["intent_digest"][0]
-        .as_u64()
-        .ok_or(TestError::Fixture)?;
-    substituted["intent_digest"][0] = serde_json::json!(byte ^ 255);
-    let substituted = rsigma_antalya_runner::lo::BatchRunIntent::restore(&substituted)?;
-    assert!(substituted.validate(&run).is_err());
+    #[cfg(feature = "lo-test")]
+    {
+        let intent = rsigma_antalya_lo::BatchRunIntent::new(&run, &receipt, "fixture:batch")?;
+        let arguments = intent.arguments()?;
+        assert!(rsigma_antalya_lo::RunIntent::restore(&arguments).is_err());
+        let restored = rsigma_antalya_lo::BatchRunIntent::restore(&arguments)?;
+        restored.validate(&run)?;
+        assert_eq!(restored.recovery_receipt()?.marker(), receipt.marker());
+        for member in run.members() {
+            assert!(rsigma_antalya_lo::RunIntent::new(member, &receipt, "fixture:member").is_err());
+        }
+        let mut substituted = arguments;
+        let byte = substituted["intent_digest"][0]
+            .as_u64()
+            .ok_or(TestError::Fixture)?;
+        substituted["intent_digest"][0] = serde_json::json!(byte ^ 255);
+        let substituted = rsigma_antalya_lo::BatchRunIntent::restore(&substituted)?;
+        assert!(substituted.validate(&run).is_err());
+    }
     assert!(matches!(
         runner.take_verified(id),
         Err(RunError::NotPublishable)
@@ -468,7 +477,7 @@ async fn failed_or_cancelled_batch_never_publishes() -> TestResult {
 }
 
 #[tokio::test]
-async fn explicit_64_members_keep_ordinals_and_bounded_lo_intent() -> TestResult {
+async fn explicit_64_members_keep_ordinals() -> TestResult {
     let tags = (0_u16..64).filter(|index| *index != 2).collect::<Vec<_>>();
     let server = Server::with_batch(
         0,
@@ -504,9 +513,11 @@ async fn explicit_64_members_keep_ordinals_and_bounded_lo_intent() -> TestResult
     let run = BatchMatchRun::new(&approved, "all-rules", &contexts)?;
     let id = runner.admit_batch(approved)?;
     let receipt = runner.prepare(id).await?;
-    let intent =
-        rsigma_antalya_runner::lo::BatchRunIntent::new(&run, &receipt, "fixture:64-members")?;
-    assert!(serde_json::to_vec(&intent.arguments()?)?.len() <= 2048);
+    #[cfg(feature = "lo-test")]
+    {
+        let intent = rsigma_antalya_lo::BatchRunIntent::new(&run, &receipt, "fixture:64-members")?;
+        assert!(serde_json::to_vec(&intent.arguments()?)?.len() <= 2048);
+    }
     runner.complete(id).await?;
     let result = runner.take_verified(id)?;
     let mut cursor = run.decode(&result, &receipt)?;

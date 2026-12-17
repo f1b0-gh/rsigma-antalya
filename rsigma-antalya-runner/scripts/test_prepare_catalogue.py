@@ -4,7 +4,6 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
-import subprocess
 import unittest
 
 import prepare_catalogue as preparation
@@ -15,31 +14,13 @@ class PreparationTests(unittest.TestCase):
         return preparation.Selection('https://catalog.example', 'team1',
                                      'identity.events', 'team1', 'identity')
 
-    def test_exact_read_route_uses_existing_lo_contracts(self):
+    def test_exact_read_route_matches_resource_operation(self):
         routes, operations = preparation.routes(self.spec())
         self.assertEqual([r['method'] for r in routes], ['GET'])
         self.assertEqual(routes[0]['path'], '/v1/namespaces/team1/tables/identity')
         self.assertEqual(operations[0]['resource_uri'],
                          'https://catalog.example/v1/namespaces/team1/tables/identity')
         self.assertEqual(routes[0]['access'], operations[0]['access'])
-        # Use LO's actual maintained schemas, not a second local contract.
-        import jsonschema
-        manifest = Path(__file__).resolve().parents[1] / 'Cargo.toml'
-        metadata = json.loads(subprocess.run(
-            ['cargo', 'metadata', '--offline', '--locked', '--format-version', '1',
-             '--manifest-path', str(manifest)], check=True, capture_output=True,
-            text=True).stdout)
-        packages = [p for p in metadata['packages'] if p['name'] == 'lo-gnap-validation']
-        self.assertEqual(len(packages), 1)
-        self.assertTrue(packages[0]['source'].startswith(
-            'git+https://github.com/f1b0-gh/gnap.git?rev='))
-        source = Path(packages[0]['manifest_path']).parent / 'schemas/host-boundaries.schema.json'
-        schema = json.loads((source.parent / 'gnap-profile.schema.json').read_text())
-        schema['$defs'].update(json.loads(source.read_text())['$defs'])
-        for definition, document in [('routes', routes), ('resourceOperations', operations)]:
-            validator = jsonschema.Draft202012Validator(
-                {'$ref': '#/$defs/' + definition, '$defs': schema['$defs']})
-            validator.validate(document)
 
     def test_ambiguous_identifiers_and_origins_refuse(self):
         for field, values in {

@@ -1,10 +1,10 @@
 //! One physical SELECT emission under its original retained LO intent.
 use super::{Error, OPERATION, RunIntent};
-use crate::{execution::OwnedAttempt, output::MatchRun};
 use lo_tasks::domain_task::{
     DispatchPermit,
     model::{Binding, Invocation},
 };
+use rsigma_antalya_runner::{execution::OwnedAttempt, output::MatchRun};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl RunIntent {
@@ -43,11 +43,10 @@ impl RunIntent {
             || permit.spec().target.subject != self.dataset
             || permit.binding().target != permit.spec().target
             || self != &Self::restore(&invocation.arguments)?
-            || !owner.matches_binding(
-                &run.fingerprint,
-                run.scope.rule_id(),
-                &run.authorization_receipt,
-            )?
+            || !run
+                .dispatch_binding()
+                .ok_or(Error::Conflict)?
+                .matches(owner)?
         {
             return Err(Error::Conflict);
         }

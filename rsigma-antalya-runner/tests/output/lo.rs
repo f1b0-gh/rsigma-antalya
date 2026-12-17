@@ -1,6 +1,6 @@
 use super::*;
 use antalya_rs::RecoveryReceipt;
-use rsigma_antalya_runner::lo::{Error, RunIntent};
+use rsigma_antalya_lo::{Error, RunIntent};
 #[path = "lo_host.rs"]
 mod host;
 

@@ -1,11 +1,41 @@
 # Pinned build dependencies
 
-The source archive supplies `antalya-rs` 0.1.1. The restore tool checks its
-archive digest, file hashes, modes and package inventory before exposing a fresh
-tree. [Manifest](../rsigma-antalya-runner/dependencies/manifest.json) · [Restore command](runner.md#setup)
+## Public runner
 
-Cargo selects exact Git revisions for Promise, GNAP, LO and LO Commons. Update
-the manifest and lockfile together when changing a dependency. Default features
-are `tls` and `lo`. The `lo-test` feature adds integration fixtures. Core SQL
-can build with `--no-default-features`. Reconstruct the RSigma core crates from
-the repository's upstream pin and patch. [Manifest](../rsigma-antalya-runner/Cargo.toml) · [Lockfile](../rsigma-antalya-runner/Cargo.lock)
+Follow [runner setup](runner.md#setup) from the repository root. The
+[upstream lock](../upstream.lock.json) pins the patched RSigma tree. The
+[source bundle](../rsigma-antalya-runner/dependencies/manifest.json) supplies
+`antalya-rs` 0.1.1. The restore tool checks the archive digest, file hashes,
+modes and package inventory before exposing a fresh tree under
+`local/rsigma-dependencies/`. No sibling checkout is required.
+
+The [runner manifest](../rsigma-antalya-runner/Cargo.toml) enables TLS by
+default. Its [lockfile](../rsigma-antalya-runner/Cargo.lock) resolves the core,
+optional features and test dependencies from local paths and crates.io.
+Use `--no-default-features` for the HTTP-only build.
+
+## LO dispatch
+
+For Promise task intake and GNAP dispatch, depend on
+[`rsigma-antalya-lo`](../rsigma-antalya-lo/Cargo.toml) alongside the runner.
+Import intents from `rsigma_antalya_lo` and snapshot dispatch types from
+`rsigma_antalya_lo::retention`. This replaces the runner's former `lo` feature.
+The [adapter lockfile](../rsigma-antalya-lo/Cargo.lock) pins Promise, GNAP,
+LO, LO Commons and the LO Rustls provider. Update the adapter manifest and
+lockfile together when changing a dependency.
+
+Run from the root so Cargo finds the [Kellnr index](../.cargo/config.toml).
+You need access to those Git revisions and the Kellnr registry. Use Cargo's
+token credential provider if authentication is required. After runner setup,
+activate a Python virtual environment and run the adapter checks.
+
+```sh
+cargo test --locked --manifest-path rsigma-antalya-lo/Cargo.toml --features lo-test --all-targets
+python3 -m pip install --require-hashes -r rsigma-antalya-lo/tests/catalogue-test-requirements.lock
+PYTHONPATH=rsigma-antalya-runner/scripts python3 -m unittest discover -s rsigma-antalya-lo/tests -v
+```
+
+The `lo-test` feature adds permit and recovery assertions to the shared
+`execution`, `hot_copy`, `live_antalya`, `output` and `snapshot_plan` targets.
+Live cases still require their named services. The Python check reads the
+pinned GNAP schemas through offline Cargo metadata.

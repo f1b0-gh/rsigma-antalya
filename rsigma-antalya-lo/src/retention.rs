@@ -1,15 +1,15 @@
 //! Physical HTTPS emission under the original LO network dispatch permit.
 //! No provider, journal, retry or source-retention policy is implemented here.
-use super::{
-    Change, ChangeResponse, MAX_PLAN_BYTES, RetentionError, SnapshotPlan, lo::SnapshotIntent,
-};
-use crate::output::lo::{Error as IntentError, digest};
+use crate::{Error as IntentError, SnapshotIntent, digest};
 use lo_gnap_client::{
     HttpsEmissionTransport, PreparedHttpsEmission, PreparedRequest, SoftwareSigner,
 };
 use lo_tasks::domain_task::{
     DispatchPermit,
     model::{Binding, Invocation},
+};
+use rsigma_antalya_runner::catalog::retention::{
+    Change, ChangeResponse, MAX_PLAN_BYTES, RetentionError, SnapshotPlan,
 };
 use std::{
     fmt,

@@ -1,4 +1,5 @@
-//! Run with ../antalya-rs/scripts/fixture.py; never read ambient credentials.
+//! Run with the bundled Antalya bearer fixture described in docs/runner.md.
+//! Never read ambient credentials.
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 use antalya_rs::{
     AntalyaClient, AuthorizationContext, AuthorizedRequest, Config, Credentials, Endpoint, Format,
@@ -17,10 +18,12 @@ use std::{collections::BTreeMap, process::Command, time::Duration};
 enum TestError {
     #[error(transparent)]
     Join(#[from] tokio::task::JoinError),
+    #[cfg(feature = "lo-test")]
     #[error("LO test engine failed")]
     Engine(#[from] lo_tasks::domain_task::domain::Error),
+    #[cfg(feature = "lo-test")]
     #[error(transparent)]
-    Intake(#[from] rsigma_antalya_runner::lo::Error),
+    Intake(#[from] rsigma_antalya_lo::Error),
     #[error(transparent)]
     Receiver(#[from] antalya_rs::ReceiverError),
     #[error(transparent)]
@@ -61,6 +64,7 @@ enum TestError {
     Fixture,
 }
 type TestResult<T = ()> = Result<T, TestError>;
+#[cfg(feature = "lo-test")]
 #[path = "live_antalya/dispatch.rs"]
 mod dispatch;
 #[path = "live_antalya/output.rs"]
@@ -125,7 +129,7 @@ async fn metadata(
 }
 
 #[tokio::test]
-#[ignore = "requires the pinned bearer fixture from ../antalya-rs/scripts/fixture.py"]
+#[ignore = "requires the bundled Antalya bearer fixture"]
 async fn converted_hot_queries_execute_as_a_separate_read_principal() -> TestResult {
     qualify_hot().await
 }

@@ -10,12 +10,15 @@ use rsigma_antalya_runner::{
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+#[cfg(feature = "lo-test")]
 #[path = "snapshot_plan/dispatch.rs"]
 mod dispatch;
+#[cfg(feature = "lo-test")]
 #[path = "snapshot_plan/gnap.rs"]
 mod gnap;
 #[path = "snapshot_plan/live.rs"]
 mod live;
+#[cfg(feature = "lo-test")]
 #[path = "snapshot_plan/lo.rs"]
 mod lo;
 #[path = "snapshot_plan/mutation.rs"]
@@ -23,14 +26,19 @@ mod mutation;
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[cfg(feature = "lo-test")]
     #[error(transparent)]
-    Dispatch(#[from] rsigma_antalya_runner::catalog::retention::dispatch::DispatchError),
+    Dispatch(#[from] rsigma_antalya_lo::retention::DispatchError),
+    #[cfg(feature = "lo-test")]
     #[error("GNAP preparation failed")]
     Gnap(#[from] lo_gnap_client::Error),
+    #[cfg(feature = "lo-test")]
     #[error("application key fixture failed")]
     AppKey(#[from] lo_appkey::Error),
+    #[cfg(feature = "lo-test")]
     #[error("LO source intake failed")]
-    Lo(#[from] rsigma_antalya_runner::lo::Error),
+    Lo(#[from] rsigma_antalya_lo::Error),
+    #[cfg(feature = "lo-test")]
     #[error("LO engine failed")]
     Engine(#[from] lo_tasks::domain_task::domain::Error),
     #[error(transparent)]

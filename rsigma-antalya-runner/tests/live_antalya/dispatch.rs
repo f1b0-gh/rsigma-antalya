@@ -6,10 +6,11 @@ use lo_tasks::domain_task::{
     domain,
     model::{Binding, Invocation, Observation},
 };
+use rsigma_antalya_lo::RunIntent;
 use rsigma_antalya_runner::{
     deployment::{Deployment, DeploymentConfig},
     execution::OwnedAttempt,
-    output::{MatchRun, lo::RunIntent},
+    output::MatchRun,
     source::SourceManifest,
 };
 use std::{

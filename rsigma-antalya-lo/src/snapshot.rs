@@ -1,10 +1,7 @@
 //! Compact original Iceberg source intake. LO owns all durable transitions.
-use super::{Change, MAX_PLAN_BYTES, SnapshotPlan};
-use crate::output::{
-    copy,
-    lo::{ARGUMENT_BYTES, Error, digest, retain_intent, text},
-};
+use crate::{ARGUMENT_BYTES, Error, copy, digest, retain_intent, text};
 use lo_tasks::domain_task::{DomainProfile, Engine, Provider, RuntimeHost, model::Claim};
+use rsigma_antalya_runner::catalog::retention::{Change, MAX_PLAN_BYTES, SnapshotPlan};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt::Write;
@@ -44,13 +41,13 @@ impl SnapshotIntent {
         Self::owned(Record {
             version: 1,
             change,
-            logical_run: plan.saved.logical_run,
+            logical_run: plan.logical_run(),
             source_slot,
-            tenant: &plan.saved.tenant,
+            tenant: plan.tenant(),
             dataset,
             // Same canonical struct encoding as SnapshotPlan::encode, without
             // allocating another encoded plan just to obtain its digest.
-            plan_digest: digest(&plan.saved, MAX_PLAN_BYTES)?,
+            plan_digest: digest(plan.descriptor(), MAX_PLAN_BYTES)?,
             plan_reference,
         })
     }
@@ -130,11 +127,11 @@ impl SnapshotIntent {
         source_slot: &str,
     ) -> Result<(), Error> {
         let record = &self.record;
-        if record.logical_run != plan.saved.logical_run
-            || record.tenant != plan.saved.tenant
+        if record.logical_run != plan.logical_run()
+            || record.tenant != plan.tenant()
             || record.dataset != dataset
             || record.source_slot != source_slot
-            || record.plan_digest != digest(&plan.saved, MAX_PLAN_BYTES)?
+            || record.plan_digest != digest(plan.descriptor(), MAX_PLAN_BYTES)?
         {
             return Err(Error::Conflict);
         }
@@ -172,7 +169,7 @@ impl SnapshotIntent {
         )?;
         let mut id = String::new();
         id.try_reserve_exact(64)
-            .map_err(crate::output::OutputError::Allocation)?;
+            .map_err(rsigma_antalya_runner::output::OutputError::Allocation)?;
         for byte in hash {
             write!(&mut id, "{byte:02x}")?;
         }

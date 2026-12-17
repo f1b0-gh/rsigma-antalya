@@ -1,14 +1,19 @@
 //! Original prepared-run intake and permit-bound emission through LO.
 //! No journal, provider, retry loop, publication or progress ownership lives
 //! here. The host selects custody, domain policy and the actual provider.
-use super::{MatchRun, OutputError, copy};
-pub use crate::catalog::retention::lo::SnapshotIntent;
-pub use crate::source::hot::lo::{SourceIntent, SourceOperation};
+#![forbid(unsafe_code)]
+#![deny(clippy::panic, clippy::unreachable, clippy::unimplemented)]
+use rsigma_antalya_runner::output::{MatchRun, OutputError};
+mod hot;
+pub mod retention;
+mod snapshot;
 use antalya_rs::{Endpoint, RecoveryReceipt};
+pub use hot::{SourceIntent, SourceOperation};
 use lo_tasks::domain_task::{DomainProfile, Engine, Provider, RuntimeHost, model::Claim};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+pub use snapshot::SnapshotIntent;
 use std::{fmt, io};
 mod batch;
 mod dispatch;
@@ -22,7 +27,7 @@ pub enum Error {
     #[error("query emission requires a current supported LO dispatch permit")]
     Permit,
     #[error("query dispatch failed; consult the original attempt state and receipt")]
-    Runner(#[from] crate::execution::RunError),
+    Runner(#[from] rsigma_antalya_runner::execution::RunError),
     #[error("query dispatch clock is before Unix epoch")]
     Clock(#[from] std::time::SystemTimeError),
     #[error("invalid retained intent record or unsupported version")]
@@ -34,7 +39,7 @@ pub enum Error {
     #[error("source release requires its original retained acquisition")]
     OriginalSource,
     #[error("source plan binding failed")]
-    Source(#[from] crate::source::hot::HotCopyError),
+    Source(#[from] rsigma_antalya_runner::source::hot::HotCopyError),
     #[error("intent identifier encoding failed")]
     Encoding(#[from] fmt::Error),
     #[error("intent UUID is invalid")]
@@ -82,15 +87,13 @@ impl RunIntent {
         receipt: &RecoveryReceipt,
         descriptor_reference: &str,
     ) -> Result<Self, Error> {
-        if run.batch_member {
-            return Err(Error::Conflict);
-        }
+        let binding = run.dispatch_binding().ok_or(Error::Conflict)?;
         text(descriptor_reference, 256)?;
         let value = Self {
             version: 1,
-            logical_run: copy(run.scope.run_id())?,
-            tenant: copy(run.scope.tenant())?,
-            dataset: copy(&run.dataset)?,
+            logical_run: copy(binding.logical_run)?,
+            tenant: copy(binding.tenant)?,
+            dataset: copy(binding.dataset)?,
             intent_digest: run.intent_digest()?,
             descriptor_digest: descriptor_digest(run)?,
             descriptor_reference: copy(descriptor_reference)?,
@@ -161,14 +164,14 @@ impl RunIntent {
     }
     pub fn validate(&self, run: &MatchRun) -> Result<(), Error> {
         self.check()?;
-        if run.batch_member
-            || self.logical_run != run.scope.run_id()
-            || self.tenant != run.scope.tenant()
-            || self.dataset != run.dataset
+        let binding = run.dispatch_binding().ok_or(Error::Conflict)?;
+        if self.logical_run != binding.logical_run
+            || self.tenant != binding.tenant
+            || self.dataset != binding.dataset
             || self.intent_digest != run.intent_digest()?
             || self.descriptor_digest != descriptor_digest(run)?
-            || self.query_id != run.query_id
-            || self.principal != run.principal
+            || self.query_id != binding.query_id
+            || self.principal != binding.principal
         {
             return Err(Error::Conflict);
         }
@@ -208,6 +211,15 @@ impl RunIntent {
         self.decode_receipt()?;
         Ok(())
     }
+}
+fn copy(value: &str) -> Result<String, OutputError> {
+    if value.trim().is_empty() || value.len() > 1024 || value.chars().any(char::is_control) {
+        return Err(OutputError::Context);
+    }
+    let mut owned = String::new();
+    owned.try_reserve_exact(value.len())?;
+    owned.push_str(value);
+    Ok(owned)
 }
 pub(crate) fn text(value: &str, max: usize) -> Result<(), Error> {
     if value.trim().is_empty() || value.chars().any(char::is_control) {

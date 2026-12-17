@@ -1,11 +1,8 @@
 //! Compact source-operation intake through LO, not a source controller.
-use super::HotCopyPlan;
-use crate::output::{
-    copy,
-    lo::{ARGUMENT_BYTES, Error, digest, retain_intent, text},
-};
+use crate::{ARGUMENT_BYTES, Error, copy, digest, retain_intent, text};
 use antalya_rs::{Endpoint, RecoveryReceipt};
 use lo_tasks::domain_task::{DomainProfile, Engine, Provider, RuntimeHost, model::Claim};
+use rsigma_antalya_runner::source::hot::HotCopyPlan;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -67,17 +64,16 @@ impl SourceIntent {
         receipt: &RecoveryReceipt,
         plan_reference: &str,
     ) -> Result<Self, Error> {
-        if receipt.endpoint() != plan.saved.endpoint || plan.dataset().is_some_and(|d| d != dataset)
-        {
+        if receipt.endpoint() != plan.endpoint() || plan.dataset().is_some_and(|d| d != dataset) {
             return Err(Error::Conflict);
         }
         let record = Record {
             version: 1,
             operation,
-            logical_run: plan.saved.logical_run,
+            logical_run: plan.logical_run(),
             source_slot,
             copy_uuid: plan.table_uuid(),
-            tenant: plan.saved.tenant.as_str(),
+            tenant: plan.tenant(),
             dataset,
             plan_digest: Sha256::digest(plan.encode()?).into(),
             plan_reference,
@@ -202,13 +198,13 @@ impl SourceIntent {
         source_slot: &str,
     ) -> Result<(), Error> {
         let record = &self.record;
-        if record.tenant != plan.saved.tenant
+        if record.tenant != plan.tenant()
             || plan.dataset().is_some_and(|d| d != dataset)
-            || record.logical_run != plan.saved.logical_run
+            || record.logical_run != plan.logical_run()
             || record.dataset != dataset
             || record.source_slot != source_slot
             || record.copy_uuid != plan.table_uuid()
-            || record.endpoint != plan.saved.endpoint
+            || record.endpoint != plan.endpoint()
             || record.plan_digest != <[u8; 32]>::from(Sha256::digest(plan.encode()?))
         {
             return Err(Error::Conflict);
@@ -232,7 +228,7 @@ impl SourceIntent {
         // keep all 256 bits rather than truncating it to make room for a prefix.
         let mut id = String::new();
         id.try_reserve_exact(64)
-            .map_err(crate::output::OutputError::Allocation)?;
+            .map_err(rsigma_antalya_runner::output::OutputError::Allocation)?;
         for byte in hash.finalize() {
             write!(&mut id, "{byte:02x}")?;
         }

@@ -1,6 +1,6 @@
 version: 2
 updates:
-  # Cargo version updates need the upstream and sibling crates used during a build.
+  # Cargo updates need the prepared RSigma tree and restored Antalya client.
   - package-ecosystem: uv
     directory: /tests/performance
     schedule:

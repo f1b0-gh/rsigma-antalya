@@ -15,8 +15,6 @@ use sha2::{Digest, Sha256};
 use std::fmt::{self, Write};
 use uuid::Uuid;
 
-#[cfg(feature = "lo")]
-pub mod lo;
 mod wire;
 /// Bound host reads to this size plus one sentinel byte before restoration.
 pub const MAX_PLAN_BYTES: usize = 32768;
@@ -358,6 +356,15 @@ impl HotCopyPlan {
             return Err(HotCopyError::Mismatch);
         }
         Self::checked(serde_json::from_slice(bytes)?, deployment, logical_run)
+    }
+    pub fn logical_run(&self) -> Uuid {
+        self.saved.logical_run
+    }
+    pub fn tenant(&self) -> &str {
+        &self.saved.tenant
+    }
+    pub fn endpoint(&self) -> &str {
+        &self.saved.endpoint
     }
     pub fn table_name(&self) -> &str {
         &self.table

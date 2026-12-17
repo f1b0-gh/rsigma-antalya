@@ -117,13 +117,13 @@ impl DomainProfile for Profile {
     }
     fn valid_arguments(&self, op: &str, args: &Value) -> bool {
         if op == "antalya.query" {
-            rsigma_antalya_runner::lo::RunIntent::restore(args).is_ok()
-                || rsigma_antalya_runner::lo::BatchRunIntent::restore(args).is_ok()
+            rsigma_antalya_lo::RunIntent::restore(args).is_ok()
+                || rsigma_antalya_lo::BatchRunIntent::restore(args).is_ok()
         } else if matches!(op, "antalya.snapshot.acquire" | "antalya.snapshot.release") {
-            rsigma_antalya_runner::lo::SnapshotIntent::restore(args)
+            rsigma_antalya_lo::SnapshotIntent::restore(args)
                 .is_ok_and(|intent| intent.operation_name() == op)
         } else {
-            rsigma_antalya_runner::lo::SourceIntent::restore(args)
+            rsigma_antalya_lo::SourceIntent::restore(args)
                 .is_ok_and(|intent| intent.operation().name() == op)
         }
     }

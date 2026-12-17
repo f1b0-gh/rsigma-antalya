@@ -15,8 +15,6 @@ mod contributions;
 pub use batch::{BatchMatchRun, BatchMemberRun, BatchRunDescriptor};
 mod display;
 pub use display::{CorrelationDisplay, DisplayReference};
-#[cfg(feature = "lo")]
-pub mod lo;
 mod stream;
 pub use contributions::{ContributionDigest, ContributionManifest};
 #[cfg(test)]
@@ -107,7 +105,43 @@ pub struct MatchRun {
     authorization_receipt: String,
     principal: String,
 }
+/// Borrowed dispatch identity for one physical query. The original authorization
+/// and fingerprint stay private and can only be compared with an owned attempt.
+pub struct DispatchBinding<'a> {
+    pub logical_run: &'a str,
+    pub tenant: &'a str,
+    pub dataset: &'a str,
+    pub query_id: &'a str,
+    pub principal: &'a str,
+    fingerprint: &'a [u8; 32],
+    rule_id: &'a str,
+    authorization_receipt: &'a str,
+}
+
+impl DispatchBinding<'_> {
+    pub fn matches(
+        &self,
+        owner: &crate::execution::OwnedAttempt,
+    ) -> Result<bool, crate::execution::RunError> {
+        owner.matches_binding(self.fingerprint, self.rule_id, self.authorization_receipt)
+    }
+}
+
 impl MatchRun {
+    /// A batch member cannot be dispatched as an independent SELECT.
+    pub fn dispatch_binding(&self) -> Option<DispatchBinding<'_>> {
+        (!self.batch_member).then(|| DispatchBinding {
+            logical_run: self.scope.run_id(),
+            tenant: self.scope.tenant(),
+            dataset: &self.dataset,
+            query_id: &self.query_id,
+            principal: &self.principal,
+            fingerprint: &self.fingerprint,
+            rule_id: self.scope.rule_id(),
+            authorization_receipt: &self.authorization_receipt,
+        })
+    }
+
     pub fn registry_binding(&self) -> Option<&crate::registry::RegistryBinding> {
         self.registry.as_deref()
     }

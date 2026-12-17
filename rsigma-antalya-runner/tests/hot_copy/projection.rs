@@ -77,9 +77,10 @@ fn projected_plan_restores_original_mapping_and_refuses_reselection() -> Result<
     Ok(())
 }
 
+#[cfg(feature = "lo-test")]
 #[test]
 fn projected_intake_binds_dataset_and_original_selection() -> Result<(), TestError> {
-    use rsigma_antalya_runner::source::hot::lo::{SourceIntent, SourceOperation};
+    use rsigma_antalya_lo::{SourceIntent, SourceOperation};
     let selected = projection(&["user", "name"])?;
     let plan = projected_plan(&deployment("team")?, Uuid::from_u128(2), &selected)?;
     let receipt = antalya_rs::RecoveryReceipt::restore(
@@ -97,7 +98,7 @@ fn projected_intake_binds_dataset_and_original_selection() -> Result<(), TestErr
             &receipt,
             "evidence:plan/1"
         ),
-        Err(rsigma_antalya_runner::lo::Error::Conflict)
+        Err(rsigma_antalya_lo::Error::Conflict)
     ));
     let intent = SourceIntent::new(
         &plan,
@@ -153,39 +154,39 @@ fn projected_input_requires_the_physical_publication_envelope() -> Result<(), Te
 }
 
 #[tokio::test]
-#[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
+#[ignore = "requires the bundled Antalya bearer fixture"]
 async fn live_projected_copy_checks_original_schema_receipt_and_release() -> Result<(), TestError> {
     live_copy(CopyFixture::Legacy).await
 }
 
 #[tokio::test]
-#[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
+#[ignore = "requires the bundled Antalya bearer fixture"]
 async fn live_contract_copy_preserves_states_through_receipt_recovery() -> Result<(), TestError> {
     live_copy(CopyFixture::Scalars).await
 }
 
 #[tokio::test]
-#[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
+#[ignore = "requires the bundled Antalya bearer fixture"]
 async fn live_array_copy_preserves_states_elements_and_receipt_recovery() -> Result<(), TestError> {
     live_copy(CopyFixture::Arrays).await
 }
 
 #[tokio::test]
-#[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
+#[ignore = "requires the bundled Antalya bearer fixture"]
 async fn live_nested_copy_preserves_canonical_payload_and_receipt_recovery() -> Result<(), TestError>
 {
     live_copy(CopyFixture::Nested).await
 }
 
 #[tokio::test]
-#[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
+#[ignore = "requires the bundled Antalya bearer fixture"]
 async fn live_maps_copy_preserves_canonical_payload_and_receipt_recovery() -> Result<(), TestError>
 {
     live_copy(CopyFixture::Maps).await
 }
 
 #[tokio::test]
-#[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
+#[ignore = "requires the bundled Antalya bearer fixture"]
 async fn live_native_copy_preserves_exact_payload_and_receipt_recovery() -> Result<(), TestError> {
     live_copy(CopyFixture::Native).await
 }
@@ -244,19 +245,21 @@ async fn live_copy(fixture: CopyFixture) -> Result<(), TestError> {
     let client = AntalyaClient::new(config)?;
     let database = format!("rsigma_projected_{}", Uuid::new_v4().simple());
     let filename = format!("{database}.parquet");
-    let parquet = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(if native {
-        "tests/fixtures/ecspect-native/native.parquet"
-    } else if maps {
-        "tests/fixtures/ecspect-maps/native.parquet"
-    } else if nested {
-        "tests/fixtures/ecspect-nested/native.parquet"
-    } else if arrays {
-        "tests/fixtures/ecspect-arrays/native.parquet"
-    } else if states {
-        "tests/fixtures/ecspect-states/native.parquet"
-    } else {
-        "tests/fixtures/ecspect-scalar/native.parquet"
-    });
+    let parquet = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rsigma-antalya-runner")
+        .join(if native {
+            "tests/fixtures/ecspect-native/native.parquet"
+        } else if maps {
+            "tests/fixtures/ecspect-maps/native.parquet"
+        } else if nested {
+            "tests/fixtures/ecspect-nested/native.parquet"
+        } else if arrays {
+            "tests/fixtures/ecspect-arrays/native.parquet"
+        } else if states {
+            "tests/fixtures/ecspect-states/native.parquet"
+        } else {
+            "tests/fixtures/ecspect-scalar/native.parquet"
+        });
     if !Command::new("docker")
         .arg("cp")
         .arg(parquet)

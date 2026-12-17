@@ -22,6 +22,19 @@ pub struct BatchMatchRun {
     pub(super) members: Vec<MatchRun>,
 }
 impl BatchMatchRun {
+    pub fn dispatch_binding(&self) -> DispatchBinding<'_> {
+        DispatchBinding {
+            logical_run: &self.logical_run,
+            tenant: &self.source.tenant,
+            dataset: &self.dataset,
+            query_id: &self.query_id,
+            principal: &self.principal,
+            fingerprint: &self.fingerprint,
+            rule_id: &self.transport_id,
+            authorization_receipt: &self.authorization_receipt,
+        }
+    }
+
     pub fn new(
         approved: &ApprovedDetectionBatch,
         logical_run: &str,

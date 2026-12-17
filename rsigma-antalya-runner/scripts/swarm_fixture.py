@@ -34,7 +34,7 @@ def query(node, sql):
 def main():
     initiator = os.environ['ANTALYA_TEST_CONTAINER']
     if not initiator.startswith('antalya-rs-') or not all(c.isalnum() or c == '-' for c in initiator):
-        raise RuntimeError('Expected owned sibling bearer fixture')
+        raise RuntimeError('Expected owned Antalya bearer fixture')
     parent = Path('/tmp/rsigma/implementation')
     if parent.is_symlink() or parent.stat().st_uid != os.getuid():
         raise RuntimeError('Unsafe project fixture directory')

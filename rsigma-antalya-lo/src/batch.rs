@@ -1,9 +1,9 @@
 use super::*;
-use crate::{execution::OwnedAttempt, output::BatchMatchRun};
 use lo_tasks::domain_task::{
     DispatchPermit,
     model::{Binding, Invocation},
 };
+use rsigma_antalya_runner::{execution::OwnedAttempt, output::BatchMatchRun};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Versioned retained intent for all members of one physical detection scan.
@@ -18,11 +18,12 @@ impl BatchRunIntent {
         descriptor_reference: &str,
     ) -> Result<Self, Error> {
         text(descriptor_reference, 256)?;
+        let binding = run.dispatch_binding();
         let value = Self(RunIntent {
             version: 2,
-            logical_run: copy(&run.logical_run)?,
-            tenant: copy(&run.source.tenant)?,
-            dataset: copy(&run.dataset)?,
+            logical_run: copy(binding.logical_run)?,
+            tenant: copy(binding.tenant)?,
+            dataset: copy(binding.dataset)?,
             intent_digest: run.intent_digest()?,
             descriptor_digest: digest(&run.descriptor(), 16 * 1024 * 1024)?,
             descriptor_reference: copy(descriptor_reference)?,
@@ -48,13 +49,14 @@ impl BatchRunIntent {
     pub fn validate(&self, run: &BatchMatchRun) -> Result<(), Error> {
         self.0.check_version(2)?;
         let value = &self.0;
-        if value.logical_run != run.logical_run
-            || value.tenant != run.source.tenant
-            || value.dataset != run.dataset
+        let binding = run.dispatch_binding();
+        if value.logical_run != binding.logical_run
+            || value.tenant != binding.tenant
+            || value.dataset != binding.dataset
             || value.intent_digest != run.intent_digest()?
             || value.descriptor_digest != digest(&run.descriptor(), 16 * 1024 * 1024)?
-            || value.query_id != run.query_id
-            || value.principal != run.principal
+            || value.query_id != binding.query_id
+            || value.principal != binding.principal
         {
             return Err(Error::Conflict);
         }
@@ -99,11 +101,7 @@ impl BatchRunIntent {
             || permit.spec().target.subject != value.dataset
             || permit.binding().target != permit.spec().target
             || self != &Self::restore(&invocation.arguments)?
-            || !owner.matches_binding(
-                &run.fingerprint,
-                &run.transport_id,
-                &run.authorization_receipt,
-            )?
+            || !run.dispatch_binding().matches(owner)?
         {
             return Err(Error::Conflict);
         }

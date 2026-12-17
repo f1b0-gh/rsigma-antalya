@@ -81,5 +81,5 @@ cases from the repository root after building the example.
 
 ```sh
 python3 "$profile/test_cli.py" -v
-python3 ../antalya-rs/scripts/fixture.py --framed python3 "$profile/test_cli.py" -v
+python3 local/rsigma-dependencies/antalya-rs/scripts/fixture.py --framed python3 "$profile/test_cli.py" -v
 ```

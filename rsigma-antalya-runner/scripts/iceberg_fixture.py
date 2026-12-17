@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Add owned RustFS/REST Iceberg services to the sibling Antalya bearer fixture.
+"""Add owned RustFS/REST Iceberg services to the bundled Antalya bearer fixture.
 
-Run as a child of ../antalya-rs/scripts/fixture.py. Only owned services are
-removed; the borrowed Antalya container is disconnected, never deleted here.
+From the runner directory, run as a child of
+../local/rsigma-dependencies/antalya-rs/scripts/fixture.py. On cleanup, remove
+the owned services and disconnect the borrowed Antalya container.
 All data and credentials are disposable synthetic fixtures.
 """
 import json
@@ -66,7 +67,7 @@ def native_fixture(query, ice, observe):
 def main():
     ch = os.environ['ANTALYA_TEST_CONTAINER']
     if not ch.startswith('antalya-rs-') or not all(c.isalnum() or c == '-' for c in ch):
-        raise RuntimeError('Expected owned sibling bearer fixture')
+        raise RuntimeError('Expected owned Antalya bearer fixture')
     parent = Path('/tmp/rsigma-antalya-runner/fixtures')
     parent.mkdir(parents=True, exist_ok=True)
     if parent.is_symlink() or parent.stat().st_uid != os.getuid():
