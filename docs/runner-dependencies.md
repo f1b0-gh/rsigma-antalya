@@ -26,8 +26,26 @@ lockfile together when changing a dependency.
 
 Run from the root so Cargo finds the [Kellnr index](../.cargo/config.toml).
 You need access to those Git revisions and the Kellnr registry. Use Cargo's
-token credential provider if authentication is required. After runner setup,
-activate a Python virtual environment and run the adapter checks.
+token credential provider if authentication is required.
+
+After runner setup, prepare the adapter's [pinned LO Commons checkout](../rsigma-antalya-lo/lo-commons.lock.json).
+GNAP pulls in the TiKV client through its multisite support. The
+[manifest patch](../rsigma-antalya-lo/patches/tikv-client.patch) keeps LO's
+client source and updates Tonic, Prost and fail so the adapter uses one
+Rustls stack and no longer resolves rand 0.7. The public runner skips this step.
+
+```sh
+python3 scripts/upstream.py prepare --lock rsigma-antalya-lo/lo-commons.lock.json \
+  --destination local/upstream/lo-commons
+```
+
+Cargo applies dependency overrides at the workspace root. Hosts embedding this
+adapter must carry the adapter's patch tables into their root manifest and
+adjust the TiKV path. Hosts that connect to TiKV through Tonic must select a
+Rustls process provider before opening TLS connections when both AWS-LC and
+ring are enabled.
+
+Activate a Python virtual environment and run the adapter checks.
 
 ```sh
 cargo test --locked --manifest-path rsigma-antalya-lo/Cargo.toml --features lo-test --all-targets
