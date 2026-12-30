@@ -85,6 +85,8 @@ rustls = { registry = "kellnr", version = "=0.23.49" }
 slh-dsa = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
 
 [patch.kellnr]
+# Prepare the pinned LO Commons tree as described in docs/runner-dependencies.md.
+tikv-client = { path = "../local/upstream/lo-commons/vendor/tikv-client" }
 lo-crypto-profiles = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
 lo-did = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
 lo-gnap-core = { git = "https://github.com/f1b0-gh/gnap.git", rev = "2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d" }

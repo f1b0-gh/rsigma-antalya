@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "repository": "https://github.com/f1b0-gh/lo-commons.git",
+  "revision": "98f96ff9eacae0f6696897551bcb55a95236d739",
+  "tree": "49f06f9797baafb0e3d016e06e3be7a9c1830cd8",
+  "patches": [
+    {
+      "path": "patches/tikv-client.patch",
+      "sha256": "65ea2bfcf0f49621dbfbfbde3deeacce4ef9dd97097bb583321d0b01186877fc"
+    }
+  ]
+}
