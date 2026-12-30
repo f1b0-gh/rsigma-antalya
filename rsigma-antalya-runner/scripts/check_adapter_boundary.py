@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Fail if the Antalya adapter resolves a PostgreSQL persistence dependency.
+"""Check the public runner without LO or a PostgreSQL persistence dependency.
 
-Inspect Cargo's resolved graph, including optional/dev dependencies: this is not
-an optional-backend product. No database server or credentials are needed.
+Inspect the resolved graph including optional features and dev dependencies.
+The public runner uses local paths and crates.io. The LO workspace owns its
+own registry and Git dependencies.
 """
 import argparse
 import json
@@ -25,7 +26,14 @@ def main():
     found = sorted({p["name"] for p in metadata["packages"]} & forbidden)
     if found:
         raise SystemExit("adapter still resolves PostgreSQL: " + ", ".join(found))
-    print("adapter dependency boundary: no PostgreSQL (all features and test dependencies)")
+    public_sources = {None, "registry+https://github.com/rust-lang/crates.io-index"}
+    unexpected = sorted({
+        p["name"] for p in metadata["packages"]
+        if p["name"].startswith("lo-") or p["source"] not in public_sources
+    })
+    if unexpected:
+        raise SystemExit("runner resolves LO or non-crates.io sources: " + ", ".join(unexpected))
+    print("runner dependency boundary verified for all features and test dependencies")
 
 
 if __name__ == "__main__":

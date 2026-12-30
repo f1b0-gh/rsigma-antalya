@@ -7,16 +7,14 @@ rust-version = "1.99.1"
 license = "Apache-2.0"
 publish = false
 repository = "https://github.com/f1b0-gh/rsigma-antalya"
-description = "Bounded completion-verified Antalya adapter for LO-owned detection"
+description = "Bounded completion-verified Antalya adapter for Sigma detection"
 
 [workspace]
 
 [features]
 emergency-hot = []
 iceberg-wildcard = ["dep:libwildcard", "dep:rsigma-ir"]
-default = ["tls", "lo"]
-lo = ["dep:lo-tasks", "dep:lo-gnap-client"]
-lo-test = ["lo", "dep:lo-gnap-core", "dep:lo-appkey", "dep:lo-kernel"]
+default = ["tls"]
 tls = ["antalya-rs/tls", "reqwest/rustls"]
 
 [dependencies]
@@ -25,37 +23,20 @@ rsigma-ir = { path = "../local/upstream/rsigma/crates/rsigma-ir", optional = tru
 rsigma-data = { path = "../rsigma-data" }
 rsigma-convert = { path = "../local/upstream/rsigma/crates/rsigma-convert" }
 rsigma-parser = { path = "../local/upstream/rsigma/crates/rsigma-parser" }
-antalya-rs = { version = "=0.1.1", path = "../../antalya-rs", default-features = false, features = ["arrow"] }
+antalya-rs = { version = "=0.1.1", path = "../local/rsigma-dependencies/antalya-rs", default-features = false, features = ["arrow"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 sha2 = "=0.11.1"
-serde = { version = "=1.0.230", features = ["derive"] }
+serde = { version = ">=1.0.229, <=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
 arrow-array = "=59.3.3"
 arrow-schema = "=59.3.3"
 reqwest = { version = "=0.13.5", default-features = false }
 url = "=2.5.9"
-lo-tasks = { git = "https://github.com/f1b0-gh/promise.git", rev = "5330797d25dcb7c8aaff39c5236ad7afdbbdf281", default-features = false, features = ["adaptive-tasks"], optional = true }
-# Existing LO signed HTTPS transport, now consumed at snapshot dispatch.
-lo-gnap-client = { git = "https://github.com/f1b0-gh/gnap.git", rev = "2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d", optional = true }
-
-lo-gnap-core = { git = "https://github.com/f1b0-gh/gnap.git", rev = "2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d", optional = true }
-lo-appkey = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880", optional = true }
-lo-kernel = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880", optional = true }
-
-# Preserve LO's reviewed dependency overrides in this standalone workspace.
-[patch.crates-io]
-object_store = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
-pingora-proxy = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-rustls = { registry = "kellnr", version = "=0.23.49" }
-slh-dsa = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
 
 [dev-dependencies]
 # Differential oracle only; production execution remains SQL.
 rsigma-eval = { path = "../local/upstream/rsigma/crates/rsigma-eval" }
-# Real TLS fixture; identical already-resolved versions/features to LO's client.
-rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring"] }
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 arrow-ipc = "=59.3.3"
 
@@ -67,62 +48,16 @@ incremental = false
 debug = 0
 incremental = false
 
+# Five test targets also run from the separate LO workspace, which alone
+# defines lo-test and supplies the dispatch fixtures.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("lo-test"))'] }
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
-
-[[test]]
-name = "output"
-required-features = ["lo-test"]
-
-[[test]]
-name = "hot_copy"
-required-features = ["lo-test"]
-
-[[test]]
-name = "snapshot_plan"
-required-features = ["lo-test"]
-
-[[test]]
-name = "live_antalya"
-required-features = ["lo-test"]
-
-[[test]]
-name = "execution"
-required-features = ["lo-test"]
 
 [[example]]
 name = "emergency_hot"
 path = "src/deployment/emergency_hot/main.rs"
 required-features = ["emergency-hot"]
-
-[patch.kellnr]
-lo-crypto-profiles = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
-lo-did = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-gnap-core = { git = "https://github.com/f1b0-gh/gnap.git", rev = "2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d" }
-lo-gnap-validation = { git = "https://github.com/f1b0-gh/gnap.git", rev = "2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d" }
-lo-kernel = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-mtc = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-parser = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
-lo-service-syntax = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-sharedlog = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
-lo-sig = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
-lo-sig-appkey = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-storage-core = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
-lo-wimse-identifier = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-x509 = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-appkey = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-acme-http = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-attestation-host = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-certmanager = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-hop = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-hsm-vault = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-https = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
-lo-proxy = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-proxy-pkix = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-routing = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
-lo-spiffe = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
-lo-storage-ha = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
-lo-storage-host = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
-lo-storage-slate-core = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
-lo-storage-slatedb = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }

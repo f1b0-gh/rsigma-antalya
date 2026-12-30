@@ -1,0 +1,4104 @@
+diff --git a/crates/rsigma-convert/Cargo.toml b/crates/rsigma-convert/Cargo.toml
+index 8f807b948aec40cf7e91619e446ce68035068c3b..335b93e799cf3ffd3a3ae3f7fa2af6cced71d7f5 100644
+--- a/crates/rsigma-convert/Cargo.toml
++++ b/crates/rsigma-convert/Cargo.toml
+@@ -27,8 +27,11 @@ rsigma-eval = { path = "../rsigma-eval", version = "0.27.0" }
+ rsigma-ir = { path = "../rsigma-ir", version = "0.27.0", default-features = false }
+ thiserror = "2"
+ serde_json = "1"
++serde = { version = "1", features = ["derive"] }
+ yaml_serde = "0.10"
+ regex = "1"
++# Reuse the parser already locked through rsigma-eval; render a verified RE2 subset.
++regex-syntax = "=0.8.12"
+ log = "0.4"
+ 
+ [dev-dependencies]
+diff --git a/crates/rsigma-convert/src/backend.rs b/crates/rsigma-convert/src/backend.rs
+index 5148846dc4116833aab86989d55b07590eaa2a4a..c2a74328a08237b1a2aee8331657ffb85b462898 100644
+--- a/crates/rsigma-convert/src/backend.rs
++++ b/crates/rsigma-convert/src/backend.rs
+@@ -8,6 +8,23 @@ use rsigma_parser::*;
+ use crate::error::{ConvertError, Result};
+ use crate::state::{ConversionState, ConvertResult};
+ 
++/// Borrowed collection inputs for backends that can replay intermediate alerts.
++/// Other backends retain the ordinary per-correlation conversion path.
++pub struct CorrelationSources<'a> {
++    pub correlations: &'a [CorrelationRule],
++    pub pipelines: &'a [rsigma_eval::pipeline::Pipeline],
++    pub detections: &'a [CorrelationDetectionSource],
++}
++
++/// One transformed detection declaration, retained even when conversion fails.
++/// Declaration position, rather than an alias, identifies distinct rules.
++pub struct CorrelationDetectionSource {
++    pub id: Option<String>,
++    pub name: Option<String>,
++    pub custom_attributes: HashMap<String, yaml_serde::Value>,
++    pub query: Option<String>,
++}
++
+ /// Process-wide cache for compiled regexes keyed by pattern string.
+ static REGEX_CACHE: Mutex<Option<HashMap<&'static str, regex::Regex>>> = Mutex::new(None);
+ 
+@@ -141,12 +158,31 @@ pub trait Backend: Send + Sync {
+         pipeline_state: &PipelineState,
+     ) -> Result<Vec<String>>;
+ 
++    /// An optional unprojected detection SELECT for internal correlation input.
++    /// Display fields and deployment wrappers must not remove source columns.
++    /// `None` retains the backend's existing first-output-query behavior.
++    fn convert_correlation_source(
++        &self,
++        _rule: &SigmaRule,
++        _pipeline_state: &PipelineState,
++    ) -> Result<Option<String>> {
++        Ok(None)
++    }
++
+     // --- Condition combinators ---
+ 
+     fn convert_condition_and(&self, exprs: &[String]) -> Result<String>;
+     fn convert_condition_or(&self, exprs: &[String]) -> Result<String>;
+     fn convert_condition_not(&self, expr: &str) -> Result<String>;
+ 
++    /// Match at least `count` distinct detection predicates. Backends opt in
++    /// without expanding the condition into an exponential disjunction.
++    fn convert_condition_count(&self, count: u64, _exprs: &[String]) -> Result<String> {
++        Err(ConvertError::RuleConversion(format!(
++            "'{count} of' quantifier not supported in conversion"
++        )))
++    }
++
+     /// Group `expr`, an operand whose top-level operator is `inner`, for use
+     /// under `outer`.
+     ///
+@@ -404,6 +440,39 @@ pub trait Backend: Send + Sync {
+         )
+     }
+ 
++    /// Collection-aware dispatch. The default preserves existing backends.
++    fn convert_correlation_with_sources(
++        &self,
++        rule: &CorrelationRule,
++        output_format: &str,
++        pipeline_state: &PipelineState,
++        warnings: &mut Vec<String>,
++        _sources: &CorrelationSources<'_>,
++    ) -> Result<Vec<String>> {
++        self.convert_correlation_rule_with_warnings(rule, output_format, pipeline_state, warnings)
++    }
++
++    /// Validate a non-published dependency in collection conversion.
++    /// Its output is discarded; backends may validate a replay-only policy here.
++    /// The default preserves the same validation as standalone conversion.
++    fn validate_correlation_dependency(
++        &self,
++        rule: &CorrelationRule,
++        output_format: &str,
++        pipeline_state: &PipelineState,
++        warnings: &mut Vec<String>,
++        sources: &CorrelationSources<'_>,
++    ) -> Result<()> {
++        self.convert_correlation_with_sources(
++            rule,
++            output_format,
++            pipeline_state,
++            warnings,
++            sources,
++        )
++        .map(|_| ())
++    }
++
+     /// Convert a correlation rule, appending any non-fatal diagnostics to
+     /// `warnings`.
+     ///
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs b/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b9e99523e23960c094c90f97833f3498dd918083
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/field_ref.rs
+@@ -0,0 +1,125 @@
++//! Field-reference semantics for canonical scalar and scalar-array event values.
++use super::{ClickHouseBackend, scalar};
++use crate::error::Result;
++use rsigma_ir::IrStrOp;
++
++// serde_json keeps unsigned integers beyond i64::MAX as EventValue::UInt.
++// Smaller unsigned integers are EventValue::Int. Preserve that distinction for
++// cased equality, without coercing strings or losing large signed integers.
++fn event_scalar(value: &str) -> String {
++    let unsigned = format!("dynamicElement({value}, 'UInt64')");
++    format!(
++        "if(dynamicType({value}) = 'UInt64', if({unsigned} > toUInt64('9223372036854775807'), CAST({unsigned}, 'Dynamic'), CAST(toInt64({unsigned}), 'Dynamic')), {value})"
++    )
++}
++
++pub(super) fn compare(a: &str, b: &str, op: IrStrOp, case_insensitive: bool) -> String {
++    let text = |v: &str| {
++        let value = scalar::text(v, true);
++        if case_insensitive {
++            format!("lowerUTF8({value})")
++        } else {
++            value
++        }
++    };
++    match op {
++        IrStrOp::Exact if !case_insensitive => {
++            let comparisons = ["String", "Int64", "UInt64", "Float64", "Bool"]
++                .iter()
++                .map(|ty| {
++                    format!("ifNull(dynamicElement(l, '{ty}') = dynamicElement(r, '{ty}'), false)")
++                })
++                .collect::<Vec<_>>()
++                .join(" OR ");
++            format!(
++                "arrayElement(arrayMap((l, r) -> ({comparisons}) OR (isNull(l) AND isNull(r)), [{}], [{}]), 1)",
++                event_scalar(a),
++                event_scalar(b)
++            )
++        }
++        IrStrOp::Exact => format!(
++            "({} = {}) OR (isNull({a}) AND isNull({b}))",
++            text(a),
++            text(b)
++        ),
++        IrStrOp::Contains => format!("positionUTF8({}, {}) > 0", text(a), text(b)),
++        IrStrOp::StartsWith => format!("startsWith({}, {})", text(a), text(b)),
++        IrStrOp::EndsWith => format!("endsWith({}, {})", text(a), text(b)),
++    }
++}
++
++/// Qualified native scalar arrays normalize their storage wrapper to
++/// Array(Dynamic), while preserving each element's scalar type and value.
++fn compare_native_arrays(a: &str, b: &str, op: IrStrOp, case_insensitive: bool) -> String {
++    let scalar = compare(a, b, op, case_insensitive);
++    let left_array = format!("dynamicElement({a}, 'Array(Dynamic)')");
++    if op == IrStrOp::Exact {
++        let right_array = format!("dynamicElement({b}, 'Array(Dynamic)')");
++        // arrayZipUnaligned would introduce Nullable(Dynamic), which the engine
++        // rejects. Out-of-range indexed reads return Dynamic NULL; the separate
++        // length check ensures those cannot make unequal arrays match.
++        let element = compare(
++            "__rsigma_left_items[__rsigma_item_index]",
++            "__rsigma_right_items[__rsigma_item_index]",
++            IrStrOp::Exact,
++            false,
++        );
++        format!(
++            "if(dynamicType({a}) = 'Array(Dynamic)' OR dynamicType({b}) = 'Array(Dynamic)', dynamicType({a}) = 'Array(Dynamic)' AND dynamicType({b}) = 'Array(Dynamic)' AND arrayElement(arrayMap((__rsigma_left_items, __rsigma_right_items) -> length(__rsigma_left_items) = length(__rsigma_right_items) AND arrayAll(__rsigma_item_index -> ifNull({element}, false), arrayEnumerate(__rsigma_left_items)), [{left_array}], [{right_array}]), 1), {scalar})"
++        )
++    } else {
++        let element = compare("__rsigma_item", b, op, case_insensitive);
++        format!(
++            "if(dynamicType({a}) = 'Array(Dynamic)', arrayExists(__rsigma_item -> ifNull({element}, false), {left_array}), {scalar})"
++        )
++    }
++}
++
++impl ClickHouseBackend {
++    pub(super) fn canonical_native_field_ref(
++        &self,
++        left: &str,
++        right: &str,
++        op: IrStrOp,
++        case_insensitive: bool,
++    ) -> Result<String> {
++        let operand = |field: &str| -> Result<(String, String)> {
++            let value = self.field_expr(field)?;
++            let array = self.array_fields.contains(field);
++            let mut dynamic = if array {
++                format!("CAST(CAST({value}, 'Array(Dynamic)'), 'Dynamic')")
++            } else {
++                scalar::dynamic(&value)
++            };
++            let present = if let Some((state, _)) = self.state_guard(field, None)? {
++                if array {
++                    // Physical [] encodes both absent and whole-field null.
++                    // Only state 2 carries an actual array value.
++                    dynamic = format!("if({state} = 2, {dynamic}, CAST(NULL AS Dynamic))");
++                }
++                format!("{state} != 0")
++            } else if self.required_fields.contains(field) {
++                "true".into()
++            } else {
++                format!("isNotNull({value})")
++            };
++            Ok((dynamic, present))
++        };
++        let (a, present_a) = operand(left)?;
++        let (b, present_b) = operand(right)?;
++        let comparator = if self.array_fields.contains(left) || self.array_fields.contains(right) {
++            compare_native_arrays
++        } else {
++            compare
++        };
++        let comparison = comparator(
++            "__rsigma_ref_left",
++            "__rsigma_ref_right",
++            op,
++            case_insensitive,
++        );
++        Ok(format!(
++            "arrayElement(arrayMap((__rsigma_ref_left, __rsigma_ref_right, __rsigma_left_present, __rsigma_right_present) -> ifNull(__rsigma_left_present AND __rsigma_right_present AND ({comparison}), false), [{a}], [{b}], [{present_a}], [{present_b}]), 1)"
++        ))
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/field_state.rs b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..95452e8721a87e56c9feca6dd097626d80bc0a1e
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/field_state.rs
+@@ -0,0 +1,110 @@
++//! Explicit flat-column missing/null/value metadata. Never infer presence from NULL.
++use super::{ClickHouseBackend, ConfigurationError, quote_ident, quote_literal_ident};
++use crate::error::{ConvertError, Result};
++use std::{collections::HashSet, sync::Arc};
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct FieldState {
++    pub column: String,
++    pub optional: bool,
++    pub nullable: bool,
++    pub array: bool,
++}
++impl ClickHouseBackend {
++    pub(super) fn source_ident(&self, name: &str) -> Result<String> {
++        if self.canonical_field_refs
++            || self.literal_select_fields
++            || self.keyword_fields.is_some()
++            || self.numeric_schema.contains_key(name)
++            || self.scalar_schema.contains_key(name)
++        {
++            quote_literal_ident(name)
++        } else {
++            quote_ident(name)
++        }
++    }
++
++    pub(super) fn validate_states(&self) -> Result<()> {
++        let invalid_presence =
++            || ConvertError::ClickHouseConfiguration(Arc::new(ConfigurationError::FieldPresence));
++        if !self.required_fields.is_disjoint(&self.optional_fields)
++            || (self.has_json_storage()
++                && (!self.required_fields.is_empty() || !self.optional_fields.is_empty()))
++        {
++            return Err(invalid_presence());
++        }
++        for field in self.required_fields.iter().chain(&self.optional_fields) {
++            self.source_ident(field)?;
++            if let Some(state) = self.state_fields.get(field)
++                && state.optional != self.optional_fields.contains(field)
++            {
++                return Err(invalid_presence());
++            }
++        }
++        let mut columns = HashSet::new();
++        if self.state_fields.len() > 64
++            || (!self.state_fields.is_empty() && self.has_json_storage())
++        {
++            return Err(invalid());
++        }
++        for (name, state) in &self.state_fields {
++            quote_ident(name)?;
++            self.source_ident(&state.column)?;
++            if self.state_fields.contains_key(&state.column)
++                || !columns.insert(&state.column)
++                || state.array != self.array_fields.contains(name)
++            {
++                return Err(invalid());
++            }
++        }
++        Ok(())
++    }
++    pub(super) fn state_guard(
++        &self,
++        field: &str,
++        qualifier: Option<&str>,
++    ) -> Result<Option<(String, String)>> {
++        let Some(state) = self.state_fields.get(field) else {
++            return Ok(None);
++        };
++        let prefix = qualifier
++            .map(|q| quote_ident(q).map(|s| format!("{s}.")))
++            .transpose()?
++            .unwrap_or_default();
++        let value = format!("{prefix}{}", self.source_ident(field)?);
++        let code = format!("{prefix}{}", self.source_ident(&state.column)?);
++        let mut invalid = vec![format!("isNull({code}) OR {code} NOT IN (0, 1, 2)")];
++        if !state.optional {
++            invalid.push(format!("{code} = 0"));
++        }
++        if !state.nullable {
++            invalid.push(format!("{code} = 1"));
++        }
++        if state.array {
++            invalid.push(format!("({code} != 2 AND notEmpty({value}))"));
++        } else {
++            invalid.push(format!("(({code} = 2) = isNull({value}))"));
++        }
++        let guard = format!(
++            "throwIf({}, 'RSigma: invalid field state/value')",
++            invalid.join(" OR ")
++        );
++        Ok(Some((
++            format!("tupleElement(({code}, {guard}), 1)"),
++            format!("tupleElement(({value}, {guard}), 1)"),
++        )))
++    }
++    pub(super) fn state_value(&self, field: &str, qualifier: Option<&str>) -> Result<String> {
++        if let Some((_, value)) = self.state_guard(field, qualifier)? {
++            return Ok(value);
++        }
++        let prefix = qualifier
++            .map(|q| quote_ident(q).map(|s| format!("{s}.")))
++            .transpose()?
++            .unwrap_or_default();
++        Ok(format!("{prefix}{}", self.source_ident(field)?))
++    }
++}
++fn invalid() -> ConvertError {
++    ConvertError::ClickHouseConfiguration(Arc::new(ConfigurationError::FieldState))
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/mod.rs b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2abafe499e4e7ccaf055e39449fa49f66d54428c
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/mod.rs
+@@ -0,0 +1,2567 @@
++//! ClickHouse backend for Sigma rule conversion, including Altinity's Project
++//! Antalya builds (Iceberg data lakes queried through swarm clusters).
++//!
++//! Converts Sigma detection rules into ClickHouse SQL:
++//!
++//! - Unicode-lowercased literals and explicit simple case folding for wildcards.
++//! - `match()` for regular expressions, translated from the evaluator's parsed
++//!   syntax to explicit Unicode ranges and RE2 assertions. Unsupported semantic
++//!   constructs, oversized output and excessive repetitions are typed errors.
++//! - CIDR ranges are compiled into `toIPv4OrNull(..) BETWEEN lo AND hi`
++//!   (or the IPv6 equivalent). `isIPAddressInRange` throws on a value that is
++//!   not an address, which would fail the whole query on a single bad row.
++//! - Numbers compare through checked Int64 parsing with a Float64 fallback, so a numeric
++//!   string such as `"4"` matches as it does in rsigma's evaluator and a
++//!   non-numeric value compares as NULL instead of raising a type error.
++//! - `NOT` maps NULL to true (`NOT ifNull(expr, false)`), because a negated
++//!   detection over a missing field is true in Sigma.
++//!
++//! Events can live in flat columns (the default) or in a native `JSON` column
++//! (`json_field`), in which case a dotted Sigma field becomes a JSON subpath.
++//!
++//! Antalya specifics: `database` qualifies tables (an Iceberg table in a
++//! `DataLakeCatalog` database is `catalog.\`namespace.table\``, which the
++//! identifier quoting produces), and `object_storage_cluster` / `settings`
++//! append a `SETTINGS` clause so a query is dispatched to a swarm cluster.
++
++#![forbid(unsafe_code)]
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++#![cfg_attr(
++    not(test),
++    deny(clippy::panic, clippy::unreachable, clippy::unimplemented)
++)]
++
++mod cardinality;
++pub use cardinality::{DISTINCT_ESTIMATE_WARNING, DistinctMode, DistinctModeError};
++mod clock;
++
++#[derive(Clone, Copy)]
++struct TimeScale {
++    read: &'static str,
++    write: &'static str,
++    per_second: u64,
++}
++impl TimeScale {
++    const MICROS: Self = Self {
++        read: "toUnixTimestamp64Micro",
++        write: "fromUnixTimestamp64Micro",
++        per_second: 1_000_000,
++    };
++    const NANOS: Self = Self {
++        read: "toUnixTimestamp64Nano",
++        write: "fromUnixTimestamp64Nano",
++        per_second: 1_000_000_000,
++    };
++}
++mod scalar_schema;
++pub use clock::{CorrelationClock, TimestampFallback};
++mod correlation;
++mod field_ref;
++pub use correlation::{CorrelationDisplayMode, CorrelationDisplayPolicy, CorrelationError};
++pub use correlation::{
++    SharedCorrelationError, SharedCorrelationMember, SharedCorrelationOutput,
++    SharedCorrelationQuery, TumblingMemberPlan,
++};
++mod re2;
++mod wildcard;
++pub use re2::RegexTranslationError;
++mod template;
++pub use template::TemplateError;
++mod field_state;
++mod json_text;
++mod shared_json;
++pub use shared_json::JsonBindings;
++mod tagged_json;
++pub use tagged_json::{
++    JsonProjectionMode, TaggedJsonError, TaggedJsonField, TaggedJsonKind, TaggedJsonSchema,
++    TaggedJsonStorage,
++};
++mod keyword;
++pub use field_state::FieldState;
++mod numeric;
++mod numeric_ranges;
++mod scalar;
++#[cfg(test)]
++mod tests;
++
++use rsigma_eval::pipeline::state::PipelineState;
++use rsigma_ir::{IrDetectionItem, IrMatcher, IrPattern, IrPatternPart, IrStrOp, NumericLiteral};
++use rsigma_parser::*;
++use std::collections::{BTreeMap, HashMap, HashSet};
++use std::net::{Ipv4Addr, Ipv6Addr};
++use std::sync::Arc;
++
++use crate::backend::*;
++use crate::condition_ir::{convert_lowered_rule, lower_rule_for_conversion};
++use crate::convert::field_has_positional_index;
++use crate::error::{ConvertError, Result};
++use crate::ir_convert::default_convert_ir_detection_item;
++use crate::state::{ConversionState, ConvertResult};
++
++/// Most needles one `multiSearchAny*` call takes; older ClickHouse releases
++/// reject more than 255.
++const MULTI_SEARCH_MAX_NEEDLES: usize = 255;
++
++/// Visit only string alternatives, borrowing the IR. A stack of iterators
++/// grows with nesting depth rather than the number of patterns. AllOf must
++/// stay outside: its terms may match different elements of an event array.
++fn visit_string_alternatives(
++    matchers: &[IrMatcher],
++    mut visit: impl FnMut(IrStrOp, &IrPattern, bool) -> Result<()>,
++) -> Result<bool> {
++    let mut stack = vec![matchers.iter()];
++    while let Some(iter) = stack.last_mut() {
++        match iter.next() {
++            Some(IrMatcher::Str {
++                op,
++                pattern,
++                case_insensitive,
++            }) => {
++                visit(*op, pattern, *case_insensitive)?;
++            }
++            Some(IrMatcher::AnyOf(nested)) if !nested.is_empty() => stack.push(nested.iter()),
++            Some(_) => return Ok(false),
++            None => {
++                stack.pop();
++            }
++        }
++    }
++    Ok(true)
++}
++
++/// Plain strings use Unicode lowercase; wildcard patterns use regex folding.
++/// The pinned engine's lowercase tables and sigma context are checked against
++/// Rust by the full-scalar engine regression, independently of predicate tests.
++fn text_pattern(
++    value: &str,
++    op: IrStrOp,
++    pattern: &IrPattern,
++    case_insensitive: bool,
++) -> Result<String> {
++    if let Some(plain) = pattern.as_plain() {
++        // Lowercase can introduce an uncased combining mark (İ -> i + dot).
++        // Substring operations must fold even when the needle has no case.
++        let fold = case_insensitive && (op != IrStrOp::Exact || has_cased_chars(pattern));
++        let text = if fold {
++            format!("lowerUTF8({value})")
++        } else {
++            value.to_owned()
++        };
++        let needle = str_literal(&if case_insensitive {
++            plain.to_lowercase()
++        } else {
++            plain
++        });
++        return Ok(match op {
++            IrStrOp::Exact => format!("{text} = {needle}"),
++            IrStrOp::Contains => format!("position({text}, {needle}) > 0"),
++            IrStrOp::StartsWith => format!("startsWith({text}, {needle})"),
++            IrStrOp::EndsWith => format!("endsWith({text}, {needle})"),
++        });
++    }
++    let mut fold = wildcard::CaseFold::default();
++    if case_insensitive {
++        fold.add(pattern)?;
++    }
++    Ok(wildcard::render(
++        &fold.value(value),
++        op,
++        &fold.pattern(pattern),
++    ))
++}
++
++/// Default name of the events table.
++pub const DEFAULT_TABLE: &str = "security_events";
++/// Default name of the event timestamp column, used by correlations.
++pub const DEFAULT_TIMESTAMP_FIELD: &str = "timestamp";
++/// Hard bound for one correlation's optional retained contribution set.
++pub const MAX_CORRELATION_CONTRIBUTIONS: u32 = 16_384;
++/// Planning defaults for generated correlations on the qualified Antalya engine.
++/// These optional rewrites repeatedly inspect deep expression graphs; explicit
++/// caller settings take precedence. They do not change query resource limits.
++pub const CORRELATION_PLANNING_DEFAULTS: [(&str, &str); 2] = [
++    ("optimize_group_by_function_keys", "0"),
++    ("optimize_and_compare_chain", "0"),
++];
++
++fn simple_identifier(name: &str) -> bool {
++    let mut bytes = name.bytes();
++    bytes
++        .next()
++        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
++        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
++}
++
++fn bare_setting_value(value: &str) -> bool {
++    if matches!(value, "true" | "false") {
++        return true;
++    }
++    let unsigned = value.strip_prefix('-').unwrap_or(value);
++    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
++    match unsigned.split_once('.') {
++        Some((whole, fraction)) => digits(whole) && digits(fraction),
++        None => digits(unsigned),
++    }
++}
++
++/// Quote a ClickHouse identifier with backticks unless it is a plain
++/// identifier. A dotted name such as `process.name` is quoted as one
++/// identifier, which ClickHouse resolves to a column of that name or to the
++/// subcolumn of a `Tuple`, `Nested` or `JSON` column.
++pub fn quote_ident(name: &str) -> Result<String> {
++    if name.is_empty() || name.contains('\0') {
++        return Err(ConvertError::InvalidIdentifier(name.to_string()));
++    }
++    if simple_identifier(name) {
++        return Ok(name.to_string());
++    }
++    quote_literal_ident(name)
++}
++
++/// Quote an exact physical identifier, including SQL literal/keyword spellings.
++pub fn quote_literal_ident(name: &str) -> Result<String> {
++    if name.is_empty() || name.contains('\0') {
++        return Err(ConvertError::InvalidIdentifier(name.to_owned()));
++    }
++    Ok(format!(
++        "`{}`",
++        name.replace('\\', "\\\\").replace('`', "\\`")
++    ))
++}
++
++/// Escape text for a ClickHouse single-quoted string literal, which treats
++/// backslash as an escape character.
++pub fn escape_str(s: &str) -> String {
++    let mut out = String::with_capacity(s.len());
++    for ch in s.chars() {
++        match ch {
++            '\\' => out.push_str("\\\\"),
++            '\'' => out.push_str("\\'"),
++            '\n' => out.push_str("\\n"),
++            '\r' => out.push_str("\\r"),
++            '\t' => out.push_str("\\t"),
++            _ => out.push(ch),
++        }
++    }
++    out
++}
++
++/// A single-quoted ClickHouse string literal.
++pub fn str_literal(s: &str) -> String {
++    format!("'{}'", escape_str(s))
++}
++
++/// The body of a `LIKE` pattern (without quotes) for an [`IrPattern`]:
++/// literal `%`, `_` and `\` are escaped for `LIKE`, then the whole pattern is
++/// escaped for the string literal.
++fn like_body(pattern: &IrPattern) -> String {
++    let mut like = String::new();
++    for part in &pattern.parts {
++        match part {
++            IrPatternPart::Literal(s) => {
++                for ch in s.chars() {
++                    if matches!(ch, '%' | '_' | '\\') {
++                        like.push('\\');
++                    }
++                    like.push(ch);
++                }
++            }
++            IrPatternPart::WildcardMulti => like.push('%'),
++            IrPatternPart::WildcardSingle => like.push('_'),
++        }
++    }
++    escape_str(&like)
++}
++
++/// The JSON string encoding of `s`, without the surrounding quotes.
++fn json_escape(s: &str) -> String {
++    let quoted = serde_json::Value::String(s.to_string()).to_string();
++    quoted[1..quoted.len() - 1].to_string()
++}
++
++/// Whether a pattern's literals contain a character with distinct cases.
++fn has_cased_chars(pattern: &IrPattern) -> bool {
++    pattern.parts.iter().any(|p| match p {
++        IrPatternPart::Literal(s) => s.chars().any(|c| c.to_lowercase().ne(c.to_uppercase())),
++        _ => false,
++    })
++}
++
++/// Avoid the SQL parser's approximate Float64 literal conversion, including
++/// underflow of subnormal constants. Keywords separately use Sigma display text.
++fn number_literal(value: NumericLiteral) -> Result<String> {
++    match value {
++        NumericLiteral::Float(f) => Ok(format!("reinterpretAsFloat64(toUInt64({}))", f.to_bits())),
++        NumericLiteral::Integer(i) => Ok(i.to_string()),
++        NumericLiteral::Unsigned(i) => Ok(i.to_string()),
++    }
++}
++
++fn contains_numeric(matcher: &IrMatcher) -> bool {
++    let mut pending = vec![matcher];
++    while let Some(matcher) = pending.pop() {
++        match matcher {
++            IrMatcher::NumericEq(_)
++            | IrMatcher::NumericGt(_)
++            | IrMatcher::NumericGte(_)
++            | IrMatcher::NumericLt(_)
++            | IrMatcher::NumericLte(_) => return true,
++            IrMatcher::AnyOf(ms) | IrMatcher::AllOf(ms) => pending.extend(ms),
++            IrMatcher::Not(inner) => pending.push(inner),
++            _ => {}
++        }
++    }
++    false
++}
++
++#[derive(Debug, thiserror::Error)]
++#[non_exhaustive]
++pub enum CidrError {
++    #[error("invalid CIDR prefix")]
++    Prefix(#[source] std::num::ParseIntError),
++    #[error("invalid CIDR address")]
++    Address(#[source] std::net::AddrParseError),
++    #[error("CIDR prefix {prefix} exceeds {bits} address bits")]
++    Range { prefix: u32, bits: u8 },
++}
++
++/// Compile a CIDR network into an inclusive address range expression.
++fn cidr_range_expr(field: &str, cidr: &str) -> Result<String> {
++    let (addr, prefix) = match cidr.split_once('/') {
++        Some((a, p)) => (
++            a.trim(),
++            Some(p.trim().parse::<u32>().map_err(CidrError::Prefix)?),
++        ),
++        None => (cidr.trim(), None),
++    };
++    let address = addr
++        .parse::<std::net::IpAddr>()
++        .map_err(CidrError::Address)?;
++    match address {
++        std::net::IpAddr::V4(v4) => {
++            let prefix = prefix.unwrap_or(32);
++            if prefix > 32 {
++                return Err(CidrError::Range { prefix, bits: 32 }.into());
++            }
++            let mask: u32 = if prefix == 0 {
++                0
++            } else {
++                u32::MAX << (32 - prefix)
++            };
++            let lo = Ipv4Addr::from(u32::from(v4) & mask);
++            let hi = Ipv4Addr::from(u32::from(v4) | !mask);
++            Ok(format!(
++                "toIPv4OrNull({field}) BETWEEN toIPv4('{lo}') AND toIPv4('{hi}')"
++            ))
++        }
++        std::net::IpAddr::V6(v6) => {
++            let prefix = prefix.unwrap_or(128);
++            if prefix > 128 {
++                return Err(CidrError::Range { prefix, bits: 128 }.into());
++            }
++            let mask: u128 = if prefix == 0 {
++                0
++            } else {
++                u128::MAX << (128 - prefix)
++            };
++            let lo = Ipv6Addr::from(u128::from(v6) & mask);
++            let hi = Ipv6Addr::from(u128::from(v6) | !mask);
++            Ok(format!(
++                "toIPv6OrNull({field}) BETWEEN toIPv6('{lo}') AND toIPv6('{hi}')"
++            ))
++        }
++    }
++}
++
++/// A SQL literal for a `SETTINGS` value: numbers and booleans bare, anything
++/// else quoted.
++fn setting_value(v: &str) -> String {
++    let v = v.trim();
++    if bare_setting_value(v) {
++        v.to_string()
++    } else {
++        let unquoted = v
++            .strip_prefix('\'')
++            .and_then(|s| s.strip_suffix('\''))
++            .unwrap_or(v);
++        str_literal(unquoted)
++    }
++}
++
++// =============================================================================
++// ClickHouse TextQueryConfig
++// =============================================================================
++
++/// Tokens for the generic text-query helpers. Most leaves are rendered by
++/// [`ClickHouseBackend`] directly; the config drives boolean combinators and
++/// grouping.
++pub static CLICKHOUSE_CONFIG: TextQueryConfig = TextQueryConfig {
++    precedence: (TokenType::NOT, TokenType::AND, TokenType::OR),
++    group_expression: "({expr})",
++    token_separator: " ",
++
++    and_token: "AND",
++    or_token: "OR",
++    not_token: "NOT",
++    eq_token: " = ",
++
++    not_eq_token: Some(" != "),
++    eq_expression: None,
++    not_eq_expression: None,
++    convert_not_as_not_eq: false,
++
++    wildcard_multi: "%",
++    wildcard_single: "_",
++
++    str_quote: "'",
++    str_quote_pattern: None,
++    str_quote_pattern_negation: false,
++    escape_char: "\\",
++    add_escaped: &["'"],
++    filter_chars: &[],
++
++    field_quote: Some("`"),
++    field_quote_pattern: Some(r"^[A-Za-z_][A-Za-z0-9_]*$"),
++    field_quote_pattern_negation: true,
++    field_escape: None,
++    field_escape_pattern: None,
++
++    startswith_expression: Some("{field} ILIKE {value}"),
++    not_startswith_expression: Some("{field} NOT ILIKE {value}"),
++    startswith_expression_allow_special: false,
++    endswith_expression: Some("{field} ILIKE {value}"),
++    not_endswith_expression: Some("{field} NOT ILIKE {value}"),
++    endswith_expression_allow_special: false,
++    contains_expression: Some("{field} ILIKE {value}"),
++    not_contains_expression: Some("{field} NOT ILIKE {value}"),
++    contains_expression_allow_special: false,
++    wildcard_match_expression: Some("{field} ILIKE {value}"),
++
++    case_sensitive_match_expression: Some("{field} LIKE {value}"),
++    case_sensitive_startswith_expression: Some("{field} LIKE {value}"),
++    case_sensitive_endswith_expression: Some("{field} LIKE {value}"),
++    case_sensitive_contains_expression: Some("{field} LIKE {value}"),
++
++    re_expression: Some("match({field}, {regex})"),
++    not_re_expression: Some("NOT match({field}, {regex})"),
++    re_escape_char: None,
++    re_escape: &[],
++    re_escape_escape_char: None,
++
++    cidr_expression: None,
++    not_cidr_expression: None,
++
++    field_null_expression: "{field} IS NULL",
++    field_exists_expression: Some("{field} IS NOT NULL"),
++    field_not_exists_expression: Some("{field} IS NULL"),
++
++    compare_op_expression: Some("{field} {op} {value}"),
++    compare_ops: &[("gt", ">"), ("gte", ">="), ("lt", "<"), ("lte", "<=")],
++
++    convert_or_as_in: false,
++    convert_and_as_in: false,
++    in_expressions_allow_wildcards: false,
++    field_in_list_expression: Some("{field} {op} ({list})"),
++    or_in_operator: Some("IN"),
++    and_in_operator: None,
++    list_separator: ", ",
++
++    unbound_value_str_expression: None,
++    unbound_value_num_expression: None,
++    unbound_value_re_expression: None,
++
++    field_eq_field_expression: Some("{field1} = {field2}"),
++    field_eq_field_escaping_quoting: true,
++
++    deferred_start: None,
++    deferred_separator: None,
++    deferred_only_query: "",
++
++    bool_true: "true",
++    bool_false: "false",
++    query_expression: "SELECT * FROM {table} WHERE {query}",
++    state_defaults: &[("table", DEFAULT_TABLE)],
++};
++
++// =============================================================================
++// ClickHouseBackend
++// =============================================================================
++
++/// Unsupported combinations in the caller's declared array schema profile.
++#[derive(Debug, thiserror::Error)]
++#[non_exhaustive]
++pub enum ArrayProfileError {
++    #[error("array_fields describes flat columns; JSON mode detects scalar arrays dynamically")]
++    JsonWithNativeFields,
++    #[error("native JSON and JSON text storage profiles are mutually exclusive")]
++    ConflictingJsonProfiles,
++    #[error("fieldref on array field {field} is unsupported; fieldref requires scalar fields")]
++    FieldReference { field: String },
++    #[error("source schema is missing declared field {field}")]
++    MissingField { field: String },
++    #[error("array field {field} must be declared in array_fields before execution")]
++    UndeclaredArray { field: String },
++    #[error("field {field} has unsupported type {actual} for this schema profile")]
++    UnsupportedType { field: String, actual: String },
++}
++
++/// Invalid options retained by the compatibility constructor until validation.
++#[derive(Debug, thiserror::Error)]
++#[non_exhaustive]
++pub enum ConfigurationError {
++    #[error("unknown ClickHouse backend option {0:?}")]
++    UnknownOption(String),
++    #[error("invalid distinct cardinality policy")]
++    DistinctMode(#[source] DistinctModeError),
++    #[error("timestamp_fallback must be skip, evaluation or recorded:<column>")]
++    TimestampFallback,
++    #[error("invalid timestamp_schema JSON map")]
++    TimestampSchema(#[source] serde_json::Error),
++    #[error("timestamp schema exceeds field, name or type limits")]
++    TimestampSchemaLimit,
++    #[error("invalid tagged_json_schema backend option")]
++    TaggedJson(#[source] Box<TaggedJsonError>),
++    #[error("tagged JSON requires output_format_json_quote_64bit_integers=0")]
++    TaggedJsonQuotedIntegers,
++    #[error("correlation_evidence_limit must be an unsigned integer")]
++    EvidenceLimit(#[source] std::num::ParseIntError),
++    #[error("correlation_evidence_limit must be between 1 and 16384")]
++    EvidenceLimitRange,
++    #[error("choose one evaluation time unit")]
++    ConflictingTimeUnits,
++    #[error("evaluation time must be a signed integer")]
++    EvaluationTime(#[source] std::num::ParseIntError),
++    #[error("invalid session gap")]
++    Gap(#[source] Box<SigmaParserError>),
++    #[error("session gap must be greater than zero")]
++    ZeroGap,
++    #[error("setting must have the form name=value")]
++    Setting,
++    #[error("precise_float_parsing must remain enabled (1 or true)")]
++    ImpreciseFloatParsing,
++    #[error("invalid flat field-state profile")]
++    FieldState,
++    #[error("invalid native keyword field profile")]
++    KeywordFields,
++    #[error("inconsistent native field presence declarations")]
++    FieldPresence,
++    #[error("guarded profiles require short_circuit_function_evaluation=disable")]
++    JsonTextShortCircuit,
++    #[error("unable to reserve required query settings")]
++    SettingAllocation(#[source] std::collections::TryReserveError),
++    #[error("allow_approximate_session must be true or false")]
++    ApproximateSession(#[source] std::str::ParseBoolError),
++}
++
++/// ClickHouse / Project Antalya backend for Sigma rule conversion.
++#[derive(Clone)]
++pub struct ClickHouseBackend {
++    /// Fixed retained scan origin; exact sessions require an observed initial quiet gap.
++    pub session_history_start: Option<i64>,
++    pub state_fields: std::collections::BTreeMap<String, FieldState>,
++    /// Canonical primitive values with typed field-reference semantics. Set by
++    /// data-contract qualification after checking physical scalar types.
++    pub canonical_field_refs: bool,
++    /// Treat displayed fields as literal names, including SQL-looking names.
++    /// Data-contract qualification enables this instead of raw expression syntax.
++    pub literal_select_fields: bool,
++    /// Canonical fields known to be present even when their value is SQL NULL.
++    /// Other flat fields require state metadata or treat SQL NULL as absent.
++    pub required_fields: HashSet<String>,
++    /// Native optional fields. Without state columns, presence-sensitive
++    /// qualification also requires their contract to prohibit explicit null.
++    pub optional_fields: HashSet<String>,
++    pub config: &'static TextQueryConfig,
++    /// Default table name (overridden by pipeline state `table` or the rule's
++    /// `clickhouse.table` custom attribute). Quoted as one identifier, so an
++    /// Iceberg table name such as `logs.windows` is kept whole.
++    pub table: String,
++    /// Database qualifying the table (`database` state, or the rule's
++    /// `clickhouse.database` attribute, take precedence). For Antalya this is
++    /// typically a `DataLakeCatalog` database.
++    pub database: Option<String>,
++    /// Timestamp column for correlation windows.
++    pub timestamp_field: String,
++    /// Resolved logical event-clock policy, shared with frozen-source preparation.
++    pub timestamp_clock: Option<CorrelationClock>,
++    /// Complete logical/physical field metadata for flat timestamp candidates.
++    pub timestamp_schema: Option<BTreeMap<String, String>>,
++    /// Explicit missing-clock behavior when rule metadata activates extraction.
++    pub timestamp_fallback: TimestampFallback,
++    /// Effective clock already projected by the source adapter.
++    pub timestamp_clock_column: Option<String>,
++    /// Physical stable event identity column for deterministic tied row windows.
++    pub event_id_field: Option<String>,
++    /// Emit complete bounded contribution tuples alongside aggregate results.
++    /// Missing/duplicate identities or an exceeded bound fail the query.
++    pub correlation_evidence_limit: Option<u32>,
++    /// Physical String column retaining the original JSON object for display.
++    pub correlation_event_field: Option<String>,
++    /// If set, events live in this native `JSON` column and fields are its
++    /// subpaths.
++    pub json_field: Option<String>,
++    /// Validated JSON documents stored in a String column, preserving source structure.
++    pub json_string_field: Option<String>,
++    /// Physical tagged JSON is decoded to the canonical String payload in the
++    /// source projection. The paired json_string_field names that payload.
++    pub tagged_json: Option<TaggedJsonSchema>,
++    pub tagged_json_storage: TaggedJsonStorage,
++    decoded_json_strings: Option<json_text::DecodedStringFields>,
++    json_scope: Option<Vec<json_text::Location>>,
++    mark_root_json_values: bool,
++    json_scope_depth: usize,
++    keyword_scope: bool,
++    /// Flat columns declared by the caller's schema profile as scalar arrays.
++    /// The execution host must verify these types against the source schema.
++    pub array_fields: HashSet<String>,
++    /// Column searched by keyword (unbound) detections. Without it, keywords
++    /// search the whole row rendered as text.
++    pub keyword_field: Option<String>,
++    /// Complete logical event columns and exact physical types for native keywords.
++    /// Set by qualification; physical metadata is excluded unless declared.
++    pub keyword_fields: Option<BTreeMap<String, String>>,
++    /// Query-level settings appended as `SETTINGS k = v, ...`, in order. The
++    /// `object_storage_cluster` option lands here to target an Antalya swarm.
++    pub settings: Vec<(String, String)>,
++    /// Target table for the `materialized_view` format (`TO <table>`). Without
++    /// it, the materialized view gets its own `MergeTree` storage.
++    pub alert_table: Option<String>,
++    /// Correlation method (`sliding`/`tumbling`/`session`).
++    pub correlation_method: Option<String>,
++    /// Default session gap in seconds (`gap` option).
++    pub session_gap_secs: Option<u64>,
++    /// Fixed event-time cutoff in signed Unix microseconds; None uses now64(6).
++    pub as_of_unix_micros: Option<i64>,
++    /// Exact Unix nanosecond cutoff for DateTime64(9) scans and correlation results.
++    pub as_of_unix_nanos: Option<i64>,
++    /// Explicit opt-in to the legacy session cap approximation.
++    pub allow_approximate_session: bool,
++    /// Cardinality policy for value_count, including dependencies.
++    pub distinct_mode: DistinctMode,
++    scalar_schema: BTreeMap<String, String>,
++    numeric_schema: BTreeMap<String, numeric::PhysicalType>,
++    configuration_error: Option<Arc<ConfigurationError>>,
++    emit_required_settings: bool,
++    // Preserve algorithm eligibility when settings move to the execution host.
++    transported_asof_compatible: bool,
++}
++
++impl ClickHouseBackend {
++    /// Specialize scalar numeric predicates from observed physical metadata.
++    /// Unsupported types keep generic conversion. Call validate_schema before
++    /// execution; emitted predicates also reject physical schema drift.
++    pub fn set_numeric_schema(&mut self, columns: &BTreeMap<String, String>) {
++        self.numeric_schema = columns
++            .iter()
++            .filter_map(|(name, ty)| numeric::PhysicalType::parse(ty).map(|ty| (name.clone(), ty)))
++            .collect();
++    }
++
++    /// Check previously bound numeric metadata before a host requalifies a source.
++    pub fn validate_numeric_schema<'a>(
++        &self,
++        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
++    ) -> std::result::Result<(), ArrayProfileError> {
++        let columns: Vec<_> = columns.into_iter().collect();
++        for (field, expected) in &self.numeric_schema {
++            let actual = columns
++                .iter()
++                .find(|(name, _)| *name == field)
++                .map(|(_, ty)| *ty)
++                .ok_or_else(|| ArrayProfileError::MissingField {
++                    field: field.clone(),
++                })?;
++            if actual != expected.name {
++                return Err(ArrayProfileError::UnsupportedType {
++                    field: field.clone(),
++                    actual: actual.into(),
++                });
++            }
++        }
++        Ok(())
++    }
++
++    /// Validate source metadata before executing converted SQL. The caller
++    /// supplies column names and ClickHouse type names from the authorized
++    /// source. JSON row-shape validation remains a separate host responsibility.
++    pub fn validate_schema<'a>(
++        &self,
++        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
++    ) -> std::result::Result<(), ArrayProfileError> {
++        if self.has_json_storage() && !self.array_fields.is_empty() {
++            return Err(ArrayProfileError::JsonWithNativeFields);
++        }
++        if self.json_field.is_some() && self.json_string_field.is_some() {
++            return Err(ArrayProfileError::ConflictingJsonProfiles);
++        }
++        let columns: Vec<_> = columns.into_iter().collect();
++        self.validate_keyword_schema(&columns)?;
++        self.validate_numeric_schema(columns.iter().copied())?;
++        self.validate_scalar_schema(columns.iter().copied())?;
++        if let Some(field) = &self.correlation_event_field {
++            let ty = columns
++                .iter()
++                .find(|(name, _)| *name == field)
++                .map(|(_, ty)| *ty)
++                .ok_or_else(|| ArrayProfileError::MissingField {
++                    field: field.clone(),
++                })?;
++            if ty != "String" {
++                return Err(ArrayProfileError::UnsupportedType {
++                    field: field.clone(),
++                    actual: ty.into(),
++                });
++            }
++        }
++
++        for state in self.state_fields.values() {
++            let ty = columns
++                .iter()
++                .find(|(name, _)| *name == state.column)
++                .map(|(_, ty)| *ty)
++                .ok_or_else(|| ArrayProfileError::MissingField {
++                    field: state.column.clone(),
++                })?;
++            if ty != "UInt8" {
++                return Err(ArrayProfileError::UnsupportedType {
++                    field: state.column.clone(),
++                    actual: ty.into(),
++                });
++            }
++        }
++        let mut seen = HashSet::new();
++        for (name, ty) in columns {
++            if let Some(field) = &self.json_string_field {
++                if name == field {
++                    if ty
++                        != if self.tagged_json.is_some() {
++                            self.tagged_json_storage.physical_type()
++                        } else {
++                            "String"
++                        }
++                    {
++                        return Err(ArrayProfileError::UnsupportedType {
++                            field: name.into(),
++                            actual: ty.into(),
++                        });
++                    }
++                    seen.insert(name);
++                }
++                continue;
++            }
++            if let Some(json_field) = &self.json_field {
++                if name == json_field {
++                    if ty != "JSON" && !ty.starts_with("JSON(") {
++                        return Err(ArrayProfileError::UnsupportedType {
++                            field: name.into(),
++                            actual: ty.into(),
++                        });
++                    }
++                    seen.insert(name);
++                }
++                continue;
++            }
++            if self.array_fields.contains(name) {
++                let supported = ty
++                    .strip_prefix("Array(")
++                    .and_then(|s| s.strip_suffix(')'))
++                    .is_some_and(|element| {
++                        let element = element
++                            .strip_prefix("Nullable(")
++                            .and_then(|s| s.strip_suffix(')'))
++                            .unwrap_or(element);
++                        matches!(
++                            element,
++                            "String"
++                                | "Bool"
++                                | "Int8"
++                                | "Int16"
++                                | "Int32"
++                                | "Int64"
++                                | "UInt8"
++                                | "UInt16"
++                                | "UInt32"
++                                | "UInt64"
++                                | "Float64"
++                                | "IPv4"
++                                | "IPv6"
++                        )
++                    });
++                if !supported {
++                    return Err(ArrayProfileError::UnsupportedType {
++                        field: name.into(),
++                        actual: ty.into(),
++                    });
++                }
++                seen.insert(name);
++            } else if ty.starts_with("Array(") {
++                return Err(ArrayProfileError::UndeclaredArray { field: name.into() });
++            }
++        }
++        if let Some(json_field) = self.json_field.as_ref().or(self.json_string_field.as_ref()) {
++            if !seen.contains(json_field.as_str()) {
++                return Err(ArrayProfileError::MissingField {
++                    field: json_field.clone(),
++                });
++            }
++        } else {
++            for field in &self.array_fields {
++                if !seen.contains(field.as_str()) {
++                    return Err(ArrayProfileError::MissingField {
++                        field: field.clone(),
++                    });
++                }
++            }
++        }
++        Ok(())
++    }
++
++    pub fn new() -> Self {
++        Self {
++            scalar_schema: BTreeMap::new(),
++            numeric_schema: BTreeMap::new(),
++            config: &CLICKHOUSE_CONFIG,
++            table: DEFAULT_TABLE.to_string(),
++            database: None,
++            timestamp_field: DEFAULT_TIMESTAMP_FIELD.to_string(),
++            timestamp_clock: None,
++            timestamp_schema: None,
++            timestamp_fallback: TimestampFallback::default(),
++            timestamp_clock_column: None,
++            event_id_field: None,
++            correlation_evidence_limit: None,
++            correlation_event_field: None,
++            json_field: None,
++            json_string_field: None,
++            tagged_json: None,
++            decoded_json_strings: None,
++            tagged_json_storage: TaggedJsonStorage::Json,
++            state_fields: Default::default(),
++            canonical_field_refs: false,
++            literal_select_fields: false,
++            required_fields: HashSet::new(),
++            optional_fields: HashSet::new(),
++            session_history_start: None,
++            json_scope: None,
++            mark_root_json_values: false,
++            json_scope_depth: 0,
++            keyword_scope: false,
++            array_fields: HashSet::new(),
++            keyword_field: None,
++            keyword_fields: None,
++            settings: Vec::new(),
++            alert_table: None,
++            correlation_method: None,
++            session_gap_secs: None,
++            as_of_unix_micros: None,
++            as_of_unix_nanos: None,
++            allow_approximate_session: false,
++            distinct_mode: DistinctMode::default(),
++            configuration_error: None,
++            emit_required_settings: true,
++            transported_asof_compatible: true,
++        }
++    }
++
++    /// Create a backend from CLI-style key=value option pairs.
++    ///
++    /// Recognized keys: `table`, `database`, `timestamp_field`, `json_field`,
++    /// `json_string_field` (original JSON text in a String column),
++    /// `tagged_json_schema` (tagged JSON descriptor paired with `json_string_field`),
++    /// `tagged_json_storage` (`json`, the default, or `text` for a String carrier),
++    /// `array_fields` (comma-separated native scalar-array columns),
++    /// `keyword_field`, `object_storage_cluster` (Antalya swarm), `settings`
++    /// (comma-separated `name=value` pairs), `alert_table`,
++    /// `correlation_method` (sliding/tumbling/session), `gap`,
++    /// `as_of_unix_micros`, `event_id_field`, `correlation_evidence_limit`
++    /// `distinct_mode` (`exact` by default, or `hll`), `allow_approximate_session`,
++    /// `timestamp_fallback`, `timestamp_schema`, `as_of_unix_nanos` and `correlation_event_field`.
++    /// Unknown keys and malformed
++    /// values are retained as typed errors for `validate_options` and conversion.
++    pub fn from_options(options: &HashMap<String, String>) -> Self {
++        // Consume borrowed entries once. The first leftover key is deterministic,
++        // and adding an option requires no separate list of supported names.
++        let mut remaining: BTreeMap<_, _> = options.iter().map(|(k, v)| (k.as_str(), v)).collect();
++        let mut backend = Self::new();
++        if let Some(v) = remaining.remove("table") {
++            backend.table = v.clone();
++        }
++        if let Some(v) = remaining.remove("database") {
++            backend.database = Some(v.clone()).filter(|s| !s.is_empty());
++        }
++        if let Some(v) = remaining.remove("timestamp_field") {
++            backend.timestamp_field = v.clone();
++        }
++        if let Some(value) = remaining.remove("timestamp_fallback") {
++            let fallback = match value.as_str() {
++                "skip" => Some(TimestampFallback::Skip),
++                "evaluation" => Some(TimestampFallback::Evaluation),
++                value => value
++                    .strip_prefix("recorded:")
++                    .filter(|s| !s.is_empty())
++                    .map(|s| TimestampFallback::Recorded(s.into())),
++            };
++            match fallback {
++                Some(fallback) => backend.timestamp_fallback = fallback,
++                None => {
++                    backend
++                        .configuration_error
++                        .get_or_insert_with(|| Arc::new(ConfigurationError::TimestampFallback));
++                }
++            }
++        }
++        if let Some(value) = remaining.remove("timestamp_schema") {
++            if value.len() > 65536 {
++                backend
++                    .configuration_error
++                    .get_or_insert_with(|| Arc::new(ConfigurationError::TimestampSchemaLimit));
++            } else {
++                match serde_json::from_str(value) {
++                    Ok(schema) => backend.timestamp_schema = Some(schema),
++                    Err(source) => {
++                        backend.configuration_error.get_or_insert_with(|| {
++                            Arc::new(ConfigurationError::TimestampSchema(source))
++                        });
++                    }
++                }
++            }
++        }
++        if let Some(value) = remaining.remove("event_id_field") {
++            backend.event_id_field = Some(value.clone());
++        }
++        if let Some(v) = remaining.remove("correlation_event_field") {
++            backend.correlation_event_field = Some(v.clone());
++        }
++        if let Some(v) = remaining.remove("json_field") {
++            backend.json_field = Some(v.clone()).filter(|s| !s.is_empty());
++        }
++        if let Some(v) = remaining.remove("json_string_field") {
++            backend.json_string_field = Some(v.clone());
++        }
++        if let Some(value) = remaining.remove("tagged_json_schema") {
++            match TaggedJsonSchema::from_json(value.as_bytes()) {
++                Ok(schema) => backend.tagged_json = Some(schema),
++                Err(error) => {
++                    backend.configuration_error.get_or_insert_with(|| {
++                        Arc::new(ConfigurationError::TaggedJson(Box::new(error)))
++                    });
++                }
++            }
++        }
++        if let Some(value) = remaining.remove("tagged_json_storage") {
++            match value.as_str() {
++                "json" => backend.tagged_json_storage = TaggedJsonStorage::Json,
++                "text" => backend.tagged_json_storage = TaggedJsonStorage::Text,
++                _ => {
++                    backend.configuration_error.get_or_insert_with(|| {
++                        Arc::new(ConfigurationError::TaggedJson(Box::new(
++                            TaggedJsonError::Storage,
++                        )))
++                    });
++                }
++            }
++        }
++        if let Some(v) = remaining.remove("array_fields") {
++            backend.array_fields.extend(
++                v.split(',')
++                    .map(str::trim)
++                    .filter(|s| !s.is_empty())
++                    .map(str::to_owned),
++            );
++        }
++        if let Some(v) = remaining.remove("keyword_field") {
++            backend.keyword_field = Some(v.clone()).filter(|s| !s.is_empty());
++        }
++        if let Some(v) = remaining.remove("settings") {
++            for pair in v.split(',') {
++                if let Some((k, val)) = pair.split_once('=') {
++                    backend
++                        .settings
++                        .push((k.trim().to_string(), val.to_string()));
++                } else if !pair.trim().is_empty() {
++                    backend
++                        .configuration_error
++                        .get_or_insert_with(|| Arc::new(ConfigurationError::Setting));
++                }
++            }
++        }
++        if let Some(v) = remaining.remove("object_storage_cluster") {
++            backend
++                .settings
++                .retain(|(k, _)| k != "object_storage_cluster");
++            backend
++                .settings
++                .push(("object_storage_cluster".to_string(), v.clone()));
++        }
++        if let Some(v) = remaining.remove("alert_table") {
++            backend.alert_table = Some(v.clone()).filter(|s| !s.is_empty());
++        }
++        if let Some(v) = remaining.remove("correlation_method") {
++            backend.correlation_method = Some(v.clone());
++        }
++        if let Some(v) = remaining.remove("gap") {
++            match Timespan::parse(v) {
++                Ok(gap) if gap.seconds > 0 => backend.session_gap_secs = Some(gap.seconds),
++                Ok(_) => {
++                    backend
++                        .configuration_error
++                        .get_or_insert_with(|| Arc::new(ConfigurationError::ZeroGap));
++                }
++                Err(source) => {
++                    backend
++                        .configuration_error
++                        .get_or_insert_with(|| Arc::new(ConfigurationError::Gap(Box::new(source))));
++                }
++            }
++        }
++        if let Some(value) = remaining.remove("distinct_mode") {
++            match value.parse::<DistinctMode>() {
++                Ok(mode) => backend.distinct_mode = mode,
++                Err(source) => {
++                    backend
++                        .configuration_error
++                        .get_or_insert_with(|| Arc::new(ConfigurationError::DistinctMode(source)));
++                }
++            }
++        }
++        if let Some(value) = remaining.remove("allow_approximate_session") {
++            match value.parse::<bool>() {
++                Ok(value) => backend.allow_approximate_session = value,
++                Err(source) => {
++                    backend.configuration_error.get_or_insert_with(|| {
++                        Arc::new(ConfigurationError::ApproximateSession(source))
++                    });
++                }
++            }
++        }
++        for (option, target) in [
++            ("as_of_unix_micros", &mut backend.as_of_unix_micros),
++            ("as_of_unix_nanos", &mut backend.as_of_unix_nanos),
++        ] {
++            let Some(value) = remaining.remove(option) else {
++                continue;
++            };
++            match value.parse::<i64>() {
++                Ok(value) => *target = Some(value),
++                Err(source) => {
++                    backend.configuration_error.get_or_insert_with(|| {
++                        Arc::new(ConfigurationError::EvaluationTime(source))
++                    });
++                }
++            }
++        }
++        if let Some(value) = remaining.remove("correlation_evidence_limit") {
++            match value.parse::<u32>() {
++                Ok(value) => backend.correlation_evidence_limit = Some(value),
++                Err(source) => {
++                    backend
++                        .configuration_error
++                        .get_or_insert_with(|| Arc::new(ConfigurationError::EvidenceLimit(source)));
++                }
++            }
++        }
++        if let Some((key, _)) = remaining.first_key_value() {
++            backend.configuration_error.get_or_insert_with(|| {
++                Arc::new(ConfigurationError::UnknownOption((*key).to_owned()))
++            });
++        }
++        backend
++    }
++
++    /// Validate options before converting or authorizing any query.
++    ///
++    /// # Errors
++    /// Returns the typed constructor failure, retaining its original source.
++    pub fn validate_options(&self) -> Result<()> {
++        if let Some(error) = &self.configuration_error {
++            return Err(ConvertError::ClickHouseConfiguration(Arc::clone(error)));
++        }
++        if self.as_of_unix_nanos.is_some() && self.as_of_unix_micros.is_some() {
++            return Err(ConvertError::ClickHouseConfiguration(Arc::new(
++                ConfigurationError::ConflictingTimeUnits,
++            )));
++        }
++        self.validate_clock_options()?;
++        self.validate_states()?;
++        if self.tagged_json.is_none() && self.tagged_json_storage != TaggedJsonStorage::Json {
++            return Err(TaggedJsonError::Schema.into());
++        }
++        if let Some(schema) = &self.tagged_json {
++            if self.json_string_field.is_none() || self.json_field.is_some() {
++                return Err(TaggedJsonError::Schema.into());
++            }
++            schema.validate()?;
++            if self.settings.iter().any(|(key, value)| {
++                key == "output_format_json_quote_64bit_integers"
++                    && !matches!(value.trim(), "0" | "false")
++            }) {
++                return Err(ConvertError::ClickHouseConfiguration(Arc::new(
++                    ConfigurationError::TaggedJsonQuotedIntegers,
++                )));
++            }
++        }
++        if let Some(fields) = &self.keyword_fields {
++            if fields.len() > 64 || self.has_json_storage() || self.keyword_field.is_some() {
++                return Err(ConvertError::ClickHouseConfiguration(Arc::new(
++                    ConfigurationError::KeywordFields,
++                )));
++            }
++            for field in fields.keys() {
++                quote_ident(field)?;
++            }
++            self.validate_keyword_schema(
++                &fields
++                    .iter()
++                    .map(|(name, ty)| (name.as_str(), ty.as_str()))
++                    .collect::<Vec<_>>(),
++            )?;
++        }
++        if self.json_field.is_some() && self.json_string_field.is_some() {
++            return Err(ArrayProfileError::ConflictingJsonProfiles.into());
++        }
++        if self.has_json_storage() && !self.array_fields.is_empty() {
++            return Err(ArrayProfileError::JsonWithNativeFields.into());
++        }
++        if let Some(field) = &self.json_string_field {
++            quote_ident(field)?;
++        }
++        if (self.json_string_field.is_some()
++            || !self.state_fields.is_empty()
++            || self.keyword_fields.is_some()
++            || self.timestamp_clock.is_some())
++            && self
++                .settings
++                .iter()
++                .any(|(k, v)| k == "short_circuit_function_evaluation" && v.trim() != "disable")
++        {
++            return Err(ConvertError::ClickHouseConfiguration(Arc::new(
++                ConfigurationError::JsonTextShortCircuit,
++            )));
++        }
++        if self
++            .correlation_evidence_limit
++            .is_some_and(|limit| !(1..=MAX_CORRELATION_CONTRIBUTIONS).contains(&limit))
++        {
++            return Err(ConvertError::ClickHouseConfiguration(Arc::new(
++                ConfigurationError::EvidenceLimitRange,
++            )));
++        }
++        if self.settings.iter().any(|(key, value)| {
++            key == "precise_float_parsing" && !matches!(value.trim(), "1" | "true")
++        }) {
++            return Err(ConvertError::ClickHouseConfiguration(Arc::new(
++                ConfigurationError::ImpreciseFloatParsing,
++            )));
++        }
++        Ok(())
++    }
++
++    /// Transfer backend query settings, including required numeric semantics, to a
++    /// transport that carries them separately from SQL. Subsequent conversion
++    /// omits those settings; the caller must forward the returned values.
++    /// For a collection containing correlations, use
++    /// [`Self::take_correlation_query_settings`] to retain planning defaults too.
++    ///
++    /// # Errors
++    /// Rejects invalid configuration and preserves allocation failure causes.
++    pub fn take_query_settings(&mut self) -> Result<Vec<(String, String)>> {
++        self.validate_options()?;
++        self.settings.try_reserve(3).map_err(|source| {
++            ConvertError::ClickHouseConfiguration(Arc::new(ConfigurationError::SettingAllocation(
++                source,
++            )))
++        })?;
++        self.transported_asof_compatible = self.direct_count_asof_compatible();
++        let mut settings = std::mem::take(&mut self.settings);
++        settings.retain(|(key, _)| key != "precise_float_parsing");
++        settings.insert(0, ("precise_float_parsing".into(), "1".into()));
++        if self.json_string_field.is_some()
++            || !self.state_fields.is_empty()
++            || self.keyword_fields.is_some()
++            || self.timestamp_clock.is_some()
++        {
++            settings.retain(|(k, _)| k != "short_circuit_function_evaluation");
++            settings.push(("short_circuit_function_evaluation".into(), "disable".into()));
++        }
++        if self.tagged_json.is_some() {
++            settings.retain(|(k, _)| k != "output_format_json_quote_64bit_integers");
++            settings.push(("output_format_json_quote_64bit_integers".into(), "0".into()));
++        }
++        self.emit_required_settings = false;
++        Ok(settings)
++    }
++
++    /// Keep replay when a caller selects an algorithm outside the qualified
++    /// ASOF profile. Do not silently replace its memory/algorithm policy.
++    fn direct_count_asof_compatible(&self) -> bool {
++        let mut explicit = self
++            .settings
++            .iter()
++            .filter(|(key, _)| key == "join_algorithm")
++            .peekable();
++        if explicit.peek().is_none() {
++            return self.transported_asof_compatible;
++        }
++        explicit.all(|(_, value)| {
++            value
++                .split(',')
++                .all(|algorithm| matches!(algorithm.trim(), "hash" | "full_sorting_merge"))
++        })
++    }
++
++    /// Transfer query settings for a collection containing correlations.
++    /// Explicit backend options override the optional planning defaults.
++    ///
++    /// # Errors
++    /// Rejects invalid configuration and preserves allocation failure causes.
++    pub fn take_correlation_query_settings(&mut self) -> Result<Vec<(String, String)>> {
++        self.validate_options()?;
++        // Reserve the planning defaults and the semantic settings added below
++        // before mutating the caller's option collection.
++        self.settings
++            .try_reserve(CORRELATION_PLANNING_DEFAULTS.len() + 3)
++            .map_err(|source| {
++                ConvertError::ClickHouseConfiguration(Arc::new(
++                    ConfigurationError::SettingAllocation(source),
++                ))
++            })?;
++        for (name, value) in CORRELATION_PLANNING_DEFAULTS {
++            if !self.settings.iter().any(|(key, _)| key == name) {
++                self.settings.push((name.into(), value.into()));
++            }
++        }
++        self.take_query_settings()
++    }
++
++    fn correlation_settings_clause(&self) -> Result<String> {
++        let mut clause = self.settings_clause()?;
++        if self.emit_required_settings {
++            for (name, value) in CORRELATION_PLANNING_DEFAULTS {
++                if !self.settings.iter().any(|(key, _)| key == name) {
++                    // settings_clause includes precise_float_parsing whenever
++                    // inline settings are enabled, so this extends that clause.
++                    clause.push_str(&format!(", {name} = {value}"));
++                }
++            }
++        }
++        Ok(clause)
++    }
++
++    fn time_scale(&self) -> TimeScale {
++        if self.as_of_unix_nanos.is_some() {
++            TimeScale::NANOS
++        } else {
++            TimeScale::MICROS
++        }
++    }
++    pub(super) fn evaluation_time_expr(&self) -> String {
++        self.as_of_unix_nanos
++            .or(self.as_of_unix_micros)
++            .map(|value| value.to_string())
++            .unwrap_or_else(|| "toUnixTimestamp64Micro(now64(6, 'UTC'))".into())
++    }
++
++    /// The `SETTINGS ...` clause (with a leading space), or empty.
++    pub(crate) fn settings_clause(&self) -> Result<String> {
++        self.validate_options()?;
++        if self.settings.is_empty() && !self.emit_required_settings {
++            return Ok(String::new());
++        }
++        let mut parts = self
++            .settings
++            .iter()
++            .filter(|(key, _)| {
++                key != "precise_float_parsing"
++                    && !(self.tagged_json.is_some()
++                        && key == "output_format_json_quote_64bit_integers")
++                    && !((self.json_string_field.is_some()
++                        || !self.state_fields.is_empty()
++                        || self.keyword_fields.is_some()
++                        || self.timestamp_clock.is_some())
++                        && key == "short_circuit_function_evaluation")
++            })
++            .map(|(k, v)| {
++                if simple_identifier(k) {
++                    Ok(format!("{k} = {}", setting_value(v)))
++                } else {
++                    Err(ConvertError::InvalidIdentifier(k.clone()))
++                }
++            })
++            .collect::<Result<Vec<_>>>()?;
++        if self.emit_required_settings {
++            parts.insert(0, "precise_float_parsing = 1".into());
++            if self.tagged_json.is_some() {
++                parts.push("output_format_json_quote_64bit_integers = 0".into());
++            }
++            if self.json_string_field.is_some()
++                || !self.state_fields.is_empty()
++                || self.keyword_fields.is_some()
++                || self.timestamp_clock.is_some()
++            {
++                parts.push("short_circuit_function_evaluation = 'disable'".into());
++            }
++        }
++        if parts.is_empty() {
++            return Ok(String::new());
++        }
++        Ok(format!(" SETTINGS {}", parts.join(", ")))
++    }
++
++    /// Qualified `[database.]table` for a rule, with precedence
++    /// custom attribute > pipeline state > backend option.
++    fn resolve_table(
++        &self,
++        custom_attrs: &HashMap<String, yaml_serde::Value>,
++        state: &HashMap<String, serde_json::Value>,
++    ) -> Result<String> {
++        let table = custom_attrs
++            .get("clickhouse.table")
++            .and_then(|v| v.as_str())
++            .or(state.get("table").and_then(|v| v.as_str()))
++            .unwrap_or(&self.table);
++        let database = custom_attrs
++            .get("clickhouse.database")
++            .and_then(|v| v.as_str())
++            .or(state.get("database").and_then(|v| v.as_str()))
++            .or(state.get("schema").and_then(|v| v.as_str()))
++            .or(self.database.as_deref());
++        let table = self.qualify_table(table, database)?;
++        if let Some(schema) = &self.tagged_json {
++            let column = self
++                .json_string_field
++                .as_deref()
++                .ok_or(TaggedJsonError::Schema)?;
++            let document = schema.decode_column(column, self.tagged_json_storage)?;
++            let column = quote_literal_ident(column)?;
++            return Ok(format!(
++                "(SELECT * REPLACE ({document} AS {column}) FROM {table})"
++            ));
++        }
++        Ok(table)
++    }
++
++    pub(crate) fn qualify_table(&self, table: &str, database: Option<&str>) -> Result<String> {
++        let table = quote_ident(table)?;
++        match database.filter(|d| !d.is_empty()) {
++            Some(db) => Ok(format!("{}.{table}", quote_ident(db)?)),
++            None => Ok(table),
++        }
++    }
++
++    /// The SQL expression for a Sigma field.
++    pub(crate) fn field_expr(&self, field: &str) -> Result<String> {
++        if self.json_string_field.is_some() {
++            return self.text_json_value(field, None);
++        }
++        match &self.json_field {
++            Some(json_col) => {
++                let mut expr = quote_ident(json_col)?;
++                for segment in field.split('.') {
++                    expr.push('.');
++                    expr.push_str(&quote_ident(segment)?);
++                }
++                Ok(expr)
++            }
++            None => self.state_value(field, None),
++        }
++    }
++
++    /// Apply one scalar predicate to a field. Composite IR matchers stay outside
++    /// this boundary so `all` can match different elements and NOT negates the
++    /// whole existential match. JSON objects/nulls are not stringified as values.
++    fn match_text(
++        &self,
++        field: &str,
++        predicate: impl FnOnce(&str) -> Result<String>,
++    ) -> Result<String> {
++        if let Some(value) = self.decoded_string(field)? {
++            return predicate(&value);
++        }
++        if self.json_string_field.is_some()
++            && self.json_scope.is_none()
++            && self.json_scope_depth == 0
++            && !self.keyword_scope
++            && self.tagged_json.is_none()
++        {
++            // Bind the field's complete text domain. Numeric comparisons still
++            // consume the original Dynamic values through match_scalar.
++            let as_text = |values: &str| {
++                let text = scalar::text("__rsigma_json_value", true);
++                format!(
++                    "arrayElement(arrayMap(__rsigma_json_values -> if(throwIf(arrayExists(__rsigma_json_value -> startsWith(dynamicType(__rsigma_json_value), 'Array('), __rsigma_json_values), 'RSigma: nested JSON arrays are outside the scalar-array profile') = 0, arrayMap(__rsigma_json_value -> {text}, __rsigma_json_values), CAST([], 'Array(Nullable(String))')), [{values}]), 1)"
++                )
++            };
++            let domain = match self.root_field_program(field, as_text)? {
++                Some(program) => program,
++                None => as_text(&self.bind_document(None, |bound| bound.text_json_values(field))?),
++            };
++            let domain = if self.mark_root_json_values {
++                format!("\0{domain}\0")
++            } else {
++                domain
++            };
++            let matching = predicate("__rsigma_shared_scalar_text")?;
++            return Ok(format!(
++                "arrayExists(__rsigma_shared_scalar_text -> ifNull({matching}, false), {domain})"
++            ));
++        }
++        self.match_scalar(field, |value, dynamic| {
++            let text = if dynamic {
++                None
++            } else {
++                self.qualified_scalar_text(field, value, None)?
++            };
++            predicate(&text.unwrap_or_else(|| scalar::text(value, dynamic)))
++        })
++    }
++
++    /// Pass the original scalar expression, preserving physical numeric types.
++    fn match_scalar(
++        &self,
++        field: &str,
++        predicate: impl FnOnce(&str, bool) -> Result<String>,
++    ) -> Result<String> {
++        let field_expr = self.field_expr(field)?;
++        if self.has_json_storage() {
++            let values = if self.json_string_field.is_some() {
++                self.text_json_values(field)?
++            } else {
++                scalar::json_values(&field_expr)
++            };
++            let matching = predicate("__rsigma_json_value", true)?;
++            // A runtime guard also protects a previously validated schema from
++            // drift. Detect nesting before arrayExists can stop at an early hit.
++            return Ok(format!(
++                "arrayElement(arrayMap(__rsigma_json_values -> if(throwIf(arrayExists(__rsigma_json_value -> startsWith(dynamicType(__rsigma_json_value), 'Array('), __rsigma_json_values), 'RSigma: nested JSON arrays are outside the scalar-array profile') = 0, arrayExists(__rsigma_json_value -> ifNull({matching}, false), __rsigma_json_values), false), [{values}]), 1)"
++            ));
++        }
++        if self.array_fields.contains(field) {
++            let matching = predicate("__rsigma_array_value", false)?;
++            return Ok(format!(
++                "arrayExists(__rsigma_array_value -> ifNull({matching}, false), {field_expr})"
++            ));
++        }
++        predicate(&field_expr, false)
++    }
++
++    /// A field of any type rendered as nullable text.
++    fn any_text_expr(&self, field: &str) -> Result<String> {
++        let f = self.field_expr(field)?;
++        Ok(if self.has_json_storage() {
++            scalar::text(&format!("CAST({f}, 'Dynamic')"), true)
++        } else {
++            self.qualified_scalar_text(field, &f, None)?
++                .unwrap_or_else(|| scalar::text(&f, false))
++        })
++    }
++
++    /// Read a JSON path without losing an object container to Dynamic's NULL
++    /// scalar projection. Returns None for flat storage.
++    fn json_raw_field(&self, field: &str) -> Result<Option<String>> {
++        if self.json_string_field.is_some() {
++            return self.text_json_raw(field).map(Some);
++        }
++        let Some(column) = &self.json_field else {
++            return Ok(None);
++        };
++        let mut expression = format!("JSONExtractRaw(toJSONString({})", quote_ident(column)?);
++        for segment in field.split('.') {
++            quote_ident(segment)?;
++            expression.push_str(", ");
++            expression.push_str(&str_literal(segment));
++        }
++        expression.push(')');
++        Ok(Some(expression))
++    }
++
++    /// Bind source type and integer-first coercion once per scalar. Keeping the
++    /// integer branch separate prevents Float64 promotion above 2^53.
++    fn match_numeric(
++        &self,
++        field: &str,
++        condition: &str,
++        native: numeric::Condition<'_>,
++    ) -> Result<String> {
++        self.match_scalar(field, |value_expr, dynamic| {
++            if !dynamic && let Some(ty) = self.numeric_schema.get(field) {
++                return Ok(native.qualified(value_expr, &quote_literal_ident(field)?, ty));
++            }
++            let raw = scalar::raw_text(value_expr, dynamic);
++            let source_float = scalar::float_value(value_expr);
++            let parsed = numeric::parse_float("__rsigma_numeric_text");
++            let integer = numeric::parse_integer("__rsigma_numeric_text");
++            let fallback = format!("arrayElement(arrayMap((__rsigma_numeric_text, __rsigma_numeric_float) -> arrayElement(arrayMap((__rsigma_numeric_integer, __rsigma_numeric_value) -> {condition}, [if(isNull(__rsigma_numeric_float), {integer}, CAST(NULL, 'Nullable(Int128)'))], [coalesce(__rsigma_numeric_float, {parsed})]), 1), [{raw}], [{source_float}]), 1)");
++            Ok(if dynamic {
++                fallback
++            } else {
++                native.native(value_expr, &fallback)
++            })
++        })
++    }
++
++    fn numeric_comparison(&self, field: &str, op: &str, value: NumericLiteral) -> Result<String> {
++        let literal = number_literal(value)?;
++        let predicate = numeric::Predicate {
++            op,
++            literal: &literal,
++            kind: if matches!(value, NumericLiteral::Float(_)) {
++                numeric::LiteralKind::Float
++            } else {
++                numeric::LiteralKind::Integer
++            },
++        };
++        self.match_numeric(
++            field,
++            &predicate.generic(),
++            numeric::Condition::Single(predicate),
++        )
++    }
++
++    /// Share numeric conversion across numeric subsets of matcher lists. AnyOf commutes with
++    /// scalar-array matching; AllOf must quantify literals outside that matching
++    /// because each literal may match a different member. Literal types stay separate.
++    fn numeric_list(
++        &self,
++        field: &str,
++        matchers: &[IrMatcher],
++        all: bool,
++        state: &mut ConversionState,
++    ) -> Result<Option<String>> {
++        let mut groups: BTreeMap<(&str, bool), Vec<String>> = BTreeMap::new();
++        let mut others = Vec::new();
++        let mut stack = vec![matchers.iter()];
++        while let Some(iter) = stack.last_mut() {
++            let (op, number) = match iter.next() {
++                Some(IrMatcher::NumericEq(n)) => ("=", n),
++                Some(IrMatcher::NumericGt(n)) => (">", n),
++                Some(IrMatcher::NumericGte(n)) => (">=", n),
++                Some(IrMatcher::NumericLt(n)) => ("<", n),
++                Some(IrMatcher::NumericLte(n)) => ("<=", n),
++                Some(IrMatcher::AnyOf(nested)) if !all && !nested.is_empty() => {
++                    stack.push(nested.iter());
++                    continue;
++                }
++                Some(IrMatcher::AllOf(nested)) if all && !nested.is_empty() => {
++                    stack.push(nested.iter());
++                    continue;
++                }
++                Some(other) => {
++                    others.push(other);
++                    continue;
++                }
++                None => {
++                    stack.pop();
++                    continue;
++                }
++            };
++            let rsigma_ir::IrNumber::Literal(value) = number else {
++                return Ok(None);
++            };
++            groups
++                .entry((op, matches!(value, NumericLiteral::Float(_))))
++                .or_default()
++                .push(if matches!(value, NumericLiteral::Float(_)) {
++                    number_literal(*value)?
++                } else {
++                    value.to_string()
++                });
++        }
++        if groups.is_empty() && !others.iter().any(|m| contains_numeric(m)) {
++            return Ok(None);
++        }
++        // Literal duplication is idempotent even for scalar-array all matching.
++        for literals in groups.values_mut() {
++            literals.sort_unstable();
++            literals.dedup();
++        }
++        let binding = numeric::literal_binding(&self.field_expr(field)?);
++        let mut conditions = Vec::with_capacity(groups.len());
++        let native_groups = groups
++            .iter()
++            .map(|((op, float), literals)| numeric::Group {
++                op,
++                literals,
++                kind: if *float {
++                    numeric::LiteralKind::Float
++                } else {
++                    numeric::LiteralKind::Integer
++                },
++            })
++            .collect::<Vec<_>>();
++        for group in &native_groups {
++            if all
++                && self.numeric_schema.contains_key(field)
++                && !self.has_json_storage()
++                && !self.array_fields.contains(field)
++                && group.literals.len() <= 8
++            {
++                for literal in group.literals {
++                    let predicate = numeric::Predicate {
++                        op: group.op,
++                        literal,
++                        kind: group.kind,
++                    };
++                    conditions.push(format!(
++                        "ifNull({}, false)",
++                        self.match_numeric(
++                            field,
++                            &predicate.generic(),
++                            numeric::Condition::Single(predicate),
++                        )?
++                    ));
++                }
++                continue;
++            }
++            let literals = numeric::list_literals(group.literals, group.kind);
++            let predicate = numeric::Predicate {
++                op: group.op,
++                literal: &binding,
++                kind: group.kind,
++            };
++            let condition = predicate.generic();
++            let condition = if all {
++                self.match_numeric(field, &condition, numeric::Condition::Single(predicate))?
++            } else {
++                condition
++            };
++            let quantifier = if all { "arrayAll" } else { "arrayExists" };
++            conditions.push(format!(
++                "{quantifier}({binding} -> ifNull({condition}, false), [{literals}])"
++            ));
++        }
++        if !all && !conditions.is_empty() {
++            conditions = vec![self.match_numeric(
++                field,
++                &format!("({})", conditions.join(" OR ")),
++                numeric::Condition::Any(&native_groups),
++            )?];
++        }
++        for matcher in others {
++            let item = IrDetectionItem {
++                field: Some(field.to_owned()),
++                matcher: matcher.clone(),
++                exists: None,
++            };
++            let expression = self.convert_ir_detection_item(&item, state)?;
++            if !expression.is_empty() {
++                conditions.push(format!("({expression})"));
++            }
++        }
++        Ok(Some(format!(
++            "({})",
++            conditions.join(if all { " AND " } else { " OR " })
++        )))
++    }
++
++    /// Render a keyword search for the configured source profile.
++    ///
++    /// - JSON text: typed recursive value search with evaluator casing.
++    /// - `keyword_field`: that column.
++    /// - flat columns: each column of the row as text, so a wildcard never
++    ///   spans two fields.
++    /// - JSON column: the event's JSON text, with `\/` turned back into `/`.
++    ///   The pattern is JSON-escaped to match the encoded text.
++    fn keyword_expr(&self, pattern: &IrPattern) -> Result<String> {
++        if (self.json_string_field.is_some() || self.keyword_fields.is_some())
++            && self.keyword_field.is_none()
++        {
++            return self.value_keyword(pattern);
++        }
++        match (&self.keyword_field, &self.json_field) {
++            (Some(k), _) => Ok(format!(
++                "{} ILIKE '%{}%'",
++                quote_ident(k)?,
++                like_body(pattern)
++            )),
++            (None, None) => {
++                let columns = match &self.timestamp_clock_column {
++                    Some(column) => format!("* EXCEPT ({})", quote_literal_ident(column)?),
++                    None => "*".into(),
++                };
++                Ok(format!(
++                    "arrayExists(v -> v ILIKE '%{}%', [{columns} APPLY toString])",
++                    like_body(pattern)
++                ))
++            }
++            (None, Some(j)) => {
++                let encoded = IrPattern {
++                    parts: pattern
++                        .parts
++                        .iter()
++                        .map(|p| match p {
++                            IrPatternPart::Literal(s) => IrPatternPart::Literal(json_escape(s)),
++                            other => other.clone(),
++                        })
++                        .collect(),
++                };
++                Ok(format!(
++                    "replaceAll(toString({}), '\\\\/', '/') ILIKE '%{}%'",
++                    quote_ident(j)?,
++                    like_body(&encoded)
++                ))
++            }
++        }
++    }
++
++    pub(crate) fn timestamp_expr(&self) -> Result<String> {
++        quote_ident(&self.timestamp_field)
++    }
++
++    /// Format a `fields:` entry for the SELECT list, as the PostgreSQL backend
++    /// does: function calls pass through, `x as y` aliases are split.
++    pub(crate) fn format_select_field(&self, field: &str) -> Result<String> {
++        if field == "*" {
++            return Ok("*".to_string());
++        }
++        if field.contains('(') && field.contains(')') {
++            return Ok(field.to_string());
++        }
++        for sep in [" as ", " AS "] {
++            if let Some((expr, alias)) = field.split_once(sep) {
++                return Ok(format!(
++                    "{} AS {}",
++                    self.field_expr(expr.trim())?,
++                    quote_ident(alias.trim())?
++                ));
++            }
++        }
++        self.field_expr(field)
++    }
++
++    /// A field's list of case-insensitive `contains` values without
++    /// wildcards (`field|contains: [a, b, ...]`), as one multi-needle search
++    /// per 255 values. Long IOC lists stay compact (one predicate per value can
++    /// exceed `max_query_size`) and are scanned once. `None` when the list
++    /// has any other kind of value.
++    fn contains_any(&self, field: &str, matchers: &[IrMatcher]) -> Result<Option<String>> {
++        if matchers.len() < 2 {
++            return Ok(None);
++        }
++        let mut needles = Vec::with_capacity(matchers.len());
++        for m in matchers {
++            match m {
++                IrMatcher::Str {
++                    op: IrStrOp::Contains,
++                    pattern,
++                    case_insensitive: true,
++                } if !pattern.has_wildcards() => {
++                    reject_nul_pattern("ClickHouse", pattern)?;
++                    needles.push(str_literal(
++                        &pattern.as_plain().unwrap_or_default().to_lowercase(),
++                    ));
++                }
++                _ => return Ok(None),
++            }
++        }
++        let render = |f: &str| {
++            let calls: Vec<String> = needles
++                .chunks(MULTI_SEARCH_MAX_NEEDLES)
++                .map(|chunk| format!("multiSearchAny({f}, [{}])", chunk.join(", ")))
++                .collect();
++            text_convert_condition_or(self.config, &calls)
++        };
++        if needles.len() > MULTI_SEARCH_MAX_NEEDLES {
++            // Bind canonical text once: duplicating its numeric formatting
++            // expression in every chunk can exceed the server's SQL limit.
++            self.match_scalar(field, |value, dynamic| {
++                let text = format!("lowerUTF8({})", scalar::text(value, dynamic));
++                let condition = render("__rsigma_contains_text");
++                Ok(format!(
++                    "arrayElement(arrayMap(__rsigma_contains_text -> {condition}, [{text}]), 1)"
++                ))
++            })
++            .map(Some)
++        } else {
++            self.match_text(field, |f| Ok(render(&format!("lowerUTF8({f})"))))
++                .map(Some)
++        }
++    }
++
++    /// Share scalar text conversion across large string lists, including nested
++    /// AnyOf from windash. Small lists retain their existing expression shape;
++    /// literal contains lists use the multi-search path above instead.
++    fn string_alternatives(&self, field: &str, matchers: &[IrMatcher]) -> Result<Option<String>> {
++        const MIN_SHARED_PATTERNS: usize = 9;
++        let mut count = 0usize;
++        let eligible = visit_string_alternatives(matchers, |_, pattern, _| {
++            reject_nul_pattern("ClickHouse", pattern)?;
++            count = count.saturating_add(1).min(MIN_SHARED_PATTERNS);
++            Ok(())
++        })?;
++        if !eligible || count < MIN_SHARED_PATTERNS {
++            return Ok(None);
++        }
++        let mut fold = wildcard::CaseFold::default();
++        visit_string_alternatives(matchers, |_, pattern, case_insensitive| {
++            if case_insensitive && pattern.has_wildcards() {
++                fold.add(pattern)?;
++            }
++            Ok(())
++        })?;
++        self.match_text(field, |value| {
++            let folded = if fold.is_identity() {
++                "__rsigma_pattern_text"
++            } else {
++                "__rsigma_pattern_fold"
++            };
++            let mut condition = String::new();
++            visit_string_alternatives(matchers, |op, pattern, case_insensitive| {
++                if !condition.is_empty() {
++                    condition.push_str(" OR ");
++                }
++                if case_insensitive && pattern.has_wildcards() {
++                    condition.push_str(&wildcard::render(folded, op, &fold.pattern(pattern)));
++                } else {
++                    condition.push_str(&text_pattern(
++                        "__rsigma_pattern_text",
++                        op,
++                        pattern,
++                        case_insensitive,
++                    )?);
++                }
++                Ok(())
++            })?;
++            if !fold.is_identity() {
++                condition = format!(
++                    "arrayElement(arrayMap(__rsigma_pattern_fold -> ({condition}), [{}]), 1)",
++                    fold.value("__rsigma_pattern_text")
++                );
++            }
++            Ok(format!(
++                "arrayElement(arrayMap(__rsigma_pattern_text -> ({condition}), [{value}]), 1)"
++            ))
++        })
++        .map(Some)
++    }
++
++    /// A stable view name for a rule: `sigma_<id>` or `sigma_<title>`.
++    pub(crate) fn view_name(id: Option<&str>, title: &str) -> String {
++        let raw = match id {
++            Some(id) => id.replace('-', "_"),
++            None => title.to_lowercase().replace([' ', '-'], "_"),
++        };
++        let sanitized: String = raw
++            .chars()
++            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
++            .collect();
++        if sanitized.is_empty() {
++            "sigma_rule".to_string()
++        } else {
++            format!("sigma_{sanitized}")
++        }
++    }
++
++    /// Recover the plain SELECT from a finalized detection query, so
++    /// correlations can embed it whatever the output format.
++    pub(crate) fn inner_select<'a>(&self, query: &'a str, settings: &str) -> &'a str {
++        let q = if settings.is_empty() {
++            query
++        } else {
++            query.strip_suffix(settings).unwrap_or(query)
++        };
++        if q.starts_with("CREATE ")
++            && let Some(pos) = q.find(" AS SELECT ")
++        {
++            return &q[pos + 4..];
++        }
++        q
++    }
++}
++
++impl Default for ClickHouseBackend {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl Backend for ClickHouseBackend {
++    fn name(&self) -> &str {
++        "clickhouse"
++    }
++
++    fn formats(&self) -> &[(&str, &str)] {
++        &[
++            ("default", "Plain ClickHouse SQL"),
++            (
++                "correlation_events",
++                "Every correlation alert in bounded event-time replay",
++            ),
++            ("view", "CREATE OR REPLACE VIEW for each rule"),
++            (
++                "materialized_view",
++                "CREATE MATERIALIZED VIEW that writes matches on insert (MergeTree sources)",
++            ),
++            (
++                "sliding_window",
++                "event_count correlations as per-row window functions",
++            ),
++        ]
++    }
++
++    fn requires_pipeline(&self) -> bool {
++        false
++    }
++
++    fn output_file_extension(&self, _output_format: &str) -> &str {
++        "sql"
++    }
++
++    fn convert_rule(
++        &self,
++        rule: &SigmaRule,
++        output_format: &str,
++        pipeline_state: &PipelineState,
++    ) -> Result<Vec<String>> {
++        self.validate_options()?;
++        if self.has_json_storage() && !self.array_fields.is_empty() {
++            return Err(ArrayProfileError::JsonWithNativeFields.into());
++        }
++        for field in &self.array_fields {
++            quote_ident(field)?;
++        }
++        let mut ir = lower_rule_for_conversion(rule)?;
++        // A condition list describes alternatives for the same rule. One OR
++        // query preserves the rule's deployment identity and emits an event
++        // only once even when it satisfies several alternatives.
++        if ir.conditions.len() > 1 {
++            let conditions = std::mem::take(&mut ir.conditions);
++            ir.conditions.push(rsigma_ir::IrCondition::Or(conditions));
++        }
++        convert_lowered_rule(self, rule, &ir, output_format, pipeline_state)
++    }
++
++    fn convert_correlation_source(
++        &self,
++        rule: &SigmaRule,
++        pipeline_state: &PipelineState,
++    ) -> Result<Option<String>> {
++        if pipeline_state
++            .state
++            .contains_key("query_expression_template")
++        {
++            return Err(CorrelationError::CustomQueryTemplate.into());
++        }
++        let mut queries = self.convert_rule(rule, "_correlation_source", pipeline_state)?;
++        if queries.len() != 1 {
++            return Err(CorrelationError::DetectionQueryCount {
++                actual: queries.len(),
++            }
++            .into());
++        }
++        Ok(queries.pop())
++    }
++
++    // --- Condition combinators ---
++
++    fn convert_condition_count(&self, count: u64, exprs: &[String]) -> Result<String> {
++        let terms = exprs
++            .iter()
++            .map(|expr| format!("toUInt64(ifNull(({expr}), false))"))
++            .collect::<Vec<_>>();
++        Ok(format!("({}) >= {count}", terms.join(" + ")))
++    }
++
++    fn convert_condition_and(&self, exprs: &[String]) -> Result<String> {
++        Ok(text_convert_condition_and(self.config, exprs))
++    }
++
++    fn convert_condition_or(&self, exprs: &[String]) -> Result<String> {
++        Ok(text_convert_condition_or(self.config, exprs))
++    }
++
++    /// `NOT` over NULL (a missing field) is NULL, which drops the row, while
++    /// Sigma treats the negated detection as true.
++    fn convert_condition_not(&self, expr: &str) -> Result<String> {
++        Ok(format!("NOT ifNull({expr}, false)"))
++    }
++
++    fn convert_condition_group(
++        &self,
++        expr: &str,
++        outer: TokenType,
++        inner: TokenType,
++    ) -> Result<String> {
++        if outer == TokenType::NOT {
++            return Ok(expr.to_string());
++        }
++        Ok(text_convert_condition_group(
++            self.config,
++            expr,
++            outer,
++            inner,
++        ))
++    }
++
++    fn convert_ir_detection_item(
++        &self,
++        item: &IrDetectionItem,
++        state: &mut ConversionState,
++    ) -> Result<String> {
++        if self.json_scope.is_some() && item.field.is_none() {
++            return self.scoped_item(item, state);
++        }
++        if item.field.is_none()
++            && (self.json_string_field.is_some() || self.keyword_fields.is_some())
++            && self.keyword_field.is_none()
++        {
++            return self.value_keyword_matcher(&item.matcher, state);
++        }
++        if let Some(field) = item.field.as_deref()
++            && (!field_has_positional_index(field) || self.supports_field_index())
++        {
++            if let Some(query) = self.integer_matcher(field, &item.matcher)? {
++                return Ok(query);
++            }
++            // ClickHouse leaves are inline. Preserve whole-item negation while
++            // allowing the enclosed list to use the same numeric grouping.
++            if let IrMatcher::Not(inner) = &item.matcher
++                && contains_numeric(inner)
++            {
++                let inner = IrDetectionItem {
++                    field: item.field.clone(),
++                    matcher: (**inner).clone(),
++                    exists: item.exists,
++                };
++                let expression = self.convert_ir_detection_item(&inner, state)?;
++                return self.convert_condition_not(&expression);
++            }
++            let list = match &item.matcher {
++                IrMatcher::AnyOf(ms) => Some((ms, false)),
++                IrMatcher::AllOf(ms) => Some((ms, true)),
++                _ => None,
++            };
++            if let Some((ms, all)) = list
++                && let Some(q) = self.numeric_list(field, ms, all, state)?
++            {
++                return Ok(q);
++            }
++        }
++        if let (Some(field), IrMatcher::AnyOf(ms)) = (item.field.as_deref(), &item.matcher)
++            && !field_has_positional_index(field)
++        {
++            if let Some(q) = self.contains_any(field, ms)? {
++                return Ok(q);
++            }
++            if let Some(q) = self.string_alternatives(field, ms)? {
++                return Ok(q);
++            }
++        }
++        default_convert_ir_detection_item(self, item, state)
++    }
++
++    fn supports_field_index(&self) -> bool {
++        self.json_string_field.is_some()
++    }
++
++    fn convert_ir_detection(
++        &self,
++        det: &rsigma_ir::IrDetection,
++        state: &mut ConversionState,
++    ) -> Result<String> {
++        if self.json_scope.is_some()
++            && let rsigma_ir::IrDetection::Keywords(matcher) = det
++        {
++            return self.scoped_item(
++                &IrDetectionItem {
++                    field: None,
++                    matcher: matcher.clone(),
++                    exists: None,
++                },
++                state,
++            );
++        }
++        if let rsigma_ir::IrDetection::Keywords(matcher) = det
++            && (self.json_string_field.is_some() || self.keyword_fields.is_some())
++            && self.keyword_field.is_none()
++        {
++            return self.value_keyword_matcher(matcher, state);
++        }
++        if let rsigma_ir::IrDetection::AllOf(items) = det
++            && let Some(items) = self.grouped_integer_items(items)
++        {
++            return crate::ir_convert::default_convert_ir_detection(
++                self,
++                &rsigma_ir::IrDetection::AllOf(items),
++                state,
++            );
++        }
++        crate::ir_convert::default_convert_ir_detection(self, det, state)
++    }
++
++    fn convert_ir_array_match(
++        &self,
++        field: &str,
++        quantifier: ArrayQuantifier,
++        body: &rsigma_ir::IrDetection,
++        state: &mut ConversionState,
++    ) -> Result<String> {
++        self.text_json_array_match(field, quantifier, body, state)
++    }
++
++    // --- Field/value escaping ---
++
++    fn escape_and_quote_field(&self, field: &str) -> String {
++        self.field_expr(field)
++            .unwrap_or_else(|_| text_escape_and_quote_field(self.config, field))
++    }
++
++    // --- Value leaves ---
++
++    fn convert_field_str(
++        &self,
++        field: &str,
++        op: IrStrOp,
++        pattern: &IrPattern,
++        case_insensitive: bool,
++        _state: &mut ConversionState,
++    ) -> Result<ConvertResult> {
++        reject_nul_pattern("ClickHouse", pattern)?;
++        // Match the canonical scalar text, avoiding SQL's implicit conversion
++        // of string literals such as '004624' to numeric column values.
++        if op == IrStrOp::Contains
++            && self.qualified_string(field)
++            && let Some(plain) = pattern.as_plain()
++        {
++            let plain = if case_insensitive {
++                plain.to_lowercase()
++            } else {
++                plain
++            };
++            let escaped = like_body(&IrPattern {
++                parts: vec![IrPatternPart::Literal(plain)],
++            });
++            return self
++                .match_text(field, |value| {
++                    let value = if case_insensitive {
++                        format!("lowerUTF8({value})")
++                    } else {
++                        value.to_owned()
++                    };
++                    Ok(format!("{value} LIKE '%{escaped}%'"))
++                })
++                .map(ConvertResult::Query);
++        }
++        self.match_text(field, |f| text_pattern(f, op, pattern, case_insensitive))
++            .map(ConvertResult::Query)
++    }
++
++    fn convert_field_eq_num(
++        &self,
++        field: &str,
++        value: NumericLiteral,
++        _state: &mut ConversionState,
++    ) -> Result<String> {
++        self.numeric_comparison(field, "=", value)
++    }
++
++    fn convert_field_eq_bool(
++        &self,
++        field: &str,
++        value: bool,
++        _state: &mut ConversionState,
++    ) -> Result<String> {
++        let values = if value {
++            "'true', '1', 'yes'"
++        } else {
++            "'false', '0', 'no'"
++        };
++        if value {
++            return self.match_text(field, |f| Ok(format!("lower({f}) IN ({values})")));
++        }
++        // Rust boolean matching accepts numeric -0.0 as false, but not the
++        // string "-0". Normalize zero only for an actual floating scalar.
++        self.match_scalar(field, |f, dynamic| {
++            let text = scalar::text(f, dynamic);
++            let float = scalar::float_value(f);
++            Ok(format!(
++                "lower(if(ifNull({float} = 0, false), '0', {text})) IN ({values})"
++            ))
++        })
++    }
++
++    fn convert_field_eq_null(&self, field: &str, _state: &mut ConversionState) -> Result<String> {
++        if let Some((state, _)) = self.state_guard(field, None)? {
++            return Ok(format!("{state} != 2"));
++        }
++        if let Some(raw) = self.json_raw_field(field)? {
++            return Ok(format!("{raw} IN ('', 'null')"));
++        }
++        Ok(format!("{} IS NULL", self.field_expr(field)?))
++    }
++
++    fn convert_field_regex(
++        &self,
++        field: &str,
++        pattern: &str,
++        flags: RegexFlags,
++        _state: &mut ConversionState,
++    ) -> Result<ConvertResult> {
++        reject_nul("ClickHouse", pattern)?;
++        let compiled = re2::compile(pattern, flags)?;
++        self.match_text(field, |f| Ok(compiled.predicate(f)?))
++            .map(ConvertResult::Query)
++    }
++
++    fn convert_field_eq_cidr(
++        &self,
++        field: &str,
++        cidr: &str,
++        _state: &mut ConversionState,
++    ) -> Result<ConvertResult> {
++        self.match_text(field, |f| cidr_range_expr(f, cidr))
++            .map(ConvertResult::Query)
++    }
++
++    fn convert_field_compare_op(
++        &self,
++        field: &str,
++        op: CompareOp,
++        value: NumericLiteral,
++        _state: &mut ConversionState,
++    ) -> Result<String> {
++        let op_token = match op {
++            CompareOp::Lt => "<",
++            CompareOp::Lte => "<=",
++            CompareOp::Gt => ">",
++            CompareOp::Gte => ">=",
++        };
++        self.numeric_comparison(field, op_token, value)
++    }
++
++    fn convert_field_exists(
++        &self,
++        field: &str,
++        exists: bool,
++        _state: &mut ConversionState,
++    ) -> Result<String> {
++        if let Some((state, _)) = self.state_guard(field, None)? {
++            return Ok(format!("{state} {} 0", if exists { "!=" } else { "=" }));
++        }
++        if let Some(raw) = self.json_raw_field(field)? {
++            if self.json_string_field.is_some() {
++                return Ok(format!("{raw} {} ''", if exists { "!=" } else { "=" }));
++            }
++            let op = if exists { "NOT IN" } else { "IN" };
++            return Ok(format!("{raw} {op} ('', 'null')"));
++        }
++        let f = self.field_expr(field)?;
++        if self.required_fields.contains(field) {
++            // Presence is guaranteed by the contract, including null. Still
++            // resolve the physical column so a dropped column fails analysis.
++            return Ok(format!(
++                "{}(toTypeName({f}))",
++                if exists { "notEmpty" } else { "empty" }
++            ));
++        }
++        Ok(if exists {
++            format!("{f} IS NOT NULL")
++        } else {
++            format!("{f} IS NULL")
++        })
++    }
++
++    fn convert_field_eq_query_expr(
++        &self,
++        field: &str,
++        expr: &str,
++        _id: &str,
++        _state: &mut ConversionState,
++    ) -> Result<String> {
++        Ok(expr.replace("{field}", &self.field_expr(field)?))
++    }
++
++    fn convert_field_ref(
++        &self,
++        field1: &str,
++        field2: &str,
++        op: IrStrOp,
++        case_insensitive: bool,
++        _state: &mut ConversionState,
++    ) -> Result<ConvertResult> {
++        if self.json_string_field.is_some() {
++            return self
++                .text_field_ref(field1, field2, op, case_insensitive)
++                .map(ConvertResult::Query);
++        }
++        if self.canonical_field_refs && !self.has_json_storage() {
++            return self
++                .canonical_native_field_ref(field1, field2, op, case_insensitive)
++                .map(ConvertResult::Query);
++        }
++        if self.json_field.is_some()
++            && let (Some(raw1), Some(raw2)) =
++                (self.json_raw_field(field1)?, self.json_raw_field(field2)?)
++        {
++            let a = scalar::dynamic(&self.field_expr(field1)?);
++            let b = scalar::dynamic(&self.field_expr(field2)?);
++            let comparison = field_ref::compare(&a, &b, op, case_insensitive);
++            return Ok(ConvertResult::Query(format!(
++                "if(throwIf(JSONType({raw1}) IN ('Array','Object') OR JSONType({raw2}) IN ('Array','Object'), 'RSigma: fieldref requires scalar fields')=0,ifNull(notEmpty({raw1}) AND notEmpty({raw2}) AND ({comparison}),false),false)"
++            )));
++        }
++        for field in [field1, field2] {
++            if self.array_fields.contains(field) {
++                return Err(ArrayProfileError::FieldReference {
++                    field: field.to_owned(),
++                }
++                .into());
++            }
++        }
++        let wrap = |f: &str| -> Result<String> {
++            let e = self.any_text_expr(f)?;
++            Ok(if case_insensitive {
++                format!("lowerUTF8({e})")
++            } else {
++                e
++            })
++        };
++        let (a, b) = (wrap(field1)?, wrap(field2)?);
++        let expr = match op {
++            IrStrOp::Exact => format!("{a} = {b}"),
++            IrStrOp::Contains => format!("positionUTF8({a}, {b}) > 0"),
++            IrStrOp::StartsWith => format!("startsWith({a}, {b})"),
++            IrStrOp::EndsWith => format!("endsWith({a}, {b})"),
++        };
++        if let (Some(raw1), Some(raw2)) =
++            (self.json_raw_field(field1)?, self.json_raw_field(field2)?)
++        {
++            return Ok(ConvertResult::Query(format!(
++                "if(throwIf(JSONType({raw1}) IN ('Array', 'Object') OR JSONType({raw2}) IN ('Array', 'Object'), 'RSigma: fieldref requires scalar fields') = 0, {expr}, false)"
++            )));
++        }
++        Ok(ConvertResult::Query(expr))
++    }
++
++    fn convert_keyword_str(
++        &self,
++        pattern: &IrPattern,
++        _state: &mut ConversionState,
++    ) -> Result<String> {
++        reject_nul_pattern("ClickHouse", pattern)?;
++        if pattern.parts.is_empty() && self.json_string_field.is_none() {
++            return Err(ConvertError::UnsupportedKeyword);
++        }
++        self.keyword_expr(pattern)
++    }
++
++    fn convert_keyword_num(
++        &self,
++        value: NumericLiteral,
++        _state: &mut ConversionState,
++    ) -> Result<String> {
++        let text = value.to_string();
++        self.keyword_expr(&IrPattern {
++            parts: vec![IrPatternPart::Literal(text)],
++        })
++    }
++
++    // --- Query finalization ---
++
++    fn finish_query(
++        &self,
++        rule: &SigmaRule,
++        query: String,
++        state: &ConversionState,
++    ) -> Result<String> {
++        let table = self.resolve_table(&rule.custom_attributes, &state.processing_state)?;
++        if self.literal_select_fields
++            && state.get_state_str("query_expression_template").is_none()
++            && !rule.fields.is_empty()
++            && state.get_state_str("_output_format") != Some("_correlation_source")
++        {
++            // SELECT aliases are visible in WHERE and other projection expressions.
++            // Filter first, then qualify every source read so an output named like
++            // the payload (or another input column) cannot shadow that input.
++            let alias = "__rsigma_output_source";
++            let cols = rule
++                .fields
++                .iter()
++                .map(|field| {
++                    let value = if self.json_string_field.is_some() {
++                        self.text_json_value(field, Some(alias))?
++                    } else if self.json_field.is_some() {
++                        format!("{}.{}", quote_ident(alias)?, self.field_expr(field)?)
++                    } else {
++                        self.state_value(field, Some(alias))?
++                    };
++                    Ok(format!("{value} AS {}", quote_literal_ident(field)?))
++                })
++                .collect::<Result<Vec<_>>>()?
++                .join(", ");
++            return Ok(format!(
++                "SELECT {cols} FROM (SELECT * FROM {table} WHERE {query}) AS {}",
++                quote_ident(alias)?
++            ));
++        }
++        let cols = if rule.fields.is_empty()
++            || state.get_state_str("_output_format") == Some("_correlation_source")
++        {
++            "*".to_string()
++        } else {
++            rule.fields
++                .iter()
++                .map(|f| self.format_select_field(f))
++                .collect::<Result<Vec<_>>>()?
++                .join(", ")
++        };
++        let Some(template) = state.get_state_str("query_expression_template") else {
++            // Already-rendered SQL may contain literal placeholder-shaped data.
++            // Never run template substitutions over the default query body.
++            return Ok(format!("SELECT {cols} FROM {table} WHERE {query}"));
++        };
++        Ok(template::render(template, &query, &table, rule)?)
++    }
++
++    fn finalize_query(
++        &self,
++        rule: &SigmaRule,
++        query: String,
++        _index: usize,
++        _state: &ConversionState,
++        output_format: &str,
++    ) -> Result<String> {
++        let settings = self.settings_clause()?;
++        match output_format {
++            "_correlation_source" => Ok(query),
++            "default" | "sliding_window" | "correlation_events" => Ok(format!("{query}{settings}")),
++            "view" => Ok(format!(
++                "CREATE OR REPLACE VIEW {} AS {query}{settings}",
++                Self::view_name(rule.id.as_deref(), &rule.title)
++            )),
++            "materialized_view" => {
++                let Some(select) = query.strip_prefix("SELECT ") else {
++                    return Err(ConvertError::RuleConversion(
++                        "materialized_view needs a SELECT query".into(),
++                    ));
++                };
++                let level = rule.level.map(|l| l.as_str()).unwrap_or_default();
++                let meta = format!(
++                    "{} AS sigma_rule_id, {} AS sigma_rule_title, {} AS sigma_rule_level, ",
++                    str_literal(rule.id.as_deref().unwrap_or_default()),
++                    str_literal(&rule.title),
++                    str_literal(level),
++                );
++                let target = match &self.alert_table {
++                    Some(t) => format!("TO {}", quote_ident(t)?),
++                    None => "ENGINE = MergeTree ORDER BY tuple()".to_string(),
++                };
++                Ok(format!(
++                    "CREATE MATERIALIZED VIEW IF NOT EXISTS {} {target} AS SELECT {meta}{select}{settings}",
++                    Self::view_name(rule.id.as_deref(), &rule.title)
++                ))
++            }
++            other => Err(ConvertError::RuleConversion(format!(
++                "unknown output format: {other}"
++            ))),
++        }
++    }
++
++    fn finalize_output(&self, queries: Vec<String>, output_format: &str) -> Result<String> {
++        let prefix = match output_format {
++            "view" => Some("CREATE OR REPLACE VIEW "),
++            "materialized_view" => Some("CREATE MATERIALIZED VIEW IF NOT EXISTS "),
++            _ => None,
++        };
++        if let Some(prefix) = prefix {
++            let mut names = HashSet::new();
++            for query in &queries {
++                if let Some(name) = query
++                    .strip_prefix(prefix)
++                    .and_then(|ddl| ddl.split_whitespace().next())
++                    && !names.insert(name)
++                {
++                    return Err(ConvertError::RuleConversion(format!(
++                        "duplicate deployment name {name}; give rules distinct stable IDs"
++                    )));
++                }
++            }
++        }
++        let sep = match output_format {
++            "view" | "materialized_view" => ";\n\n",
++            _ => ";\n",
++        };
++        if queries.is_empty() {
++            return Ok(String::new());
++        }
++        Ok(format!("{};", queries.join(sep)))
++    }
++
++    // --- Correlation ---
++
++    fn supports_correlation(&self) -> bool {
++        true
++    }
++
++    fn correlation_methods(&self) -> &[(&str, &str)] {
++        &[
++            (
++                "sliding",
++                "Trailing window ending now (default; per-row window functions with -f sliding_window)",
++            ),
++            (
++                "tumbling",
++                "Fixed epoch-aligned buckets (toStartOfInterval)",
++            ),
++            (
++                "session",
++                "Exact bounded sessions (requires gap; approximate mode is opt-in)",
++            ),
++        ]
++    }
++
++    fn default_correlation_method(&self) -> &str {
++        "sliding"
++    }
++
++    fn convert_correlation_rule_with_warnings(
++        &self,
++        rule: &CorrelationRule,
++        output_format: &str,
++        pipeline_state: &PipelineState,
++        warnings: &mut Vec<String>,
++    ) -> Result<Vec<String>> {
++        self.convert_correlation(rule, output_format, pipeline_state, warnings)
++    }
++
++    fn validate_correlation_dependency(
++        &self,
++        rule: &CorrelationRule,
++        output_format: &str,
++        pipeline_state: &PipelineState,
++        warnings: &mut Vec<String>,
++        sources: &crate::backend::CorrelationSources<'_>,
++    ) -> Result<()> {
++        correlation::validate_display_dependency(rule)?;
++        let mut dependency = rule.clone();
++        dependency
++            .custom_attributes
++            .remove("rsigma.correlation_event_mode");
++        dependency
++            .custom_attributes
++            .remove("rsigma.max_correlation_events");
++        let rule = &dependency;
++        // A local computational cap requires replay only for this dependency.
++        // Preserve ordinary format validation for every other rule.
++        let format = if rule
++            .custom_attributes
++            .contains_key("rsigma.max_group_entries")
++        {
++            "correlation_events"
++        } else {
++            output_format
++        };
++        self.convert_chained_correlation(rule, format, pipeline_state, warnings, sources)
++            .map(|_| ())
++    }
++
++    fn convert_correlation_with_sources(
++        &self,
++        rule: &CorrelationRule,
++        output_format: &str,
++        pipeline_state: &PipelineState,
++        warnings: &mut Vec<String>,
++        sources: &crate::backend::CorrelationSources<'_>,
++    ) -> Result<Vec<String>> {
++        self.convert_chained_correlation(rule, output_format, pipeline_state, warnings, sources)
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/template.rs b/crates/rsigma-convert/src/backends/clickhouse/template.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba5ad4595af1c5d39a8a014abfb55725b5358fe5
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/template.rs
+@@ -0,0 +1,165 @@
++//! Expand only the original trusted template, never inserted SQL or metadata.
++use rsigma_parser::SigmaRule;
++
++const MAX_TEMPLATE_BYTES: usize = 64 * 1024;
++const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
++
++#[derive(Debug, thiserror::Error)]
++#[non_exhaustive]
++pub enum TemplateError {
++    #[error("ClickHouse query template exceeds 64 KiB or its output exceeds 1 MiB")]
++    Limit,
++    #[error(
++        "ClickHouse template placeholders must be outside quotes and comments; rule metadata expands to a complete SQL string literal"
++    )]
++    QuotedPlaceholder,
++    #[error("ClickHouse query template requires a rule ID")]
++    MissingRuleId,
++    #[error("ClickHouse query template has an unterminated quote or comment")]
++    Unterminated,
++    #[error("ClickHouse query templates do not support dollar-quoted strings")]
++    DollarQuote,
++    #[error("ClickHouse query template or metadata contains NUL")]
++    Nul,
++    #[error("unable to reserve bounded query-template output")]
++    Allocation(#[source] std::collections::TryReserveError),
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Context {
++    Sql,
++    Quote(char),
++    Escape(char),
++    Line,
++    Block(usize),
++}
++#[derive(Clone, Copy)]
++enum Placeholder {
++    Query,
++    Table,
++    Title,
++    Id,
++}
++
++fn append(out: &mut String, text: &str) -> Result<(), TemplateError> {
++    if out
++        .len()
++        .checked_add(text.len())
++        .is_none_or(|n| n > MAX_OUTPUT_BYTES)
++    {
++        return Err(TemplateError::Limit);
++    }
++    out.try_reserve(text.len())
++        .map_err(TemplateError::Allocation)?;
++    out.push_str(text);
++    Ok(())
++}
++fn quoted(out: &mut String, text: &str) -> Result<(), TemplateError> {
++    if text.contains('\0') {
++        return Err(TemplateError::Nul);
++    }
++    if text.len() > MAX_OUTPUT_BYTES {
++        return Err(TemplateError::Limit);
++    }
++    append(out, "'")?;
++    for ch in text.chars() {
++        let mut utf8 = [0; 4];
++        append(
++            out,
++            match ch {
++                '\\' => "\\\\",
++                '\'' => "\\'",
++                '\n' => "\\n",
++                '\r' => "\\r",
++                '\t' => "\\t",
++                _ => ch.encode_utf8(&mut utf8),
++            },
++        )?;
++    }
++    append(out, "'")
++}
++
++pub(super) fn render(
++    template: &str,
++    query: &str,
++    table: &str,
++    rule: &SigmaRule,
++) -> Result<String, TemplateError> {
++    if template.len() > MAX_TEMPLATE_BYTES {
++        return Err(TemplateError::Limit);
++    }
++    if template.contains('\0') {
++        return Err(TemplateError::Nul);
++    }
++    let mut out = String::new();
++    let mut remaining = template;
++    let mut literal = template;
++    let mut context = Context::Sql;
++    while let Some(ch) = remaining.chars().next() {
++        if let Some((token, placeholder)) = [
++            ("{query}", Placeholder::Query),
++            ("{table}", Placeholder::Table),
++            ("{rule.title}", Placeholder::Title),
++            ("{rule.id}", Placeholder::Id),
++        ]
++        .into_iter()
++        .find(|(token, _)| remaining.starts_with(token))
++        {
++            if context != Context::Sql {
++                return Err(TemplateError::QuotedPlaceholder);
++            }
++            // remaining is always a suffix of literal; checked slices keep the
++            // UTF-8/length invariant explicit instead of introducing a panic.
++            let len = literal
++                .len()
++                .checked_sub(remaining.len())
++                .ok_or(TemplateError::Limit)?;
++            append(&mut out, literal.get(..len).ok_or(TemplateError::Limit)?)?;
++            match placeholder {
++                Placeholder::Query => append(&mut out, query)?,
++                Placeholder::Table => append(&mut out, table)?,
++                Placeholder::Title => quoted(&mut out, &rule.title)?,
++                Placeholder::Id => quoted(
++                    &mut out,
++                    rule.id.as_deref().ok_or(TemplateError::MissingRuleId)?,
++                )?,
++            }
++            remaining = remaining.strip_prefix(token).ok_or(TemplateError::Limit)?;
++            literal = remaining;
++            continue;
++        }
++        let mut consumed = ch.len_utf8();
++        context = match context {
++            Context::Sql if remaining.starts_with("--") || ch == '#' => Context::Line,
++            Context::Sql if remaining.starts_with("/*") => {
++                consumed = 2;
++                Context::Block(1)
++            }
++            Context::Sql if matches!(ch, '\'' | '"' | '`') => Context::Quote(ch),
++            Context::Sql if ch == '$' => return Err(TemplateError::DollarQuote),
++            Context::Quote(quote) if ch == '\\' => Context::Escape(quote),
++            Context::Quote(quote) if ch == quote => Context::Sql,
++            Context::Escape(quote) => Context::Quote(quote),
++            Context::Line if matches!(ch, '\n' | '\r') => Context::Sql,
++            Context::Block(depth) if remaining.starts_with("/*") => {
++                consumed = 2;
++                Context::Block(depth.checked_add(1).ok_or(TemplateError::Limit)?)
++            }
++            Context::Block(depth) if remaining.starts_with("*/") => {
++                consumed = 2;
++                if depth == 1 {
++                    Context::Sql
++                } else {
++                    Context::Block(depth.checked_sub(1).ok_or(TemplateError::Limit)?)
++                }
++            }
++            other => other,
++        };
++        remaining = remaining.get(consumed..).ok_or(TemplateError::Limit)?;
++    }
++    if !matches!(context, Context::Sql | Context::Line) {
++        return Err(TemplateError::Unterminated);
++    }
++    append(&mut out, literal)?;
++    Ok(out)
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/tests.rs b/crates/rsigma-convert/src/backends/clickhouse/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab9963de0539c1de16f2538e90a34d3c2f9aacdf
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/tests.rs
+@@ -0,0 +1,693 @@
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use super::*;
++use crate::convert_collection;
++use rsigma_parser::parse_sigma_yaml;
++
++fn backend(options: &[(&str, &str)]) -> ClickHouseBackend {
++    ClickHouseBackend::from_options(
++        &options
++            .iter()
++            .map(|(k, v)| (k.to_string(), v.to_string()))
++            .collect(),
++    )
++}
++
++fn convert_fmt(yaml: &str, b: &ClickHouseBackend, format: &str) -> TestResult<Vec<String>> {
++    let collection = parse_sigma_yaml(yaml)?;
++    let out = convert_collection(b, &collection, &[], format)?;
++    if !out.errors.is_empty() {
++        return Err(TestError::Conversion(out.errors));
++    }
++    Ok(out.queries.into_iter().flat_map(|r| r.queries).collect())
++}
++
++fn convert_with(yaml: &str, b: &ClickHouseBackend) -> TestResult<Vec<String>> {
++    convert_fmt(yaml, b, "default")
++}
++
++fn convert(yaml: &str) -> TestResult<Vec<String>> {
++    convert_with(yaml, &ClickHouseBackend::new())
++}
++
++fn conversion_error(yaml: &str, b: &ClickHouseBackend) -> TestResult<String> {
++    let collection = parse_sigma_yaml(yaml)?;
++    let out = convert_collection(b, &collection, &[], "default")?;
++    assert_eq!(out.errors.len(), 1, "{:?}", out.queries);
++    Ok(out.errors[0].1.to_string())
++}
++
++fn rule(detection: &str) -> String {
++    format!("title: t\nlogsource: {{category: test}}\ndetection:\n{detection}")
++}
++
++fn where_clause(detection: &str) -> TestResult<String> {
++    let q = convert(&rule(detection))?.remove(0);
++    let prefix = "SELECT * FROM security_events WHERE ";
++    let suffix = " SETTINGS precise_float_parsing = 1";
++    assert!(
++        q.starts_with(prefix) && q.ends_with(suffix),
++        "unexpected query shape: {q}"
++    );
++    Ok(q.trim_start_matches(prefix)
++        .trim_end_matches(suffix)
++        .to_string())
++}
++
++// --- Identifiers and literals ---
++
++#[test]
++fn quote_ident_quotes_only_when_needed() -> TestResult<()> {
++    assert_eq!(quote_ident("CommandLine")?, "CommandLine");
++    assert_eq!(quote_ident("process.name")?, "`process.name`");
++    assert_eq!(quote_ident("a`b\\c")?, "`a\\`b\\\\c`");
++    assert!(quote_ident("").is_err());
++    assert!(quote_ident("a\0b").is_err());
++    Ok(())
++}
++
++#[test]
++fn string_literals_escape_backslash_and_quote() -> TestResult<()> {
++    assert_eq!(str_literal(r"C:\it's"), r"'C:\\it\'s'");
++    assert_eq!(str_literal("a\nb"), r"'a\nb'");
++    Ok(())
++}
++
++// --- Strings ---
++
++#[test]
++fn caseless_exact_value_is_equality() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {EventID: '4688'}\n  condition: sel")?,
++        format!("{} = '4688'", scalar::text("EventID", false))
++    );
++    Ok(())
++}
++
++#[test]
++fn case_insensitive_exact_uses_unicode_lowercase() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {User: SYSTEM}\n  condition: sel")?,
++        format!("lowerUTF8({}) = 'system'", scalar::text("User", false))
++    );
++    Ok(())
++}
++
++#[test]
++fn cased_modifier_uses_equality() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {User|cased: SYSTEM}\n  condition: sel")?,
++        format!("{} = 'SYSTEM'", scalar::text("User", false))
++    );
++    Ok(())
++}
++
++#[test]
++fn substring_modifiers_use_literal_needles() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {Image|endswith: '\\cmd.exe'}\n  condition: sel")?,
++        format!(
++            r"endsWith(lowerUTF8({}), '\\cmd.exe')",
++            scalar::text("Image", false)
++        )
++    );
++    assert_eq!(
++        where_clause("  sel: {CommandLine|startswith: '50%_off'}\n  condition: sel")?,
++        format!(
++            r"startsWith(lowerUTF8({}), '50%_off')",
++            scalar::text("CommandLine", false)
++        )
++    );
++    assert_eq!(
++        where_clause("  sel: {CommandLine|contains|cased: \"it's\"}\n  condition: sel")?,
++        format!(
++            r"position({}, 'it\'s') > 0",
++            scalar::text("CommandLine", false)
++        )
++    );
++    Ok(())
++}
++
++#[test]
++fn sigma_wildcards_use_explicit_simple_case_folding() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {Image: 'C:\\Win*\\x?.exe'}\n  condition: sel")?,
++        format!(
++            r"translateUTF8({}, 'ceinwx', 'CEINWX') LIKE 'C:\\\\WIN%\\\\X_.EXE'",
++            scalar::text("Image", false)
++        )
++    );
++    Ok(())
++}
++
++#[test]
++fn contains_list_folds_into_multi_search() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {CommandLine|contains: [mimikatz, 'sekurlsa::']}\n  condition: sel")?,
++        format!(
++            "multiSearchAny(lowerUTF8({}), ['mimikatz', 'sekurlsa::'])",
++            scalar::text("CommandLine", false)
++        )
++    );
++    Ok(())
++}
++
++#[test]
++fn contains_list_keeps_wildcard_and_plain_semantics() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {CommandLine|contains: ['a*b', c]}\n  condition: sel")?,
++        format!(
++            "translateUTF8({}, 'ab', 'AB') LIKE '%A%B%' OR position(lowerUTF8({}), 'c') > 0",
++            scalar::text("CommandLine", false),
++            scalar::text("CommandLine", false)
++        )
++    );
++    Ok(())
++}
++
++#[test]
++fn long_contains_list_splits_into_255_needle_calls() -> TestResult<()> {
++    let values: Vec<String> = (0..300).map(|i| format!("'v{i}'")).collect();
++    let w = where_clause(&format!(
++        "  sel: {{CommandLine|contains: [{}]}}\n  condition: sel",
++        values.join(", ")
++    ))?;
++    assert_eq!(w.matches("multiSearchAny(").count(), 2);
++    assert!(w.contains("'v254']) OR multiSearchAny(__rsigma_contains_text, ['v255'"));
++    Ok(())
++}
++
++// --- Negation ---
++
++#[test]
++fn not_maps_null_to_true() -> TestResult<()> {
++    assert_eq!(
++        where_clause(
++            "  sel: {Image|endswith: x.exe}\n  f: {User: SYSTEM}\n  condition: sel and not f"
++        )?,
++        format!(
++            "endsWith(lowerUTF8({}), 'x.exe') AND NOT ifNull(lowerUTF8({}) = 'system', false)",
++            scalar::text("Image", false),
++            scalar::text("User", false)
++        )
++    );
++    Ok(())
++}
++
++#[test]
++fn not_over_or_keeps_grouping() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  a: {A: '1'}\n  b: {B: '2'}\n  condition: not (a or b)")?,
++        format!(
++            "NOT ifNull({} = '1' OR {} = '2', false)",
++            scalar::text("A", false),
++            scalar::text("B", false)
++        )
++    );
++    Ok(())
++}
++
++// --- Regex ---
++
++#[test]
++fn regex_disables_dot_newline_and_escapes_for_sql() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {CommandLine|re: '[0-9]+\\.exe'}\n  condition: sel")?,
++        format!(
++            r"match({}, '(?-s)(?:[\\x{{30}}-\\x{{39}}])+\\.exe')",
++            scalar::text("CommandLine", false)
++        )
++    );
++    Ok(())
++}
++
++#[test]
++fn regex_flags_are_resolved_before_re2_rendering() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {CommandLine|re|i|m: '^a'}\n  condition: sel")?,
++        format!(
++            r"match({}, '(?-s)(?m:^)[\\x{{41}}\\x{{61}}]')",
++            scalar::text("CommandLine", false)
++        )
++    );
++    assert_eq!(
++        where_clause("  sel: {CommandLine|re|s: 'a.b'}\n  condition: sel")?,
++        format!(
++            r"match({}, '(?-s)a[\\x{{0}}-\\x{{10ffff}}]b')",
++            scalar::text("CommandLine", false)
++        )
++    );
++    Ok(())
++}
++
++#[test]
++fn regex_re2_cannot_run_is_rejected() -> TestResult<()> {
++    let err = conversion_error(
++        &rule("  sel: {CommandLine|re: 'foo(?!bar)'}\n  condition: sel"),
++        &ClickHouseBackend::new(),
++    )?;
++    assert!(err.contains("look-around"), "{err}");
++    Ok(())
++}
++
++// --- CIDR ---
++
++#[test]
++fn cidr_compiles_to_an_address_range() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {SourceIp|cidr: '192.168.1.0/24'}\n  condition: sel")?,
++        format!(
++            "toIPv4OrNull({}) BETWEEN toIPv4('192.168.1.0') AND toIPv4('192.168.1.255')",
++            scalar::text("SourceIp", false)
++        )
++    );
++    assert_eq!(
++        where_clause("  sel: {SourceIp|cidr: 'fe80::/10'}\n  condition: sel")?,
++        format!(
++            "toIPv6OrNull({}) BETWEEN toIPv6('fe80::') AND \
++         toIPv6('febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff')",
++            scalar::text("SourceIp", false)
++        )
++    );
++    assert_eq!(
++        where_clause("  sel: {SourceIp|cidr: '0.0.0.0/0'}\n  condition: sel")?,
++        format!(
++            "toIPv4OrNull({}) BETWEEN toIPv4('0.0.0.0') AND toIPv4('255.255.255.255')",
++            scalar::text("SourceIp", false)
++        )
++    );
++    Ok(())
++}
++
++#[test]
++fn invalid_cidr_is_rejected() -> TestResult<()> {
++    assert!(cidr_range_expr("f", "10.0.0.0/33").is_err());
++    assert!(cidr_range_expr("f", "nope/8").is_err());
++    Ok(())
++}
++
++// --- Numbers, booleans, null, existence ---
++
++#[test]
++fn numeric_literals_preserve_fields_and_float_bits() -> TestResult<()> {
++    let integer = where_clause("  sel: {EventID: 4688}\n  condition: sel")?;
++    assert!(integer.contains("toString(EventID)"));
++    assert!(integer.contains("= 4688"));
++    let floating = where_clause("  sel: {Size|gte: 1.5}\n  condition: sel")?;
++    assert!(floating.contains("toString(Size)"));
++    assert!(floating.contains(">= reinterpretAsFloat64(toUInt64(4609434218613702656))"));
++    Ok(())
++}
++
++#[test]
++fn integer_comparisons_preserve_integer_precision() -> TestResult<()> {
++    for (selection, exact_literal) in [
++        ("pid: 9007199254740993", "= 9007199254740993"),
++        ("pid|lt: -9007199254740993", "< -9007199254740993"),
++        ("pid: 9007199254740992", "= 9007199254740992"),
++    ] {
++        let query = where_clause(&format!("  sel: {{{selection}}}\n  condition: sel"))?;
++        assert!(query.contains(exact_literal));
++    }
++    Ok(())
++}
++
++#[test]
++fn booleans_null_and_exists() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {Enabled: true}\n  condition: sel")?,
++        format!(
++            "lower({}) IN ('true', '1', 'yes')",
++            scalar::text("Enabled", false)
++        )
++    );
++    assert_eq!(
++        where_clause("  sel: {User: null}\n  condition: sel")?,
++        "User IS NULL"
++    );
++    assert_eq!(
++        where_clause("  sel: {User|exists: true}\n  condition: sel")?,
++        "User IS NOT NULL"
++    );
++    Ok(())
++}
++
++// --- Field references and keywords ---
++
++#[test]
++fn fieldref_compares_as_text() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  sel: {Image|fieldref: ParentImage}\n  condition: sel")?,
++        format!(
++            "lowerUTF8({}) = lowerUTF8({})",
++            scalar::text("Image", false),
++            scalar::text("ParentImage", false)
++        )
++    );
++    assert_eq!(
++        where_clause("  sel: {CommandLine|fieldref|contains: Image}\n  condition: sel")?,
++        format!(
++            "positionUTF8(lowerUTF8({}), lowerUTF8({})) > 0",
++            scalar::text("CommandLine", false),
++            scalar::text("Image", false)
++        )
++    );
++    Ok(())
++}
++
++#[test]
++fn keywords_search_each_column_value() -> TestResult<()> {
++    assert_eq!(
++        where_clause("  keywords: ['/dev/tcp/']\n  condition: keywords")?,
++        "arrayExists(v -> v ILIKE '%/dev/tcp/%', [* APPLY toString])"
++    );
++    Ok(())
++}
++
++#[test]
++fn keywords_use_keyword_field_when_set() -> TestResult<()> {
++    let q = convert_with(
++        &rule("  keywords: [whoami]\n  condition: keywords"),
++        &backend(&[("keyword_field", "raw")]),
++    )?;
++    assert_eq!(
++        q,
++        vec![
++            "SELECT * FROM security_events WHERE raw ILIKE '%whoami%' SETTINGS precise_float_parsing = 1"
++        ]
++    );
++    Ok(())
++}
++
++// --- JSON column mode ---
++
++#[test]
++fn json_field_maps_dotted_fields_to_subpaths() -> TestResult<()> {
++    let b = backend(&[("json_field", "data")]);
++    let q = convert_with(
++        &rule("  sel: {process.name|endswith: cmd.exe, Event ID: 4688}\n  condition: sel"),
++        &b,
++    )?;
++    assert_eq!(q.len(), 1);
++    assert!(q[0].contains("CAST(data.process.name, 'Dynamic')"));
++    assert!(q[0].contains("CAST(data.`Event ID`, 'Dynamic')"));
++    Ok(())
++}
++
++#[test]
++fn json_keywords_search_the_unescaped_json_text() -> TestResult<()> {
++    let q = convert_with(
++        &rule("  keywords: ['C:\\x \"y\"']\n  condition: keywords"),
++        &backend(&[("json_field", "data")]),
++    )?;
++    assert_eq!(
++        q,
++        vec![
++            r#"SELECT * FROM security_events WHERE replaceAll(toString(data), '\\/', '/') ILIKE '%C:\\\\\\\\x \\\\"y\\\\"%' SETTINGS precise_float_parsing = 1"#
++        ]
++    );
++    Ok(())
++}
++
++// --- Tables, settings, Antalya ---
++
++#[test]
++fn iceberg_table_in_catalog_database_with_swarm_settings() -> TestResult<()> {
++    let b = backend(&[
++        ("database", "ice"),
++        ("table", "logs.windows"),
++        ("object_storage_cluster", "swarm"),
++        (
++            "settings",
++            "use_iceberg_metadata_files_cache=1,max_threads=8",
++        ),
++    ]);
++    let q = convert_with(&rule("  sel: {User: x}\n  condition: sel"), &b)?;
++    assert_eq!(
++        q,
++        vec![format!(
++            "SELECT * FROM ice.`logs.windows` WHERE lowerUTF8({}) = 'x' \
++             SETTINGS precise_float_parsing = 1, use_iceberg_metadata_files_cache = 1, max_threads = 8, \
++             object_storage_cluster = 'swarm'",
++            scalar::text("User", false)
++        )]
++    );
++    Ok(())
++}
++
++#[test]
++fn invalid_setting_name_is_rejected() -> TestResult<()> {
++    let err = conversion_error(
++        &rule("  sel: {User: x}\n  condition: sel"),
++        &backend(&[("settings", "bad name=1")]),
++    )?;
++    assert!(err.contains("bad name"), "{err}");
++    Ok(())
++}
++
++#[test]
++fn custom_attributes_override_table_and_database() -> TestResult<()> {
++    let yaml = "title: t\nlogsource: {category: test}\nclickhouse.table: proc\n\
++                clickhouse.database: sec\ndetection:\n  sel: {User: x}\n  condition: sel";
++    let q = convert_with(yaml, &backend(&[("database", "ice")]))?;
++    assert_eq!(
++        q,
++        vec![format!(
++            "SELECT * FROM sec.proc WHERE lowerUTF8({}) = 'x' SETTINGS precise_float_parsing = 1",
++            scalar::text("User", false)
++        )]
++    );
++    Ok(())
++}
++
++#[test]
++fn fields_select_list() -> TestResult<()> {
++    let yaml = "title: t\nlogsource: {category: test}\nfields: [Image, CommandLine as cmd, \
++                count()]\ndetection:\n  sel: {User: x}\n  condition: sel";
++    assert_eq!(
++        convert(yaml)?,
++        vec![format!(
++            "SELECT Image, CommandLine AS cmd, count() FROM security_events WHERE lowerUTF8({}) = 'x' SETTINGS precise_float_parsing = 1",
++            scalar::text("User", false)
++        )]
++    );
++    Ok(())
++}
++
++// --- Output formats ---
++
++const NAMED: &str = "title: Whoami\nid: 1a2b-3c\nlevel: high\nlogsource: {category: test}\n\
++                     detection:\n  sel: {Image|endswith: whoami.exe}\n  condition: sel";
++
++#[test]
++fn view_format() -> TestResult<()> {
++    let q = convert_fmt(
++        NAMED,
++        &backend(&[("object_storage_cluster", "swarm")]),
++        "view",
++    )?;
++    assert_eq!(
++        q,
++        vec![format!(
++            "CREATE OR REPLACE VIEW sigma_1a2b_3c AS SELECT * FROM security_events \
++             WHERE endsWith(lowerUTF8({}), 'whoami.exe') SETTINGS precise_float_parsing = 1, object_storage_cluster = 'swarm'",
++            scalar::text("Image", false)
++        )]
++    );
++    Ok(())
++}
++
++#[test]
++fn materialized_view_format() -> TestResult<()> {
++    let q = convert_fmt(NAMED, &ClickHouseBackend::new(), "materialized_view")?;
++    assert_eq!(
++        q,
++        vec![format!(
++            "CREATE MATERIALIZED VIEW IF NOT EXISTS sigma_1a2b_3c ENGINE = MergeTree ORDER BY tuple() \
++             AS SELECT '1a2b-3c' AS sigma_rule_id, 'Whoami' AS sigma_rule_title, 'high' AS sigma_rule_level, \
++             * FROM security_events WHERE endsWith(lowerUTF8({}), 'whoami.exe') SETTINGS precise_float_parsing = 1",
++            scalar::text("Image", false)
++        )]
++    );
++    let q = convert_fmt(
++        NAMED,
++        &backend(&[("alert_table", "sigma_alerts")]),
++        "materialized_view",
++    )?;
++    assert!(q[0].starts_with(
++        "CREATE MATERIALIZED VIEW IF NOT EXISTS sigma_1a2b_3c TO sigma_alerts AS SELECT"
++    ));
++    Ok(())
++}
++
++#[test]
++fn finalize_output_terminates_statements() -> TestResult<()> {
++    let b = ClickHouseBackend::new();
++    assert_eq!(
++        b.finalize_output(vec!["SELECT 1".into(), "SELECT 2".into()], "default")?,
++        "SELECT 1;\nSELECT 2;"
++    );
++    assert_eq!(b.finalize_output(vec![], "default")?, "");
++    Ok(())
++}
++
++// --- Correlations ---
++
++const COUNT: &str = "title: fail\nname: fail\nlogsource: {category: test}\n\
++                     detection:\n  sel: {EventID: 4625}\n  condition: sel\n---\n\
++                     title: brute\ncorrelation:\n  type: event_count\n  rules: [fail]\n  \
++                     group-by: [User]\n  timespan: 5m\n  condition: {gte: 10}";
++
++#[test]
++fn event_count_sliding() -> TestResult<()> {
++    let queries = convert(COUNT)?;
++    let query = queries.first().map(String::as_str).unwrap_or("");
++    assert!(query.contains("SELECT __rsigma_group_0 AS User, count() AS event_count"));
++    assert!(query.contains("WHERE toInt128(toUnixTimestamp64Micro(__rsigma_timestamp)) >= toInt128(toUnixTimestamp64Micro(now64(6, 'UTC'))) - 300000000"));
++    assert!(query.contains("__rsigma_group_0 IS NOT NULL"));
++    Ok(())
++}
++
++#[test]
++fn event_count_tumbling() -> TestResult<()> {
++    let queries = convert_with(COUNT, &backend(&[("correlation_method", "tumbling")]))?;
++    let query = queries.first().map(String::as_str).unwrap_or("");
++    assert!(query.contains("toInt128(300000000)), 'Int64') AS correlation_bucket"));
++    assert!(query.contains("__rsigma_group_0 AS User, count() AS event_count"));
++    Ok(())
++}
++
++#[test]
++fn event_count_sliding_window_rows() -> TestResult<()> {
++    let queries = convert_fmt(COUNT, &ClickHouseBackend::new(), "sliding_window")?;
++    let query = queries.first().map(String::as_str).unwrap_or("");
++    assert!(query.contains(
++        "PARTITION BY __rsigma_group_0 ORDER BY __rsigma_timestamp, __rsigma_event_id, rule_name ROWS"
++    ));
++    assert!(query.contains(
++        "__rsigma_timestamp AS correlation_timestamp, __rsigma_event_id AS correlation_event_id, rule_name, correlation_event_count"
++    ));
++    Ok(())
++}
++
++#[test]
++fn session_requires_a_gap_and_warns_about_the_cap() -> TestResult<()> {
++    let err = conversion_error(
++        COUNT,
++        &backend(&[
++            ("correlation_method", "session"),
++            ("allow_approximate_session", "true"),
++        ]),
++    )?;
++    assert!(err.contains("gap"), "{err}");
++
++    let collection = parse_sigma_yaml(COUNT)?;
++    let b = backend(&[
++        ("correlation_method", "session"),
++        ("gap", "1m"),
++        ("allow_approximate_session", "true"),
++    ]);
++    let out = convert_collection(&b, &collection, &[], "default")?;
++    let corr = &out.queries[0];
++    assert!(corr.queries[0].contains(
++        "toUnixTimestamp64Micro(lagInFrame(__rsigma_timestamp) OVER w)) > toInt128(60) * 1000000"
++    ));
++    assert!(
++        corr.queries[0].ends_with(
++            "toInt128(toUnixTimestamp64Micro(max(__rsigma_timestamp))) - toInt128(toUnixTimestamp64Micro(min(__rsigma_timestamp))) <= 300000000 SETTINGS precise_float_parsing = 1, optimize_group_by_function_keys = 0, optimize_and_compare_chain = 0"
++        )
++    );
++    assert_eq!(corr.warnings.len(), 1);
++    Ok(())
++}
++
++#[test]
++fn unknown_correlation_method_is_rejected() -> TestResult<()> {
++    let err = conversion_error(COUNT, &backend(&[("correlation_method", "hopping")]))?;
++    assert!(err.contains("hopping"), "{err}");
++    Ok(())
++}
++
++#[test]
++fn correlation_settings_and_view_wrap_the_whole_query() -> TestResult<()> {
++    let b = backend(&[("object_storage_cluster", "swarm")]);
++    let q = convert_fmt(COUNT, &b, "view")?;
++    assert_eq!(q.len(), 1);
++    assert!(q[0].starts_with(
++        "CREATE OR REPLACE VIEW sigma_brute AS WITH combined_events AS (SELECT * FROM (SELECT"
++    ));
++    // The embedded detection query carries no SETTINGS of its own.
++    assert_eq!(q[0].matches("SETTINGS").count(), 1);
++    assert!(q[0].ends_with(
++        "HAVING count() >= 10 AND count() > 0 SETTINGS precise_float_parsing = 1, object_storage_cluster = 'swarm', optimize_group_by_function_keys = 0, optimize_and_compare_chain = 0"
++    ));
++    Ok(())
++}
++
++#[test]
++fn correlation_in_materialized_view_is_rejected() -> TestResult<()> {
++    let collection = parse_sigma_yaml(COUNT)?;
++    let out = convert_collection(
++        &ClickHouseBackend::new(),
++        &collection,
++        &[],
++        "materialized_view",
++    )?;
++    assert_eq!(out.errors.len(), 1);
++    assert!(out.errors[0].1.to_string().contains("materialized view"));
++    Ok(())
++}
++
++#[test]
++fn numeric_window_projections_and_percentile_rank_are_preserved() -> TestResult<()> {
++    let yaml = COUNT
++        .replace("type: event_count", "type: value_sum")
++        .replace("{gte: 10}", "{gt: 1000, field: Bytes}");
++    let q = convert(&yaml)?;
++    assert!(
++        q[0].contains("__rsigma_result AS value_sum") && q[0].contains("AS __rsigma_number"),
++        "{}",
++        q[0]
++    );
++
++    let yaml = COUNT
++        .replace("type: event_count", "type: value_percentile")
++        .replace("{gte: 10}", "{gt: 1000, field: Bytes, percentile: 90}");
++    let q = convert(&yaml)?;
++    assert!(
++        q[0].contains("toFloat64(0.9)") && q[0].contains("__rsigma_result AS pct_value"),
++        "{}",
++        q[0]
++    );
++    Ok(())
++}
++
++#[test]
++fn temporal_tags_each_referenced_rule() -> TestResult<()> {
++    let yaml = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\n\
++                title: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: b}, condition: s}\n---\n\
++                title: ab\ncorrelation:\n  type: temporal\n  rules: [a, b]\n  group-by: [User]\n  timespan: 1h";
++    let queries = convert(yaml)?;
++    let query = queries.first().map(String::as_str).unwrap_or("");
++    assert!(query.contains("'a' AS rule_name"));
++    assert!(query.contains("'b' AS rule_name"));
++    assert!(query.contains(" UNION ALL "));
++    assert!(query.contains("uniqExact(rule_name) AS distinct_rules"));
++    Ok(())
++}
++
++#[derive(Debug, thiserror::Error)]
++enum TestError {
++    #[error(transparent)]
++    Parser(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Convert(#[from] crate::ConvertError),
++    #[error("fixture conversion errors: {0:?}")]
++    Conversion(Vec<(String, crate::ConvertError)>),
++}
++type TestResult<T> = std::result::Result<T, TestError>;
++
++#[test]
++fn cidr_parse_error_preserves_its_cause() {
++    let result = cidr_range_expr("f", "192.0.2.0/not-a-prefix");
++    assert!(matches!(result, Err(ref e) if std::error::Error::source(e).is_some()));
++}
+diff --git a/crates/rsigma-convert/src/backends/lynxdb/mod.rs b/crates/rsigma-convert/src/backends/lynxdb/mod.rs
+index ad3f06ff4af73186286f33135ee3a5faee4345fc..e9dccd006b16a36ec7177c697f42f097342eac82 100644
+--- a/crates/rsigma-convert/src/backends/lynxdb/mod.rs
++++ b/crates/rsigma-convert/src/backends/lynxdb/mod.rs
+@@ -1682,6 +1682,6 @@ detection:
+         assert_eq!(num(4688.0.into()), "4688");
+         assert_eq!(num(12345678901234567890.0.into()), "12345678901234567000");
+         assert_eq!(num(1e300.into()), 1e300.to_string());
+-        assert_eq!(num(9007199254740993.into()), "9007199254740993");
++        assert_eq!(num(9007199254740993_i64.into()), "9007199254740993");
+     }
+ }
+diff --git a/crates/rsigma-convert/src/backends/mod.rs b/crates/rsigma-convert/src/backends/mod.rs
+index 3f8b2e1e11cb220709ff9b65a378ba4f6e3f1a95..7b59e70455b9eef2e3d870761f99faf37f2ca58e 100644
+--- a/crates/rsigma-convert/src/backends/mod.rs
++++ b/crates/rsigma-convert/src/backends/mod.rs
+@@ -1,3 +1,4 @@
++pub mod clickhouse;
+ pub mod fibratus;
+ pub mod lynxdb;
+ pub mod postgres;
+diff --git a/crates/rsigma-convert/src/condition_ir.rs b/crates/rsigma-convert/src/condition_ir.rs
+index ca6729d655e3c40f61836dc615fdc9207b43aba3..ae08fe67d68d6b1324b796a310e91da0b390ef2c 100644
+--- a/crates/rsigma-convert/src/condition_ir.rs
++++ b/crates/rsigma-convert/src/condition_ir.rs
+@@ -4,7 +4,7 @@
+ //! detection bodies and the conditions are then walked from the IR. Quantified
+ //! selectors are resolved here against the IR detections, mirroring eval:
+ //! an empty match set is rejected, `any` / `1 of` become OR, `all of` becomes
+-//! AND, and `N of` (N > 1) is unsupported.
++//! AND, and `N of` is delegated to the backend.
+ 
+ use std::collections::HashMap;
+ 
+@@ -21,7 +21,7 @@ use crate::state::ConversionState;
+ ///
+ /// Selectors are resolved here against the rule's detections, mirroring the
+ /// parser condition walker: an empty match set is rejected, `any` / `1 of`
+-/// become OR, `all of` becomes AND, and `N of` (N > 1) is unsupported.
++/// become OR, `all of` becomes AND, and `N of` is delegated to the backend.
+ /// Compound operands are grouped through [`Backend::convert_condition_group`].
+ pub fn convert_ir_condition(
+     backend: &dyn Backend,
+@@ -65,9 +65,11 @@ pub fn convert_ir_condition(
+                 Quantifier::Count(n) if n.get() == 1 => false,
+                 Quantifier::All => true,
+                 Quantifier::Count(n) => {
+-                    return Err(ConvertError::RuleConversion(format!(
+-                        "'{n} of' quantifier not supported in conversion"
+-                    )));
++                    let parts = names
++                        .iter()
++                        .map(|name| backend.convert_ir_detection(&detections[*name], state))
++                        .collect::<Result<Vec<_>>>()?;
++                    return backend.convert_condition_count(n.get(), &parts);
+                 }
+             };
+ 
+diff --git a/crates/rsigma-convert/src/convert.rs b/crates/rsigma-convert/src/convert.rs
+index 4cbd9ca1cd4fd6ddebc1d4c0ceaed13b0c7d2ce8..5370a39202e487c4e789a1b3876ed8a419db7d11 100644
+--- a/crates/rsigma-convert/src/convert.rs
++++ b/crates/rsigma-convert/src/convert.rs
+@@ -1,4 +1,4 @@
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ 
+ use rsigma_eval::pipeline::{Pipeline, apply_pipelines_to_correlation, apply_pipelines_with_state};
+ use rsigma_parser::{CorrelationRule, SigmaCollection};
+@@ -29,10 +29,18 @@ pub fn convert_collection(
+         return Err(ConvertError::PipelineRequired);
+     }
+ 
++    let needed_queries: HashSet<&str> = collection
++        .correlations
++        .iter()
++        .flat_map(|correlation| correlation.rules.iter().map(String::as_str))
++        .collect();
++    let mut ambiguous_queries = HashSet::new();
+     let mut output = ConversionOutput::new();
+     let mut rule_table_map: HashMap<String, String> = HashMap::new();
+     let mut rule_schema_map: HashMap<String, String> = HashMap::new();
+     let mut rule_query_map: HashMap<String, String> = HashMap::new();
++    let mut rule_identity_map: HashMap<String, Vec<String>> = HashMap::new();
++    let mut detection_sources = Vec::new();
+ 
+     for mut rule in rsigma_eval::apply_filters(collection) {
+         let emit_standalone = !backend.supports_correlation()
+@@ -81,16 +89,63 @@ pub fn convert_collection(
+             rule_schema_map.insert(rule.title.clone(), schema.to_string());
+         }
+ 
++        let mut declaration = crate::backend::CorrelationDetectionSource {
++            id: rule.id.clone(),
++            name: rule.name.clone(),
++            custom_attributes: rule.custom_attributes.clone(),
++            query: None,
++        };
+         match backend.convert_rule(&rule, output_format, &pipeline_state) {
+             Ok(queries) => {
+-                if let Some(q) = queries.first() {
+-                    if let Some(id) = &rule.id {
+-                        rule_query_map.insert(id.clone(), q.clone());
+-                    }
+-                    if let Some(name) = &rule.name {
+-                        rule_query_map.insert(name.clone(), q.clone());
++                let referenced = rule
++                    .id
++                    .iter()
++                    .chain(rule.name.iter())
++                    .chain(std::iter::once(&rule.title))
++                    .any(|identity| needed_queries.contains(identity.as_str()));
++                let source = if referenced {
++                    backend.convert_correlation_source(&rule, &pipeline_state)
++                } else {
++                    Ok(None)
++                };
++                match source {
++                    Ok(source) => {
++                        if let Some(q) = source.as_ref().or_else(|| queries.first()) {
++                            declaration.query = Some(q.clone());
++                            let mut identities = Vec::with_capacity(3);
++                            for identity in rule
++                                .id
++                                .iter()
++                                .chain(rule.name.iter())
++                                .chain(std::iter::once(&rule.title))
++                            {
++                                if !identities.contains(identity) {
++                                    identities.push(identity.clone());
++                                }
++                            }
++                            for identity in &identities {
++                                if !needed_queries.contains(identity.as_str())
++                                    || ambiguous_queries.contains(identity)
++                                {
++                                    continue;
++                                }
++                                if rule_query_map.remove(identity).is_some() {
++                                    rule_identity_map.remove(identity);
++                                    ambiguous_queries.insert(identity.clone());
++                                    output.errors.push((
++                                        rule.title.clone(),
++                                        ConvertError::AmbiguousRuleReference {
++                                            reference: identity.clone(),
++                                        },
++                                    ));
++                                } else {
++                                    rule_query_map.insert(identity.clone(), q.clone());
++                                    rule_identity_map.insert(identity.clone(), identities.clone());
++                                }
++                            }
++                        }
+                     }
+-                    rule_query_map.insert(rule.title.clone(), q.clone());
++                    Err(error) => output.errors.push((rule.title.clone(), error)),
+                 }
+                 if emit_standalone {
+                     output.queries.push(ConversionResult {
+@@ -105,6 +160,7 @@ pub fn convert_collection(
+                 output.errors.push((rule.title.clone(), e));
+             }
+         }
++        detection_sources.push(declaration);
+     }
+ 
+     if backend.supports_correlation() {
+@@ -131,17 +187,68 @@ pub fn convert_collection(
+                     .unwrap_or(serde_json::Value::Object(Default::default()));
+                 pipeline_state.set_state("_rule_schemas".to_string(), map_value);
+             }
+-            let map_value = serde_json::to_value(&rule_query_map)
+-                .unwrap_or(serde_json::Value::Object(Default::default()));
+-            pipeline_state.set_state("_rule_queries".to_string(), map_value);
++            // Only this correlation's dependencies belong in its input state.
++            // Build JSON values directly; serializing string maps cannot add
++            // information and an empty fallback would hide an internal defect.
++            let queries = corr
++                .rules
++                .iter()
++                .filter_map(|reference| {
++                    rule_query_map
++                        .get(reference)
++                        .map(|query| (reference.clone(), serde_json::Value::String(query.clone())))
++                })
++                .collect();
++            pipeline_state.set_state("_rule_queries".into(), serde_json::Value::Object(queries));
++            let identities = corr
++                .rules
++                .iter()
++                .filter_map(|reference| {
++                    rule_identity_map.get(reference).map(|identities| {
++                        (
++                            reference.clone(),
++                            serde_json::Value::Array(
++                                identities
++                                    .iter()
++                                    .cloned()
++                                    .map(serde_json::Value::String)
++                                    .collect(),
++                            ),
++                        )
++                    })
++                })
++                .collect();
++            pipeline_state.set_state(
++                "_rule_identities".into(),
++                serde_json::Value::Object(identities),
++            );
+ 
+             let mut warnings = Vec::new();
+-            match backend.convert_correlation_rule_with_warnings(
+-                &corr,
+-                output_format,
+-                &pipeline_state,
+-                &mut warnings,
+-            ) {
++            let sources = crate::backend::CorrelationSources {
++                correlations: &collection.correlations,
++                pipelines,
++                detections: &detection_sources,
++            };
++            let result = if emit_standalone {
++                backend.convert_correlation_with_sources(
++                    &corr,
++                    output_format,
++                    &pipeline_state,
++                    &mut warnings,
++                    &sources,
++                )
++            } else {
++                backend
++                    .validate_correlation_dependency(
++                        &corr,
++                        output_format,
++                        &pipeline_state,
++                        &mut warnings,
++                        &sources,
++                    )
++                    .map(|()| Vec::new())
++            };
++            match result {
+                 Ok(queries) => {
+                     if emit_standalone {
+                         output.queries.push(ConversionResult {
+diff --git a/crates/rsigma-convert/src/error.rs b/crates/rsigma-convert/src/error.rs
+index 119727fa72706bc4ac652420f614b5e4ccdc9984..92afd1e3219f8457d6706716311ddc3c483f9cc5 100644
+--- a/crates/rsigma-convert/src/error.rs
++++ b/crates/rsigma-convert/src/error.rs
+@@ -30,6 +30,30 @@ pub enum ConvertError {
+     #[error("regex error: {0}")]
+     Regex(String),
+ 
++    #[error(transparent)]
++    ClickHouseCidr(#[from] crate::backends::clickhouse::CidrError),
++
++    #[error(transparent)]
++    ClickHouseRegex(#[from] crate::backends::clickhouse::RegexTranslationError),
++
++    #[error(transparent)]
++    ClickHouseArrayProfile(#[from] crate::backends::clickhouse::ArrayProfileError),
++
++    #[error(transparent)]
++    ClickHouseTaggedJson(#[from] crate::backends::clickhouse::TaggedJsonError),
++
++    #[error(transparent)]
++    ClickHouseConfiguration(std::sync::Arc<crate::backends::clickhouse::ConfigurationError>),
++
++    #[error(transparent)]
++    ClickHouseCorrelation(#[from] crate::backends::clickhouse::CorrelationError),
++
++    #[error(transparent)]
++    ClickHouseTemplate(#[from] crate::backends::clickhouse::TemplateError),
++
++    #[error("multiple detection rules define correlation reference {reference}")]
++    AmbiguousRuleReference { reference: String },
++
+     #[error("rule conversion failed: {0}")]
+     RuleConversion(String),
+ 
+diff --git a/crates/rsigma-convert/src/ir_convert.rs b/crates/rsigma-convert/src/ir_convert.rs
+index 3c375387d8293d2239b54f71120a54b9d91fbbf8..9f7c16c757c95618f98e2363a40abc7c9479bb97 100644
+--- a/crates/rsigma-convert/src/ir_convert.rs
++++ b/crates/rsigma-convert/src/ir_convert.rs
+@@ -551,7 +551,13 @@ pub fn convert_block_condition<B: Backend + ?Sized>(
+             let all = match quantifier {
+                 Quantifier::Any => false,
+                 Quantifier::All => true,
+-                Quantifier::Count(_) => return Err(ConvertError::UnsupportedArrayMatching),
++                Quantifier::Count(count) => {
++                    let parts = selected_detections(named, pattern)
++                        .into_iter()
++                        .map(|name| backend.convert_ir_detection(&named[name], state))
++                        .collect::<Result<Vec<_>>>()?;
++                    return backend.convert_condition_count(count.get(), &parts);
++                }
+             };
+             let parts = selected_detections(named, pattern)
+                 .into_iter()

@@ -12,6 +12,37 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# First match wins. Stable numbers keep unrelated patches in place when a
+# topic becomes empty. Each path belongs to one diff against the pinned base.
+CLICKHOUSE = 'crates/rsigma-convert/src/backends/clickhouse/'
+REGRESSION = 'crates/rsigma-convert/tests/clickhouse_regressions/'
+TOPICS = (
+    ('0010-parser-and-ir', ('crates/rsigma-parser/', 'crates/rsigma-ir/')),
+    ('0015-evaluator-snapshots', ('crates/rsigma-eval/src/correlation_engine/snapshot',
+                                  'crates/rsigma-eval/src/snapshot', 'crates/rsigma-eval/tests/snapshot')),
+    ('0016-evaluator-correlations', ('crates/rsigma-eval/src/correlation',
+                                    'crates/rsigma-eval/tests/chained', 'crates/rsigma-eval/tests/window')),
+    ('0020-evaluator', ('crates/rsigma-eval/',)),
+    ('0030-runtime', ('crates/rsigma-runtime/',)),
+    ('0040-stix-and-mcp', ('crates/rstix/', 'crates/rsigma-mcp/')),
+    ('0050-clickhouse-correlation', (CLICKHOUSE + 'correlation', CLICKHOUSE + 'cardinality.rs')),
+    ('0051-correlation-tests', tuple(REGRESSION + name for name in
+                                     ('chains', 'contributions', 'correlation', 'distinct', 'sessions'))),
+    ('0055-clickhouse-clocks', (CLICKHOUSE + 'clock', REGRESSION + 'clocks')),
+    ('0060-clickhouse-json', (CLICKHOUSE + 'json_text', CLICKHOUSE + 'tagged_json',
+                             CLICKHOUSE + 'shared_json', REGRESSION + 'json_text', REGRESSION + 'structured')),
+    ('0061-clickhouse-numbers', (CLICKHOUSE + 'numeric', CLICKHOUSE + 'scalar', REGRESSION + 'numeric',
+                                REGRESSION + 'ordinary_numeric', REGRESSION + 'qualified_scalar', REGRESSION + 'unsigned')),
+    ('0062-clickhouse-strings', (CLICKHOUSE + 're2', CLICKHOUSE + 'keyword', CLICKHOUSE + 'wildcard',
+                                REGRESSION + 'keywords', REGRESSION + 'unicode', REGRESSION + 'assertions',
+                                REGRESSION + 'decoded_strings', REGRESSION + 'repetitions')),
+    ('0070-clickhouse-regressions', ('crates/rsigma-convert/tests/clickhouse_regressions',)),
+    ('0080-conversion-fixtures', ('crates/rsigma-convert/tests/', 'crates/rsigma-convert/examples/')),
+    ('0090-converter', ('crates/rsigma-convert/',)),
+    ('0100-cli', ('crates/rsigma-cli/',)),
+    ('0110-documentation', ('docs/',)),
+)
+
 
 def run(*args, cwd=None):
     result = subprocess.run(args, cwd=cwd, check=True, capture_output=True)
@@ -67,13 +98,13 @@ def prepare(args):
         git(staging, 'remote', 'add', 'origin', lock['repository'])
         source = str(args.source.absolute()) if args.source else lock['repository']
         git(staging, 'fetch', '--no-tags', '--depth=1', source, lock['revision'])
-        git(staging, 'checkout', '--detach', lock['revision'])
+        git(staging, 'checkout', '-b', 'rsigma-antalya', lock['revision'])
         for patch in patches:
             git(staging, 'apply', '--index', '--whitespace=error', str(patch))
+            git(staging, '-c', 'user.name=RSigma integration', '-c', 'user.email=rsigma@example.invalid',
+                'commit', '-qm', patch.stem)
         if git(staging, 'write-tree') != lock['tree']:
             raise ValueError('patched source tree does not match the lock')
-        git(staging, '-c', 'user.name=RSigma integration', '-c', 'user.email=rsigma@example.invalid',
-            'commit', '--allow-empty', '-qm', 'Apply maintained RSigma integration patches')
         if shutil.which('jj'):
             run('jj', 'git', 'init', '--colocate', str(staging))
         # Recheck destination: never replace a directory created during preparation.
@@ -84,6 +115,28 @@ def prepare(args):
         if staging.exists():
             shutil.rmtree(staging)
     print(f'Prepared: {dest}')
+
+
+def export_patches(checkout, revision, head, staging):
+    diff = ['git', '-C', str(checkout), '--literal-pathspecs', 'diff', '--no-renames',
+            '--no-ext-diff', revision, head]
+    names = subprocess.check_output([*diff, '--name-only', '-z'])
+    groups = {}
+    for raw in names.split(b'\0'):
+        if raw:
+            path = os.fsdecode(raw)
+            topic = next((name for name, prefixes in TOPICS if path.startswith(prefixes)),
+                         '0001-workspace')
+            groups.setdefault(topic, []).append(path)
+    entries = []
+    for topic, paths in sorted(groups.items()):
+        patch = subprocess.check_output([*diff, '--binary', '--full-index', '--', *paths])
+        relative = f'patches/rsigma/{topic}.patch'
+        path = staging / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(patch)
+        entries.append(dict(path=relative, sha256=hashlib.sha256(patch).hexdigest()))
+    return entries
 
 
 def export(args):
@@ -108,20 +161,13 @@ def export(args):
         raise ValueError('Jujutsu did not snapshot these files: ' + ', '.join(omitted)
                          + '; review snapshot.max-new-file-size before retrying')
     git(checkout, 'merge-base', '--is-ancestor', args.revision, head)
-    patch = subprocess.check_output(['git', '-C', str(checkout), 'diff', '--binary',
-                                     '--full-index', args.revision, head])
     lock['revision'] = args.revision
     lock['tree'] = git(checkout, 'rev-parse', head + '^{tree}')
-    relative = 'patches/rsigma/0001-clickhouse-antalya.patch'
-    lock['patches'] = [dict(path=relative, sha256=hashlib.sha256(patch).hexdigest())] if patch else []
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.rsigma-export-', dir=output.parent) as temporary:
         staging = Path(temporary) / 'export'
         staging.mkdir()
-        if patch:
-            path = staging / relative
-            path.parent.mkdir(parents=True)
-            path.write_bytes(patch)
+        lock['patches'] = export_patches(checkout, args.revision, head, staging)
         (staging / 'upstream.lock.json').write_text(json.dumps(lock, indent=2) + '\n')
         # Prove exported bytes reconstruct the candidate before exposing them.
         prepare(argparse.Namespace(lock=staging / 'upstream.lock.json',

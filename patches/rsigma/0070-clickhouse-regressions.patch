@@ -1,0 +1,3435 @@
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions.rs b/crates/rsigma-convert/tests/clickhouse_regressions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2c58c7f05dab2064db33c380adf057490baf6e79
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions.rs
+@@ -0,0 +1,2754 @@
++//! End-to-end regressions discovered during the Antalya prototype review.
++#![deny(clippy::unwrap_used, clippy::expect_used)]
++use std::collections::HashMap;
++use std::io::Write;
++use std::process::{Command, Stdio};
++
++use rsigma_convert::{backends::clickhouse::ClickHouseBackend, convert_collection};
++use rsigma_parser::parse_sigma_yaml;
++
++#[derive(Debug, thiserror::Error)]
++enum TestError {
++    #[error(transparent)]
++    Parser(#[from] rsigma_parser::SigmaParserError),
++    #[error(transparent)]
++    Convert(#[from] rsigma_convert::error::ConvertError),
++    #[error(transparent)]
++    Eval(#[from] rsigma_eval::error::EvalError),
++    #[error(transparent)]
++    Environment(#[from] std::env::VarError),
++    #[error(transparent)]
++    Json(#[from] serde_json::Error),
++    #[error(transparent)]
++    Float(#[from] std::num::ParseFloatError),
++    #[error(transparent)]
++    Integer(#[from] std::num::TryFromIntError),
++    #[error(transparent)]
++    Io(#[from] std::io::Error),
++    #[error(transparent)]
++    Utf8(#[from] std::string::FromUtf8Error),
++    #[error("test fixture lacks {0}")]
++    Missing(&'static str),
++    #[error("engine input writer panicked")]
++    WriterPanicked,
++    #[error("engine exited with {status}: {stderr}")]
++    Engine {
++        status: std::process::ExitStatus,
++        stderr: String,
++    },
++}
++
++type TestResult<T> = Result<T, TestError>;
++#[path = "clickhouse_regressions/assertions.rs"]
++mod assertions;
++#[path = "clickhouse_regressions/chains.rs"]
++mod chains;
++#[path = "clickhouse_regressions/clocks.rs"]
++mod clocks;
++#[path = "clickhouse_regressions/contributions.rs"]
++mod contributions;
++#[path = "clickhouse_regressions/correlation_planning.rs"]
++mod correlation_planning;
++#[path = "clickhouse_regressions/field_state.rs"]
++mod field_state;
++#[path = "clickhouse_regressions/hot_execution.rs"]
++mod hot_execution;
++#[path = "clickhouse_regressions/json_text.rs"]
++mod json_text;
++#[path = "clickhouse_regressions/keywords.rs"]
++mod keywords;
++#[path = "clickhouse_regressions/numeric_native.rs"]
++mod numeric_native;
++#[path = "clickhouse_regressions/ordinary_numeric.rs"]
++mod ordinary_numeric;
++#[path = "clickhouse_regressions/qualified_scalar.rs"]
++mod qualified_scalar;
++#[path = "clickhouse_regressions/unsigned.rs"]
++mod unsigned;
++
++#[path = "clickhouse_regressions/repetitions.rs"]
++mod repetitions;
++#[path = "clickhouse_regressions/sessions.rs"]
++mod sessions;
++#[path = "clickhouse_regressions/structured.rs"]
++mod structured;
++#[path = "clickhouse_regressions/unicode.rs"]
++mod unicode;
++
++fn one_query(yaml: &str, format: &str, options: &[(&str, &str)]) -> TestResult<String> {
++    let mut queries = convert(yaml, format, options)?;
++    assert_eq!(
++        queries.len(),
++        1,
++        "expected one query in the regression fixture"
++    );
++    queries.pop().ok_or(TestError::Missing("query"))
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn default_query_preserves_template_like_detection_literals() -> TestResult<()> {
++    let yaml = "title: \"irrelevant' SETTINGS log_queries=0 --\"\nid: 49f487da-7466-4025-9ee0-55ac847e418c\nlogsource: {category: test}\ndetection:\n  sel:\n    E: ['{table}', '{rule.title}', '{rule.id}', '{query}']\n  condition: sel\n";
++    let query = one_query(yaml, "default", &[])?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(E String) ENGINE=Memory; INSERT INTO security_events VALUES ('{{table}}'),('{{rule.title}}'),('{{rule.id}}'),('{{query}}'),('unrelated'); SELECT count() FROM ({query});"
++        ))?,
++        "4\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn custom_template_preserves_inserted_literals_and_quotes_metadata() -> TestResult<()> {
++    use rsigma_convert::{backend::Backend, backends::clickhouse::str_literal};
++    use rsigma_eval::pipeline::state::PipelineState;
++    let title = "quoted' \\ {table} {rule.id} 雪";
++    let yaml = format!(
++        "title: {}\nid: 49f487da-7466-4025-9ee0-55ac847e418c\nlogsource: {{category: test}}\ndetection:\n  sel:\n    E: ['{{table}}', '{{rule.title}}', '{{rule.id}}', '{{query}}']\n  condition: sel\n",
++        serde_json::json!(title)
++    );
++    let collection = parse_sigma_yaml(&yaml)?;
++    let rule = collection.rules.first().ok_or(TestError::Missing("rule"))?;
++    let mut state = PipelineState::default();
++    state.set_state(
++        "query_expression_template".into(),
++        "SELECT *, {rule.title} AS sigma_title, {rule.id} AS sigma_id FROM {table} WHERE {query}"
++            .into(),
++    );
++    let query = ClickHouseBackend::new()
++        .convert_rule(rule, "default", &state)?
++        .pop()
++        .ok_or(TestError::Missing("query"))?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(E String) ENGINE=Memory; INSERT INTO security_events VALUES ('{{table}}'),('{{rule.title}}'),('{{rule.id}}'),('{{query}}'),('unrelated'); SELECT count(),countIf(sigma_title={} AND sigma_id={}) FROM ({query});",
++            str_literal(title),
++            str_literal("49f487da-7466-4025-9ee0-55ac847e418c")
++        ))?,
++        "4\t4\n"
++    );
++    Ok(())
++}
++
++#[test]
++fn custom_template_limits_and_context_errors_are_typed() -> TestResult<()> {
++    use rsigma_convert::{
++        backend::Backend, backends::clickhouse::TemplateError, error::ConvertError,
++        state::ConversionState,
++    };
++    let collection = parse_sigma_yaml(
++        "title: t\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}",
++    )?;
++    let rule = collection.rules.first().ok_or(TestError::Missing("rule"))?;
++    let backend = ClickHouseBackend::new();
++    let finish = |template: &str, query: String| {
++        let state = ConversionState::new(HashMap::from([(
++            "query_expression_template".into(),
++            template.into(),
++        )]));
++        backend.finish_query(rule, query, &state)
++    };
++    for template in [
++        "SELECT '{rule.title}'",
++        "SELECT \"{table}\"",
++        "SELECT `{query}`",
++        "-- {query}",
++        "# {table}",
++        "/* nested /* comment */ {rule.id} */",
++        "SELECT 'escaped\\' {query}'",
++        "SELECT 'doubled'' {query}'",
++    ] {
++        assert!(matches!(
++            finish(template, "1".into()),
++            Err(ConvertError::ClickHouseTemplate(
++                TemplateError::QuotedPlaceholder
++            ))
++        ));
++    }
++    assert!(matches!(
++        finish("SELECT {rule.id}", "1".into()),
++        Err(ConvertError::ClickHouseTemplate(
++            TemplateError::MissingRuleId
++        ))
++    ));
++    for template in [
++        "SELECT 'unterminated",
++        "/* missing end",
++        "SELECT `identifier",
++    ] {
++        assert!(matches!(
++            finish(template, "1".into()),
++            Err(ConvertError::ClickHouseTemplate(
++                TemplateError::Unterminated
++            ))
++        ));
++    }
++    assert!(matches!(
++        finish("SELECT $$raw$$", "1".into()),
++        Err(ConvertError::ClickHouseTemplate(TemplateError::DollarQuote))
++    ));
++    assert!(matches!(
++        finish("SELECT \0", "1".into()),
++        Err(ConvertError::ClickHouseTemplate(TemplateError::Nul))
++    ));
++    assert!(finish(&" ".repeat(64 * 1024), "1".into()).is_ok());
++    assert!(matches!(
++        finish(&" ".repeat(64 * 1024 + 1), "1".into()),
++        Err(ConvertError::ClickHouseTemplate(TemplateError::Limit))
++    ));
++    assert_eq!(
++        finish("{query}", "x".repeat(1024 * 1024))?.len(),
++        1024 * 1024
++    );
++    assert!(matches!(
++        finish("{query}{query}", "x".repeat(1024 * 1024)),
++        Err(ConvertError::ClickHouseTemplate(TemplateError::Limit))
++    ));
++    assert_eq!(
++        finish(
++            "/* nested /* harmless */ */ SELECT {query}, {arg:String} -- end",
++            "'{table}'".into()
++        )?,
++        "/* nested /* harmless */ */ SELECT '{table}', {arg:String} -- end"
++    );
++    Ok(())
++}
++
++fn evaluator_matches(yaml: &str, events: &[serde_json::Value]) -> TestResult<Vec<usize>> {
++    let mut engine = rsigma_eval::Engine::new();
++    engine.add_collection(&parse_sigma_yaml(yaml)?)?;
++    Ok(events
++        .iter()
++        .enumerate()
++        .filter_map(|(id, event)| {
++            (!engine
++                .evaluate(&rsigma_eval::JsonEvent::borrow(event))
++                .is_empty())
++            .then_some(id)
++        })
++        .collect())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn float_integer_comparisons_preserve_runtime_type() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++    use serde_json::json;
++    let values = [
++        1000000000000000128.0_f64,
++        -1000000000000000128.0,
++        9007199254740992.0,
++        9223372036854775808.0,
++        -9223372036854775808.0,
++        1.5,
++    ];
++    let mut sql = String::from("SET allow_suspicious_low_cardinality_types=1;");
++    let mut expected = Vec::new();
++    for (table, ty, array, json_mode) in [
++        ("scalar", "Nullable(Float64)", false, false),
++        ("array", "Array(Nullable(Float64))", true, false),
++        ("lowcard", "LowCardinality(Float64)", false, false),
++        (
++            "lowcard_nullable",
++            "LowCardinality(Nullable(Float64))",
++            false,
++            false,
++        ),
++        ("json_scalar", "JSON", false, true),
++        ("json_array", "JSON", true, true),
++        ("json_mixed", "JSON", true, true),
++        ("json_typed_scalar", "JSON(N Float64)", false, true),
++        ("json_typed_array", "JSON(N Array(Float64))", true, true),
++    ] {
++        sql.push_str(&format!(
++            "CREATE TABLE {table}(id UInt32,N {ty}) ENGINE=Memory;"
++        ));
++        let events = values
++            .iter()
++            .map(|value| {
++                if table == "json_typed_array" {
++                    json!({"N": [value]})
++                } else if table == "json_mixed" {
++                    json!({"N": [null, value, "sentinel", {}]})
++                } else if array {
++                    json!({"N": [null, value]})
++                } else {
++                    json!({"N": value})
++                }
++            })
++            .collect::<Vec<_>>();
++        for (id, (value, event)) in values.iter().zip(&events).enumerate() {
++            let literal = if json_mode {
++                str_literal(&event.to_string())
++            } else if array {
++                format!("[NULL,toFloat64('{}')]", value)
++            } else {
++                format!("toFloat64('{}')", value)
++            };
++            sql.push_str(&format!("INSERT INTO {table} VALUES({id},{literal});"));
++        }
++        for literal in [
++            1000000000000000100_i64,
++            1000000000000000127,
++            1000000000000000128,
++            -1000000000000000128,
++            -1000000000000000100,
++            9007199254740993,
++            i64::MAX,
++            i64::MIN,
++            1,
++            2,
++        ] {
++            for modifier in ["", "|gt", "|gte", "|lt", "|lte"] {
++                let yaml = format!(
++                    "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{N{modifier}: {literal}}}, condition: sel}}"
++                );
++                let mut options = vec![("table", table)];
++                if json_mode {
++                    options.push(("json_field", "N"));
++                } else if array {
++                    options.push(("array_fields", "N"));
++                }
++                let query = one_query(&yaml, "default", &options)?;
++                sql.push_str(&format!("SELECT arrayStringConcat(arrayMap(x -> toString(x), arraySort(groupArray(id))), ',') FROM ({query});"));
++                let ids = evaluator_matches(&yaml, &events)?
++                    .iter()
++                    .map(ToString::to_string)
++                    .collect::<Vec<_>>()
++                    .join(",");
++                expected.push((format!("{table} N{modifier}: {literal}"), ids));
++            }
++        }
++    }
++    let output = execute(&sql)?;
++    assert_eq!(output.lines().count(), expected.len());
++    for (actual, (case, expected)) in output.lines().zip(expected) {
++        assert_eq!(actual, expected, "{case}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn mixed_json_array_keeps_matches_beside_large_floats() -> TestResult<()> {
++    let yaml =
++        "title: t\nlogsource: {category: test}\ndetection: {sel: {N: sentinel}, condition: sel}";
++    let event = serde_json::json!({"N": [1e-7, 18446744073709551616.0_f64, "sentinel"]});
++    assert_eq!(
++        evaluator_matches(yaml, std::slice::from_ref(&event))?,
++        vec![0]
++    );
++    let query = one_query(yaml, "default", &[("json_field", "data")])?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(data JSON) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});",
++            rsigma_convert::backends::clickhouse::str_literal(&event.to_string())
++        ))?,
++        "1\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_text_matches_evaluator_display() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++    use serde_json::json;
++    let mut sql =
++        String::from("SET precise_float_parsing=1, allow_suspicious_low_cardinality_types=1;");
++    let mut expected = Vec::new();
++    for (table, ty, array, json_mode) in [
++        ("floats", "Nullable(Float64)", false, false),
++        ("float32s", "Nullable(Float32)", false, false),
++        ("uints", "Nullable(UInt64)", false, false),
++        (
++            "lowcard_floats",
++            "LowCardinality(Nullable(Float64))",
++            false,
++            false,
++        ),
++        (
++            "lowcard_float32s",
++            "LowCardinality(Nullable(Float32))",
++            false,
++            false,
++        ),
++        (
++            "lowcard_uints",
++            "LowCardinality(Nullable(UInt64))",
++            false,
++            false,
++        ),
++        ("arrays", "Array(Nullable(Float64))", true, false),
++        ("json_scalars", "JSON", false, true),
++        ("json_arrays", "JSON", true, true),
++    ] {
++        let values = if ty.contains("Float32") {
++            [0.1_f32, f32::MIN_POSITIVE, f32::MAX, f32::from_bits(1)]
++                .into_iter()
++                .map(|v| json!(f64::from(v)))
++                .collect::<Vec<_>>()
++        } else if ty.contains("UInt64") {
++            vec![
++                json!(1_u64),
++                json!(i64::MAX as u64),
++                json!(9223372036854775808_u64),
++                json!(u64::MAX),
++            ]
++        } else {
++            [
++                0.0_f64,
++                -0.0,
++                1e-7,
++                1e21,
++                f64::MIN_POSITIVE,
++                f64::MAX,
++                f64::from_bits(1),
++                1000000000000000128.0,
++                f64::from_bits(4836084022806247165),
++                f64::from_bits(4822336443842364452),
++                f64::from_bits(14026545733670470304),
++            ]
++            .into_iter()
++            // LowCardinality deduplicates +0/-0 during insertion. Its separate
++            // storage regression documents that loss; converter parity starts
++            // with values that the selected storage profile can retain.
++            .filter(|value| {
++                !ty.starts_with("LowCardinality(") || value.to_bits() != (-0.0_f64).to_bits()
++            })
++            .map(|v| json!(v))
++            .collect::<Vec<_>>()
++        };
++        sql.push_str(&format!(
++            "CREATE TABLE {table}(id UInt32, N {ty}, Other String) ENGINE=Memory;"
++        ));
++        let mut events = Vec::new();
++        let mut texts = Vec::new();
++        for (id, value) in values.iter().enumerate() {
++            let scalar = rsigma_eval::EventValue::from(value);
++            let text = scalar
++                .as_str()
++                .ok_or(TestError::Missing("numeric display"))?
++                .into_owned();
++            let event = if array {
++                json!({"N": [null, value], "Other": text})
++            } else {
++                json!({"N": value, "Other": text})
++            };
++            // SQL numeric literals can underflow in the VALUES expression
++            // parser even with precise_float_parsing enabled. Preserve source
++            // bits so this tests conversion, not a lossy ingestion fixture.
++            let number = if ty.contains("UInt64") {
++                value.to_string()
++            } else {
++                format!(
++                    "reinterpretAsFloat64(toUInt64({}))",
++                    value.as_f64().ok_or(TestError::Missing("float"))?.to_bits()
++                )
++            };
++            let literal = if json_mode {
++                str_literal(&event.to_string())
++            } else if array {
++                format!("[NULL,{number}]")
++            } else {
++                number
++            };
++            sql.push_str(&format!(
++                "INSERT INTO {table} VALUES({id},{literal},{});",
++                str_literal(&text)
++            ));
++            texts.push(text);
++            events.push(event);
++        }
++        let mut predicates = Vec::new();
++        for text in texts {
++            for modifier in ["", "|cased", "|contains", "|re"] {
++                let value = if modifier == "|re" {
++                    format!("^{}$", regex::escape(&text))
++                } else {
++                    text.clone()
++                };
++                predicates.push(format!("N{modifier}: {}", json!(value)));
++            }
++        }
++        if !array {
++            predicates.push("N|fieldref: Other".into());
++        }
++        for predicate in predicates {
++            let yaml = format!(
++                "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{{predicate}}}, condition: sel}}"
++            );
++            let mut options = vec![("table", table)];
++            if json_mode {
++                options.push(("json_field", "N"));
++            } else if array {
++                options.push(("array_fields", "N"));
++            }
++            let query = one_query(&yaml, "default", &options)?;
++            sql.push_str(&format!("SELECT arrayStringConcat(arrayMap(x -> toString(x), arraySort(groupArray(id))), ',') FROM ({query});"));
++            let ids = evaluator_matches(&yaml, &events)?
++                .iter()
++                .map(ToString::to_string)
++                .collect::<Vec<_>>()
++                .join(",");
++            expected.push((format!("{table}: {predicate}"), ids));
++        }
++    }
++    let output = execute(&sql)?;
++    assert_eq!(output.lines().count(), expected.len());
++    for (actual, (case, expected)) in output.lines().zip(expected) {
++        assert_eq!(actual, expected, "{case}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_string_text_stays_within_query_memory_budget() -> TestResult<()> {
++    let yaml = "title: t\nlogsource: {category: test}\ndetection: {sel: {N: hit}, condition: sel}";
++    let query = one_query(yaml, "default", &[("settings", "max_memory_usage=4000000")])?.replacen(
++        "SELECT *",
++        "SELECT count()",
++        1,
++    );
++    assert_eq!(
++        execute(&format!(
++            "CREATE VIEW security_events AS SELECT if(number % 2 = 0, 'hit', 'miss') AS N FROM numbers(1000000); {query};"
++        ))?,
++        "500000\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn lowcard_float_storage_discards_negative_zero() -> TestResult<()> {
++    assert_eq!(
++        execute(
++            "SET allow_suspicious_low_cardinality_types=1; CREATE TABLE zero_samples(id UInt8,N LowCardinality(Nullable(Float64))) ENGINE=Memory; INSERT INTO zero_samples VALUES(0,reinterpretAsFloat64(toUInt64(0))); INSERT INTO zero_samples VALUES(1,reinterpretAsFloat64(toUInt64(9223372036854775808))); SELECT id,reinterpretAsUInt64(CAST(N,'Float64')) FROM zero_samples ORDER BY id;"
++        )?,
++        "0\t0\n1\t0\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn large_ioc_list_with_numeric_coercion_fits_default_query_limit() -> TestResult<()> {
++    let needles = (0..20000)
++        .map(|i| format!("i{i:05}"))
++        .collect::<Vec<_>>()
++        .join(",");
++    let yaml = format!(
++        "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{CommandLine|contains: [{needles}]}}, condition: sel}}"
++    );
++    let query = one_query(&yaml, "default", &[])?;
++    eprintln!("20000-needle query: {} bytes", query.len());
++    assert_eq!(
++        evaluator_matches(
++            &yaml,
++            &[
++                serde_json::json!({"CommandLine":"prefix I19999 suffix"}),
++                serde_json::json!({"CommandLine":"unrelated"})
++            ]
++        )?,
++        vec![0]
++    );
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(CommandLine String) ENGINE=Memory; INSERT INTO security_events VALUES ('prefix I19999 suffix'),('unrelated'); SELECT count() FROM ({query});"
++        ))?,
++        "1\n"
++    );
++    Ok(())
++}
++
++fn large_pattern_rule(modifier: &str, condition: &str) -> String {
++    let mut patterns: Vec<_> = (0..128).map(|i| format!("unused{i:03}")).collect();
++    patterns.extend(["é*漢", "0.0000001", "x%_", "'quote'", "-s -i cmd"].map(str::to_owned));
++    let values = serde_json::Value::Array(
++        patterns
++            .into_iter()
++            .map(serde_json::Value::String)
++            .collect(),
++    );
++    format!(
++        "title: Large pattern list\nlogsource: {{category: test}}\ndetection: {{sel: {{N{modifier}: {values}}}, condition: {condition}}}"
++    )
++}
++
++#[test]
++fn large_pattern_lists_share_text_expansion() -> TestResult<()> {
++    for modifier in [
++        "",
++        "|cased",
++        "|startswith",
++        "|endswith",
++        "|contains|windash",
++    ] {
++        let yaml = large_pattern_rule(modifier, "sel");
++        for options in [
++            vec![],
++            vec![("json_field", "data")],
++            vec![("array_fields", "N")],
++        ] {
++            let query = one_query(&yaml, "default", &options)?;
++            assert!(
++                query.len() < 32768,
++                "{modifier} {options:?}: {} bytes",
++                query.len()
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned SigmaHQ checkout in RSIGMA_SIGMA_CORPUS"]
++fn corpus_large_pattern_queries_fit_default_limit() -> TestResult<()> {
++    let root = std::path::PathBuf::from(std::env::var("RSIGMA_SIGMA_CORPUS")?);
++    for name in [
++        "rules/windows/image_load/image_load_side_load_from_non_system_location.yml",
++        "rules/windows/process_creation/proc_creation_win_sysinternals_psexec_paexec_escalate_system.yml",
++        "rules/windows/process_creation/proc_creation_win_sysinternals_susp_psexec_paexec_flags.yml",
++        "rules/network/zeek/zeek_dns_mining_pools.yml",
++        "rules/web/proxy_generic/proxy_download_susp_dyndns.yml",
++        "rules/web/proxy_generic/proxy_download_susp_tlds_blacklist.yml",
++        "rules/windows/dns_query/dns_query_win_remote_access_software_domains_non_browsers.yml",
++        "rules/windows/file/file_access/file_access_win_susp_process_access_browser_cred_files.yml",
++        "rules/windows/file/file_event/file_event_win_creation_system_file.yml",
++        "rules/windows/process_access/proc_access_win_lsass_susp_access_flag.yml",
++        "rules/windows/process_creation/proc_creation_win_office_onenote_susp_child_processes.yml",
++        "rules/windows/process_creation/proc_creation_win_office_susp_child_processes.yml",
++        "rules/windows/process_creation/proc_creation_win_renamed_schtasks_execution.yml",
++        "rules/windows/process_creation/proc_creation_win_susp_system_exe_anomaly.yml",
++        "rules-threat-hunting/windows/process_access/proc_access_win_lsass_susp_source_process.yml",
++    ] {
++        let yaml = std::fs::read_to_string(root.join(name))?;
++        for options in [vec![], vec![("json_field", "data")]] {
++            let query = one_query(&yaml, "default", &options)?;
++            eprintln!("{name} {options:?}: {} bytes", query.len());
++            assert!(
++                query.len() < 256 * 1024,
++                "query exceeds default engine limit"
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn large_pattern_lists_preserve_scalar_array_and_negation_semantics() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++    use serde_json::json;
++    let scalars = vec![
++        json!({"N":"éX漢"}),
++        json!({"N":"prefix-éX漢-suffix"}),
++        json!({"N":"0.0000001"}),
++        json!({"N":"x%_"}),
++        json!({"N":"'quote'"}),
++        json!({"N":"/s -i cmd"}),
++        json!({"N":"unrelated"}),
++        json!({"N":null}),
++        json!({}),
++    ];
++    let arrays = vec![
++        json!({"N":["unrelated", "'quote'"]}),
++        json!({"N":[]}),
++        json!({"N":["unrelated"]}),
++        json!({"N":["éX漢", "0.0000001"]}),
++    ];
++    let mut json_events = scalars.clone();
++    json_events.extend(arrays.iter().cloned());
++    json_events.extend([json!({"N":1e-7}), json!({"N":["unrelated", 1e-7]})]);
++    let mut sql = String::new();
++    let mut expected = Vec::new();
++    for (table, ty, events) in [
++        ("native_patterns", "Nullable(String)", &scalars),
++        ("array_patterns", "Array(String)", &arrays),
++        ("json_patterns", "JSON", &json_events),
++    ] {
++        let column = if ty == "JSON" { "data" } else { "N" };
++        sql.push_str(&format!(
++            "CREATE TABLE {table}(id UInt32,{column} {ty}) ENGINE=Memory;"
++        ));
++        for (id, event) in events.iter().enumerate() {
++            let value = if ty == "JSON" {
++                str_literal(&event.to_string())
++            } else if ty.starts_with("Array(") {
++                let elements = event
++                    .get("N")
++                    .and_then(serde_json::Value::as_array)
++                    .ok_or(TestError::Missing("array fixture"))?;
++                let literals = elements
++                    .iter()
++                    .map(|value| {
++                        value
++                            .as_str()
++                            .map(str_literal)
++                            .ok_or(TestError::Missing("string array element"))
++                    })
++                    .collect::<TestResult<Vec<_>>>()?;
++                format!("[{}]", literals.join(","))
++            } else {
++                event
++                    .get("N")
++                    .and_then(serde_json::Value::as_str)
++                    .map(str_literal)
++                    .unwrap_or_else(|| "NULL".into())
++            };
++            sql.push_str(&format!("INSERT INTO {table} VALUES({id},{value});"));
++        }
++        let mut options = vec![("table", table)];
++        if ty == "JSON" {
++            options.push(("json_field", "data"));
++        } else if ty.starts_with("Array(") {
++            options.push(("array_fields", "N"));
++        }
++        for modifier in [
++            "",
++            "|cased",
++            "|startswith",
++            "|endswith",
++            "|contains|windash",
++        ] {
++            for condition in ["sel", "not sel"] {
++                let yaml = large_pattern_rule(modifier, condition);
++                let query = one_query(&yaml, "default", &options)?;
++                sql.push_str(&format!("SELECT arrayStringConcat(arrayMap(x -> toString(x), arraySort(groupArray(id))), ',') FROM ({query});"));
++                expected.push(
++                    evaluator_matches(&yaml, events)?
++                        .into_iter()
++                        .map(|id| id.to_string())
++                        .collect::<Vec<_>>()
++                        .join(","),
++                );
++            }
++        }
++    }
++    assert_eq!(execute(&sql)?.lines().collect::<Vec<_>>(), expected);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn float32_numeric_preserves_promoted_value() -> TestResult<()> {
++    let yaml =
++        "title: t\nlogsource: {category: test}\ndetection: {sel: {N|gt: 0.1}, condition: sel}";
++    assert_eq!(
++        evaluator_matches(yaml, &[serde_json::json!({"N": f64::from(0.1_f32)})])?,
++        vec![0]
++    );
++    let query = one_query(yaml, "default", &[])?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(N Float32) ENGINE=Memory; INSERT INTO security_events VALUES(0.1); SELECT count() FROM ({query});"
++        ))?,
++        "1\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn subnormal_numbers_and_strings_compare_exactly() -> TestResult<()> {
++    for (ty, values) in [
++        (
++            "Float64",
++            "reinterpretAsFloat64(toUInt64(0)),reinterpretAsFloat64(toUInt64(1)),reinterpretAsFloat64(toUInt64(2))",
++        ),
++        ("String", "'0','5e-324','1e-323'"),
++    ] {
++        for (modifier, expected) in [
++            ("gt", "2\n"),
++            ("gte", "1,2\n"),
++            ("lt", "0\n"),
++            ("lte", "0,1\n"),
++        ] {
++            let yaml = format!(
++                "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{N|{modifier}: 5e-324}}, condition: sel}}"
++            );
++            let query = one_query(&yaml, "default", &[])?;
++            assert_eq!(
++                execute(&format!(
++                    "CREATE TABLE security_events(id UInt32,N {ty}) ENGINE=Memory; INSERT INTO security_events SELECT item.1,item.2 FROM (SELECT arrayJoin(arrayZip([toUInt32(0),1,2],[{values}])) AS item); SELECT arrayStringConcat(arrayMap(x -> toString(x), arraySort(groupArray(id))), ',') FROM ({query});"
++                ))?,
++                expected,
++                "{ty} {modifier}"
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn precise_float_setting_is_required_and_can_be_forwarded() -> TestResult<()> {
++    use rsigma_convert::{backends::clickhouse::ConfigurationError, error::ConvertError};
++    let yaml = "title: t\nlogsource: {category: test}\ndetection: {sel: {N: 1}, condition: sel}";
++    assert!(one_query(yaml, "default", &[])?.ends_with(" SETTINGS precise_float_parsing = 1"));
++    let backend = ClickHouseBackend::from_options(&HashMap::from([(
++        "settings".into(),
++        "precise_float_parsing=0".into(),
++    )]));
++    assert!(
++        matches!(backend.validate_options(), Err(ConvertError::ClickHouseConfiguration(ref cause)) if matches!(cause.as_ref(), ConfigurationError::ImpreciseFloatParsing))
++    );
++    let mut backend = ClickHouseBackend::new();
++    assert_eq!(
++        backend.take_query_settings()?,
++        vec![("precise_float_parsing".into(), "1".into())]
++    );
++    let converted = convert_collection(&backend, &parse_sigma_yaml(yaml)?, &[], "default")?;
++    let query = converted
++        .queries
++        .first()
++        .and_then(|q| q.queries.first())
++        .ok_or(TestError::Missing("query"))?;
++    assert!(!query.contains(" SETTINGS "));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn materialized_view_keeps_precise_numeric_settings_on_insert() -> TestResult<()> {
++    let yaml = "title: t\nlogsource: {category: test}\ndetection: {sel: {N|gt: 0}, condition: sel}";
++    let query = one_query(yaml, "materialized_view", &[])?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(N String) ENGINE=MergeTree ORDER BY tuple(); {query}; SET precise_float_parsing=0; INSERT INTO security_events VALUES ('5e-324'),('0'); SELECT N FROM sigma_t;"
++        ))?,
++        "5e-324\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_group_text_merges_matching_json_number_and_string() -> TestResult<()> {
++    let yaml = COUNT.replace("group-by: [User]", "group-by: [N]");
++    assert_eq!(
++        correlation_values(
++            &yaml,
++            &[
++                serde_json::json!({"E":"a","N":1e-7}),
++                serde_json::json!({"E":"a","N":"0.0000001"})
++            ]
++        )?,
++        vec![(vec![("N".into(), "0.0000001".into())], 2.0)]
++    );
++    let query = one_query(
++        &yaml,
++        "default",
++        &[("json_field", "data"), ("as_of_unix_micros", "1000000")],
++    )?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),data JSON) ENGINE=Memory; INSERT INTO security_events VALUES(fromUnixTimestamp64Micro(500000),'{{\"E\":\"a\",\"N\":1e-7}}'),(fromUnixTimestamp64Micro(500001),'{{\"E\":\"a\",\"N\":\"0.0000001\"}}'); SELECT N,event_count FROM ({query});"
++        ))?,
++        "0.0000001\t2\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn float_display_bit_pattern_differential() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++    let yaml = "title: t\nlogsource: {category: test}\ndetection: {sel: {N|fieldref|cased: Other}, condition: sel}";
++    let query = one_query(yaml, "default", &[])?;
++    for narrow in [false, true] {
++        let field = if narrow {
++            "reinterpretAsFloat32(toUInt32(bits))"
++        } else {
++            "reinterpretAsFloat64(bits)"
++        };
++        let mut sql = format!(
++            "CREATE TABLE samples(bits UInt64,Other String) ENGINE=Memory; CREATE VIEW security_events AS SELECT {field} AS N,Other FROM samples;"
++        );
++        let edges = [
++            0_u64,
++            1,
++            1 << 63,
++            0x7ff0000000000000,
++            0xfff0000000000000,
++            0x7ff8000000000000,
++            0xfff8000000000000,
++            0x80000000,
++            0x7f800000,
++            0xff800000,
++            0x7fc00000,
++            0xffc00000,
++            4836084022806247165,
++            4822336443842364452,
++        ];
++        let mut state = 0x9e3779b97f4a7c15_u64;
++        let samples = std::iter::from_fn(move || {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            Some(state)
++        })
++        .take(10000);
++        let mut count = 0;
++        for (index, mut bits) in edges.into_iter().chain(samples).enumerate() {
++            let value = if narrow {
++                bits &= u64::from(u32::MAX);
++                f64::from(f32::from_bits(u32::try_from(bits)?))
++            } else {
++                f64::from_bits(bits)
++            };
++            if index % 512 == 0 {
++                if index != 0 {
++                    sql.push(';');
++                }
++                sql.push_str("INSERT INTO samples VALUES ");
++            } else {
++                sql.push(',');
++            }
++            sql.push_str(&format!("({bits},{})", str_literal(&value.to_string())));
++            count += 1;
++        }
++        sql.push_str(&format!("; SELECT count() FROM ({query});"));
++        assert_eq!(execute(&sql)?, format!("{count}\n"), "Float32={narrow}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_matrix_matches_evaluator() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++    use serde_json::json;
++    let integers = [
++        i64::MIN,
++        -9007199254740993,
++        -9007199254740992,
++        -9007199254740991,
++        -1,
++        0,
++        1,
++        9007199254740991,
++        9007199254740992,
++        9007199254740993,
++        i64::MAX,
++    ];
++    let mut strings = integers.iter().map(ToString::to_string).collect::<Vec<_>>();
++    strings.extend(
++        [
++            "1.0000001",
++            "0.9999999",
++            "9.007199254740993e15",
++            "-9.007199254740993e15",
++            "9223372036854775808",
++            "-9223372036854775809",
++            "1e-17",
++            "NaN",
++            "inf",
++            "-inf",
++            "oops",
++            " 1",
++            "1 ",
++            "+1",
++            "001",
++            "1_000",
++            "0x10",
++            "1e999",
++            "-1e999",
++            "1e-999",
++            "-1e-999",
++            "5e-324",
++            "-5e-324",
++            "1e340282366920938463463374607431768211456",
++            "1e-340282366920938463463374607431768211456",
++            "000000000000000000000000000000000000000000000000000000001",
++            "9223372036854775807.0",
++            "-9223372036854775809.0",
++            "9007199254740993.0",
++            "-9007199254740993.0",
++            "1\n",
++            "-1\n",
++            ".0",
++            "+.0",
++            "1.",
++            "-NaN",
++            "+Infinity",
++        ]
++        .map(str::to_owned),
++    );
++    for (table, ty, values) in [
++        (
++            "ints",
++            "Int64",
++            integers.iter().map(|n| json!(n)).collect::<Vec<_>>(),
++        ),
++        (
++            "strings",
++            "Nullable(String)",
++            strings
++                .iter()
++                .map(|s| json!(s))
++                .chain([json!(null)])
++                .collect(),
++        ),
++        (
++            "floats",
++            "Float64",
++            vec![
++                json!(0.0),
++                json!(1e-17),
++                json!(1.0000001),
++                json!(9007199254740992.0),
++                json!(9223372036854775808.0),
++            ],
++        ),
++        (
++            "json",
++            "JSON",
++            integers
++                .iter()
++                .map(|n| json!(n))
++                .chain(strings.iter().map(|s| json!(s)))
++                .chain([json!(null), json!(true), json!(1e-17)])
++                .collect(),
++        ),
++    ] {
++        // Each storage profile has its own bounded engine invocation. This
++        // matrix contains65 queries per profile, not one long-running query.
++        let mut sql = String::new();
++        let mut expected = Vec::new();
++        sql.push_str(&format!(
++            "CREATE TABLE {table} (id UInt32, N {ty}) ENGINE=Memory;"
++        ));
++        let events = values.iter().map(|v| json!({"N": v})).collect::<Vec<_>>();
++        for (id, value) in values.iter().enumerate() {
++            let literal = if ty == "JSON" {
++                str_literal(&events[id].to_string())
++            } else {
++                match value {
++                    serde_json::Value::String(s) => str_literal(s),
++                    serde_json::Value::Null => "NULL".into(),
++                    v => v.to_string(),
++                }
++            };
++            sql.push_str(&format!("INSERT INTO {table} VALUES ({id},{literal});"));
++        }
++        for literal in integers
++            .iter()
++            .map(ToString::to_string)
++            .chain(["0.0".into(), "1.0000001".into()])
++        {
++            for modifier in ["", "|gt", "|gte", "|lt", "|lte"] {
++                let yaml = format!(
++                    "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{N{modifier}: {literal}}}, condition: sel}}"
++                );
++                let options = if ty == "JSON" {
++                    vec![("table", table), ("json_field", "N")]
++                } else {
++                    vec![("table", table)]
++                };
++                let query = one_query(&yaml, "default", &options)?;
++                sql.push_str(&format!("SELECT arrayStringConcat(arrayMap(x -> toString(x), arraySort(groupArray(id))), ',') FROM ({query});"));
++                let ids = evaluator_matches(&yaml, &events)?
++                    .iter()
++                    .map(ToString::to_string)
++                    .collect::<Vec<_>>()
++                    .join(",");
++                expected.push((format!("{table} N{modifier}: {literal}"), ids));
++            }
++        }
++        let output = execute(&sql)?;
++        assert_eq!(output.lines().count(), expected.len());
++        for (actual, (case, expected)) in output.lines().zip(expected) {
++            assert_eq!(actual, expected, "{case}");
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn typed_text_matrix_matches_evaluator() -> TestResult<()> {
++    use serde_json::json;
++    let mut sql = String::new();
++    let mut expected = Vec::new();
++    for (index, (ty, value, text)) in [
++        ("Int64", "4624", "4624"),
++        ("UInt64", "4624", "4624"),
++        ("Nullable(Int64)", "4624", "4624"),
++        ("LowCardinality(String)", "'4624'", "4624"),
++        ("IPv4", "'192.0.2.1'", "192.0.2.1"),
++        (
++            "DateTime64(6,'UTC')",
++            "'2026-11-10 12:00:00.123456'",
++            "2026-11-10 12:00:00.123456",
++        ),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        let table = format!("typed_{index}");
++        sql.push_str(&format!("CREATE TABLE {table} (N {ty}, Other String) ENGINE=Memory; INSERT INTO {table} VALUES ({value},'{text}');"));
++        for predicate in [
++            format!("N: '{text}'"),
++            format!("N: '0{text}'"),
++            format!("N|startswith: '{}'", &text[..2]),
++            format!("N|contains: ['{}', 'none']", &text[..2]),
++            format!("N|re: '^{}'", &text[..2]),
++            "N|fieldref: Other".into(),
++        ] {
++            let yaml = format!(
++                "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{{predicate}}}, condition: sel}}"
++            );
++            let query = one_query(&yaml, "default", &[("table", &table)])?;
++            sql.push_str(&format!("SELECT count() FROM ({query});"));
++            expected.push(
++                evaluator_matches(&yaml, &[json!({"N": text, "Other": text})])?
++                    .len()
++                    .to_string(),
++            );
++        }
++    }
++    let output = execute(&sql)?;
++    assert_eq!(output.lines().collect::<Vec<_>>(), expected);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_text_matrix_matches_evaluator() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++    use serde_json::json;
++    let events = vec![
++        json!({"N": 4624, "Other": "4624"}),
++        json!({"N": "4624", "Other": "4624"}),
++        json!({"N": true, "Other": "true"}),
++        json!({"N": "", "Other": ""}),
++        json!({"N": "other", "Other": "no"}),
++        json!({"N": null}),
++        json!({}),
++    ];
++    let mut sql = "CREATE TABLE security_events (id UInt32, data JSON) ENGINE=Memory;".to_owned();
++    for (id, event) in events.iter().enumerate() {
++        sql.push_str(&format!(
++            "INSERT INTO security_events VALUES ({id},{});",
++            str_literal(&event.to_string())
++        ));
++    }
++    let mut expected = Vec::new();
++    for predicate in [
++        "N: '4624'",
++        "N: '04624'",
++        "N: 'true'",
++        "N|startswith: '46'",
++        "N|contains: ['46','none']",
++        "N|re: '^46'",
++        "N|fieldref: Other",
++    ] {
++        let yaml = format!(
++            "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{{predicate}}}, condition: sel}}"
++        );
++        let query = one_query(&yaml, "default", &[("json_field", "data")])?;
++        sql.push_str(&format!("SELECT arrayStringConcat(arrayMap(x -> toString(x), arraySort(groupArray(id))), ',') FROM ({query});"));
++        expected.push(
++            evaluator_matches(&yaml, &events)?
++                .iter()
++                .map(ToString::to_string)
++                .collect::<Vec<_>>()
++                .join(","),
++        );
++    }
++    assert_eq!(execute(&sql)?.lines().collect::<Vec<_>>(), expected);
++    Ok(())
++}
++
++fn convert(yaml: &str, format: &str, options: &[(&str, &str)]) -> TestResult<Vec<String>> {
++    let backend = ClickHouseBackend::from_options(
++        &options
++            .iter()
++            .map(|(k, v)| (k.to_string(), v.to_string()))
++            .collect::<HashMap<_, _>>(),
++    );
++    let collection = parse_sigma_yaml(yaml)?;
++    let output = convert_collection(&backend, &collection, &[], format)?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    Ok(output.queries.into_iter().flat_map(|r| r.queries).collect())
++}
++
++fn execute(sql: &str) -> TestResult<String> {
++    let command = std::env::var("RSIGMA_CLICKHOUSE_LOCAL")?;
++    let mut parts = command.split_whitespace();
++    let mut child = Command::new(parts.next().ok_or(TestError::Missing("engine command"))?)
++        .args(parts)
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .spawn()?;
++    let mut stdin = child
++        .stdin
++        .take()
++        .ok_or(TestError::Missing("engine stdin"))?;
++    let out = std::thread::scope(|scope| -> TestResult<_> {
++        // Borrow the SQL buffer while the process drains it; do not clone a
++        // potentially large batch just to hand it to the writer thread.
++        let writer = scope.spawn(move || stdin.write_all(sql.as_bytes()));
++        let out = child.wait_with_output()?;
++        writer.join().map_err(|_| TestError::WriterPanicked)??;
++        Ok(out)
++    })?;
++    if !out.status.success() {
++        return Err(TestError::Engine {
++            status: out.status,
++            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
++        });
++    }
++    Ok(String::from_utf8(out.stdout)?)
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn multi_query_rule_preserves_view_conditions() -> TestResult<()> {
++    let yaml = "title: t\nlogsource: {category: test}\ndetection:\n  a: {Field|startswith: a}\n  b: {Field|endswith: b}\n  condition: [a, b]\n";
++    for format in ["view", "materialized_view"] {
++        let queries = convert(yaml, format, &[])?;
++        let names: Vec<&str> = queries
++            .iter()
++            .map(|q| {
++                q.split_whitespace()
++                    .find(|s| s.starts_with("sigma_"))
++                    .ok_or(TestError::Missing("view name"))
++            })
++            .collect::<TestResult<_>>()?;
++        let reads = names
++            .iter()
++            .map(|name| format!("SELECT Field FROM {name}"))
++            .collect::<Vec<_>>()
++            .join(" UNION ALL ");
++        let sql = format!(
++            "CREATE TABLE security_events (Field String) ENGINE=MergeTree ORDER BY tuple(); {}; INSERT INTO security_events VALUES ('a'),('b'),('ab'); SELECT Field FROM ({reads}) ORDER BY Field;",
++            queries.join("; ")
++        );
++        assert_eq!(execute(&sql)?, "a\nab\nb\n", "{format}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn typed_fields_support_string_modifiers() -> TestResult<()> {
++    for predicate in [
++        "EventID|startswith: '46'",
++        "EventID|re: '^46'",
++        "EventID|contains: ['46', '99']",
++    ] {
++        let yaml = format!(
++            "title: t\nlogsource: {{category: test}}\ndetection:\n  sel: {{{predicate}}}\n  condition: sel\n"
++        );
++        let query = one_query(&yaml, "default", &[])?;
++        let sql = format!(
++            "CREATE TABLE security_events (EventID Nullable(Int64)) ENGINE=Memory; INSERT INTO security_events VALUES (4624),(1234),(NULL); SELECT EventID FROM ({query}) ORDER BY EventID;"
++        );
++        assert_eq!(execute(&sql)?, "4624\n", "{predicate}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn integer_boundary_comparisons_remain_exact() -> TestResult<()> {
++    for (predicate, expected) in [
++        ("N: 9007199254740992", "9007199254740992\n"),
++        ("N|gt: 9007199254740992", "9007199254740993\n"),
++    ] {
++        let yaml = format!(
++            "title: t\nlogsource: {{category: test}}\ndetection:\n  sel: {{{predicate}}}\n  condition: sel\n"
++        );
++        let query = one_query(&yaml, "default", &[])?;
++        let sql = format!(
++            "CREATE TABLE security_events (N Int64) ENGINE=Memory; INSERT INTO security_events VALUES (9007199254740991),(9007199254740992),(9007199254740993); SELECT N FROM ({query}) ORDER BY N;"
++        );
++        assert_eq!(execute(&sql)?, expected, "{predicate}");
++    }
++    Ok(())
++}
++
++#[test]
++fn excessive_re2_expansion_is_rejected() -> TestResult<()> {
++    let collection = parse_sigma_yaml(
++        "title: t\nlogsource: {category: test}\ndetection:\n  sel: {Field|re: 'a{4294967295}'}\n  condition: sel\n",
++    )?;
++    let output = convert_collection(&ClickHouseBackend::new(), &collection, &[], "default")?;
++    assert_eq!(
++        output.errors.len(),
++        1,
++        "an invalid RE2 query must not be emitted"
++    );
++    Ok(())
++}
++
++#[test]
++fn unsupported_regex_semantics_are_rejected() -> TestResult<()> {
++    for pattern in [r"(?=x)", r"(.)\1"] {
++        let yaml = format!(
++            "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{Field|re: '{pattern}'}}, condition: sel}}"
++        );
++        let output = convert_collection(
++            &ClickHouseBackend::new(),
++            &parse_sigma_yaml(&yaml)?,
++            &[],
++            "default",
++        )?;
++        assert_eq!(
++            output.errors.len(),
++            1,
++            "unsupported regex {pattern} must fail at conversion"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn regex_matrix_matches_evaluator() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++    use serde_json::json;
++    let mut texts = [
++        "", "é", "１２", "١٢", "\u{200d}", "\u{a0}", "K", "k", "K", "s", "ſ", "a\nb", "a.b", "aB",
++        "ab", "foo", "éfooé", "x\nb\nx", "aaa", "xyz", " ",
++    ]
++    .map(str::to_owned)
++    .to_vec();
++    texts.push("a".repeat(100));
++    let events = texts
++        .iter()
++        .map(|t| json!({"Field": t}))
++        .collect::<Vec<_>>();
++    let mut sql =
++        "CREATE TABLE security_events (id UInt32, Field String) ENGINE=Memory;".to_owned();
++    for (id, text) in texts.iter().enumerate() {
++        sql.push_str(&format!(
++            "INSERT INTO security_events VALUES ({id},{});",
++            str_literal(text)
++        ));
++    }
++    let mut expected = Vec::new();
++    for pattern in [
++        r"\w+",
++        r"^\d+$",
++        r"\s",
++        r"(?i)^k$",
++        r"(?i)^s$",
++        r"a.b",
++        r"(?s:a.b)",
++        r"(?m)^b$",
++        r"(?i:a)(?-i:B)",
++        r"(?-u:\b)foo(?-u:\b)",
++        r"[a-z&&[^aeiou]]+",
++        r"a{3,5}",
++        r"(?:a{10}){10}",
++        r"\Afoo\z",
++        r"(?x)a \s b",
++    ] {
++        let yaml = format!(
++            "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{Field|re: '{pattern}'}}, condition: sel}}"
++        );
++        let query = one_query(&yaml, "default", &[])?;
++        sql.push_str(&format!("SELECT arrayStringConcat(arrayMap(x -> toString(x), arraySort(groupArray(id))), ',') FROM ({query});"));
++        expected.push((
++            pattern,
++            evaluator_matches(&yaml, &events)?
++                .iter()
++                .map(ToString::to_string)
++                .collect::<Vec<_>>()
++                .join(","),
++        ));
++    }
++    let output = execute(&sql)?;
++    assert_eq!(output.lines().count(), expected.len());
++    for (actual, (pattern, expected)) in output.lines().zip(expected) {
++        assert_eq!(actual, expected, "pattern {pattern}");
++    }
++    Ok(())
++}
++
++#[test]
++fn unresolved_standalone_correlation_is_rejected() -> TestResult<()> {
++    use rsigma_convert::backend::Backend;
++    let collection = parse_sigma_yaml(
++        "title: t\ncorrelation:\n  type: event_count\n  rules: [missing]\n  group-by: [User]\n  timespan: 5m\n  condition: {gte: 3}\n",
++    )?;
++    let result = ClickHouseBackend::new().convert_correlation_rule(
++        collection
++            .correlations
++            .first()
++            .ok_or(TestError::Missing("correlation"))?,
++        "default",
++        &Default::default(),
++    );
++    assert!(
++        matches!(
++            result,
++            Err(rsigma_convert::error::ConvertError::ClickHouseCorrelation(
++                rsigma_convert::backends::clickhouse::CorrelationError::MissingQueries
++            ))
++        ),
++        "must not count unrelated events: {result:?}"
++    );
++    Ok(())
++}
++
++#[test]
++fn unresolved_temporal_and_malformed_dependencies_are_rejected() -> TestResult<()> {
++    use rsigma_convert::backend::Backend;
++    use rsigma_eval::pipeline::state::PipelineState;
++    for kind in ["event_count", "temporal", "temporal_ordered"] {
++        let yaml = format!(
++            "title: t\ncorrelation:\n  type: {kind}\n  rules: [missing]\n  timespan: 5m\n  condition: {{gte: 1}}\n"
++        );
++        let collection = parse_sigma_yaml(&yaml)?;
++        let rule = collection
++            .correlations
++            .first()
++            .ok_or(TestError::Missing("correlation"))?;
++        for queries in [
++            None,
++            Some(serde_json::json!([])),
++            Some(serde_json::json!({})),
++            Some(serde_json::json!({"missing": 42})),
++        ] {
++            let mut state = PipelineState::default();
++            if let Some(queries) = queries {
++                state.set_state("_rule_queries".into(), queries);
++            }
++            let result = ClickHouseBackend::new().convert_correlation_rule(rule, "default", &state);
++            assert!(
++                result.is_err(),
++                "{kind} must reject unresolved/invalid input: {result:?}"
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn correlation_source_rejects_custom_projection_templates() -> TestResult<()> {
++    use rsigma_convert::{
++        backend::Backend, backends::clickhouse::CorrelationError, error::ConvertError,
++    };
++    use rsigma_eval::pipeline::state::PipelineState;
++    let collection = parse_sigma_yaml(
++        "title: t\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}",
++    )?;
++    let rule = collection
++        .rules
++        .first()
++        .ok_or(TestError::Missing("detection"))?;
++    let mut state = PipelineState::default();
++    state.set_state(
++        "query_expression_template".into(),
++        "SELECT User FROM {table} WHERE {query}".into(),
++    );
++    assert!(matches!(
++        ClickHouseBackend::new().convert_correlation_source(rule, &state),
++        Err(ConvertError::ClickHouseCorrelation(
++            CorrelationError::CustomQueryTemplate
++        ))
++    ));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_scalar_array_matches_its_elements() -> TestResult<()> {
++    let query = one_query(
++        "title: t\nlogsource: {category: test}\ndetection:\n  sel: {tags: attack}\n  condition: sel\n",
++        "default",
++        &[("json_field", "data")],
++    )?;
++    let sql = format!(
++        "CREATE TABLE security_events (id UInt32, data JSON) ENGINE=Memory; INSERT INTO security_events VALUES (1,'{{\"tags\":[\"attack\",\"safe\"]}}'),(2,'{{\"tags\":[\"safe\"]}}'); SELECT id FROM ({query}) ORDER BY id;"
++    );
++    assert_eq!(execute(&sql)?, "1\n");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn scalar_array_matrix_matches_evaluator() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++    use serde_json::{Value, json};
++    let arrays = vec![
++        json!(["attack", "safe"]),
++        json!(["safe"]),
++        json!([]),
++        json!([null]),
++        json!(["123", "TRUE"]),
++        json!(["10.0.0.1"]),
++        json!(["x\ny"]),
++        json!(["yes"]),
++        json!([""]),
++    ];
++    let mut sql = String::new();
++    let mut expected = Vec::new();
++    for json_mode in [false, true] {
++        let table = if json_mode {
++            "json_arrays"
++        } else {
++            "native_arrays"
++        };
++        let mut events = arrays.iter().map(|v| json!({"N": v})).collect::<Vec<_>>();
++        let mut options = vec![("table", table)];
++        if json_mode {
++            events.extend([
++                json!({"N": "attack"}),
++                json!({"N": [123, true, "SAFE"]}),
++                json!({}),
++                json!({"N": {"value": "attack"}}),
++            ]);
++            options.push(("json_field", "data"));
++            sql.push_str(&format!(
++                "CREATE TABLE {table} (id UInt32, data JSON) ENGINE=Memory;"
++            ));
++        } else {
++            options.push(("array_fields", "N"));
++            sql.push_str(&format!(
++                "CREATE TABLE {table} (id UInt32, N Array(Nullable(String))) ENGINE=Memory;"
++            ));
++        }
++        for (id, event) in events.iter().enumerate() {
++            let literal = if json_mode {
++                str_literal(&event.to_string())
++            } else {
++                let values = event["N"]
++                    .as_array()
++                    .ok_or(TestError::Missing("array fixture"))?;
++                let fields = values
++                    .iter()
++                    .map(|v| match v {
++                        Value::Null => Ok("NULL".to_string()),
++                        Value::String(s) => Ok(str_literal(s)),
++                        _ => Err(TestError::Missing("string array element")),
++                    })
++                    .collect::<TestResult<Vec<_>>>()?;
++                format!("[{}]", fields.join(","))
++            };
++            sql.push_str(&format!("INSERT INTO {table} VALUES ({id},{literal});"));
++        }
++        for predicate in [
++            "N: attack",
++            "N|contains: ['tta','zzz']",
++            "N|contains|all: ['attack','safe']",
++            "N|re: '^att'",
++            "N|gt: 100",
++            "N: true",
++            "N|cidr: 10.0.0.0/8",
++            "N: null",
++            "N|exists: true",
++            "N: ''",
++        ] {
++            for condition in ["sel", "not sel"] {
++                let yaml = format!(
++                    "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{{predicate}}}, condition: {condition}}}"
++                );
++                let query = one_query(&yaml, "default", &options)?;
++                sql.push_str(&format!("SELECT arrayStringConcat(arrayMap(x -> toString(x), arraySort(groupArray(id))), ',') FROM ({query});"));
++                let ids = evaluator_matches(&yaml, &events)?
++                    .iter()
++                    .map(ToString::to_string)
++                    .collect::<Vec<_>>()
++                    .join(",");
++                expected.push((format!("{table}: {predicate}; {condition}"), ids));
++            }
++        }
++    }
++    let output = execute(&sql)?;
++    assert_eq!(output.lines().count(), expected.len());
++    for (actual, (case, expected)) in output.lines().zip(expected) {
++        assert_eq!(actual, expected, "{case}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_integer_arrays_keep_exact_comparisons() -> TestResult<()> {
++    let query = one_query(
++        "title: t\nlogsource: {category: test}\ndetection: {sel: {N|gt: 9007199254740992}, condition: sel}",
++        "default",
++        &[("array_fields", "N")],
++    )?;
++    let sql = format!(
++        "CREATE TABLE security_events (id UInt32, N Array(Nullable(Int64))) ENGINE=Memory; INSERT INTO security_events VALUES (1,[9007199254740993]),(2,[9007199254740992]),(3,[NULL]),(4,[]); SELECT id FROM ({query}) ORDER BY id;"
++    );
++    assert_eq!(execute(&sql)?, "1\n");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn declared_native_scalar_array_types_execute() -> TestResult<()> {
++    let cases = [
++        ("String", "'attack'", "'safe'", "N: attack"),
++        ("Int8", "2", "1", "N|gt: 1"),
++        ("Int16", "2", "1", "N|gt: 1"),
++        ("Int32", "2", "1", "N|gt: 1"),
++        (
++            "Int64",
++            "9007199254740993",
++            "9007199254740992",
++            "N|gt: 9007199254740992",
++        ),
++        ("UInt8", "2", "1", "N|gt: 1"),
++        ("UInt16", "2", "1", "N|gt: 1"),
++        ("UInt32", "2", "1", "N|gt: 1"),
++        (
++            "UInt64",
++            "9007199254740993",
++            "9007199254740992",
++            "N|gt: 9007199254740992",
++        ),
++        ("Float64", "1.0000001", "0.9999999", "N|gt: 1"),
++        ("Bool", "true", "false", "N: true"),
++        ("IPv4", "'10.0.0.1'", "'192.0.2.1'", "N|cidr: '10.0.0.0/8'"),
++        ("IPv6", "'2001:db8::1'", "'::1'", "N|cidr: '2001:db8::/32'"),
++    ];
++    let mut sql = String::new();
++    for (index, (element, yes, no, predicate)) in cases.iter().enumerate() {
++        let table = format!("array_type_{index}");
++        let ty = format!("Array(Nullable({element}))");
++        let options = [("table", table.as_str()), ("array_fields", "N")];
++        let backend = ClickHouseBackend::from_options(
++            &options
++                .iter()
++                .map(|(k, v)| (k.to_string(), v.to_string()))
++                .collect(),
++        );
++        backend
++            .validate_schema([("N", ty.as_str())])
++            .map_err(rsigma_convert::error::ConvertError::from)?;
++        let yaml = format!(
++            "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{{predicate}}}, condition: sel}}"
++        );
++        let query = one_query(&yaml, "default", &options)?;
++        sql.push_str(&format!("CREATE TABLE {table} (id UInt32, N {ty}) ENGINE=Memory; INSERT INTO {table} VALUES (1,[{yes}]),(2,[{no}]),(3,[NULL]),(4,[]); SELECT id FROM ({query}) ORDER BY id;"));
++    }
++    assert_eq!(execute(&sql)?, "1\n".repeat(cases.len()));
++    Ok(())
++}
++
++#[test]
++fn array_fieldref_profile_is_rejected() -> TestResult<()> {
++    let collection = parse_sigma_yaml(
++        "title: t\nlogsource: {category: test}\ndetection: {sel: {N|fieldref: Other}, condition: sel}",
++    )?;
++    let backend =
++        ClickHouseBackend::from_options(&HashMap::from([("array_fields".into(), "N".into())]));
++    let result = convert_collection(&backend, &collection, &[], "default")?;
++    assert_eq!(
++        result.errors.len(),
++        1,
++        "array fieldref must not become string equality"
++    );
++    Ok(())
++}
++
++#[test]
++fn array_profile_validates_authorized_source_metadata() {
++    use rsigma_convert::backends::clickhouse::ArrayProfileError;
++    let backend =
++        ClickHouseBackend::from_options(&HashMap::from([("array_fields".into(), "N".into())]));
++    assert!(
++        backend
++            .validate_schema([("N", "Array(Nullable(String))")])
++            .is_ok()
++    );
++    assert!(
++        backend
++            .validate_schema([("N", "Array(Nullable(Int64))")])
++            .is_ok()
++    );
++    assert!(matches!(
++        backend.validate_schema([("N", "String")]),
++        Err(ArrayProfileError::UnsupportedType { .. })
++    ));
++    assert!(matches!(
++        backend.validate_schema([("N", "Array(Array(String))")]),
++        Err(ArrayProfileError::UnsupportedType { .. })
++    ));
++    assert!(matches!(
++        backend.validate_schema([("N", "Array(JSON)")]),
++        Err(ArrayProfileError::UnsupportedType { .. })
++    ));
++    assert!(matches!(
++        backend.validate_schema([("Other", "String")]),
++        Err(ArrayProfileError::MissingField { .. })
++    ));
++    assert!(matches!(
++        ClickHouseBackend::new().validate_schema([("N", "Array(String)")]),
++        Err(ArrayProfileError::UndeclaredArray { .. })
++    ));
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn json_array_fieldref_drift_fails_explicitly() -> TestResult<()> {
++    let query = one_query(
++        "title: t\nlogsource: {category: test}\ndetection: {sel: {N|fieldref: Other}, condition: sel}",
++        "default",
++        &[("json_field", "data")],
++    )?;
++    let result = execute(&format!(
++        "CREATE TABLE security_events (id UInt32, data JSON) ENGINE=Memory; INSERT INTO security_events VALUES (1,'{{\"N\":[\"UPPER\"],\"Other\":[\"upper\"]}}'); SELECT id FROM ({query});"
++    ));
++    assert!(
++        matches!(result, Err(TestError::Engine { ref stderr, .. }) if stderr.contains("fieldref requires scalar"))
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn nested_json_array_drift_fails_even_after_an_early_hit() -> TestResult<()> {
++    let query = one_query(
++        "title: t\nlogsource: {category: test}\ndetection: {sel: {N: attack}, condition: sel}",
++        "default",
++        &[("json_field", "data")],
++    )?;
++    let result = execute(&format!(
++        "CREATE TABLE security_events (id UInt32, data JSON) ENGINE=Memory; INSERT INTO security_events VALUES (1,'{{\"N\":[\"attack\",[\"hidden\"]]}}'); SELECT id FROM ({query});"
++    ));
++    assert!(
++        matches!(result, Err(TestError::Engine { ref stderr, .. }) if stderr.contains("nested JSON arrays"))
++    );
++    Ok(())
++}
++
++const COUNT: &str = "title: base\nname: base\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: count\ncorrelation:\n  type: event_count\n  rules: [base]\n  group-by: [User]\n  timespan: 1s\n  condition: {gte: 2}\n";
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn sliding_preserves_microseconds() -> TestResult<()> {
++    let query = one_query(COUNT, "sliding_window", &[])?;
++    let sql = format!(
++        "CREATE TABLE security_events (id UInt32, timestamp DateTime64(6,'UTC'), User String, E String) ENGINE=Memory; INSERT INTO security_events VALUES (1,'2026-11-10 12:00:00.100000','alice','a'),(2,'2026-11-10 12:00:00.900000','alice','a'); SELECT correlation_timestamp FROM ({query}) ORDER BY correlation_timestamp;"
++    );
++    assert_eq!(execute(&sql)?, "2026-11-10 12:00:00.900000\n");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn display_projection_does_not_drop_correlation_inputs() -> TestResult<()> {
++    let yaml = COUNT.replace("name: base", "name: base\nfields: [User]");
++    let query = one_query(&yaml, "sliding_window", &[])?;
++    let sql = format!(
++        "CREATE TABLE security_events (id UInt32, timestamp DateTime64(6,'UTC'), User String, E String) ENGINE=Memory; INSERT INTO security_events VALUES (1,'2026-11-10 12:00:00','alice','a'),(2,'2026-11-10 12:00:01','alice','a'); SELECT User FROM ({query});"
++    );
++    assert_eq!(execute(&sql)?, "alice\n");
++    Ok(())
++}
++
++#[test]
++fn ambiguous_deployment_names_are_rejected() -> TestResult<()> {
++    use rsigma_convert::backend::Backend;
++    let yaml = "title: same-name\nlogsource: {category: test}\ndetection: {sel: {Field: a}, condition: sel}\n---\ntitle: same name\nlogsource: {category: test}\ndetection: {sel: {Field: b}, condition: sel}\n";
++    for format in ["view", "materialized_view"] {
++        let queries = convert(yaml, format, &[])?;
++        let result = ClickHouseBackend::new().finalize_output(queries, format);
++        assert!(
++            result.is_err(),
++            "ambiguous view deployment must fail: {result:?}"
++        );
++    }
++    Ok(())
++}
++
++type CorrelationValues = Vec<(Vec<(String, String)>, f64)>;
++
++fn correlation_values(yaml: &str, events: &[serde_json::Value]) -> TestResult<CorrelationValues> {
++    let mut engine = rsigma_eval::CorrelationEngine::new(Default::default());
++    engine.add_collection(&parse_sigma_yaml(yaml)?)?;
++    let mut values = Vec::new();
++    for (index, event) in events.iter().enumerate() {
++        for result in engine.process_event_at(
++            &rsigma_eval::JsonEvent::borrow(event),
++            1_000_000 + index as i64,
++        ) {
++            if let Some(body) = result.as_correlation() {
++                values.push((body.group_key.clone(), body.aggregated_value));
++            }
++        }
++    }
++    Ok(values)
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn correlation_aliases_normalize_heterogeneous_sources() -> TestResult<()> {
++    let yaml = "title: a\nname: a\nclickhouse.table: left_events\nfields: [E]\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: b\nclickhouse.table: right_events\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [a,b]\n  group-by: [actor]\n  aliases:\n    actor: {a: src_user, b: dst_user}\n  timespan: 1h\n  condition: {gte: 2}\n";
++    let events = [
++        serde_json::json!({"E":"a", "src_user":"alice"}),
++        serde_json::json!({"E":"b", "dst_user":"alice"}),
++    ];
++    let setup = "CREATE TABLE left_events(timestamp DateTime64(6,'UTC'), src_user Nullable(String), E String) ENGINE=Memory; CREATE TABLE right_events(E String, extra UInt32, dst_user Nullable(String), timestamp DateTime64(6,'UTC')) ENGINE=Memory; INSERT INTO left_events VALUES ('2026-11-10 12:00:00','alice','a'),('2026-11-10 12:00:02',NULL,'a'); INSERT INTO right_events VALUES ('b',1,'alice','2026-11-10 12:00:01'),('b',2,NULL,'2026-11-10 12:00:03');";
++    for kind in ["event_count", "temporal", "temporal_ordered"] {
++        let yaml = yaml.replace("type: event_count", &format!("type: {kind}"));
++        assert_eq!(
++            correlation_values(&yaml, &events)?,
++            vec![(vec![("actor".into(), "alice".into())], 2.0)]
++        );
++        let query = one_query(&yaml, "default", &[("correlation_method", "tumbling")])?;
++        let aggregate = if kind == "event_count" {
++            "event_count"
++        } else {
++            "distinct_rules"
++        };
++        assert_eq!(
++            execute(&format!("{setup} SELECT actor,{aggregate} FROM ({query});"))?,
++            "alice\t2\n"
++        );
++        let typed_setup = setup
++            .replace("src_user Nullable(String)", "src_user Nullable(UInt64)")
++            .replace("'alice'", "'123'");
++        assert_eq!(
++            execute(&format!(
++                "{typed_setup} SELECT actor,{aggregate} FROM ({query});"
++            ))?,
++            "123\t2\n"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn correlation_missing_groups_and_overlapping_detections_match_eval() -> TestResult<()> {
++    let yaml = "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E|contains: a}, condition: sel}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {sel: {E|contains: b}, condition: sel}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [a,b]\n  group-by: [User]\n  timespan: 1h\n  condition: {gte: 2}\n";
++    let events = [
++        serde_json::json!({"E":"ab", "User":"alice"}),
++        serde_json::json!({"E":"ab", "User":null}),
++        serde_json::json!({"E":"ab"}),
++    ];
++    assert_eq!(
++        correlation_values(yaml, &events)?,
++        vec![(vec![("User".into(), "alice".into())], 2.0)]
++    );
++    for json in [false, true] {
++        let options = if json {
++            vec![("correlation_method", "tumbling"), ("json_field", "data")]
++        } else {
++            vec![("correlation_method", "tumbling")]
++        };
++        let query = one_query(yaml, "default", &options)?;
++        let setup = if json {
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'), data JSON) ENGINE=Memory; INSERT INTO security_events VALUES ('2026-11-10 12:00:00','{\"E\":\"ab\",\"User\":\"alice\"}'),('2026-11-10 12:00:01','{\"E\":\"ab\",\"User\":null}'),('2026-11-10 12:00:02','{\"E\":\"ab\"}');"
++        } else {
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'), E String, User Nullable(String)) ENGINE=Memory; INSERT INTO security_events VALUES ('2026-11-10 12:00:00','ab','alice'),('2026-11-10 12:00:01','ab',NULL),('2026-11-10 12:00:02','ab',NULL);"
++        };
++        assert_eq!(
++            execute(&format!("{setup} SELECT User,event_count FROM ({query});"))?,
++            "alice\t2\n",
++            "JSON={json}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn correlation_resolves_aliases_by_detection_identity() -> TestResult<()> {
++    let yaml = "title: a\nname: a\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [a]\n  group-by: [actor]\n  aliases:\n    actor: {11111111-1111-4111-8111-111111111111: src_user}\n  timespan: 1h\n  condition: {gte: 1}\n";
++    let events = [serde_json::json!({"E":"a", "src_user":"alice"})];
++    assert_eq!(
++        correlation_values(yaml, &events)?,
++        vec![(vec![("actor".into(), "alice".into())], 1.0)]
++    );
++    let query = one_query(yaml, "default", &[("correlation_method", "tumbling")])?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'), E String, src_user String) ENGINE=Memory; INSERT INTO security_events VALUES ('2026-11-10 12:00:00','a','alice'); SELECT actor,event_count FROM ({query});"
++        ))?,
++        "alice\t1\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn correlation_reference_aliases_do_not_double_count_one_detection() -> TestResult<()> {
++    let yaml = "title: a\nname: a\nid: 11111111-1111-4111-8111-111111111111\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [a, 11111111-1111-4111-8111-111111111111]\n  group-by: [User]\n  timespan: 1h\n  condition: {gte: 2}\n";
++    assert!(correlation_values(yaml, &[serde_json::json!({"E":"a", "User":"alice"})])?.is_empty());
++    let query = one_query(yaml, "default", &[("correlation_method", "tumbling")])?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'), E String, User String) ENGINE=Memory; INSERT INTO security_events VALUES ('2026-11-10 12:00:00','a','alice'); SELECT User,event_count FROM ({query});"
++        ))?,
++        ""
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn correlation_aggregate_matrix_matches_evaluator() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++    use std::collections::BTreeMap;
++    let events = [
++        serde_json::json!({"E":"a","User":"alice","N":"1","K1":"a","K2":"x"}),
++        serde_json::json!({"E":"a","User":"alice","N":"4","K1":"a","K2":"y"}),
++        serde_json::json!({"E":"a","User":"alice","N":"7","K1":"b","K2":"z"}),
++        serde_json::json!({"E":"a","User":"alice","N":"bad","K1":"a","K2":"x"}),
++        serde_json::json!({"E":"a","User":"bob","N":"bad","K1":"a","K2":"x"}),
++    ];
++    for json in [false, true] {
++        let mut sql = if json {
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'), data JSON) ENGINE=Memory;"
++                .to_string()
++        } else {
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'), E String, User String, N String, K1 String, K2 String) ENGINE=Memory;".to_string()
++        };
++        for (index, event) in events.iter().enumerate() {
++            let values = if json {
++                str_literal(&event.to_string())
++            } else {
++                ["E", "User", "N", "K1", "K2"]
++                    .iter()
++                    .map(|key| {
++                        event
++                            .get(*key)
++                            .and_then(serde_json::Value::as_str)
++                            .ok_or(TestError::Missing("event field"))
++                            .map(str_literal)
++                    })
++                    .collect::<TestResult<Vec<_>>>()?
++                    .join(",")
++            };
++            sql.push_str(&format!(
++                "INSERT INTO security_events VALUES ('2026-11-10 12:00:0{index}',{values});"
++            ));
++        }
++        let mut expected = Vec::new();
++        for (index, (kind, field, rank, alias)) in [
++            ("event_count", "", "", "event_count"),
++            ("value_count", ", field: [K1,K2]", "", "value_count"),
++            ("value_sum", ", field: N", "", "value_sum"),
++            ("value_avg", ", field: N", "", "value_avg"),
++            ("value_median", ", field: N", "", "pct_value"),
++            ("value_percentile", ", field: N", "", "pct_value"),
++            (
++                "value_percentile",
++                ", field: N",
++                ", percentile: 25",
++                "pct_value",
++            ),
++            (
++                "value_percentile",
++                ", field: N",
++                ", percentile: 95",
++                "pct_value",
++            ),
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            let yaml = format!(
++                "title: a\nname: a\nlogsource: {{category: test}}\ndetection: {{sel: {{E: a}}, condition: sel}}\n---\ntitle: corr\ncorrelation:\n  type: {kind}\n  rules: [a]\n  group-by: [User]\n  timespan: 1h\n  condition: {{gte: 0{field}{rank}}}\n"
++            );
++            let options = if json {
++                vec![("correlation_method", "tumbling"), ("json_field", "data")]
++            } else {
++                vec![("correlation_method", "tumbling")]
++            };
++            let query = one_query(&yaml, "default", &options)?;
++            let mut last = BTreeMap::new();
++            for (groups, value) in correlation_values(&yaml, &events)? {
++                let (_, group) = groups
++                    .into_iter()
++                    .next()
++                    .ok_or(TestError::Missing("group"))?;
++                last.insert(group, value);
++            }
++            expected.extend(
++                last.into_iter()
++                    .map(|(group, value)| (index.to_string(), group, value)),
++            );
++            sql.push_str(&format!(
++                "SELECT '{index}',User,{alias} FROM ({query}) ORDER BY User;"
++            ));
++        }
++        let output = execute(&sql)?;
++        assert_eq!(
++            output.lines().count(),
++            expected.len(),
++            "JSON={json}: {output}"
++        );
++        for (line, (case, group, expected)) in output.lines().zip(expected) {
++            let parts = line.split('\t').collect::<Vec<_>>();
++            assert_eq!(parts.len(), 3);
++            assert_eq!(parts.first().copied(), Some(case.as_str()));
++            assert_eq!(parts.get(1).copied(), Some(group.as_str()));
++            let actual = parts
++                .get(2)
++                .ok_or(TestError::Missing("aggregate"))?
++                .parse::<f64>()
++                .map_err(TestError::Float)?;
++            assert!(
++                (actual - expected).abs() < 1e-10,
++                "JSON={json},case={case},group={group}: {actual} != {expected}"
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn correlation_percentiles_ignore_nonfinite_values() -> TestResult<()> {
++    for kind in ["value_median", "value_percentile"] {
++        let yaml = format!(
++            "title: a\nname: a\nlogsource: {{category: test}}\ndetection: {{sel: {{E: a}}, condition: sel}}\n---\ntitle: corr\ncorrelation:\n  type: {kind}\n  rules: [a]\n  timespan: 1h\n  condition: {{gte: 0, field: N}}\n"
++        );
++        let events = ["1", "4", "7", "inf", "NaN"].map(|n| serde_json::json!({"E":"a","N":n}));
++        assert_eq!(
++            correlation_values(&yaml, &events)?.last().map(|(_, n)| *n),
++            Some(4.0)
++        );
++        let query = one_query(&yaml, "default", &[("correlation_method", "tumbling")])?;
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),E String,N String) ENGINE=Memory; INSERT INTO security_events SELECT toDateTime64('2026-11-10 12:00:00',6,'UTC'),'a',arrayJoin(['1','4','7','inf','NaN']); SELECT pct_value FROM ({query});"
++            ))?,
++            "4\n"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn ambiguous_correlation_references_are_rejected() -> TestResult<()> {
++    let yaml = "title: a\nname: same\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: b\nname: same\nlogsource: {category: test}\ndetection: {sel: {E: b}, condition: sel}\n---\ntitle: corr\ncorrelation:\n  type: event_count\n  rules: [same]\n  timespan: 1h\n  condition: {gte: 1}\n";
++    let output = convert_collection(
++        &ClickHouseBackend::new(),
++        &parse_sigma_yaml(yaml)?,
++        &[],
++        "default",
++    )?;
++    assert!(
++        !output.errors.is_empty(),
++        "ambiguous name must not silently select the last rule"
++    );
++    assert!(
++        output
++            .queries
++            .iter()
++            .all(|result| result.rule_title != "corr")
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "memory qualification: 256 rules with 32 KiB literals and one correlation"]
++fn correlation_conversion_memory_workload() -> TestResult<()> {
++    conversion_memory_workload(256, 32 * 1024)
++}
++
++#[test]
++#[ignore = "memory qualification: one small rule and one correlation"]
++fn correlation_conversion_small_memory_workload() -> TestResult<()> {
++    conversion_memory_workload(1, 32)
++}
++
++fn conversion_memory_workload(rule_count: usize, literal_bytes: usize) -> TestResult<()> {
++    let literal = "a".repeat(literal_bytes);
++    let mut yaml = String::new();
++    for index in 0..rule_count {
++        yaml.push_str(&format!("title: t{index}\nname: n{index}\nid: 10000000-0000-4000-8000-{index:012}\nlogsource: {{category: test}}\ndetection: {{sel: {{N: '{literal}'}}, condition: sel}}\n---\n"));
++    }
++    yaml.push_str("title: corr\ncorrelation:\n  type: event_count\n  rules: [n0]\n  timespan: 1h\n  condition: {gte: 1}\n");
++    let collection = parse_sigma_yaml(&yaml)?;
++    let output = convert_collection(&ClickHouseBackend::new(), &collection, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    assert_eq!(output.queries.len(), rule_count);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn empty_correlation_sources_do_not_emit() -> TestResult<()> {
++    for kind in ["event_count", "temporal"] {
++        let yaml = format!(
++            "title: a\nname: a\nlogsource: {{category: test}}\ndetection: {{sel: {{E: a}}, condition: sel}}\n---\ntitle: corr\ncorrelation:\n  type: {kind}\n  rules: [a]\n  timespan: 1h\n  condition: {{gte: 0}}\n"
++        );
++        let query = one_query(&yaml, "default", &[])?;
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),E String) ENGINE=Memory; SELECT count() FROM ({query});"
++            ))?,
++            "0\n"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn correlation_value_count_includes_explicit_native_null() -> TestResult<()> {
++    let yaml = "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\ncorrelation:\n  type: value_count\n  rules: [a]\n  timespan: 1h\n  condition: {gte: 0, field: N}\n";
++    let events = [
++        serde_json::json!({"E":"a","N":"x"}),
++        serde_json::json!({"E":"a","N":null}),
++    ];
++    assert_eq!(
++        correlation_values(yaml, &events)?
++            .last()
++            .map(|(_, value)| *value),
++        Some(2.0)
++    );
++    let query = one_query(yaml, "default", &[("correlation_method", "tumbling")])?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),E String,N Nullable(String)) ENGINE=Memory; INSERT INTO security_events VALUES ('2026-11-10 12:00:00','a','x'),('2026-11-10 12:00:01','a',NULL); SELECT value_count FROM ({query});"
++        ))?,
++        "2\n"
++    );
++    Ok(())
++}
++
++#[test]
++fn correlation_rejects_multiple_numeric_value_fields() -> TestResult<()> {
++    use rsigma_convert::{backends::clickhouse::CorrelationError, error::ConvertError};
++    let yaml = "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\ncorrelation:\n  type: value_sum\n  rules: [a]\n  timespan: 1h\n  condition: {gte: 0, field: [N,M]}\n";
++    let output = convert_collection(
++        &ClickHouseBackend::new(),
++        &parse_sigma_yaml(yaml)?,
++        &[],
++        "default",
++    )?;
++    assert!(matches!(
++        output.errors.first(),
++        Some((
++            _,
++            ConvertError::ClickHouseCorrelation(CorrelationError::MultipleValueFields {
++                actual: 2,
++                ..
++            })
++        ))
++    ));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn correlation_value_count_rejects_ambiguous_json_null() -> TestResult<()> {
++    let yaml = "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: corr\ncorrelation:\n  type: value_count\n  rules: [a]\n  timespan: 1h\n  condition: {gte: 0, field: N}\n";
++    let query = one_query(
++        yaml,
++        "default",
++        &[("json_field", "data"), ("correlation_method", "tumbling")],
++    )?;
++    let result = execute(&format!(
++        "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),data JSON) ENGINE=Memory; INSERT INTO security_events VALUES ('2026-11-10 12:00:00','{{\"E\":\"a\",\"N\":null}}'); SELECT value_count FROM ({query});"
++    ));
++    assert!(
++        matches!(result,Err(TestError::Engine { ref stderr,.. }) if stderr.contains("value_count requires non-null scalar JSON fields")),
++        "{result:?}"
++    );
++    Ok(())
++}
++
++#[test]
++fn correlation_rejects_group_labels_that_capture_generated_columns() -> TestResult<()> {
++    for field in ["rule_name", "event_count", "__rsigma_timestamp", "__step_1"] {
++        let yaml = COUNT.replace("group-by: [User]", &format!("group-by: [{field}]"));
++        let output = convert_collection(
++            &ClickHouseBackend::new(),
++            &parse_sigma_yaml(&yaml)?,
++            &[],
++            "default",
++        )?;
++        assert!(matches!(output.errors.first(), Some((_, rsigma_convert::error::ConvertError::ClickHouseCorrelation(rsigma_convert::backends::clickhouse::CorrelationError::ConflictingGroupLabel { .. })))), "reserved group label {field} must be rejected");
++    }
++    Ok(())
++}
++
++#[test]
++fn correlation_duration_scaling_is_checked() -> TestResult<()> {
++    for seconds in [9_223_372_036_855_u64, u64::MAX] {
++        let yaml = COUNT.replace("timespan: 1s", &format!("timespan: {seconds}s"));
++        let output = convert_collection(
++            &ClickHouseBackend::new(),
++            &parse_sigma_yaml(&yaml)?,
++            &[],
++            "sliding_window",
++        )?;
++        assert!(
++            !output.errors.is_empty(),
++            "duration {seconds} must not overflow microseconds"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn sliding_window_respects_microsecond_boundaries() -> TestResult<()> {
++    let query = one_query(COUNT, "sliding_window", &[])?;
++    let sql = format!(
++        "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('2026-11-10 12:00:00.100000','inside','a'),('2026-11-10 12:00:01.100000','inside','a'),('2026-11-10 12:00:00.100000','outside','a'),('2026-11-10 12:00:01.100001','outside','a'),('1969-12-31 23:59:59.900000','epoch','a'),('1970-01-01 00:00:00.900000','epoch','a'); SELECT User,correlation_timestamp FROM ({query}) ORDER BY User,correlation_timestamp;"
++    );
++    assert_eq!(
++        execute(&sql)?,
++        "epoch\t1970-01-01 00:00:00.900000\ninside\t2026-11-10 12:00:01.100000\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn correlation_rejects_timestamp_precision_loss() -> TestResult<()> {
++    let query = one_query(COUNT, "sliding_window", &[])?;
++    let result = execute(&format!(
++        "CREATE TABLE security_events(timestamp DateTime64(9,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('2026-11-10 12:00:00.100000001','alice','a'),('2026-11-10 12:00:00.100000002','alice','a'); SELECT User FROM ({query});"
++    ));
++    assert!(
++        matches!(result,Err(TestError::Engine { ref stderr,.. }) if stderr.contains("timestamp requires DateTime or DateTime64 precision at most 6")),
++        "{result:?}"
++    );
++    Ok(())
++}
++
++#[test]
++fn correlation_timestamp_profile_validates_metadata() -> TestResult<()> {
++    use rsigma_convert::{backends::clickhouse::CorrelationError, error::ConvertError};
++    let backend = ClickHouseBackend::new();
++    for ty in [
++        "DateTime",
++        "DateTime('UTC')",
++        "DateTime64(0)",
++        "DateTime64(3, 'Europe/Paris')",
++        "DateTime64(6, 'UTC')",
++    ] {
++        backend.validate_correlation_timestamp([("timestamp", ty)])?;
++    }
++    for ty in [
++        "DateTime64(9, 'UTC')",
++        "Nullable(DateTime64(6, 'UTC'))",
++        "String",
++        "DateTime64(6",
++    ] {
++        assert!(matches!(
++            backend.validate_correlation_timestamp([("timestamp", ty)]),
++            Err(ConvertError::ClickHouseCorrelation(
++                CorrelationError::TimestampType { .. }
++            ))
++        ));
++    }
++    assert!(matches!(
++        backend.validate_correlation_timestamp([("other", "DateTime")]),
++        Err(ConvertError::ClickHouseCorrelation(
++            CorrelationError::MissingTimestamp { .. }
++        ))
++    ));
++    Ok(())
++}
++
++#[test]
++fn clickhouse_invalid_execution_options_are_rejected() -> TestResult<()> {
++    use rsigma_convert::{backends::clickhouse::ConfigurationError, error::ConvertError};
++    for (key, value) in [
++        ("as_of_unix_micros", "bad"),
++        ("gap", "bad"),
++        ("gap", "0s"),
++        ("settings", "max_threads"),
++        ("allow_approximate_session", "bad"),
++    ] {
++        let backend = ClickHouseBackend::from_options(&HashMap::from([(key.into(), value.into())]));
++        let Err(ConvertError::ClickHouseConfiguration(error)) = backend.validate_options() else {
++            return Err(TestError::Missing("typed configuration error"));
++        };
++        assert!(matches!(
++            (key, value, error.as_ref()),
++            (
++                "as_of_unix_micros",
++                _,
++                ConfigurationError::EvaluationTime(_)
++            ) | ("gap", "bad", ConfigurationError::Gap(_))
++                | ("gap", "0s", ConfigurationError::ZeroGap)
++                | ("settings", _, ConfigurationError::Setting)
++                | (
++                    "allow_approximate_session",
++                    _,
++                    ConfigurationError::ApproximateSession(_)
++                )
++        ));
++        let output = convert_collection(
++            &backend,
++            &parse_sigma_yaml(
++                "title: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}",
++            )?,
++            &[],
++            "default",
++        )?;
++        assert!(
++            !output.errors.is_empty(),
++            "invalid {key} must fail conversion"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn fixed_evaluation_time_bounds_both_window_ends() -> TestResult<()> {
++    let query = one_query(
++        COUNT,
++        "default",
++        &[("as_of_unix_micros", "1794312001100000")],
++    )?;
++    let sql = format!(
++        "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('2026-11-10 12:00:00.099999','alice','a'),('2026-11-10 12:00:00.100000','alice','a'),('2026-11-10 12:00:01.100000','alice','a'),('2026-11-10 12:00:01.100001','alice','a'); SELECT User,event_count FROM ({query}); SELECT User,event_count FROM ({query});"
++    );
++    assert_eq!(execute(&sql)?, "alice\t2\nalice\t2\n");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn future_events_are_excluded_in_every_window_mode() -> TestResult<()> {
++    for (method, format) in [
++        ("sliding", "default"),
++        ("sliding", "sliding_window"),
++        ("tumbling", "default"),
++        ("session", "default"),
++    ] {
++        let query = one_query(
++            COUNT,
++            format,
++            &[
++                ("as_of_unix_micros", "1794312001100000"),
++                ("correlation_method", method),
++                ("gap", "1s"),
++                ("allow_approximate_session", "true"),
++            ],
++        )?;
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('2026-11-10 12:00:01.000000','alice','a'),('2026-11-10 12:00:01.100001','alice','a'); SELECT count() FROM ({query});"
++            ))?,
++            "0\n",
++            "{method}/{format}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn long_session_cap_is_exact() -> TestResult<()> {
++    let yaml = COUNT.replace("timespan: 1s", "timespan: 5s\n  window: session\n  gap: 3s");
++    let mut evaluator = rsigma_eval::CorrelationEngine::new(Default::default());
++    evaluator.add_collection(&parse_sigma_yaml(&yaml)?)?;
++    let event = serde_json::json!({"E":"a","User":"alice"});
++    let mut hits = 0;
++    for timestamp in [0, 3, 6, 9] {
++        hits += evaluator
++            .process_event_at(
++                &rsigma_eval::JsonEvent::borrow(&event),
++                1_000_000 + timestamp,
++            )
++            .iter()
++            .filter(|result| result.as_correlation().is_some())
++            .count();
++    }
++    assert_eq!(hits, 2);
++    let output = convert_collection(
++        &ClickHouseBackend::new(),
++        &parse_sigma_yaml(&yaml)?,
++        &[],
++        "default",
++    )?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    let query = output
++        .queries
++        .first()
++        .and_then(|r| r.queries.first())
++        .ok_or(TestError::Missing("session query"))?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events SELECT toDateTime64('2026-11-10 12:00:00',6,'UTC') + toIntervalSecond(arrayJoin([0,3,6,9])),'alice','a'; SELECT count() FROM ({query});"
++        ))?,
++        "2\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn tumbling_buckets_preserve_signed_epoch_identity() -> TestResult<()> {
++    let yaml = COUNT.replace("gte: 2", "gte: 1");
++    let query = one_query(
++        &yaml,
++        "default",
++        &[
++            ("correlation_method", "tumbling"),
++            ("as_of_unix_micros", "1000000"),
++        ],
++    )?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('1969-12-31 23:59:59.900000','alice','a'),('1970-01-01 00:00:00.100000','alice','a'); SELECT correlation_bucket,event_count FROM ({query}) ORDER BY correlation_bucket;"
++        ))?,
++        "-1000000\t1\n0\t1\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn tumbling_day_boundaries_use_utc_for_zoned_sources() -> TestResult<()> {
++    let yaml = COUNT
++        .replace("gte: 2", "gte: 1")
++        .replace("timespan: 1s", "timespan: 1d");
++    let query = one_query(
++        &yaml,
++        "default",
++        &[
++            ("correlation_method", "tumbling"),
++            ("as_of_unix_micros", "1000000"),
++        ],
++    )?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'Europe/Paris'),User String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('1970-01-01 00:59:59.999999','alice','a'),('1970-01-01 01:00:00','alice','a'); SELECT correlation_bucket,event_count FROM ({query}) ORDER BY correlation_bucket;"
++        ))?,
++        "-86400000000\t1\n0\t1\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn extreme_evaluation_times_do_not_wrap_window_arithmetic() -> TestResult<()> {
++    for as_of in [i64::MIN, i64::MAX] {
++        let as_of = as_of.to_string();
++        let query = one_query(
++            &COUNT.replace("gte: 2", "gte: 1"),
++            "default",
++            &[("as_of_unix_micros", &as_of)],
++        )?;
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('1970-01-01 00:00:00','alice','a'); SELECT count() FROM ({query});"
++            ))?,
++            "0\n"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn tied_event_times_use_stable_event_identity() -> TestResult<()> {
++    let yaml = COUNT.replace("gte: 2", "eq: 1");
++    let query = one_query(&yaml, "sliding_window", &[("event_id_field", "id")])?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('b','2026-11-10 12:00:00','alice','a'),('a','2026-11-10 12:00:00','alice','a'); SELECT correlation_event_id,correlation_event_count FROM ({query});"
++        ))?,
++        "a\t1\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn tied_event_times_without_identity_are_rejected() -> TestResult<()> {
++    let query = one_query(COUNT, "sliding_window", &[])?;
++    let result = execute(&format!(
++        "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('2026-11-10 12:00:00','alice','a'),('2026-11-10 12:00:00','alice','a'); SELECT User FROM ({query});"
++    ));
++    assert!(
++        matches!(result,Err(TestError::Engine { ref stderr,.. }) if stderr.contains("event_id_field is required for tied timestamps")),
++        "{result:?}"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn row_windows_replay_out_of_order_and_late_events() -> TestResult<()> {
++    let base = 1_794_312_000_000_000_i64;
++    let as_of = (base + 2_000_000).to_string();
++    for grouped in [true, false] {
++        let yaml = if grouped {
++            COUNT.replace("gte: 2", "gte: 1")
++        } else {
++            COUNT
++                .replace("gte: 2", "gte: 1")
++                .replace("  group-by: [User]\n", "")
++        };
++        let query = one_query(
++            &yaml,
++            "sliding_window",
++            &[("event_id_field", "id"), ("as_of_unix_micros", &as_of)],
++        )?;
++        let mut events = vec![
++            ("a", 0, "alice"),
++            ("b", 0, "alice"),
++            ("c", 1_000_000, "alice"),
++            ("d", 1_000_001, "alice"),
++            ("e", 2_000_000, "bob"),
++            ("f", 1_000_001, "alice"),
++            ("future", 2_000_001, "alice"),
++        ];
++        let mut sql="CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory;".to_string();
++        for (id, time, user) in events.iter().rev() {
++            sql.push_str(&format!("INSERT INTO security_events VALUES ('{id}',fromUnixTimestamp64Micro({},'UTC'),'{user}','a');",base+time));
++        }
++        let mut expected = String::new();
++        for phase in ["before", "after"] {
++            if phase == "after" {
++                events.push(("late", 500_000, "alice"));
++                sql.push_str(&format!("INSERT INTO security_events VALUES ('late',fromUnixTimestamp64Micro({},'UTC'),'alice','a');",base+500_000));
++            }
++            let mut ordered = events
++                .iter()
++                .copied()
++                .filter(|(_, time, _)| *time <= 2_000_000)
++                .collect::<Vec<_>>();
++            ordered.sort_by_key(|(id, time, _)| (*time, *id));
++            for (index, (id, time, user)) in ordered.iter().enumerate() {
++                let count = ordered
++                    .iter()
++                    .take(index + 1)
++                    .filter(|(_, previous, group)| {
++                        *previous >= time - 1_000_000 && (!grouped || group == user)
++                    })
++                    .count();
++                expected.push_str(&format!("{phase}\t{id}\t{count}\n"));
++            }
++            sql.push_str(&format!("SELECT '{phase}',correlation_event_id,correlation_event_count FROM ({query}) ORDER BY correlation_timestamp,correlation_event_id;"));
++        }
++        assert_eq!(execute(&sql)?, expected, "grouped={grouped}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn row_windows_reject_duplicate_and_missing_event_identity() -> TestResult<()> {
++    let query = one_query(COUNT, "sliding_window", &[("event_id_field", "id")])?;
++    for ids in ["'same','same'", "NULL,'b'"] {
++        let result = execute(&format!(
++            "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events SELECT arrayJoin([{ids}]),toDateTime64('2026-11-10 12:00:00',6,'UTC'),'alice','a'; SELECT User FROM ({query});"
++        ));
++        assert!(
++            matches!(result,Err(TestError::Engine { ref stderr,.. }) if stderr.contains("duplicate or missing correlation event identity")),
++            "{result:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn temporal_ordering_survives_overlapping_replays() -> TestResult<()> {
++    let mut yaml = String::new();
++    for rule in ["a", "b", "c"] {
++        yaml.push_str(&format!("title: {rule}\nname: {rule}\nlogsource: {{category: test}}\ndetection: {{sel: {{E: {rule}}}, condition: sel}}\n---\n"));
++    }
++    yaml.push_str("title: ordered\ncorrelation:\n  type: temporal_ordered\n  rules: [a,b,c]\n  group-by: [User]\n  timespan: 5s\n");
++    let events = [
++        ("a", 0),
++        ("b", 3),
++        ("c", 5),
++        ("a", 6),
++        ("b", 6),
++        ("c", 6),
++        ("c", 7),
++        ("b", 8),
++        ("a", 9),
++        ("c", 12),
++    ];
++    let mut sql = "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory;".to_string();
++    for (rule, time) in events.iter().rev() {
++        sql.push_str(&format!("INSERT INTO security_events VALUES (fromUnixTimestamp64Micro({},'UTC'),'alice','{rule}');", time * 1_000_000));
++    }
++    let mut expected = String::new();
++    for method in ["sliding", "tumbling"] {
++        for anchor in 0..=13 {
++            let as_of = (anchor * 1_000_000).to_string();
++            let query = one_query(
++                &yaml,
++                "default",
++                &[
++                    ("correlation_method", method),
++                    ("as_of_unix_micros", &as_of),
++                ],
++            )?;
++            let windows = if method == "sliding" {
++                vec![(anchor - 5, anchor)]
++            } else {
++                (0..=anchor / 5)
++                    .map(|bucket| (bucket * 5, (bucket * 5 + 4).min(anchor)))
++                    .collect()
++            };
++            let count = windows
++                .into_iter()
++                .filter(|(start, end)| {
++                    // Independent exhaustive chain oracle, including tied times.
++                    events.iter().any(|&(a, ta)| {
++                        a == "a"
++                            && ta >= *start
++                            && ta <= *end
++                            && events.iter().any(|&(b, tb)| {
++                                b == "b"
++                                    && tb >= ta
++                                    && tb <= *end
++                                    && events
++                                        .iter()
++                                        .any(|&(c, tc)| c == "c" && tc >= tb && tc <= *end)
++                            })
++                    })
++                })
++                .count();
++            expected.push_str(&format!("{method}\t{anchor}\t{count}\n"));
++            sql.push_str(&format!(
++                "SELECT '{method}',{anchor},count() FROM ({query});"
++            ));
++        }
++    }
++    assert_eq!(execute(&sql)?, expected);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_alternatives_keep_bounded_sql_size() -> TestResult<()> {
++    let numbers = (0..128)
++        .map(|i| i.to_string())
++        .collect::<Vec<_>>()
++        .join(",");
++    let yaml = format!(
++        "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{N: [{numbers}]}}, condition: sel}}"
++    );
++    let query = one_query(&yaml, "default", &[])?;
++    eprintln!("128-number query: {} bytes", query.len());
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(N String) ENGINE=Memory; INSERT INTO security_events VALUES ('1e-999'),('127'),('128'),('NaN'),('invalid'); SELECT count() FROM ({query});"
++        ))?,
++        "2\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_all_list_preserves_separate_array_members() -> TestResult<()> {
++    let numbers = (0..128)
++        .map(|i| i.to_string())
++        .collect::<Vec<_>>()
++        .join(",");
++    let yaml = format!(
++        "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{N|all: [{numbers}]}}, condition: sel}}"
++    );
++    let query = one_query(&yaml, "default", &[("array_fields", "N")])?;
++    eprintln!("128-number all query: {} bytes", query.len());
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(N Array(String)) ENGINE=Memory; INSERT INTO security_events SELECT arrayMap(x -> toString(x),range(128)); INSERT INTO security_events SELECT arrayMap(x -> toString(x),range(127)); SELECT count() FROM ({query});"
++        ))?,
++        "1\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_mixed_and_negated_lists_keep_bounded_sql_size() -> TestResult<()> {
++    let numbers = (0..128)
++        .map(|i| i.to_string())
++        .collect::<Vec<_>>()
++        .join(",");
++    let full = (0..128)
++        .map(|i| serde_json::json!(i.to_string()))
++        .chain([serde_json::json!("other")])
++        .collect::<Vec<_>>();
++    let events = [
++        serde_json::json!({"N":full}),
++        serde_json::json!({"N":["other"]}),
++        serde_json::json!({"N":["128"]}),
++        serde_json::json!({"N":[]}),
++    ];
++    for (modifier, expected) in [
++        ("", vec![0, 1]),
++        ("|all", vec![0]),
++        ("|neq", vec![2, 3]),
++        ("|all|neq", vec![1, 2, 3]),
++    ] {
++        let yaml = format!(
++            "title: t\nlogsource: {{category: test}}\ndetection: {{sel: {{N{modifier}: [{numbers}, 'other']}}, condition: sel}}"
++        );
++        assert_eq!(evaluator_matches(&yaml, &events)?, expected);
++        let query = one_query(&yaml, "default", &[("array_fields", "N")])?;
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE security_events(id UInt8,N Array(String)) ENGINE=Memory; INSERT INTO security_events SELECT 0,arrayPushBack(arrayMap(x -> toString(x),range(128)),'other'); INSERT INTO security_events VALUES (1,['other']),(2,['128']),(3,[]); SELECT id FROM ({query}) ORDER BY id;"
++            ))?,
++            expected
++                .iter()
++                .map(|id| format!("{id}\n"))
++                .collect::<String>(),
++            "{modifier}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_lists_share_coercion_in_scalar_scopes_and_positions() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++    let numbers = (0..128)
++        .map(|i| i.to_string())
++        .collect::<Vec<_>>()
++        .join(",");
++    let events = [
++        serde_json::json!({"N":["1"]}),
++        serde_json::json!({"N":["other"]}),
++        serde_json::json!({"N":["128"]}),
++        serde_json::json!({"N":[]}),
++    ];
++    for field in ["N[any]", "N[0]"] {
++        let yaml = format!(
++            "title: t\nsigma-version: 3\nlogsource: {{category: test}}\ndetection: {{sel: {{'{field}': [{numbers}, 'other']}}, condition: sel}}"
++        );
++        assert_eq!(evaluator_matches(&yaml, &events)?, vec![0, 1]);
++        let query = one_query(&yaml, "default", &[("json_string_field", "data")])?;
++        let values = events
++            .iter()
++            .map(|event| format!("({})", str_literal(&event.to_string())))
++            .collect::<Vec<_>>()
++            .join(",");
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES {values}; SELECT count() FROM ({query});"
++            ))?,
++            "2\n",
++            "{field}"
++        );
++    }
++    Ok(())
++}
++
++#[path = "clickhouse_regressions/distinct_native.rs"]
++mod distinct_native;
++
++#[path = "clickhouse_regressions/distinct_estimate.rs"]
++mod distinct_estimate;
++
++#[path = "clickhouse_regressions/decoded_strings.rs"]
++mod decoded_strings;
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2af5c73dc471d01ca507550e10952648f01950cb
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/field_state.rs
+@@ -0,0 +1,291 @@
++use super::*;
++use rsigma_convert::backends::clickhouse::FieldState;
++fn backend(array: bool) -> ClickHouseBackend {
++    let mut b = ClickHouseBackend::new();
++    b.canonical_field_refs = true;
++    b.state_fields.insert(
++        "v".into(),
++        FieldState {
++            column: "v_state".into(),
++            optional: true,
++            nullable: true,
++            array,
++        },
++    );
++    if array {
++        b.array_fields.insert("v".into());
++    }
++    b
++}
++#[test]
++fn state_schema_and_settings_are_explicit() -> TestResult<()> {
++    let mut b = backend(false);
++    assert!(
++        b.validate_schema([("v", "Nullable(String)"), ("v_state", "UInt8")])
++            .is_ok()
++    );
++    assert!(b.validate_schema([("v", "Nullable(String)")]).is_err());
++    assert!(
++        b.validate_schema([("v", "Nullable(String)"), ("v_state", "UInt64")])
++            .is_err()
++    );
++    assert!(
++        b.take_query_settings()?
++            .contains(&("short_circuit_function_evaluation".into(), "disable".into()))
++    );
++    b.settings
++        .push(("short_circuit_function_evaluation".into(), "enable".into()));
++    assert!(b.validate_options().is_err());
++    Ok(())
++}
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn invalid_state_rows_fail_for_predicates_and_presence() -> TestResult<()> {
++    for (array, ty, bad_values) in [
++        (
++            false,
++            "Nullable(String)",
++            vec!["(NULL,2)", "('x',0)", "('x',1)", "('x',3)"],
++        ),
++        (true, "Array(Int64)", vec!["([3],0)", "([3],1)", "([],3)"]),
++    ] {
++        let mut selections = vec![
++            "'v|exists': true",
++            "v: null",
++            if array { "v: 3" } else { "v: x" },
++        ];
++        if !array {
++            selections.push("'v|fieldref': v");
++            selections.push("'v|fieldref|cased': v");
++        }
++        for selection in selections {
++            let yaml = format!(
++                "title: test\nlogsource: {{category: test}}\ndetection: {{sel: {{{selection}}}, condition: sel}}\n"
++            );
++            let output =
++                convert_collection(&backend(array), &parse_sigma_yaml(&yaml)?, &[], "default")?;
++            assert!(output.errors.is_empty());
++            let query = output
++                .queries
++                .first()
++                .and_then(|r| r.queries.first())
++                .ok_or(TestError::Missing("state query"))?;
++            for value in &bad_values {
++                let error=execute(&format!("CREATE TABLE security_events(v {ty},v_state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES {value}; SELECT * FROM ({query});")).err().ok_or(TestError::Missing("state refusal"))?;
++                assert!(
++                    error
++                        .to_string()
++                        .contains("RSigma: invalid field state/value"),
++                    "{error}"
++                );
++            }
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn contradictory_presence_metadata_has_typed_errors() -> TestResult<()> {
++    use rsigma_convert::{backends::clickhouse::ConfigurationError, error::ConvertError};
++    let mut overlap = ClickHouseBackend::new();
++    overlap.required_fields.insert("v".into());
++    overlap.optional_fields.insert("v".into());
++    let mut json = ClickHouseBackend::from_options(&HashMap::from([(
++        "json_string_field".into(),
++        "data".into(),
++    )]));
++    json.required_fields.insert("v".into());
++    let mut state = backend(false);
++    state.required_fields.insert("v".into());
++    let mut optional_state = backend(false);
++    if let Some(field) = optional_state.state_fields.get_mut("v") {
++        field.optional = false;
++    }
++    optional_state.optional_fields.insert("v".into());
++    for b in [overlap, json, state, optional_state] {
++        let Err(ConvertError::ClickHouseConfiguration(error)) = b.validate_options() else {
++            return Err(TestError::Missing("typed presence configuration error"));
++        };
++        assert!(matches!(error.as_ref(), ConfigurationError::FieldPresence));
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn required_presence_still_resolves_the_physical_column() -> TestResult<()> {
++    let mut b = ClickHouseBackend::new();
++    b.required_fields.insert("v".into());
++    for exists in [true, false] {
++        let yaml = format!(
++            "title: presence\nlogsource: {{category: test}}\ndetection: {{sel: {{'v|exists': {exists}}}, condition: sel}}\n"
++        );
++        let output = convert_collection(&b, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++        assert!(output.errors.is_empty());
++        let query = output
++            .queries
++            .first()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("presence query"))?;
++        let error = execute(&format!("CREATE TABLE security_events(other String) ENGINE=Memory; INSERT INTO security_events VALUES ('x'); SELECT * FROM ({query});"))
++            .err().ok_or(TestError::Missing("missing column error"))?;
++        assert!(error.to_string().contains("UNKNOWN_IDENTIFIER"), "{error}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_array_fieldrefs_validate_both_state_columns_even_when_comparison_is_false()
++-> TestResult<()> {
++    let mut b = backend(true);
++    b.array_fields.insert("w".into());
++    b.state_fields.insert(
++        "w".into(),
++        FieldState {
++            column: "w_state".into(),
++            optional: true,
++            nullable: true,
++            array: true,
++        },
++    );
++    for modifier in ["", "|contains"] {
++        let yaml = format!(
++            "title: arrays\nlogsource: {{category: test}}\ndetection: {{sel: {{'v|fieldref{modifier}': w}}, condition: sel}}\n"
++        );
++        let output = convert_collection(&b, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++        assert!(output.errors.is_empty());
++        let query = output
++            .queries
++            .first()
++            .and_then(|r| r.queries.first())
++            .ok_or(TestError::Missing("native array reference query"))?;
++        for row in [
++            "(['x'],0,[],2)",
++            "([],3,[],2)",
++            "([],2,['x'],1)",
++            "([],0,[],3)",
++        ] {
++            let sql = format!(
++                "CREATE TABLE security_events(v Array(Nullable(String)),v_state UInt8,w Array(Nullable(String)),w_state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES {row}; SELECT count() FROM ({query});"
++            );
++            let error = execute(&sql)
++                .err()
++                .ok_or(TestError::Missing("array state refusal"))?;
++            assert!(
++                error
++                    .to_string()
++                    .contains("RSigma: invalid field state/value"),
++                "{error}"
++            );
++        }
++        let sql = format!(
++            "CREATE TABLE security_events(v Array(Nullable(String)),v_state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES ([],2); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("array field resolution"))?;
++        assert!(error.to_string().contains("UNKNOWN_IDENTIFIER"), "{error}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn array_group_keys_validate_states_and_columns_before_exclusion() -> TestResult<()> {
++    let mut b = backend(true);
++    b.as_of_unix_micros = Some(10_000_000);
++    let yaml = "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: grouped\ncorrelation:\n  type: event_count\n  rules: [hit]\n  group-by: [v]\n  timespan: 10s\n  condition: {gte: 1}\n";
++    let output = convert_collection(&b, &parse_sigma_yaml(yaml)?, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    let query = output
++        .queries
++        .last()
++        .and_then(|q| q.queries.first())
++        .ok_or(TestError::Missing("array grouping query"))?;
++    for row in ["([],3)", "(['x'],0)", "(['x'],1)"] {
++        let sql = format!(
++            "CREATE TABLE security_events(E String DEFAULT 'match',timestamp DateTime64(6,'UTC') DEFAULT 1,v Array(Nullable(String)),v_state UInt8) ENGINE=Memory; INSERT INTO security_events(v,v_state) VALUES {row}; SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("array grouping state refusal"))?;
++        assert!(
++            error
++                .to_string()
++                .contains("RSigma: invalid field state/value"),
++            "{error}"
++        );
++    }
++    for state in [true, false] {
++        let mut b = b.clone();
++        if !state {
++            b.state_fields.clear();
++        }
++        let output = convert_collection(&b, &parse_sigma_yaml(yaml)?, &[], "default")?;
++        assert!(output.errors.is_empty(), "{:?}", output.errors);
++        let query = output
++            .queries
++            .last()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("array grouping query"))?;
++        let sql = format!(
++            "CREATE TABLE security_events(E String,timestamp DateTime64(6,'UTC'),v_state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES ('match',1,2); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("array grouping column refusal"))?;
++        assert!(error.to_string().contains("UNKNOWN_IDENTIFIER"), "{error}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn array_distinct_keys_validate_states_and_columns_before_exclusion() -> TestResult<()> {
++    let mut b = backend(true);
++    b.as_of_unix_micros = Some(10_000_000);
++    let yaml = "title: hit\nname: hit\nlogsource: {category: test}\ndetection: {sel: {E: match}, condition: sel}\n---\ntitle: counted\ncorrelation:\n  type: value_count\n  rules: [hit]\n  timespan: 10s\n  condition: {field: v, gte: 1}\n";
++    let output = convert_collection(&b, &parse_sigma_yaml(yaml)?, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    let query = output
++        .queries
++        .last()
++        .and_then(|q| q.queries.first())
++        .ok_or(TestError::Missing("array count query"))?;
++    for row in ["([],3)", "(['x'],0)", "(['x'],1)"] {
++        let sql = format!(
++            "CREATE TABLE security_events(E String DEFAULT 'match',timestamp DateTime64(6,'UTC') DEFAULT 1,v Array(Nullable(String)),v_state UInt8) ENGINE=Memory; INSERT INTO security_events(v,v_state) VALUES {row}; SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("array count state refusal"))?;
++        assert!(
++            error
++                .to_string()
++                .contains("RSigma: invalid field state/value"),
++            "{error}"
++        );
++    }
++    for state in [true, false] {
++        let mut b = b.clone();
++        if !state {
++            b.state_fields.clear();
++        }
++        let output = convert_collection(&b, &parse_sigma_yaml(yaml)?, &[], "default")?;
++        assert!(output.errors.is_empty(), "{:?}", output.errors);
++        let query = output
++            .queries
++            .last()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("array count query"))?;
++        let sql = format!(
++            "CREATE TABLE security_events(E String,timestamp DateTime64(6,'UTC'),v_state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES ('match',1,2); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("array count column refusal"))?;
++        assert!(error.to_string().contains("UNKNOWN_IDENTIFIER"), "{error}");
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/hot_execution.rs b/crates/rsigma-convert/tests/clickhouse_regressions/hot_execution.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2132b7299b0e031270037e1049c534592e074f3c
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/hot_execution.rs
+@@ -0,0 +1,372 @@
++use super::*;
++
++const COUNT: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: count\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1s, condition: {gte: 1}}";
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn sliding_counts_preserve_results_after_expression_compilation() -> TestResult<()> {
++    for settings in [
++        "compile_expressions=0",
++        "compile_expressions=1,min_count_to_compile_expression=0",
++        "compile_expressions=1,min_count_to_compile_expression=3",
++    ] {
++        let query = one_query(
++            COUNT,
++            "sliding_window",
++            &[
++                ("table", "events"),
++                ("event_id_field", "id"),
++                ("as_of_unix_micros", "1000000000"),
++                ("settings", settings),
++            ],
++        )?;
++        let mut sql = "CREATE TABLE events (id String, `timestamp` DateTime64(6,'UTC'), E String, User String) ENGINE=Memory; INSERT INTO events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000-2000000),'a','alice' FROM numbers(64);".to_owned();
++        for _ in 0..6 {
++            sql.push_str(&format!("SELECT count(), countIf(correlation_event_count != if(correlation_event_id='0',1,2)) FROM ({query}) SETTINGS {settings};"));
++        }
++        assert_eq!(execute(&sql)?, "64\t0\n".repeat(6), "{settings}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn physical_clock_exposes_selective_primary_key_bounds() -> TestResult<()> {
++    let query = one_query(
++        COUNT,
++        "default",
++        &[("table", "events"), ("as_of_unix_micros", "100050000")],
++    )?;
++    let plan = execute(&format!(
++        "CREATE TABLE events (`timestamp` DateTime64(6,'UTC'), E String, User String) ENGINE=MergeTree ORDER BY `timestamp`; INSERT INTO events SELECT fromUnixTimestamp64Micro(toInt64(100000000+number*1000)),'a','alice' FROM numbers(1000000); EXPLAIN indexes=1 {query}; SELECT sum(event_count) FROM ({query});"
++    ))?;
++    assert!(plan.contains("Granules: 1/123"), "{plan}");
++    assert!(plan.ends_with("51\n"), "{plan}");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn physical_clock_fast_path_preserves_precision_zone_and_refusals() -> TestResult<()> {
++    let query = one_query(
++        COUNT,
++        "sliding_window",
++        &[
++            ("table", "events"),
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "1000000000"),
++        ],
++    )?;
++    for (ty, value, expected) in [
++        (
++            "DateTime64(6,'UTC')",
++            "fromUnixTimestamp64Micro(toInt64(-1))",
++            "-1\n",
++        ),
++        (
++            "DateTime64(3,'UTC')",
++            "toDateTime64('1970-01-01 00:00:00.123',3,'UTC')",
++            "123000\n",
++        ),
++        (
++            "DateTime('Europe/Paris')",
++            "toDateTime(100,'Europe/Paris')",
++            "100000000\n",
++        ),
++        (
++            "DateTime64(6,'Europe/Paris')",
++            "fromUnixTimestamp64Micro(toInt64(-1))",
++            "-1\n",
++        ),
++    ] {
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE events (id String, `timestamp` {ty}, E String, User String) ENGINE=Memory; INSERT INTO events SELECT 'id',{value},'a','alice'; SELECT toUnixTimestamp64Micro(correlation_timestamp) FROM ({query});"
++            ))?,
++            expected,
++            "{ty}"
++        );
++    }
++    for (ty, value) in [
++        ("DateTime64(9,'UTC')", "toDateTime64(100,9,'UTC')"),
++        ("String", "'1970-01-01 00:00:00'"),
++    ] {
++        let error = execute(&format!(
++            "CREATE TABLE events (id String, `timestamp` {ty}, E String, User String) ENGINE=Memory; INSERT INTO events SELECT 'id',{value},'a','alice'; SELECT * FROM ({query});"
++        ));
++        assert!(
++            matches!(error,Err(TestError::Engine {ref stderr,..}) if stderr.contains("RSigma: timestamp requires")),
++            "{error:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn direct_count_uses_prefix_with_replay_for_stateful_payload_profiles() -> TestResult<()> {
++    let fast = one_query(
++        COUNT,
++        "correlation_events",
++        &[
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "1000000000"),
++        ],
++    )?;
++    assert!(fast.contains("ASOF LEFT JOIN"), "{fast}");
++    assert!(!fast.contains("arrayFold"));
++    for attribute in [
++        "rsigma.action: reset",
++        "rsigma.suppress: 1s",
++        "rsigma.max_group_entries: '3'",
++        "rsigma.correlation_event_mode: refs",
++        "rsigma.correlation_event_mode: full",
++    ] {
++        let rules = COUNT.replace("title: count", &format!("title: count\n{attribute}"));
++        let query = one_query(
++            &rules,
++            "correlation_events",
++            &[
++                ("event_id_field", "id"),
++                ("as_of_unix_micros", "1000000000"),
++                ("correlation_event_field", "original"),
++            ],
++        )?;
++        assert!(query.contains("arrayFold"), "{attribute}");
++    }
++    let evidence = one_query(
++        COUNT,
++        "correlation_events",
++        &[
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "1000000000"),
++            ("correlation_evidence_limit", "10"),
++        ],
++    )?;
++    assert!(evidence.contains("arrayFold"));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn direct_count_matches_complete_replay_dispatch_with_ties_and_repeated_matches() -> TestResult<()>
++{
++    let rules = "title: z\nname: z\nlogsource: {category: test}\ndetection: {s: {E: [a,b]}, condition: s}\n---\ntitle: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: count\ncorrelation: {type: event_count, rules: [z,a], group-by: [User], timespan: 1s, condition: {gte: 1}}";
++    for grouping in [true, false] {
++        let rules = if grouping {
++            rules.to_owned()
++        } else {
++            rules.replace("group-by: [User], ", "")
++        };
++        let baseline = rules.replace(
++            "title: count",
++            "title: count\nrsigma.max_group_entries: '10000'",
++        );
++        let mut results = Vec::new();
++        for yaml in [&rules, &baseline] {
++            let query = one_query(
++                yaml,
++                "correlation_events",
++                &[
++                    ("table", "events"),
++                    ("event_id_field", "id"),
++                    ("as_of_unix_micros", "1000000000"),
++                    (
++                        "settings",
++                        "compile_expressions=1,min_count_to_compile_expression=0",
++                    ),
++                ],
++            )?;
++            let sql = format!(
++                "CREATE TABLE events (id String, `timestamp` DateTime64(6,'UTC'), E String, User String) ENGINE=Memory; INSERT INTO events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(intDiv(number,3))*500000-2000000),if(number%2=0,'a','b'),if(number%5=0,'bob','alice') FROM numbers(128); SELECT * FROM ({query}) ORDER BY ALL SETTINGS compile_expressions=1,min_count_to_compile_expression=0 FORMAT JSONEachRow;"
++            );
++            results.push(execute(&sql)?);
++        }
++        assert_eq!(results[0], results[1], "grouping={grouping}");
++        assert!(!results[0].is_empty());
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn direct_count_retains_capacity_and_identity_refusals() -> TestResult<()> {
++    let query = one_query(
++        COUNT,
++        "correlation_events",
++        &[
++            ("table", "events"),
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "10000000000"),
++        ],
++    )?;
++    for insert in [
++        "SELECT NULL,fromUnixTimestamp64Micro(toInt64(0)),'a','alice'",
++        "SELECT '',fromUnixTimestamp64Micro(toInt64(0)),'a','alice'",
++        "SELECT repeat('x',1025),fromUnixTimestamp64Micro(toInt64(0)),'a','alice'",
++        "SELECT 'same',fromUnixTimestamp64Micro(toInt64(number)*1000000),'a','alice' FROM numbers(2)",
++        "SELECT 'same',fromUnixTimestamp64Micro(toInt64(0)),'a','alice' FROM numbers(2)",
++        "SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000),'a','alice' FROM numbers(4097)",
++    ] {
++        let result = execute(&format!(
++            "CREATE TABLE events (id Nullable(String), `timestamp` DateTime64(6,'UTC'), E String, User String) ENGINE=Memory; INSERT INTO events {insert}; SELECT * FROM ({query});"
++        ));
++        assert!(
++            matches!(result,Err(TestError::Engine {ref stderr,..}) if stderr.contains("RSigma: chain input exceeds capacity or has invalid replay identity/time")),
++            "{result:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn sliding_cutoff_saturates_at_signed_clock_boundaries() -> TestResult<()> {
++    for compiled in [0, 1] {
++        let query = one_query(
++            COUNT,
++            "sliding_window",
++            &[
++                ("table", "events"),
++                ("event_id_field", "id"),
++                ("as_of_unix_micros", "9223372036854775807"),
++            ],
++        )?;
++        let points = [
++            i64::MIN,
++            i64::MIN + 1,
++            i64::MIN + 1_000_000,
++            -1,
++            0,
++            1,
++            i64::MAX - 1,
++            i64::MAX,
++        ];
++        let values = points
++            .iter()
++            .enumerate()
++            .map(|(id, time)| {
++                format!("('{id}',fromUnixTimestamp64Micro(toInt64('{time}')),'a','alice')")
++            })
++            .collect::<Vec<_>>()
++            .join(",");
++        let sql = format!(
++            "CREATE TABLE events(id String, timestamp DateTime64(6,'UTC'), E String, User String) ENGINE=Memory; INSERT INTO events VALUES {values}; SELECT correlation_event_count FROM ({query}) ORDER BY correlation_event_id SETTINGS compile_expressions={compiled},min_count_to_compile_expression=0;"
++        );
++        assert_eq!(
++            execute(&sql)?,
++            "1\n2\n3\n1\n2\n3\n1\n2\n",
++            "compiled={compiled}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn direct_count_preserves_group_labels_matching_private_column_names() -> TestResult<()> {
++    for label in ["__chain_count", "__chain_entry"] {
++        let rules = COUNT.replace("group-by: [User]", &format!("group-by: [{label}]"));
++        let replay = rules.replace(
++            "title: count",
++            "title: count\nrsigma.max_group_entries: '10000'",
++        );
++        let mut rows = Vec::new();
++        for rules in [&rules, &replay] {
++            let query = one_query(
++                rules,
++                "correlation_events",
++                &[
++                    ("table", "events"),
++                    ("event_id_field", "id"),
++                    ("as_of_unix_micros", "1000000000"),
++                ],
++            )?;
++            rows.push(execute(&format!("CREATE TABLE events (id String, timestamp DateTime64(6,'UTC'), E String, `{label}` String) ENGINE=Memory; INSERT INTO events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000),'a','99' FROM numbers(2); SELECT * FROM ({query}) ORDER BY ALL FORMAT JSONEachRow;"))?);
++        }
++        assert_eq!(rows[0], rows[1], "label {label}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn direct_count_preserves_explicit_join_algorithm_after_settings_transfer() -> TestResult<()> {
++    for transported in [false, true] {
++        let mut backend = ClickHouseBackend::from_options(&HashMap::from([
++            ("table".into(), "events".into()),
++            ("event_id_field".into(), "id".into()),
++            ("as_of_unix_micros".into(), "1000000000".into()),
++            ("settings".into(), "join_algorithm=partial_merge".into()),
++        ]));
++        if transported {
++            let settings = backend.take_correlation_query_settings()?;
++            assert!(
++                settings
++                    .iter()
++                    .any(|(key, value)| key == "join_algorithm" && value == "partial_merge")
++            );
++        }
++        let output = convert_collection(
++            &backend,
++            &parse_sigma_yaml(COUNT)?,
++            &[],
++            "correlation_events",
++        )?;
++        assert!(output.errors.is_empty(), "{:?}", output.errors);
++        let query = output
++            .queries
++            .first()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("count query"))?;
++        let sql = format!(
++            "CREATE TABLE events (id String, timestamp DateTime64(6,'UTC'), E String, User String) ENGINE=Memory; INSERT INTO events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000),'a','alice' FROM numbers(2); SELECT correlation_value FROM ({query}) ORDER BY correlation_timestamp SETTINGS join_algorithm='partial_merge';"
++        );
++        assert_eq!(execute(&sql)?, "1\n2\n", "transported={transported}");
++    }
++    Ok(())
++}
++
++#[test]
++fn direct_count_join_eligibility_survives_repeated_settings_transfer() -> TestResult<()> {
++    let collection = parse_sigma_yaml(COUNT)?;
++    for (algorithm, fast) in [
++        ("hash", true),
++        ("full_sorting_merge", true),
++        ("partial_merge", false),
++        ("direct", false),
++        ("auto", false),
++    ] {
++        let mut backend = ClickHouseBackend::from_options(&HashMap::from([
++            ("event_id_field".into(), "id".into()),
++            ("as_of_unix_micros".into(), "1000000000".into()),
++            ("settings".into(), format!("join_algorithm={algorithm}")),
++        ]));
++        for transfer in 0..3 {
++            let result = convert_collection(&backend, &collection, &[], "correlation_events")?;
++            assert!(result.errors.is_empty(), "{:?}", result.errors);
++            let query = result
++                .queries
++                .first()
++                .and_then(|q| q.queries.first())
++                .ok_or(TestError::Missing("count query"))?;
++            assert_eq!(
++                query.contains("ASOF LEFT JOIN"),
++                fast,
++                "{algorithm}, transfer {transfer}"
++            );
++            backend.take_correlation_query_settings()?;
++        }
++        backend
++            .settings
++            .push(("join_algorithm".into(), "hash".into()));
++        let result = convert_collection(&backend, &collection, &[], "correlation_events")?;
++        assert!(result.errors.is_empty(), "{:?}", result.errors);
++        let query = result
++            .queries
++            .first()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("count query"))?;
++        assert!(query.contains("ASOF LEFT JOIN"));
++    }
++    Ok(())
++}

@@ -1,0 +1,2897 @@
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/keyword.rs b/crates/rsigma-convert/src/backends/clickhouse/keyword.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f6ac7a39ea85409e47079c980f9bce6524d6e1dc
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/keyword.rs
+@@ -0,0 +1,374 @@
++//! Whole-event keywords visit values, never serialized keys or punctuation.
++//! Tag numeric tokens before subtree extraction can erase integer/float types.
++use super::{ClickHouseBackend, str_literal};
++use crate::error::{ConvertError, Result};
++use crate::{backend::Backend, state::ConversionState};
++use rsigma_ir::{IrDetectionItem, IrMatcher, IrPattern, IrPatternPart, IrStrOp};
++mod lowercase;
++
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
++}
++
++/// serde_json's finite Float64 representation uses the shortest even-tie
++/// decimal, fixed notation for decimal exponents -5..=15, and `.0` for whole
++/// floating values. This is deliberately distinct from Rust f64 Display.
++pub(super) fn float_text(value: &str) -> String {
++    let rendered = "toString(__rsigma_kw_float)";
++    let mantissa = "replaceAll(arrayElement(__rsigma_kw_parts, 1), '-', '')";
++    let point = format!(
++        "toInt32OrZero(arrayElement(__rsigma_kw_parts, 2)) + toInt32(if(position({mantissa}, '.') = 0, length({mantissa}), position({mantissa}, '.') - 1)) - toInt32(length(__rsigma_kw_digits) - length(replaceRegexpOne(__rsigma_kw_digits, '^0+', '')))"
++    );
++    let digits = "__rsigma_kw_significant";
++    let pos = "__rsigma_kw_point";
++    let scientific = format!(
++        "concat(substring({digits}, 1, 1), if(length({digits}) > 1, concat('.', substring({digits}, 2)), ''), 'e', if({pos} > 0, '+', ''), toString({pos} - 1))"
++    );
++    let left_zeros = format!("repeat('0', toUInt32(least(324, greatest(0, -{pos}))))");
++    let right_zeros = format!(
++        "repeat('0', toUInt32(least(309, greatest(0, {pos} - toInt32(length({digits}))))))"
++    );
++    let fixed = format!(
++        "multiIf({pos} <= 0, concat('0.', {left_zeros}, {digits}), {pos} >= length({digits}), concat({digits}, {right_zeros}, '.0'), concat(substring({digits}, 1, greatest(1, {pos})), '.', substring({digits}, greatest(1, {pos} + 1))))"
++    );
++    let body = format!(
++        "if(__rsigma_kw_float = 0, if(bitTest(reinterpretAsUInt64(__rsigma_kw_float), 63), '-0.0', '0.0'), concat(if(__rsigma_kw_float < 0, '-', ''), if({pos} < -4 OR {pos} > 16, {scientific}, {fixed})))"
++    );
++    let body = bind(
++        digits,
++        "replaceRegexpOne(replaceRegexpOne(__rsigma_kw_digits, '^0+', ''), '0+$', '')",
++        &bind(pos, &point, &body),
++    );
++    let body = bind(
++        "__rsigma_kw_digits",
++        &format!("replaceAll({mantissa}, '.', '')"),
++        &body,
++    );
++    let body = bind(
++        "__rsigma_kw_parts",
++        &format!("splitByChar('e', {rendered})"),
++        &body,
++    );
++    bind("__rsigma_kw_float", value, &body)
++}
++
++fn number_text() -> String {
++    // JSON is already validated. Preserve UInt64 rather than applying the
++    // evaluator's separate EventValue promotion used by field predicates.
++    let integer = "NOT match(__rsigma_kw_number, '[.eE]') AND __rsigma_kw_number != '-0' AND if(startsWith(__rsigma_kw_number, '-'), length(__rsigma_kw_number) < 20 OR (length(__rsigma_kw_number) = 20 AND __rsigma_kw_number <= '-9223372036854775808'), length(__rsigma_kw_number) < 20 OR (length(__rsigma_kw_number) = 20 AND __rsigma_kw_number <= '18446744073709551615'))";
++    let parsed = super::numeric::parse_float("__rsigma_kw_number");
++    let floating = float_text(&format!("ifNull({parsed}, toFloat64(0))"));
++    bind(
++        "__rsigma_kw_number",
++        "substring(__rsigma_kw_tag, 2)",
++        &format!("if({integer}, __rsigma_kw_number, {floating})"),
++    )
++}
++
++fn needs_lowercase(matcher: &IrMatcher) -> bool {
++    let mut pending = vec![matcher];
++    while let Some(matcher) = pending.pop() {
++        match matcher {
++            IrMatcher::Str {
++                pattern,
++                case_insensitive: true,
++                ..
++            } if !pattern.has_wildcards() => return true,
++            IrMatcher::NumericEq(_) => return true,
++            IrMatcher::AnyOf(items) | IrMatcher::AllOf(items) => pending.extend(items),
++            IrMatcher::Not(inner) => pending.push(inner),
++            _ => {}
++        }
++    }
++    false
++}
++
++impl ClickHouseBackend {
++    pub(in crate::backends::clickhouse) fn validate_keyword_schema(
++        &self,
++        columns: &[(&str, &str)],
++    ) -> std::result::Result<(), super::ArrayProfileError> {
++        use super::ArrayProfileError;
++        let Some(fields) = &self.keyword_fields else {
++            return Ok(());
++        };
++        for (field, expected) in fields {
++            let actual = columns
++                .iter()
++                .find(|(name, _)| *name == field)
++                .map(|(_, ty)| *ty)
++                .ok_or_else(|| ArrayProfileError::MissingField {
++                    field: field.clone(),
++                })?;
++            let scalar = if self.array_fields.contains(field) {
++                actual
++                    .strip_prefix("Array(")
++                    .and_then(|s| s.strip_suffix(')'))
++                    .unwrap_or("")
++            } else {
++                actual
++            };
++            let mut scalar = scalar;
++            // Storage wrappers do not change the logical leaf type.
++            while let Some(inner) = scalar
++                .strip_prefix("LowCardinality(")
++                .or_else(|| scalar.strip_prefix("Nullable("))
++                .and_then(|s| s.strip_suffix(')'))
++            {
++                scalar = inner;
++            }
++            if actual != expected
++                || !matches!(
++                    scalar,
++                    "String"
++                        | "Bool"
++                        | "Int8"
++                        | "Int16"
++                        | "Int32"
++                        | "Int64"
++                        | "UInt8"
++                        | "UInt16"
++                        | "UInt32"
++                        | "UInt64"
++                        | "Float32"
++                        | "Float64"
++                )
++            {
++                return Err(ArrayProfileError::UnsupportedType {
++                    field: field.clone(),
++                    actual: actual.into(),
++                });
++            }
++        }
++        Ok(())
++    }
++    pub(in crate::backends::clickhouse) fn value_keyword_matcher(
++        &self,
++        matcher: &IrMatcher,
++        state: &mut ConversionState,
++    ) -> Result<String> {
++        if !self.keyword_scope {
++            return self.bind_keyword_values(needs_lowercase(matcher), |bound| {
++                bound.value_keyword_matcher(matcher, state)
++            });
++        }
++        match matcher {
++            IrMatcher::Str {
++                op: IrStrOp::Exact | IrStrOp::Contains,
++                pattern,
++                case_insensitive,
++            } => {
++                crate::backend::reject_nul_pattern("ClickHouse", pattern)?;
++                self.keyword_pattern(pattern, *case_insensitive)
++            }
++            IrMatcher::AnyOf(items) | IrMatcher::AllOf(items) => {
++                let all = matches!(matcher, IrMatcher::AllOf(_));
++                if items.is_empty() {
++                    return Ok(if all { "true" } else { "false" }.into());
++                }
++                let parts = items
++                    .iter()
++                    .map(|item| {
++                        self.value_keyword_matcher(item, state)
++                            .map(|sql| format!("({sql})"))
++                    })
++                    .collect::<Result<Vec<_>>>()?;
++                Ok(parts.join(if all { " AND " } else { " OR " }))
++            }
++            IrMatcher::Not(inner) => {
++                self.convert_condition_not(&self.value_keyword_matcher(inner, state)?)
++            }
++            _ => crate::ir_convert::default_convert_ir_detection_item(
++                self,
++                &IrDetectionItem {
++                    field: None,
++                    matcher: matcher.clone(),
++                    exists: None,
++                },
++                state,
++            ),
++        }
++    }
++
++    pub(in crate::backends::clickhouse) fn value_keyword(
++        &self,
++        pattern: &IrPattern,
++    ) -> Result<String> {
++        self.keyword_pattern(pattern, true)
++    }
++    fn keyword_pattern(&self, pattern: &IrPattern, case_insensitive: bool) -> Result<String> {
++        let expression = if let Some(plain) = pattern.as_plain() {
++            let (plain, values) = if case_insensitive {
++                (plain.to_lowercase(), "__rsigma_kw_lower_values")
++            } else {
++                (plain, "__rsigma_kw_values")
++            };
++            format!(
++                "arrayExists(v -> position(v, {}) > 0, {values})",
++                str_literal(&plain)
++            )
++        } else {
++            let mut regex = String::new();
++            for part in &pattern.parts {
++                match part {
++                    IrPatternPart::Literal(text) => regex.push_str(&regex::escape(text)),
++                    IrPatternPart::WildcardMulti => regex.push_str(".*"),
++                    IrPatternPart::WildcardSingle => regex.push('.'),
++                }
++            }
++            let regex = super::re2::translate(
++                &regex,
++                crate::backend::RegexFlags {
++                    case_insensitive,
++                    multiline: false,
++                    dotall: true,
++                    cased: false,
++                },
++            )?;
++            format!(
++                "arrayExists(v -> match(v, {}), __rsigma_kw_values)",
++                str_literal(&regex)
++            )
++        };
++        if self.keyword_scope {
++            Ok(expression)
++        } else {
++            self.bind_keyword_values(case_insensitive && !pattern.has_wildcards(), |_| {
++                Ok(expression)
++            })
++        }
++    }
++
++    fn bind_keyword_values(
++        &self,
++        lowercase: bool,
++        read: impl FnOnce(&Self) -> Result<String>,
++    ) -> Result<String> {
++        let mut bound = self.clone();
++        bound.keyword_scope = true;
++        let expression = read(&bound)?;
++        let expression = if lowercase {
++            bind(
++                "__rsigma_kw_lower_values",
++                &format!("arrayMap(v -> {}, __rsigma_kw_values)", lowercase::sql("v")),
++                &expression,
++            )
++        } else {
++            expression
++        };
++        if let Some(fields) = &self.keyword_fields {
++            return Ok(bind(
++                "__rsigma_kw_values",
++                &self.native_keyword_values(fields)?,
++                &expression,
++            ));
++        }
++        // Preserve every original character. Numeric tokens followed by a
++        // colon stay unquoted, so invalid numeric object keys cannot become
++        // valid string keys. Validation happens after number tagging because
++        // the engine rejects some integers that serde parses as finite f64.
++        let tokens = str_literal(
++            r#""(?:[^"\\]|\\.)*"(?:\s*:)?|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?:\s*:)?|[\s\S]"#,
++        );
++        let numeric = str_literal(r"\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?\z");
++        let parsed = super::numeric::parse_float("__rsigma_kw_token");
++        let tagged_number = format!(
++            "if(throwIf(match(__rsigma_kw_token, {numeric}) AND NOT ifNull(isFinite({parsed}), false), 'RSigma: non-finite JSON keyword number') = 0, concat('\"n', __rsigma_kw_token, '\"'), '')"
++        );
++        let tagged = format!(
++            "arrayStringConcat(arrayMap(__rsigma_kw_token -> multiIf(endsWith(__rsigma_kw_token, ':'), __rsigma_kw_token, startsWith(__rsigma_kw_token, '\"'), concat('\"s', substring(__rsigma_kw_token, 2)), match(__rsigma_kw_token, {numeric}), {tagged_number}, __rsigma_kw_token), extractAll(__rsigma_kw_document, {tokens})))"
++        );
++        let number = number_text();
++        let leaf = bind(
++            "__rsigma_kw_tag",
++            "JSONExtractString(__rsigma_kw_node)",
++            &format!(
++                "if(JSONType(__rsigma_kw_node) = 'String', [if(startsWith(__rsigma_kw_tag, 's'), substring(__rsigma_kw_tag, 2), {number})], [])"
++            ),
++        );
++        // Traverse all visited nodes, even after a match: duplicate keys must
++        // not be hidden behind an early successful predicate. Sixty-four
++        // levels reproduce JsonEvent's MAX_NESTING_DEPTH, including the root.
++        let children = "arrayConcat(JSONExtractArrayRaw(__rsigma_kw_node), arrayMap(kv -> kv.2, JSONExtractKeysAndValuesRaw(__rsigma_kw_node)))";
++        let duplicate = "length(JSONExtractKeys(__rsigma_kw_node)) != length(arrayDistinct(JSONExtractKeys(__rsigma_kw_node)))";
++        let nodes = format!(
++            "arrayMap(__rsigma_kw_node -> ({leaf}, {children}, toUInt8({duplicate})), __rsigma_kw_walk.1)"
++        );
++        let step = bind(
++            "__rsigma_kw_nodes",
++            &nodes,
++            "(arrayFlatten(arrayMap(n -> n.2, __rsigma_kw_nodes)), arrayConcat(__rsigma_kw_walk.2, arrayFlatten(arrayMap(n -> n.1, __rsigma_kw_nodes))), toUInt8(__rsigma_kw_walk.3 OR arrayExists(n -> n.3, __rsigma_kw_nodes)))",
++        );
++        let walk = format!(
++            "arrayFold((__rsigma_kw_walk, __rsigma_kw_depth) -> {step}, range(64), ([__rsigma_kw_root], CAST([], 'Array(String)'), toUInt8(0)))"
++        );
++        let matched = bind("__rsigma_kw_values", "__rsigma_kw_result.2", &expression);
++        let checked = format!(
++            "if(throwIf(__rsigma_kw_result.3, 'RSigma: duplicate keys in keyword event') = 0, {matched}, false)"
++        );
++        let result = bind("__rsigma_kw_result", &walk, &checked);
++        let valid = format!(
++            "if(throwIf(NOT isValidJSON(__rsigma_kw_root) OR JSONType(__rsigma_kw_root) != 'Object', 'RSigma: invalid JSON keyword document') = 0, {result}, false)"
++        );
++        let result = bind("__rsigma_kw_root", &tagged, &valid);
++        let column = self.source_ident(
++            self.json_string_field
++                .as_deref()
++                .ok_or(ConvertError::UnsupportedKeyword)?,
++        )?;
++        let document = format!(
++            "if(throwIf(length({column}) > 1048576, 'RSigma: keyword document exceeds 1 MiB') = 0, {column}, '')"
++        );
++        Ok(bind("__rsigma_kw_document", &document, &result))
++    }
++
++    fn native_keyword_values(
++        &self,
++        fields: &std::collections::BTreeMap<String, String>,
++    ) -> Result<String> {
++        let mut columns =
++            vec!["arrayMap(v -> CAST(v, 'Dynamic'), CAST([], 'Array(String)'))".to_string()];
++        for (field, expected) in fields {
++            let value = self.state_value(field, None)?;
++            // Check the physical type even when the value is NULL or an array
++            // has no leaves. Per-leaf Dynamic tags cannot prove that type.
++            let value = format!(
++                "tupleElement(({value}, throwIf(toTypeName({}) != {}, 'RSigma: native keyword column type mismatch')), 1)",
++                self.source_ident(field)?,
++                str_literal(expected)
++            );
++            let values = if self.array_fields.contains(field) {
++                format!("arrayMap(v -> {}, {value})", super::scalar::dynamic("v"))
++            } else {
++                format!("[{}]", super::scalar::dynamic(&value))
++            };
++            columns.push(values);
++        }
++        let values = format!("arrayConcat({})", columns.join(", "));
++        let tag = "dynamicType(__rsigma_kw_native_value)";
++        let integers = "'Int8', 'Int16', 'Int32', 'Int64', 'UInt8', 'UInt16', 'UInt32', 'UInt64'";
++        let searchable = format!("{tag} IN ('String', 'Float32', 'Float64', {integers})");
++        let invalid = format!(
++            "{tag} NOT IN ('String', 'Float32', 'Float64', 'Bool', 'None', {integers}) OR NOT isFinite(ifNull(__rsigma_kw_native_float, toFloat64(0))) OR NOT isValidUTF8(ifNull(dynamicElement(__rsigma_kw_native_value, 'String'), ''))"
++        );
++        let float = super::scalar::float_value("__rsigma_kw_native_value");
++        // Format only finite values; the guard below rejects nonfinite inputs.
++        let rendered_float = float_text(
++            "if(isFinite(ifNull(__rsigma_kw_native_float, toFloat64(0))), ifNull(__rsigma_kw_native_float, toFloat64(0)), toFloat64(0))",
++        );
++        let text = format!(
++            "if(isNotNull(__rsigma_kw_native_float), {rendered_float}, ifNull(toString(__rsigma_kw_native_value), ''))"
++        );
++        let item = bind(
++            "__rsigma_kw_native_float",
++            &float,
++            &format!("({searchable}, {text}, toUInt8({invalid}))"),
++        );
++        let items = format!("arrayMap(__rsigma_kw_native_value -> {item}, {values})");
++        Ok(bind(
++            "__rsigma_kw_native_items",
++            &items,
++            "if(throwIf(arrayExists(v -> v.3, __rsigma_kw_native_items), 'RSigma: unsupported or nonfinite native keyword value') = 0, arrayMap(v -> v.2, arrayFilter(v -> v.1, __rsigma_kw_native_items)), CAST([], 'Array(String)'))",
++        ))
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/keyword/lowercase.rs b/crates/rsigma-convert/src/backends/clickhouse/keyword/lowercase.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ee5efe509476c55604f3f1fe9b591fdf069ee3a
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/keyword/lowercase.rs
+@@ -0,0 +1,107 @@
++//! Emit Rust's Unicode lowercase semantics without relying on the engine's
++//! Unicode version. Contextual final sigma uses the same standard library as
++//! the evaluator; wildcard matching has separate regex case-fold semantics.
++use super::{bind, str_literal};
++use std::sync::LazyLock;
++
++struct Tables {
++    from: String,
++    to: String,
++    expanded: Vec<(char, String)>,
++    cased: String,
++    ignorable: String,
++}
++static TABLES: LazyLock<Tables> = LazyLock::new(build);
++
++fn range(ranges: &mut Vec<(u32, u32)>, value: u32) {
++    if let Some(last) = ranges.last_mut()
++        && last.1 + 1 == value
++    {
++        last.1 = value;
++    } else {
++        ranges.push((value, value));
++    }
++}
++fn pattern(ranges: &[(u32, u32)]) -> String {
++    let mut pattern = String::from("[");
++    for (first, last) in ranges {
++        pattern.push_str(&format!("\\x{{{first:x}}}"));
++        if first != last {
++            pattern.push_str(&format!("-\\x{{{last:x}}}"));
++        }
++    }
++    pattern.push(']');
++    pattern
++}
++fn build() -> Tables {
++    let mut from = String::new();
++    let mut to = String::new();
++    let mut expanded = Vec::new();
++    let mut cased = Vec::new();
++    let mut ignorable = Vec::new();
++    let mut probe = String::with_capacity(16);
++    for code in 0..=0x10ffff {
++        let Some(ch) = char::from_u32(code) else {
++            continue;
++        };
++        let mut lowercase = ch.to_lowercase();
++        if let Some(first) = lowercase.next() {
++            if lowercase.next().is_some() {
++                expanded.push((ch, ch.to_lowercase().collect()));
++            } else if first != ch {
++                from.push(ch);
++                to.push(first);
++            }
++        }
++        // Ask the actual Rust contextual lowercase implementation whether this
++        // scalar is a non-ignorable cased character or transparent to sigma.
++        // This avoids copying/versioning Unicode property data independently.
++        probe.clear();
++        probe.push_str("AΣ");
++        probe.push(ch);
++        if probe.to_lowercase().chars().nth(1) == Some('σ') {
++            range(&mut cased, code);
++        } else {
++            probe.push('A');
++            if probe.to_lowercase().chars().nth(1) == Some('σ') {
++                range(&mut ignorable, code);
++            }
++        }
++    }
++    Tables {
++        from,
++        to,
++        expanded,
++        cased: pattern(&cased),
++        ignorable: pattern(&ignorable),
++    }
++}
++
++pub(super) fn sql(value: &str) -> String {
++    let table = &*TABLES;
++    let classes = format!(
++        "arrayMap(c -> toUInt8(multiIf(match(c, {}), 0, match(c, {}), 1, 2)), __rsigma_lower_chars)",
++        str_literal(&table.ignorable),
++        str_literal(&table.cased)
++    );
++    let contextual = "arrayStringConcat(arrayMap((c, before, after) -> if(c = 'Σ' AND before = 1 AND after != 1, 'ς', c), __rsigma_lower_chars, arrayPopBack(arrayFill(x -> x != 0, arrayPushFront(__rsigma_lower_classes, toUInt8(2)))), arrayPopFront(arrayReverseFill(x -> x != 0, arrayPushBack(__rsigma_lower_classes, toUInt8(2))))))";
++    let contextual = bind("__rsigma_lower_classes", &classes, contextual);
++    let contextual = bind(
++        "__rsigma_lower_chars",
++        &format!("extractAll(if(position({value}, 'Σ') = 0, '', {value}), '(?s).')"),
++        &contextual,
++    );
++    let mut text = format!("if(position({value}, 'Σ') = 0, {value}, {contextual})");
++    for (ch, expanded) in &table.expanded {
++        text = format!(
++            "replaceAll({text}, {}, {})",
++            str_literal(&ch.to_string()),
++            str_literal(expanded)
++        );
++    }
++    format!(
++        "translateUTF8({text}, {}, {})",
++        str_literal(&table.from),
++        str_literal(&table.to)
++    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/re2.rs b/crates/rsigma-convert/src/backends/clickhouse/re2.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e20b14058e1d445664feeee9958ee2ce035294de
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/re2.rs
+@@ -0,0 +1,403 @@
++//! Translate the evaluator's regex syntax to a bounded RE2 subset.
++//!
++//! HIR resolves flags, Unicode classes and case folding before serialization.
++//! Explicit code-point ranges avoid RE2's different Unicode/Perl class tables.
++
++use regex_syntax::ast::{self, Ast, ClassSetItem};
++use regex_syntax::hir::{Class, Hir, HirKind, Look, Repetition};
++use std::fmt::Write;
++
++use crate::backend::RegexFlags;
++
++mod assertions;
++
++const MAX_PATTERN_BYTES: usize = 128 * 1024;
++const MAX_REPEAT: u32 = 1000;
++
++/// A syntax, semantic or resource refusal while translating a regex for RE2.
++#[derive(Debug, thiserror::Error)]
++pub enum RegexTranslationError {
++    #[error("Unicode case-fold data is unavailable: {0}")]
++    CaseFold(#[from] regex_syntax::hir::CaseFoldError),
++    #[error("regex syntax error: {0}")]
++    Syntax(#[source] Box<regex_syntax::Error>),
++    #[error("non-UTF-8 regex literal is unsupported by ClickHouse: {0}")]
++    InvalidLiteral(#[from] std::str::Utf8Error),
++    #[error("non-ASCII byte classes are unsupported by ClickHouse")]
++    NonAsciiByteClass,
++    #[error(
++        "assertion {0:?} has no equivalent in ClickHouse RE2; use an explicit ASCII boundary such as (?-u:\\b) only if that matches the intended rule semantics"
++    )]
++    UnsupportedAssertion(Look),
++    #[error("regex repetition has no remaining RE2 nesting budget")]
++    RepetitionLimit,
++    #[error("regex assertion program exceeds 4096 states")]
++    AssertionStates,
++    #[error("regex assertion program exceeds 16384 edges or guarded routes")]
++    AssertionEdges,
++    #[error("regex assertion program exceeds 65536 epsilon-closure steps")]
++    AssertionClosures,
++    #[error(
++        "ClickHouse regex exceeds the {MAX_PATTERN_BYTES}-byte input or translation limit; split the rule"
++    )]
++    PatternSize,
++    #[error("regex exceeds the Unicode class budget of 64 atoms before expansion; split the rule")]
++    UnicodeClassBudget,
++    #[error("failed to format regex: {0}")]
++    Formatting(#[from] std::fmt::Error),
++}
++
++type Result<T> = std::result::Result<T, RegexTranslationError>;
++
++fn parse(pattern: &str, flags: RegexFlags) -> Result<Hir> {
++    check_size(pattern)?;
++    let ast = ast::parse::Parser::new()
++        .parse(pattern)
++        .map_err(|e| RegexTranslationError::Syntax(Box::new(e.into())))?;
++    // Count class atoms before Unicode expansion allocates range tables. The
++    // visitor borrows the AST; HIR translation reuses that same parsed input.
++    ast::visit(&ast, ClassBudget { remaining: 64 })?;
++    let hir = regex_syntax::hir::translate::TranslatorBuilder::new()
++        .case_insensitive(flags.case_insensitive)
++        .multi_line(flags.multiline)
++        .dot_matches_new_line(flags.dotall)
++        .build()
++        .translate(pattern, &ast)
++        .map_err(|e| RegexTranslationError::Syntax(Box::new(e.into())))?;
++    Ok(hir)
++}
++
++pub(super) fn translate(pattern: &str, flags: RegexFlags) -> Result<String> {
++    let hir = parse(pattern, flags)?;
++    let mut output = String::from("(?-s)");
++    render(&hir, MAX_REPEAT, &mut output)?;
++    Ok(output)
++}
++
++pub(super) enum CompiledRegex {
++    Re2(String),
++    Assertions(assertions::Program),
++}
++
++impl CompiledRegex {
++    pub(super) fn predicate(&self, value: &str) -> Result<String> {
++        match self {
++            Self::Re2(pattern) => Ok(format!("match({value}, {})", super::str_literal(pattern))),
++            Self::Assertions(program) => program.predicate(value),
++        }
++    }
++}
++
++pub(super) fn compile(pattern: &str, flags: RegexFlags) -> Result<CompiledRegex> {
++    let hir = parse(pattern, flags)?;
++    let native_looks = [
++        Look::Start,
++        Look::End,
++        Look::StartLF,
++        Look::EndLF,
++        Look::WordAscii,
++        Look::WordAsciiNegate,
++    ];
++    if hir
++        .properties()
++        .look_set()
++        .iter()
++        .any(|look| !native_looks.contains(&look))
++    {
++        return Ok(CompiledRegex::Assertions(assertions::Program::new(&hir)?));
++    }
++    let mut output = String::from("(?-s)");
++    render(&hir, MAX_REPEAT, &mut output)?;
++    Ok(CompiledRegex::Re2(output))
++}
++
++struct ClassBudget {
++    remaining: usize,
++}
++
++impl ClassBudget {
++    fn consume(&mut self) -> Result<()> {
++        self.remaining = self
++            .remaining
++            .checked_sub(1)
++            .ok_or(RegexTranslationError::UnicodeClassBudget)?;
++        Ok(())
++    }
++}
++
++impl ast::Visitor for ClassBudget {
++    type Output = ();
++    type Err = RegexTranslationError;
++
++    fn finish(self) -> Result<()> {
++        Ok(())
++    }
++
++    fn visit_pre(&mut self, ast: &Ast) -> Result<()> {
++        if matches!(ast, Ast::ClassUnicode(_) | Ast::ClassPerl(_)) {
++            self.consume()?;
++        }
++        Ok(())
++    }
++
++    fn visit_class_set_item_pre(&mut self, item: &ClassSetItem) -> Result<()> {
++        if matches!(item, ClassSetItem::Unicode(_) | ClassSetItem::Perl(_)) {
++            self.consume()?;
++        }
++        Ok(())
++    }
++}
++
++fn render(hir: &Hir, repeat_budget: u32, output: &mut String) -> Result<()> {
++    match hir.kind() {
++        HirKind::Empty => output.push_str("(?:)"),
++        HirKind::Literal(literal) => {
++            let text = std::str::from_utf8(&literal.0)?;
++            regex_syntax::escape_into(text, output);
++        }
++        HirKind::Class(class) => {
++            let empty = match class {
++                Class::Unicode(c) => c.ranges().is_empty(),
++                Class::Bytes(c) => c.ranges().is_empty(),
++            };
++            if empty {
++                // A boundary and its negation cannot both hold at one position.
++                output.push_str(r"(?:\b\B)");
++            } else {
++                output.push('[');
++                match class {
++                    Class::Unicode(c) => {
++                        for range in c.iter() {
++                            append_range(u32::from(range.start()), u32::from(range.end()), output)?;
++                        }
++                    }
++                    Class::Bytes(c) => {
++                        for range in c.iter() {
++                            if !range.end().is_ascii() {
++                                return Err(RegexTranslationError::NonAsciiByteClass);
++                            }
++                            append_range(u32::from(range.start()), u32::from(range.end()), output)?;
++                        }
++                    }
++                }
++                output.push(']');
++            }
++        }
++        HirKind::Look(look) => output.push_str(match look {
++            Look::Start => r"\A",
++            Look::End => r"\z",
++            Look::StartLF => "(?m:^)",
++            Look::EndLF => "(?m:$)",
++            Look::WordAscii => r"\b",
++            Look::WordAsciiNegate => r"\B",
++            _ => {
++                return Err(RegexTranslationError::UnsupportedAssertion(*look));
++            }
++        }),
++        HirKind::Repetition(repetition) => {
++            render_repetition(repetition, repeat_budget, output)?;
++        }
++        HirKind::Capture(capture) => {
++            // Only is_match is used; capture names and numbering have no effect.
++            output.push_str("(?:");
++            render(&capture.sub, repeat_budget, output)?;
++            output.push(')');
++        }
++        HirKind::Concat(parts) => {
++            for part in parts {
++                render(part, repeat_budget, output)?;
++            }
++        }
++        HirKind::Alternation(parts) => {
++            output.push_str("(?:");
++            for (index, part) in parts.iter().enumerate() {
++                if index != 0 {
++                    output.push('|');
++                }
++                render(part, repeat_budget, output)?;
++            }
++            output.push(')');
++        }
++    }
++    check_size(output)
++}
++
++// RE2 checks products of nested counted repetitions. Preserve compact syntax
++// when it fits; otherwise concatenate pieces, each within the caller's budget.
++// R{m,n} = R{m} R{0,n-m}, including nullable/variable-length R. This preserves
++// Boolean matching, which is the only regex result exposed by the backend.
++fn render_repetition(repetition: &Repetition, budget: u32, output: &mut String) -> Result<()> {
++    if budget == 0 {
++        return Err(RegexTranslationError::RepetitionLimit);
++    }
++    let factor = repetition.max.unwrap_or(repetition.min).max(1);
++    if factor <= budget {
++        return render_piece(repetition, repetition.min, repetition.max, budget, output);
++    }
++    render_count(repetition, repetition.min, false, budget, output)?;
++    match repetition.max {
++        Some(max) => {
++            // Validated HIR guarantees max >= min.
++            render_count(repetition, max - repetition.min, true, budget, output)?;
++        }
++        None => render_piece(repetition, 0, None, budget, output)?,
++    }
++    Ok(())
++}
++
++fn render_count(
++    repetition: &Repetition,
++    mut count: u32,
++    optional: bool,
++    budget: u32,
++    output: &mut String,
++) -> Result<()> {
++    while count != 0 {
++        let piece = count.min(budget);
++        let min = if optional { 0 } else { piece };
++        render_piece(repetition, min, Some(piece), budget, output)?;
++        count -= piece;
++    }
++    Ok(())
++}
++
++fn render_piece(
++    repetition: &Repetition,
++    min: u32,
++    max: Option<u32>,
++    budget: u32,
++    output: &mut String,
++) -> Result<()> {
++    let remaining = budget / max.unwrap_or(min).max(1);
++    if remaining == 0 {
++        return Err(RegexTranslationError::RepetitionLimit);
++    }
++    output.push_str("(?:");
++    render(&repetition.sub, remaining, output)?;
++    output.push(')');
++    match (min, max) {
++        (0, None) => output.push('*'),
++        (1, None) => output.push('+'),
++        (0, Some(1)) => output.push('?'),
++        (min, Some(max)) if min == max => write!(output, "{{{min}}}")?,
++        (min, Some(max)) => write!(output, "{{{min},{max}}}")?,
++        (min, None) => write!(output, "{{{min},}}")?,
++    }
++    if !repetition.greedy {
++        output.push('?');
++    }
++    // Every piece emits bytes and checks the same output budget. Even u32::MAX
++    // counts stop after bounded expansion; no loop iterates once per event/byte.
++    check_size(output)
++}
++
++fn append_range(start: u32, end: u32, output: &mut String) -> Result<()> {
++    write!(output, r"\x{{{start:x}}}")?;
++    if start != end {
++        write!(output, r"-\x{{{end:x}}}")?;
++    }
++    check_size(output)
++}
++
++fn check_size(pattern: &str) -> Result<()> {
++    if pattern.len() > MAX_PATTERN_BYTES {
++        return Err(RegexTranslationError::PatternSize);
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::error::Error;
++
++    #[derive(Debug, thiserror::Error)]
++    enum TestError {
++        #[error(transparent)]
++        Translation(#[from] RegexTranslationError),
++        #[error(transparent)]
++        Regex(#[from] regex::Error),
++    }
++
++    #[test]
++    fn small_budget_lowering_preserves_boolean_language() -> std::result::Result<(), TestError> {
++        // Force the same lowering paths at small counts so every input word can
++        // be enumerated. Expectations come from the source regex, independently
++        // of the serializer's grouping and count decomposition.
++        let patterns = [
++            r"\Aa{4}\z",
++            r"\Aa{4,5}\z",
++            r"\Aa{0,5}\z",
++            r"\Aa{4,}\z",
++            r"\A(?:a{2}){2,3}\z",
++            r"\A(?:a{0,2}){2}\z",
++            r"\A(?:ab|a){4}\z",
++            r"\A(?:a?){4}b\z",
++            r"\Aa{4,5}?b\z",
++            r"\A(?:a*){4}b\z",
++            r"\A(?:a{2}){2,}\z",
++            r"(?:^a?){4}b$",
++            r"\A(?:a|ab){4}|ba\z",
++            r"\A(?:a{4}|b){2}\z",
++        ];
++        let mut words = vec![String::new()];
++        let mut level = vec![String::new()];
++        for _ in 0..7 {
++            level = level
++                .iter()
++                .flat_map(|word| ['a', 'b'].map(|c| format!("{word}{c}")))
++                .collect();
++            words.extend(level.iter().cloned());
++        }
++        for pattern in patterns {
++            let hir = regex_syntax::Parser::new()
++                .parse(pattern)
++                .map_err(|e| RegexTranslationError::Syntax(Box::new(e)))?;
++            let mut rendered = String::new();
++            render(&hir, 3, &mut rendered)?;
++            let source = regex::Regex::new(pattern)?;
++            let target = regex::Regex::new(&rendered)?;
++            for word in &words {
++                assert_eq!(
++                    source.is_match(word),
++                    target.is_match(word),
++                    "{pattern}: {word:?}; {rendered}"
++                );
++            }
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn unicode_expansion_has_a_pretranslation_budget() {
++        for pattern in [r"\w".repeat(65), r"[\w]".repeat(65), r"\w".repeat(64_000)] {
++            let result = translate(&pattern, RegexFlags::default());
++            assert!(matches!(
++                result,
++                Err(RegexTranslationError::UnicodeClassBudget)
++            ));
++        }
++    }
++
++    #[test]
++    fn failures_remain_typed_and_keep_syntax_sources() {
++        let result = translate("(?=x)", RegexFlags::default());
++        assert!(matches!(result, Err(RegexTranslationError::Syntax(_))));
++        assert!(result.as_ref().err().and_then(|e| e.source()).is_some());
++        for pattern in [
++            "a{4294967295}",
++            "a{0,4294967295}",
++            "a{4294967295,}",
++            "(?:a{4294967295}){2}",
++        ] {
++            assert!(matches!(
++                translate(pattern, RegexFlags::default()),
++                Err(RegexTranslationError::PatternSize)
++            ));
++        }
++        assert!(matches!(
++            translate(&"a".repeat(MAX_PATTERN_BYTES + 1), RegexFlags::default()),
++            Err(RegexTranslationError::PatternSize)
++        ));
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/re2/assertions.rs b/crates/rsigma-convert/src/backends/clickhouse/re2/assertions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..73e950132d33123d259e46107e63430f1b8400a7
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/re2/assertions.rs
+@@ -0,0 +1,236 @@
++//! Bounded character NFA for assertions unavailable in RE2. Epsilon paths carry
++//! conjunctions of Look bits; alternative paths remain separate guarded routes.
++use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
++
++use regex_syntax::hir::{Hir, HirKind};
++
++use super::{MAX_REPEAT, RegexTranslationError, Result, check_size, render};
++
++mod sql;
++
++const MAX_STATES: usize = 4096;
++const MAX_EDGES: usize = 16384;
++const MAX_CLOSURES: usize = 65536;
++const MAX_INPUT_BYTES: usize = 1024 * 1024;
++const MAX_WORK: usize = 8 * 1024 * 1024;
++
++#[derive(Clone, Copy)]
++enum Edge {
++    Epsilon(usize),
++    Look(u32, usize),
++    Character(usize, usize),
++}
++
++#[derive(Clone, Copy, Debug)]
++struct Route {
++    from: usize,
++    guard: u32,
++    class: usize, // one-based; zero denotes acceptance without consuming a char
++    to: usize,
++}
++
++pub(in crate::backends::clickhouse) struct Program {
++    routes: Vec<Route>,
++    classes: Vec<String>,
++    looks: u32,
++}
++
++#[derive(Default)]
++struct Builder {
++    nodes: Vec<Vec<Edge>>,
++    classes: Vec<String>,
++    class_ids: HashMap<String, usize>,
++    edges: usize,
++    class_bytes: usize,
++    looks: u32,
++}
++
++impl Builder {
++    fn node(&mut self) -> Result<usize> {
++        if self.nodes.len() >= MAX_STATES {
++            return Err(RegexTranslationError::AssertionStates);
++        }
++        let id = self.nodes.len();
++        self.nodes.push(Vec::new());
++        Ok(id)
++    }
++
++    fn edge(&mut self, from: usize, edge: Edge) -> Result<()> {
++        if self.edges >= MAX_EDGES {
++            return Err(RegexTranslationError::AssertionEdges);
++        }
++        self.edges += 1;
++        self.nodes[from].push(edge);
++        Ok(())
++    }
++
++    fn class(&mut self, hir: &Hir) -> Result<usize> {
++        let mut pattern = String::from("(?-s)");
++        render(hir, MAX_REPEAT, &mut pattern)?;
++        if let Some(id) = self.class_ids.get(&pattern) {
++            return Ok(*id);
++        }
++        self.class_bytes += pattern.len();
++        if self.class_bytes > super::MAX_PATTERN_BYTES {
++            return Err(RegexTranslationError::PatternSize);
++        }
++        let id = self.classes.len() + 1;
++        self.class_ids.insert(pattern.clone(), id);
++        self.classes.push(pattern);
++        Ok(id)
++    }
++
++    fn build(&mut self, hir: &Hir, from: usize, to: usize) -> Result<()> {
++        match hir.kind() {
++            HirKind::Empty => self.edge(from, Edge::Epsilon(to)),
++            HirKind::Look(look) => {
++                self.looks |= *look as u32;
++                self.edge(from, Edge::Look(*look as u32, to))
++            }
++            HirKind::Literal(literal) => {
++                let text = std::str::from_utf8(&literal.0)?;
++                let mut chars = text.chars().peekable();
++                let mut previous = from;
++                while let Some(c) = chars.next() {
++                    let next = if chars.peek().is_some() {
++                        self.node()?
++                    } else {
++                        to
++                    };
++                    let id = self.class(&Hir::literal(c.to_string().into_bytes()))?;
++                    self.edge(previous, Edge::Character(id, next))?;
++                    previous = next;
++                }
++                Ok(())
++            }
++            HirKind::Class(_) => {
++                let id = self.class(hir)?;
++                self.edge(from, Edge::Character(id, to))
++            }
++            HirKind::Capture(capture) => self.build(&capture.sub, from, to),
++            HirKind::Concat(parts) => {
++                let mut previous = from;
++                for (index, part) in parts.iter().enumerate() {
++                    let next = if index + 1 == parts.len() {
++                        to
++                    } else {
++                        self.node()?
++                    };
++                    self.build(part, previous, next)?;
++                    previous = next;
++                }
++                Ok(())
++            }
++            HirKind::Alternation(parts) => {
++                for part in parts {
++                    self.build(part, from, to)?;
++                }
++                Ok(())
++            }
++            HirKind::Repetition(repetition) => {
++                // `from` may also enter a sibling alternative. A loop must
++                // return to its own entry, never reopen those sibling choices.
++                let mut previous = self.node()?;
++                self.edge(from, Edge::Epsilon(previous))?;
++                for _ in 0..repetition.min {
++                    let next = self.node()?;
++                    self.build(&repetition.sub, previous, next)?;
++                    previous = next;
++                }
++                match repetition.max {
++                    Some(max) => {
++                        // Parsed HIR guarantees max >= min. Every copy allocates
++                        // a bounded node, even when the operand is nullable.
++                        for _ in repetition.min..max {
++                            let next = self.node()?;
++                            self.edge(previous, Edge::Epsilon(next))?;
++                            self.build(&repetition.sub, previous, next)?;
++                            previous = next;
++                        }
++                    }
++                    None => {
++                        // Do not join loop entry and exit: an epsilon assertion
++                        // in the operand must still be checked on every pass.
++                        let end = self.node()?;
++                        self.build(&repetition.sub, previous, end)?;
++                        self.edge(end, Edge::Epsilon(previous))?;
++                    }
++                }
++                self.edge(previous, Edge::Epsilon(to))
++            }
++        }
++    }
++
++    fn finish(self, start: usize, accept: usize) -> Result<Program> {
++        let mut roots = BTreeSet::from([start]);
++        for edges in &self.nodes {
++            for edge in edges {
++                if let Edge::Character(_, to) = edge {
++                    roots.insert(*to);
++                }
++            }
++        }
++        let mut routes = Vec::new();
++        let mut visits = 0;
++        for from in roots {
++            let mut pending = VecDeque::from([(from, 0)]);
++            let mut seen = HashSet::new();
++            while let Some((node, guard)) = pending.pop_front() {
++                if !seen.insert((node, guard)) {
++                    continue;
++                }
++                visits += 1;
++                if visits > MAX_CLOSURES {
++                    return Err(RegexTranslationError::AssertionClosures);
++                }
++                if node == accept {
++                    routes.push(Route {
++                        from,
++                        guard,
++                        class: 0,
++                        to: accept,
++                    });
++                }
++                for edge in &self.nodes[node] {
++                    // Count attempted traversals too: duplicate epsilon paths
++                    // must not grow the queue or consume unbounded compile work.
++                    visits += 1;
++                    if visits > MAX_CLOSURES {
++                        return Err(RegexTranslationError::AssertionClosures);
++                    }
++                    match *edge {
++                        Edge::Epsilon(to) => pending.push_back((to, guard)),
++                        Edge::Look(look, to) => pending.push_back((to, guard | look)),
++                        Edge::Character(class, to) => routes.push(Route {
++                            from,
++                            guard,
++                            class,
++                            to,
++                        }),
++                    }
++                }
++                if routes.len() > MAX_EDGES {
++                    return Err(RegexTranslationError::AssertionEdges);
++                }
++            }
++        }
++        Ok(Program {
++            routes,
++            classes: self.classes,
++            looks: self.looks,
++        })
++    }
++}
++
++impl Program {
++    pub(super) fn new(hir: &Hir) -> Result<Self> {
++        let mut builder = Builder::default();
++        let start = builder.node()?; // SQL adds state zero at each search position.
++        let accept = builder.node()?;
++        builder.build(hir, start, accept)?;
++        let program = builder.finish(start, accept)?;
++        // Include SQL quoting/metadata overhead in the translation-size budget.
++        check_size(&program.predicate("''")?)?;
++        Ok(program)
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/re2/assertions/sql.rs b/crates/rsigma-convert/src/backends/clickhouse/re2/assertions/sql.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..71e83d997c3214ae910e8281d18cdfa49621d76d
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/re2/assertions/sql.rs
+@@ -0,0 +1,166 @@
++//! Native SQL evaluation over UTF-8 character boundaries, including EOF.
++use regex_syntax::hir::Look;
++use std::fmt::Write;
++
++use super::{MAX_INPUT_BYTES, MAX_WORK, Program};
++use crate::backend::RegexFlags;
++use crate::backends::clickhouse::re2::{Result, translate};
++use crate::backends::clickhouse::str_literal;
++
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]), 1)")
++}
++
++impl Program {
++    pub(in crate::backends::clickhouse::re2) fn predicate(&self, value: &str) -> Result<String> {
++        let mut consuming = Vec::new();
++        let mut accepting = Vec::new();
++        for route in &self.routes {
++            if route.class == 0 {
++                accepting.push(format!("({}, {})", route.from, route.guard));
++            } else {
++                consuming.push(format!(
++                    "({}, {}, {}, {})",
++                    route.from, route.guard, route.class, route.to
++                ));
++            }
++        }
++        let edges = format!(
++            "CAST([{}] AS Array(Tuple(UInt32,UInt32,UInt32,UInt32)))",
++            consuming.join(",")
++        );
++        let accepts = format!(
++            "CAST([{}] AS Array(Tuple(UInt32,UInt32)))",
++            accepting.join(",")
++        );
++        let classes = format!(
++            "CAST([{}] AS Array(String))",
++            self.classes
++                .iter()
++                .map(|p| str_literal(p))
++                .collect::<Vec<_>>()
++                .join(",")
++        );
++        let mut look_terms = Vec::new();
++        for look in [
++            Look::Start,
++            Look::End,
++            Look::StartLF,
++            Look::EndLF,
++            Look::StartCRLF,
++            Look::EndCRLF,
++            Look::WordAscii,
++            Look::WordAsciiNegate,
++            Look::WordUnicode,
++            Look::WordUnicodeNegate,
++            Look::WordStartAscii,
++            Look::WordEndAscii,
++            Look::WordStartUnicode,
++            Look::WordEndUnicode,
++            Look::WordStartHalfAscii,
++            Look::WordEndHalfAscii,
++            Look::WordStartHalfUnicode,
++            Look::WordEndHalfUnicode,
++        ] {
++            if self.looks & look as u32 != 0 {
++                look_terms.push(format!("toUInt32({}) * {}", condition(look), look as u32));
++            }
++        }
++        let flags = format!(
++            "toUInt32({})",
++            if look_terms.is_empty() {
++                "0".to_owned()
++            } else {
++                look_terms.join(" + ")
++            }
++        );
++        let step = "(toUInt8(__rsigma_re_acc.1 OR arrayExists(e -> bitmapContains(__rsigma_re_acc.2, e.1) AND bitAnd(__rsigma_re_flags, e.2) = e.2, __rsigma_re_accept)), bitmapBuild(arrayPushBack(arrayMap(e -> e.4, arrayFilter(e -> bitmapContains(__rsigma_re_acc.2, e.1) AND bitAnd(__rsigma_re_flags, e.2) = e.2 AND arrayElement(__rsigma_re_classes, e.3), __rsigma_re_edges)), toUInt32(0))))";
++        let step = bind(
++            "__rsigma_re_classes",
++            "arrayMap(pat -> toUInt8(match(__rsigma_re_point.3.1, pat)), __rsigma_re_patterns)",
++            step,
++        );
++        let step = bind("__rsigma_re_flags", &flags, &step);
++        let step = bind(
++            "__rsigma_re_point",
++            "(__rsigma_re_pos, arrayElement(__rsigma_re_info, __rsigma_re_pos), arrayElement(__rsigma_re_info, __rsigma_re_pos + 1))",
++            &step,
++        );
++        let fold = format!(
++            "arrayFold((__rsigma_re_acc, __rsigma_re_pos) -> {step}, range(length(__rsigma_re_info) + 1), (toUInt8(0), bitmapBuild([toUInt32(0)]))).1"
++        );
++        let unicode = self.looks
++            & (Look::WordUnicode as u32
++                | Look::WordUnicodeNegate as u32
++                | Look::WordStartUnicode as u32
++                | Look::WordEndUnicode as u32
++                | Look::WordStartHalfUnicode as u32
++                | Look::WordEndHalfUnicode as u32)
++            != 0;
++        let word = if unicode {
++            format!(
++                "toUInt8(match(c, {}))",
++                str_literal(&translate(r"\w", RegexFlags::default())?)
++            )
++        } else {
++            "toUInt8(0)".into()
++        };
++        let info = format!(
++            "arrayMap(c -> (c, {word}, toUInt8(match(c, '[a-zA-Z0-9_]'))), __rsigma_re_chars)"
++        );
++        let body = bind("__rsigma_re_info", &info, &fold);
++        let body = bind(
++            "__rsigma_re_chars",
++            "extractAll(__rsigma_re_text, '(?s:.)')",
++            &body,
++        );
++        let body = bind("__rsigma_re_patterns", &classes, &body);
++        let body = bind("__rsigma_re_accept", &accepts, &body);
++        let body = bind("__rsigma_re_edges", &edges, &body);
++        // Division keeps the work check overflow-free, even for very long input.
++        let max_positions = MAX_WORK / (self.routes.len() + self.classes.len() + 1);
++        let mut guarded = String::new();
++        write!(
++            guarded,
++            "if(throwIf(NOT isValidUTF8(__rsigma_re_raw) OR length(__rsigma_re_raw) > {MAX_INPUT_BYTES} OR lengthUTF8(__rsigma_re_raw) >= {max_positions}, 'RSigma: regex assertion input or work budget exceeded') = 0, __rsigma_re_raw, '')"
++        )?;
++        // Character allocation depends on the guarded string even when the
++        // server disables short-circuit evaluation of conditional branches.
++        let body = bind("__rsigma_re_text", &guarded, &body);
++        let body = bind("__rsigma_re_raw", "ifNull(__rsigma_re_value, '')", &body);
++        Ok(bind(
++            "__rsigma_re_value",
++            value,
++            &format!("if(isNull(__rsigma_re_value), CAST(NULL AS Nullable(UInt8)), {body})"),
++        ))
++    }
++}
++
++fn condition(look: Look) -> &'static str {
++    match look {
++        Look::Start => "__rsigma_re_point.1 = 0",
++        Look::End => "__rsigma_re_point.1 = length(__rsigma_re_info)",
++        Look::StartLF => "__rsigma_re_point.1 = 0 OR __rsigma_re_point.2.1 = '\\n'",
++        Look::EndLF => {
++            "__rsigma_re_point.1 = length(__rsigma_re_info) OR __rsigma_re_point.3.1 = '\\n'"
++        }
++        Look::StartCRLF => {
++            "__rsigma_re_point.1 = 0 OR __rsigma_re_point.2.1 = '\\n' OR (__rsigma_re_point.2.1 = '\\r' AND __rsigma_re_point.3.1 != '\\n')"
++        }
++        Look::EndCRLF => {
++            "__rsigma_re_point.1 = length(__rsigma_re_info) OR __rsigma_re_point.3.1 = '\\r' OR (__rsigma_re_point.3.1 = '\\n' AND __rsigma_re_point.2.1 != '\\r')"
++        }
++        Look::WordAscii => "__rsigma_re_point.2.3 != __rsigma_re_point.3.3",
++        Look::WordAsciiNegate => "__rsigma_re_point.2.3 = __rsigma_re_point.3.3",
++        Look::WordUnicode => "__rsigma_re_point.2.2 != __rsigma_re_point.3.2",
++        Look::WordUnicodeNegate => "__rsigma_re_point.2.2 = __rsigma_re_point.3.2",
++        Look::WordStartAscii => "NOT __rsigma_re_point.2.3 AND __rsigma_re_point.3.3",
++        Look::WordEndAscii => "__rsigma_re_point.2.3 AND NOT __rsigma_re_point.3.3",
++        Look::WordStartUnicode => "NOT __rsigma_re_point.2.2 AND __rsigma_re_point.3.2",
++        Look::WordEndUnicode => "__rsigma_re_point.2.2 AND NOT __rsigma_re_point.3.2",
++        Look::WordStartHalfAscii => "NOT __rsigma_re_point.2.3",
++        Look::WordEndHalfAscii => "NOT __rsigma_re_point.3.3",
++        Look::WordStartHalfUnicode => "NOT __rsigma_re_point.2.2",
++        Look::WordEndHalfUnicode => "NOT __rsigma_re_point.3.2",
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/wildcard.rs b/crates/rsigma-convert/src/backends/clickhouse/wildcard.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..c878bd0fda9a9fc0b31539754cfef31d24f6141b
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/wildcard.rs
+@@ -0,0 +1,90 @@
++//! Wildcards use Unicode simple case-fold equivalence, not string lowercase.
++//! Normalize only the literal characters' equivalence classes, preserving one
++//! scalar per input scalar so LIKE's single-character wildcard stays faithful.
++use super::{IrPattern, IrPatternPart, IrStrOp, RegexTranslationError, like_body, str_literal};
++use crate::error::Result;
++use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
++use std::collections::BTreeMap;
++
++#[derive(Default)]
++pub(super) struct CaseFold(BTreeMap<char, char>);
++
++impl CaseFold {
++    pub(super) fn add(&mut self, pattern: &IrPattern) -> Result<()> {
++        for part in &pattern.parts {
++            let IrPatternPart::Literal(text) = part else {
++                continue;
++            };
++            for ch in text.chars() {
++                if self.0.contains_key(&ch) {
++                    continue;
++                }
++                let mut class = ClassUnicode::new([ClassUnicodeRange::new(ch, ch)]);
++                class
++                    .try_case_fold_simple()
++                    .map_err(RegexTranslationError::from)?;
++                let canonical = class.iter().map(|range| range.start()).min().unwrap_or(ch);
++                for range in class.iter() {
++                    for member in (u32::from(range.start())..=u32::from(range.end()))
++                        .filter_map(char::from_u32)
++                    {
++                        // Identity entries also memoize already visited classes.
++                        self.0.insert(member, canonical);
++                    }
++                }
++            }
++        }
++        Ok(())
++    }
++
++    pub(super) fn is_identity(&self) -> bool {
++        self.0.iter().all(|(from, to)| from == to)
++    }
++
++    pub(super) fn value(&self, value: &str) -> String {
++        let mut from = String::new();
++        let mut to = String::new();
++        for (original, canonical) in &self.0 {
++            if original != canonical {
++                from.push(*original);
++                to.push(*canonical);
++            }
++        }
++        if from.is_empty() {
++            return value.to_owned();
++        }
++        format!(
++            "translateUTF8({value}, {}, {})",
++            str_literal(&from),
++            str_literal(&to)
++        )
++    }
++
++    pub(super) fn pattern(&self, pattern: &IrPattern) -> IrPattern {
++        IrPattern {
++            parts: pattern
++                .parts
++                .iter()
++                .map(|part| match part {
++                    IrPatternPart::Literal(text) => IrPatternPart::Literal(
++                        text.chars()
++                            .map(|ch| self.0.get(&ch).copied().unwrap_or(ch))
++                            .collect(),
++                    ),
++                    other => other.clone(),
++                })
++                .collect(),
++        }
++    }
++}
++
++pub(super) fn render(value: &str, op: IrStrOp, pattern: &IrPattern) -> String {
++    let body = like_body(pattern);
++    let (prefix, suffix) = match op {
++        IrStrOp::Contains => ("%", "%"),
++        IrStrOp::StartsWith => ("", "%"),
++        IrStrOp::EndsWith => ("%", ""),
++        IrStrOp::Exact => ("", ""),
++    };
++    format!("{value} LIKE '{prefix}{body}{suffix}'")
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/assertions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/assertions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e725259dea18dd10f89b2a77ac0c5489390aa485
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/assertions.rs
+@@ -0,0 +1,263 @@
++use super::*;
++use rsigma_convert::backends::clickhouse::{RegexTranslationError, str_literal};
++
++fn rule(pattern: &str) -> String {
++    format!(
++        "title: assertion\nlogsource: {{category: test}}\ndetection: {{sel: {{Field|re: '{pattern}'}}, condition: sel}}"
++    )
++}
++
++#[test]
++fn assertions_compile_without_weakening_their_semantics() -> TestResult<()> {
++    for pattern in [
++        r"\bfoo\b",
++        r"(?mR)^a$",
++        r"\b{start-half}a\b{end-half}",
++        r"(?-u:\b{start})a",
++        r"(?:\b|a)*b",
++        r"\ba{1001}\b",
++    ] {
++        let query = one_query(&rule(pattern), "default", &[])?;
++        assert!(query.contains("bitmapBuild"), "{pattern}");
++    }
++    let query = one_query(&rule(r"(?-u:\b)foo(?-u:\b)"), "default", &[])?;
++    assert!(!query.contains("bitmapBuild"));
++    Ok(())
++}
++
++#[test]
++fn assertion_program_expansion_is_bounded_and_typed() -> TestResult<()> {
++    for pattern in [r"\ba{4294967295}", r"\b(a?){5000}"] {
++        let output = convert_collection(
++            &ClickHouseBackend::new(),
++            &parse_sigma_yaml(&rule(pattern))?,
++            &[],
++            "default",
++        )?;
++        assert!(output.queries.is_empty());
++        assert!(matches!(
++            output.errors.as_slice(),
++            [(
++                _,
++                rsigma_convert::error::ConvertError::ClickHouseRegex(
++                    RegexTranslationError::AssertionStates
++                )
++            )]
++        ));
++    }
++    Ok(())
++}
++
++#[test]
++fn nullable_assertion_expansion_stops_at_a_typed_resource_budget() -> TestResult<()> {
++    let output = convert_collection(
++        &ClickHouseBackend::new(),
++        &parse_sigma_yaml(&rule(r"\b(?:a?){1000}"))?,
++        &[],
++        "default",
++    )?;
++    assert!(output.queries.is_empty());
++    assert!(matches!(
++        output.errors.as_slice(),
++        [(
++            _,
++            rsigma_convert::error::ConvertError::ClickHouseRegex(
++                RegexTranslationError::AssertionEdges | RegexTranslationError::AssertionClosures
++            )
++        )]
++    ));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn all_assertions_and_nullable_paths_match_the_evaluator() -> TestResult<()> {
++    let patterns = [
++        r"\b",
++        r"\B",
++        r"\b{start}",
++        r"\b{end}",
++        r"\b{start-half}",
++        r"\b{end-half}",
++        r"(?-u:\b{start})",
++        r"(?-u:\b{end})",
++        r"(?-u:\b{start-half})",
++        r"(?-u:\b{end-half})",
++        r"(?mR)^",
++        r"(?mR)$",
++        r"(?mR)^$",
++        r"(?mR)^a*$",
++        r"(?mR)^.*$",
++        r"(?mR)^a\r?$",
++        r"\bfoo\b",
++        r"\Bfoo\B",
++        r"\b\bfoo\b\b",
++        r"(?:\bfoo\b){2}",
++        r"(?:foo\B){2}",
++        r"(?:\b|a)*b",
++        r"(?:\b\B|a)",
++        r"(?:\b)*",
++        r"(?:\B)+",
++        r"\b(?:a?){2,4}\b",
++        r"\b\w+\b",
++        r"\B\p{L}+\B",
++        r"\b(?i:k)\b",
++        r"(?s)\b.*\b",
++        r"\b\x00\b",
++        r"(?-u:\b)\b",
++        r"\b{start}\b{end}",
++        r"\A\b.*\B\z",
++        r"(?m)\b^a$",
++        r"(?-u:\B)\b",
++        r"\b(a|é){0,3}?\b",
++        r"\b[^a]+\b",
++        r"\b[a&&b]\b",
++        r"\A(?:a*|b)\b\z",
++        r"\A(?:a*|b*)\b\z",
++        r"\A(?:a*|b|c)\b\z",
++        r"\A(?:(a*)|b)\b\z",
++        r"\A(?:a*|b){1,2}\b\z",
++        r"\A(?:(?:a*)?|b)\b\z",
++        r"(?mR)\r^\n",
++        r"(?mR)\r$\n",
++        r"(?mR)\r\b{start-half}\n",
++        r"\b{start-half}foo",
++        r"foo\b{end-half}",
++        r"(?-u:\b{start-half})foo",
++        r"foo(?-u:\b{end-half})",
++        r"\b{start-half}!",
++        r"\b{end-half}!",
++        r"(?-u:\b{start-half})!",
++        r"(?-u:\b{end-half})!",
++        r"\b{start}foo",
++        r"foo\b{end}",
++        r"(?-u:\b{start})foo",
++        r"foo(?-u:\b{end})",
++    ];
++    let mut texts = [
++        "",
++        "foo",
++        "éfooé",
++        " foo ",
++        "foofooX",
++        "afoo1",
++        "\u{301}foo",
++        "foo\u{200d}",
++        "foo\u{203f}",
++        "K",
++        "É",
++        "１２",
++        "\u{200c}",
++        "a\0b",
++        "\0",
++        "a\r\nb",
++        "a\r\n\r\nb",
++        "\r\n",
++        "\r",
++        "\n",
++        "x\rfoo\ry",
++        "x\nfoo\ny",
++        "x\r\nfoo\r\ny",
++        "a_a",
++        "éaa",
++        "ab",
++        "aab",
++        "aba",
++        "ba",
++        "bb",
++        "bbc",
++        "!",
++        "a!",
++        "!a",
++        "!!",
++        "é!",
++    ]
++    .map(str::to_owned)
++    .to_vec();
++    let alphabet = ['a', 'é', '\u{301}', ' ', '\n', '\r'];
++    for a in alphabet {
++        texts.push(a.to_string());
++        for b in alphabet {
++            texts.push(format!("{a}{b}"));
++        }
++    }
++    let mut events = texts
++        .iter()
++        .map(|text| serde_json::json!({"Field": text}))
++        .collect::<Vec<_>>();
++    events.extend([serde_json::json!({"Field": null}), serde_json::json!({})]);
++    let mut sql =
++        "CREATE TABLE security_events(id UInt32, Field Nullable(String)) ENGINE=Memory;".to_owned();
++    for (id, text) in texts.iter().enumerate() {
++        sql.push_str(&format!(
++            "INSERT INTO security_events VALUES ({id},{});",
++            str_literal(text)
++        ));
++    }
++    sql.push_str(&format!(
++        "INSERT INTO security_events VALUES ({},NULL),({},NULL);",
++        texts.len(),
++        texts.len() + 1
++    ));
++    let mut expected = String::new();
++    for (index, pattern) in patterns.iter().enumerate() {
++        let yaml = rule(pattern);
++        let query = one_query(&yaml, "default", &[])?;
++        sql.push_str(&format!("SELECT {index}, id FROM ({query}) ORDER BY id;"));
++        for id in evaluator_matches(&yaml, &events)? {
++            expected.push_str(&format!("{index}\t{id}\n"));
++        }
++    }
++    assert_eq!(execute(&sql)?, expected);
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn assertion_input_guards_precede_allocation_and_empty_branch_matches() -> TestResult<()> {
++    for (pattern, value) in [
++        (r"\b|", "concat(repeat('a',600000),repeat('a',600000))"),
++        (r"\b|", "unhex('FF')"),
++        (r"\ba{1001}\b", "repeat('a',9000)"),
++    ] {
++        let query = one_query(&rule(pattern), "default", &[])?;
++        let sql = format!(
++            "SET short_circuit_function_evaluation='disable'; CREATE TABLE security_events(Field String) ENGINE=Memory; INSERT INTO security_events SELECT {value}; {query};"
++        );
++        let result = execute(&sql);
++        assert!(
++            matches!(&result,Err(TestError::Engine{stderr,..}) if stderr.contains("regex assertion input or work budget exceeded")),
++            "{result:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn large_counted_assertions_preserve_boundaries() -> TestResult<()> {
++    let yaml = rule(r"\ba{1001}\b");
++    let texts = [
++        "a".repeat(1000),
++        "a".repeat(1001),
++        "a".repeat(1002),
++        format!("é{}", "a".repeat(1001)),
++        format!(" {}!", "a".repeat(1001)),
++    ];
++    let events = texts
++        .iter()
++        .map(|text| serde_json::json!({"Field":text}))
++        .collect::<Vec<_>>();
++    assert_eq!(evaluator_matches(&yaml, &events)?, vec![1, 4]);
++    let query = one_query(&yaml, "default", &[])?;
++    let mut sql = "CREATE TABLE security_events(id UInt32, Field String) ENGINE=Memory;".to_owned();
++    for (id, text) in texts.iter().enumerate() {
++        sql.push_str(&format!(
++            "INSERT INTO security_events VALUES ({id},{});",
++            str_literal(text)
++        ));
++    }
++    sql.push_str(&format!("SELECT id FROM ({query}) ORDER BY id;"));
++    assert_eq!(execute(&sql)?, "1\n4\n");
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/decoded_strings.rs b/crates/rsigma-convert/tests/clickhouse_regressions/decoded_strings.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f4459f46f62d5c7c702f9a73460fbc7b50f732f
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/decoded_strings.rs
+@@ -0,0 +1,317 @@
++use super::*;
++
++fn backend(name: &str, field: serde_json::Value) -> ClickHouseBackend {
++    ClickHouseBackend::from_options(&HashMap::from([
++        ("json_string_field".into(), "payload".into()),
++        ("tagged_json_storage".into(), "text".into()),
++        (
++            "tagged_json_schema".into(),
++            serde_json::json!({
++                "contract_id":"a".repeat(64), "fields":{name:field}
++            })
++            .to_string(),
++        ),
++    ]))
++}
++
++fn query(backend: &ClickHouseBackend, selection: &str) -> TestResult<String> {
++    conditional_query(backend, selection, "sel")
++}
++
++fn conditional_query(
++    backend: &ClickHouseBackend,
++    selection: &str,
++    condition: &str,
++) -> TestResult<String> {
++    let yaml = format!(
++        "title: decoded string\nlogsource: {{category: test}}\ndetection:\n  sel: {selection}\n  condition: {condition}\n"
++    );
++    let rules = parse_sigma_yaml(&yaml)?;
++    let mut output = convert_collection(backend, &rules, &[], "default")?;
++    if let Some((_, error)) = output.errors.pop() {
++        return Err(error.into());
++    }
++    output
++        .queries
++        .first()
++        .and_then(|q| q.queries.first())
++        .cloned()
++        .ok_or(TestError::Missing("decoded string query"))
++}
++
++#[test]
++fn decoded_required_strings_reuse_document_guards_for_text_operators() -> TestResult<()> {
++    let mut backend = backend("E", serde_json::json!({"type":"string"}));
++    backend.use_decoded_tagged_json()?;
++    assert!(backend.tagged_json.is_none());
++    assert!(
++        backend
++            .settings
++            .iter()
++            .any(|(k, v)| k == "output_format_json_quote_64bit_integers" && v == "0")
++    );
++    for selection in [
++        "{E: attack}",
++        "{E|cased: Éva}",
++        "{E|contains: éVA}",
++        "{E|startswith: a}",
++        "{E|endswith: z}",
++        "{E|re: '^É.*$'}",
++        "{E|contains|all: [a, b]}",
++    ] {
++        let sql = query(&backend, selection)?;
++        assert!(
++            sql.contains("JSONExtractString(__rsigma_original, 'E')"),
++            "{selection}"
++        );
++        assert!(
++            sql.contains("invalid JSON text document or duplicate keys"),
++            "{selection}"
++        );
++        assert!(
++            sql.contains("JSON text requires bounded String storage"),
++            "{selection}"
++        );
++        assert!(
++            sql.contains("decoded tagged JSON String field mismatch"),
++            "{selection}"
++        );
++        assert!(
++            !sql.contains("nested JSON arrays are outside the scalar-array profile"),
++            "{selection}"
++        );
++    }
++    let before = query(&backend, "{E: attack}")?;
++    backend.use_decoded_tagged_json()?;
++    assert_eq!(before, query(&backend, "{E: attack}")?);
++    Ok(())
++}
++
++#[test]
++fn decoded_string_specialization_excludes_unproved_shapes_and_paths() -> TestResult<()> {
++    for field in [
++        serde_json::json!({"type":"string","optional":true}),
++        serde_json::json!({"type":"string","nullable":true}),
++        serde_json::json!({"type":"string","array":true}),
++        serde_json::json!({"type":"string","scalar_or_array":true}),
++        serde_json::json!({"type":"int64"}),
++    ] {
++        let mut backend = backend("E", field);
++        backend.use_decoded_tagged_json()?;
++        assert!(
++            query(&backend, "{E: attack}")?
++                .contains("nested JSON arrays are outside the scalar-array profile")
++        );
++    }
++    for name in ["E.Child", "E[0]", "E\\[0\\]"] {
++        let mut backend = backend(name, serde_json::json!({"type":"string"}));
++        backend.use_decoded_tagged_json()?;
++        let selection = serde_json::json!({name:"attack"}).to_string();
++        assert!(
++            query(&backend, &selection)?
++                .contains("nested JSON arrays are outside the scalar-array profile")
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn decoded_string_proof_is_bound_to_the_payload_column_and_transition() -> TestResult<()> {
++    let mut backend = backend("E", serde_json::json!({"type":"string"}));
++    let standalone = query(&backend, "{E: attack}")?;
++    assert!(standalone.contains("invalid native JSON envelope or contract identity"));
++    assert!(standalone.contains("nested JSON arrays are outside the scalar-array profile"));
++    backend.use_decoded_tagged_json()?;
++    backend.json_string_field = Some("other_payload".into());
++    assert!(
++        query(&backend, "{E: attack}")?
++            .contains("nested JSON arrays are outside the scalar-array profile")
++    );
++    Ok(())
++}
++
++#[test]
++fn decoded_transition_keeps_typed_configuration_refusals() {
++    let mut backend = backend("E", serde_json::json!({"type":"string"}));
++    backend
++        .settings
++        .push(("output_format_json_quote_64bit_integers".into(), "1".into()));
++    assert!(matches!(
++        backend.use_decoded_tagged_json(),
++        Err(rsigma_convert::error::ConvertError::ClickHouseConfiguration(_))
++    ));
++    assert!(backend.tagged_json.is_some());
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn decoded_required_string_guard_refuses_drift_without_the_decoder() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::str_literal;
++
++    let mut backend = backend("E", serde_json::json!({"type":"string"}));
++    backend.table = "decoded_events".into();
++    backend.use_decoded_tagged_json()?;
++    // Populate the logical relation directly: no envelope decoder can reject
++    // these rows before the specialized predicate's own guard is evaluated.
++    for compiled in [0, 1] {
++        for (condition, expected) in [("sel", "empty"), ("not sel", "text")] {
++            let query = conditional_query(&backend, "{E: ''}", condition)?;
++            let setup = format!(
++                "SET compile_expressions={compiled},min_count_to_compile_expression=0; \
++                 CREATE TABLE decoded_events(id String,payload String) ENGINE=Memory;"
++            );
++            let mut valid = format!(
++                "{setup} INSERT INTO decoded_events VALUES ('empty',{}),('text',{});",
++                str_literal(r#"{"E":""}"#),
++                str_literal(r#"{"E":"attack"}"#),
++            );
++            for _ in 0..3 {
++                valid.push_str(&format!(
++                    "SELECT arrayStringConcat(arraySort(groupArray(id)), ',') FROM ({query});"
++                ));
++            }
++            assert_eq!(
++                execute(&valid)?.lines().collect::<Vec<_>>(),
++                vec![expected; 3],
++                "compiled={compiled}, condition={condition}"
++            );
++
++            for document in [
++                "{}",
++                r#"{"E":null}"#,
++                r#"{"E":42}"#,
++                r#"{"E":true}"#,
++                r#"{"E":[]}"#,
++                r#"{"E":{}}"#,
++            ] {
++                let sql = format!(
++                    "{setup} INSERT INTO decoded_events VALUES ('drift',{}); \
++                     SELECT count() FROM ({query});",
++                    str_literal(document),
++                );
++                match execute(&sql) {
++                    Err(TestError::Engine { status, stderr }) => {
++                        assert!(!status.success());
++                        assert!(
++                            stderr.lines().any(|line| line.starts_with(
++                                "Code: 395. DB::Exception: RSigma: decoded tagged JSON String field mismatch"
++                            )),
++                            "compiled={compiled}, condition={condition}, document={document}: {stderr}"
++                        );
++                    }
++                    Err(error) => return Err(error),
++                    Ok(_) => return Err(TestError::Missing("decoded String drift refusal")),
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn decoded_string_operators_match_complete_ids_with_the_real_decoder() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{TaggedJsonStorage, str_literal};
++    let mut generic = backend("E", serde_json::json!({"type":"string"}));
++    generic.table = "raw_events".into();
++    let decoder = generic
++        .tagged_json
++        .as_ref()
++        .ok_or(TestError::Missing("tagged schema"))?
++        .decode_column("payload", TaggedJsonStorage::Text)?;
++    let mut specialized = generic.clone();
++    specialized.table = "decoded_events".into();
++    specialized.use_decoded_tagged_json()?;
++    let values = ["attack", "ATTACK", "Éva", "éVa", "", "x\0y", "other"]
++        .iter()
++        .enumerate()
++        .map(|(index, value)| {
++            let envelope = serde_json::json!({"v":1,"c":"a".repeat(64),
++                "o":{"k45":{"t":2,"s":format!("s:{value}")}}});
++            format!("('{}',{})", index + 1, str_literal(&envelope.to_string()))
++        })
++        .collect::<Vec<_>>()
++        .join(",");
++    let selections = [
++        ("{E: attack}".to_owned(), "1,2"),
++        ("{E|cased: attack}".to_owned(), "1"),
++        ("{E|contains: Év}".to_owned(), "3,4"),
++        ("{E|startswith: at}".to_owned(), "1,2"),
++        ("{E|endswith: va}".to_owned(), "3,4"),
++        ("{E|re: '^É.*$'}".to_owned(), "3"),
++        ("{E|contains|all: [a, t]}".to_owned(), "1,2"),
++        ("{E: ''}".to_owned(), "5"),
++        ("{E|contains: x}".to_owned(), "6"),
++        ("{E: '*a*'}".to_owned(), "1,2,3,4"),
++    ];
++    for compiled in [0, 1] {
++        let mut sql = format!(
++            "SET compile_expressions={compiled},min_count_to_compile_expression=1; CREATE TABLE raw_events(id String,payload String) ENGINE=Memory; INSERT INTO raw_events VALUES {values}; CREATE VIEW decoded_events AS SELECT id,{decoder} AS payload FROM raw_events;"
++        );
++        let mut expected = Vec::new();
++        for _ in 0..3 {
++            for (selection, ids) in &selections {
++                for backend in [&generic, &specialized] {
++                    sql.push_str(&format!(
++                        "SELECT arrayStringConcat(arraySort(groupArray(id)), ',') FROM ({});",
++                        query(backend, selection)?
++                    ));
++                    expected.push(*ids);
++                }
++            }
++        }
++        let actual = execute(&sql)?;
++        assert_eq!(
++            actual.lines().collect::<Vec<_>>(),
++            expected,
++            "compiled={compiled}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn decoded_string_negated_cidr_keeps_invalid_addresses_as_nonmatches() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::{TaggedJsonStorage, str_literal};
++    let mut generic = backend("E", serde_json::json!({"type":"string"}));
++    generic.table = "raw_events".into();
++    let decoder = generic
++        .tagged_json
++        .as_ref()
++        .ok_or(TestError::Missing("tagged schema"))?
++        .decode_column("payload", TaggedJsonStorage::Text)?;
++    let mut specialized = generic.clone();
++    specialized.table = "decoded_events".into();
++    specialized.use_decoded_tagged_json()?;
++    let values = ["10.1.2.3", "invalid", "192.168.1.1", "::1", ""]
++        .iter()
++        .enumerate()
++        .map(|(index, value)| {
++            let envelope = serde_json::json!({"v":1,"c":"a".repeat(64),
++                "o":{"k45":{"t":2,"s":format!("s:{value}")}}});
++            format!("('{}',{})", index + 1, str_literal(&envelope.to_string()))
++        })
++        .collect::<Vec<_>>()
++        .join(",");
++    for compiled in [0, 1] {
++        let mut sql = format!(
++            "SET compile_expressions={compiled},min_count_to_compile_expression=1; CREATE TABLE raw_events(id String,payload String) ENGINE=Memory; INSERT INTO raw_events VALUES {values}; CREATE VIEW decoded_events AS SELECT id,{decoder} AS payload FROM raw_events;"
++        );
++        for _ in 0..3 {
++            for backend in [&generic, &specialized] {
++                sql.push_str(&format!(
++                    "SELECT arrayStringConcat(arraySort(groupArray(id)), ',') FROM ({});",
++                    conditional_query(backend, "{E|cidr: '10.0.0.0/8'}", "not sel")?
++                ));
++            }
++        }
++        let actual = execute(&sql)?;
++        assert_eq!(
++            actual.lines().collect::<Vec<_>>(),
++            vec!["2,3,4,5"; 6],
++            "compiled={compiled}"
++        );
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/keywords.rs b/crates/rsigma-convert/tests/clickhouse_regressions/keywords.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a9682162eb1a678ad8e44d0bbbb3052926c74c3
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/keywords.rs
+@@ -0,0 +1,504 @@
++use super::*;
++use rsigma_convert::backends::clickhouse::str_literal;
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn keyword_json_numbers_match_serde_spelling() -> TestResult<()> {
++    let query = one_query(
++        "title: keywords\nlogsource: {category: test}\ndetection: {s: [sentinel], condition: s}\n",
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    // Compare full strings so a wrong rendering cannot pass by substring.
++    // The execution matrix separately tests the unmodified keyword predicate.
++    assert!(query.contains("position(v, 'sentinel') > 0"));
++    let query = query.replace("position(v, 'sentinel') > 0", "v = expected");
++    let mut values = vec![
++        serde_json::json!(i64::MIN),
++        serde_json::json!(i64::MAX),
++        serde_json::json!(u64::MAX),
++        serde_json::json!(0),
++    ];
++    for value in [
++        0.0,
++        -0.0,
++        1.0,
++        -1.0,
++        1e-5,
++        1e-6,
++        1e15,
++        1e16,
++        f64::MIN_POSITIVE,
++        f64::MAX,
++        f64::from_bits(1),
++        f64::from_bits(2),
++        1.2345678901234567,
++        0.00009999999999999999,
++    ] {
++        values.push(serde_json::json!(value));
++    }
++    let mut bits = 0x8c12_3749_bfad_8931_u64;
++    for _ in 0..512 {
++        bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
++        let value = f64::from_bits(bits);
++        if value.is_finite() {
++            values.push(serde_json::json!(value));
++        }
++    }
++    let mut sql = String::from(
++        "CREATE TABLE security_events(id UInt32, data String, expected String) ENGINE=Memory; INSERT INTO security_events VALUES ",
++    );
++    for (i, value) in values.iter().enumerate() {
++        if i > 0 {
++            sql.push(',');
++        }
++        sql.push_str(&format!(
++            "({i},{},{})",
++            str_literal(&format!("{{\"n\":{value}}}")),
++            str_literal(&value.to_string())
++        ));
++    }
++    let extra = [
++        "-0",
++        "18446744073709551616",
++        "-9223372036854775809",
++        "999999999999999999999999999999999999",
++        "1e-999",
++        "-1e-999",
++        "1.00000000000000011102230246251565404236316680908203125",
++    ];
++    for (i, raw) in extra.iter().enumerate() {
++        let number: serde_json::Value = serde_json::from_str(raw)?;
++        sql.push_str(&format!(
++            ",({},{},{})",
++            values.len() + i,
++            str_literal(&format!("{{\"n\":{raw}}}")),
++            str_literal(&number.to_string())
++        ));
++    }
++    sql.push_str(&format!("; SELECT count() FROM ({query});"));
++    assert_eq!(execute(&sql)?, format!("{}\n", values.len() + extra.len()));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn keyword_json_checks_duplicates_even_after_a_match() -> TestResult<()> {
++    let query = one_query(
++        "title: keywords\nlogsource: {category: test}\ndetection: {s: [needle], condition: s}\n",
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    for document in [
++        r#"{"a":"needle","a":"other"}"#,
++        r#"{"a":"needle","z":{"x":"first","x":"last"}}"#,
++        r#"{"a":"needle","z":[{"x":"first","x":"last"}]}"#,
++        r#"{"a":"needle","z":{"x":0,"\u0078":1}}"#,
++        r#"{1:2}"#,
++        r#"{"a":-}"#,
++        r#"{"a":+1}"#,
++        r#"{"a":01}"#,
++        r#"{"a":.1}"#,
++        r#"{"a":1.}"#,
++        r#"{"a":1e}"#,
++        r#"{"a":1e999}"#,
++        r#"{"a":"\q"}"#,
++        r#"{"a":"\uD800"}"#,
++        r#"{"a":"\uDC00"}"#,
++        r#"{"a":true false}"#,
++        r#"{"a":"unfinished}"#,
++        "[]",
++    ] {
++        let error = execute(&format!("CREATE TABLE security_events(data String) ENGINE=Memory; INSERT INTO security_events VALUES ({}); SELECT count() FROM ({query});", str_literal(document))).err().ok_or(TestError::Missing("duplicate keyword document rejection"))?;
++        assert!(
++            error
++                .to_string()
++                .contains("Code: 395. DB::Exception: RSigma:"),
++            "{error}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn keyword_json_uses_evaluator_depth_and_shares_large_list_scan() -> TestResult<()> {
++    let words = (0..128)
++        .map(|i| format!("needle{i}"))
++        .collect::<Vec<_>>()
++        .join(", ");
++    let query = one_query(
++        &format!(
++            "title: keywords\nlogsource: {{category: test}}\ndetection: {{s: [{words}], condition: s}}\n"
++        ),
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    assert!(query.len() < 100_000, "{} bytes", query.len());
++    assert_eq!(query.matches("arrayFold(").count(), 1);
++    let mut sql =
++        String::from("CREATE TABLE security_events(id UInt32, data String) ENGINE=Memory;");
++    for (i, depth) in [0, 9, 61, 62, 63, 64].into_iter().enumerate() {
++        let document = format!(
++            "{{\"value\":{}\"needle127\"{}}}",
++            "[".repeat(depth),
++            "]".repeat(depth)
++        );
++        sql.push_str(&format!(
++            "INSERT INTO security_events VALUES ({i},{});",
++            str_literal(&document)
++        ));
++    }
++    sql.push_str(&format!("SELECT id FROM ({query}) ORDER BY id;"));
++    assert_eq!(execute(&sql)?, "0\n1\n2\n3\n");
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn keyword_json_unicode_lowercase_matches_rust() -> TestResult<()> {
++    let query = one_query(
++        "title: keywords\nlogsource: {category: test}\ndetection: {s: [sentinel], condition: s}\n",
++        "default",
++        &[("json_string_field", "data")],
++    )?;
++    assert!(query.contains("position(v, 'sentinel') > 0"));
++    let query = query.replace("position(v, 'sentinel') > 0", "v = expected");
++    let mut values = vec![
++        "".to_owned(),
++        "\nΣ\n".into(),
++        "Ο'Σ".into(),
++        "AΣ\u{301}".into(),
++    ];
++    for code in 0..=0x10ffff {
++        let Some(ch) = char::from_u32(code) else {
++            continue;
++        };
++        if ch.to_lowercase().to_string() != ch.to_string() || code % 997 == 0 {
++            values.push(ch.to_string());
++            values.push(format!("AΣ{ch}"));
++            values.push(format!("AΣ{ch}A"));
++        }
++    }
++    let mut sql = String::from(
++        "CREATE TABLE security_events(id UInt32,data String,expected String) ENGINE=Memory;",
++    );
++    for (offset, chunk) in values.chunks(128).enumerate() {
++        sql.push_str("INSERT INTO security_events VALUES ");
++        for (i, value) in chunk.iter().enumerate() {
++            if i > 0 {
++                sql.push(',');
++            }
++            sql.push_str(&format!(
++                "({},{},{})",
++                offset * 128 + i,
++                str_literal(&serde_json::json!({"v":value}).to_string()),
++                str_literal(&value.to_lowercase())
++            ));
++        }
++        sql.push(';');
++    }
++    sql.push_str(&format!("SELECT groupArray(id) FROM (SELECT id FROM security_events WHERE id NOT IN (SELECT id FROM ({query})) LIMIT 10);"));
++    assert_eq!(execute(&sql)?, "[]\n");
++    Ok(())
++}
++
++#[test]
++fn native_keyword_fields_require_compatible_source_metadata() -> TestResult<()> {
++    let mut backend = ClickHouseBackend::new();
++    backend.keyword_fields = Some([("v".into(), "String".into())].into_iter().collect());
++    assert!(backend.validate_schema(std::iter::empty()).is_err());
++    for ty in [
++        "DateTime",
++        "UUID",
++        "Tuple(String)",
++        "Int128",
++        "Array(String)",
++    ] {
++        assert!(backend.validate_schema([("v", ty)]).is_err(), "{ty}");
++    }
++    for ty in [
++        "String",
++        "Nullable(Float64)",
++        "UInt64",
++        "Bool",
++        "LowCardinality(Nullable(String))",
++    ] {
++        backend.keyword_fields = Some([("v".into(), ty.into())].into_iter().collect());
++        backend
++            .validate_schema([("v", ty)])
++            .map_err(rsigma_convert::ConvertError::from)?;
++    }
++    backend.array_fields.insert("v".into());
++    backend.keyword_fields = Some(
++        [("v".into(), "Array(Nullable(Float64))".into())]
++            .into_iter()
++            .collect(),
++    );
++    backend
++        .validate_schema([("v", "Array(Nullable(Float64))")])
++        .map_err(rsigma_convert::ConvertError::from)?;
++    assert!(backend.validate_schema([("v", "Array(IPv4)")]).is_err());
++    Ok(())
++}
++
++fn native_keyword_query(backend: &ClickHouseBackend, word: &str) -> TestResult<String> {
++    let yaml = format!(
++        "title: native keywords\nlogsource: {{category: test}}\ndetection: {{s: ['{word}'], condition: s}}"
++    );
++    let output = convert_collection(backend, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    output
++        .queries
++        .into_iter()
++        .flat_map(|q| q.queries)
++        .next()
++        .ok_or(TestError::Missing("native keyword query"))
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_keyword_float_bits_render_like_serde() -> TestResult<()> {
++    let mut backend = ClickHouseBackend::new();
++    backend.keyword_fields = Some([("v".into(), "Float64".into())].into_iter().collect());
++    let query = native_keyword_query(&backend, "sentinel")?;
++    assert!(query.contains("position(v, 'sentinel') > 0"));
++    let query = query.replace("position(v, 'sentinel') > 0", "v = expected");
++    let mut values = vec![
++        0.0,
++        -0.0,
++        1.0,
++        -1.0,
++        1e-5,
++        1e-6,
++        1e15,
++        1e16,
++        f64::MAX,
++        f64::MIN_POSITIVE,
++        f64::from_bits(1),
++    ];
++    let mut bits = 0x4a83_f279_3e45_7319_u64;
++    for _ in 0..512 {
++        bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
++        let value = f64::from_bits(bits);
++        if value.is_finite() {
++            values.push(value);
++        }
++    }
++    let rows = values
++        .iter()
++        .map(|value| {
++            format!(
++                "(reinterpretAsFloat64(toUInt64('{}')), {})",
++                value.to_bits(),
++                str_literal(&serde_json::json!(value).to_string())
++            )
++        })
++        .collect::<Vec<_>>()
++        .join(",");
++    let sql = format!(
++        "CREATE TABLE security_events(v Float64, expected String) ENGINE=Memory; INSERT INTO security_events VALUES {rows}; SELECT count() FROM ({query});"
++    );
++    assert_eq!(execute(&sql)?, format!("{}\n", values.len()));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_keyword_checks_every_declared_value_after_a_match() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::FieldState;
++    let mut backend = ClickHouseBackend::new();
++    backend.keyword_fields = Some(
++        [
++            ("message".into(), "String".into()),
++            ("v".into(), "Float64".into()),
++        ]
++        .into_iter()
++        .collect(),
++    );
++    let query = native_keyword_query(&backend, "needle")?;
++    for (ty, literal) in [
++        ("Float64", "nan"),
++        ("Float64", "inf"),
++        ("Float64", "-inf"),
++        ("Date", "toDate('2026-01-01')"),
++    ] {
++        let sql = format!(
++            "CREATE TABLE security_events(message String, v {ty}) ENGINE=Memory; INSERT INTO security_events VALUES ('needle', {literal}); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("native keyword input rejection"))?;
++        assert!(error.to_string().contains("native keyword"), "{error}");
++    }
++    backend.array_fields.insert("v".into());
++    backend.keyword_fields = Some(
++        [
++            ("message".into(), "String".into()),
++            ("v".into(), "Array(String)".into()),
++        ]
++        .into_iter()
++        .collect(),
++    );
++    backend.state_fields.insert(
++        "v".into(),
++        FieldState {
++            column: "state".into(),
++            optional: true,
++            nullable: true,
++            array: true,
++        },
++    );
++    let query = native_keyword_query(&backend, "needle")?;
++    for (value, state) in [("['needle']", 0), ("['needle']", 1), ("[]", 3)] {
++        let sql = format!(
++            "CREATE TABLE security_events(message String, v Array(String), state UInt8) ENGINE=Memory; INSERT INTO security_events VALUES ('needle', {value}, {state}); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("native keyword state rejection"))?;
++        assert!(
++            error.to_string().contains("invalid field state/value"),
++            "{error}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_keyword_rejects_invalid_utf8_in_all_declared_leaves() -> TestResult<()> {
++    let mut backend = ClickHouseBackend::new();
++    backend.keyword_fields = Some(
++        [
++            ("message".into(), "String".into()),
++            ("v".into(), "String".into()),
++        ]
++        .into_iter()
++        .collect(),
++    );
++    for array in [false, true] {
++        if array {
++            backend.array_fields.insert("v".into());
++        }
++        backend.keyword_fields = Some(
++            [
++                ("message".into(), "String".into()),
++                (
++                    "v".into(),
++                    if array { "Array(String)" } else { "String" }.into(),
++                ),
++            ]
++            .into_iter()
++            .collect(),
++        );
++        let query = native_keyword_query(&backend, "needle")?;
++        let (ty, value) = if array {
++            ("Array(String)", "[unhex('FF')]")
++        } else {
++            ("String", "unhex('FF')")
++        };
++        let sql = format!(
++            "CREATE TABLE security_events(message String,v {ty}) ENGINE=Memory; INSERT INTO security_events VALUES ('needle', {value}); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("invalid UTF8 rejection"))?;
++        assert!(error.to_string().contains("native keyword"), "{error}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_keyword_column_names_are_literal() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::FieldState;
++    for field in [
++        "true",
++        "false",
++        "null",
++        "nan",
++        "inf",
++        "not",
++        "v",
++        "__rsigma_kw_values",
++        "a.b",
++        "literal[0]",
++    ] {
++        let mut backend = ClickHouseBackend::new();
++        backend.keyword_fields = Some([(field.into(), "String".into())].into_iter().collect());
++        let query = native_keyword_query(&backend, "needle")?;
++        let sql = format!(
++            "CREATE TABLE security_events(id UInt8, `{field}` String) ENGINE=Memory; INSERT INTO security_events VALUES (0,'needle'),(1,'other'); SELECT id FROM ({query});"
++        );
++        assert_eq!(execute(&sql)?, "0\n", "{field}");
++        backend.array_fields.insert(field.into());
++        backend.keyword_fields = Some(
++            [(field.into(), "Array(String)".into())]
++                .into_iter()
++                .collect(),
++        );
++        backend.state_fields.insert(
++            field.into(),
++            FieldState {
++                column: "case".into(),
++                optional: true,
++                nullable: true,
++                array: true,
++            },
++        );
++        let query = native_keyword_query(&backend, "needle")?;
++        let sql = format!(
++            "CREATE TABLE security_events(id UInt8, `{field}` Array(String), `case` UInt8) ENGINE=Memory; INSERT INTO security_events VALUES (0,['needle'],2),(1,[],0); SELECT id FROM ({query});"
++        );
++        assert_eq!(execute(&sql)?, "0\n", "array {field}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_keyword_rejects_source_type_drift_before_empty_leaf_extraction() -> TestResult<()> {
++    let mut backend = ClickHouseBackend::new();
++    backend.keyword_fields = Some(
++        [
++            ("message".into(), "String".into()),
++            ("v".into(), "String".into()),
++        ]
++        .into_iter()
++        .collect(),
++    );
++    for (ty, value, array) in [
++        ("Nullable(Date)", "NULL", false),
++        ("Array(Date)", "[]", true),
++    ] {
++        if array {
++            backend.array_fields.insert("v".into());
++        }
++        backend.keyword_fields = Some(
++            [
++                ("message".into(), "String".into()),
++                (
++                    "v".into(),
++                    if array {
++                        "Array(String)"
++                    } else {
++                        "Nullable(String)"
++                    }
++                    .into(),
++                ),
++            ]
++            .into_iter()
++            .collect(),
++        );
++        let query = native_keyword_query(&backend, "needle")?;
++        let sql = format!(
++            "CREATE TABLE security_events(message String,v {ty}) ENGINE=Memory; INSERT INTO security_events VALUES ('needle', {value}); SELECT count() FROM ({query});"
++        );
++        let error = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("column type rejection"))?;
++        assert!(error.to_string().contains("native keyword"), "{error}");
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/repetitions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/repetitions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..07f322dce0e26954cd06cadd09e7d65e7ef62faa
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/repetitions.rs
+@@ -0,0 +1,204 @@
++use super::*;
++use rsigma_convert::backends::clickhouse::str_literal;
++
++fn rule(pattern: &str) -> String {
++    format!(
++        "title: repetition\nlogsource: {{category: test}}\ndetection: {{sel: {{Field|re: '{pattern}'}}, condition: sel}}"
++    )
++}
++
++#[test]
++fn counted_repetitions_beyond_engine_quantifier_limit_convert() -> TestResult<()> {
++    for pattern in [
++        r"\Aa{1001}\z",
++        r"\Aa{1001,1003}\z",
++        r"\Aa{0,2001}\z",
++        r"\Aa{1001,}\z",
++        r"\A(?:a{50}){50}\z",
++        r"\A(?:ab|c){1001}\z",
++        r"\A(?:a?){1001}b\z",
++    ] {
++        let output = convert_collection(
++            &ClickHouseBackend::new(),
++            &parse_sigma_yaml(&rule(pattern))?,
++            &[],
++            "default",
++        )?;
++        assert!(output.errors.is_empty(), "{pattern}: {:?}", output.errors);
++        assert_eq!(output.queries.len(), 1, "{pattern}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn counted_repetition_boundaries_execute_without_weakening_the_match() -> TestResult<()> {
++    let cases = [
++        (r"\Aa{1001}\z", vec![1000, 1001, 1002], vec![1]),
++        (
++            r"\Aa{1001,1003}\z",
++            vec![1000, 1001, 1002, 1003, 1004],
++            vec![1, 2, 3],
++        ),
++        (
++            r"\Aa{0,2001}\z",
++            vec![0, 999, 1000, 1001, 2001, 2002],
++            vec![0, 1, 2, 3, 4],
++        ),
++        (
++            r"\Aa{1001,}\z",
++            vec![0, 1000, 1001, 1002, 2001],
++            vec![2, 3, 4],
++        ),
++        (r"\A(?:a{50}){50}\z", vec![2499, 2500, 2501], vec![1]),
++        (
++            r"\A(?:a{0,50}){50}\z",
++            vec![0, 1, 2499, 2500, 2501],
++            vec![0, 1, 2, 3],
++        ),
++        (
++            r"\A(?:a{50}){50,51}\z",
++            vec![2499, 2500, 2501, 2550, 2551],
++            vec![1, 3],
++        ),
++    ];
++    for (pattern, lengths, expected) in cases {
++        let yaml = rule(pattern);
++        let events = lengths
++            .iter()
++            .map(|n| serde_json::json!({"Field": "a".repeat(*n)}))
++            .collect::<Vec<_>>();
++        assert_eq!(evaluator_matches(&yaml, &events)?, expected, "{pattern}");
++        let query = one_query(&yaml, "default", &[])?;
++        let mut sql =
++            "CREATE TABLE security_events(id UInt32, Field String) ENGINE=Memory;".to_owned();
++        for (id, n) in lengths.iter().enumerate() {
++            sql.push_str(&format!(
++                "INSERT INTO security_events VALUES ({id},{});",
++                str_literal(&"a".repeat(*n))
++            ));
++        }
++        sql.push_str(&format!("SELECT id FROM ({query}) ORDER BY id;"));
++        let wanted = expected
++            .iter()
++            .map(|id| format!("{id}\n"))
++            .collect::<String>();
++        assert_eq!(execute(&sql)?, wanted, "{pattern}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn counted_repetitions_preserve_operands_flags_and_suffixes() -> TestResult<()> {
++    let cases = [
++        (
++            r"\A(?:ab|c){1001}\z",
++            vec![
++                "ab".repeat(1001),
++                "c".repeat(1001),
++                "ab".repeat(1000) + "c",
++                "ab".repeat(1000),
++                "a".repeat(1001),
++                "c".repeat(1002),
++            ],
++            vec![0, 1, 2],
++        ),
++        (
++            r"\A(?:a?){1001}b\z",
++            vec![
++                "b".to_owned(),
++                "ab".to_owned(),
++                "a".repeat(1001) + "b",
++                "a".repeat(1002) + "b",
++                "a".repeat(1001),
++            ],
++            vec![0, 1, 2],
++        ),
++        (
++            r"\Aa{1001,1003}?b\z",
++            vec![
++                "a".repeat(1000) + "b",
++                "a".repeat(1001) + "b",
++                "a".repeat(1003) + "b",
++                "a".repeat(1004) + "b",
++                "a".repeat(1001),
++            ],
++            vec![1, 2],
++        ),
++        (
++            r"\Aa{1001,}?b\z",
++            vec![
++                "a".repeat(1000) + "b",
++                "a".repeat(1001) + "b",
++                "a".repeat(2001) + "b",
++                "a".repeat(1001),
++            ],
++            vec![1, 2],
++        ),
++        (
++            r"(?i)\A(?:é|k){1001}\z",
++            vec![
++                "É".repeat(1001),
++                "K".repeat(1001),
++                "é".repeat(1000),
++                "k".repeat(1002),
++            ],
++            vec![0, 1],
++        ),
++        (
++            r"\A(?:a{50}){51,}\z",
++            vec![
++                "a".repeat(2500),
++                "a".repeat(2550),
++                "a".repeat(2551),
++                "a".repeat(2600),
++            ],
++            vec![1, 3],
++        ),
++        (
++            r"\A(?:a{0,1001}){0,2}\z",
++            vec![
++                String::new(),
++                "a".repeat(1001),
++                "a".repeat(2002),
++                "a".repeat(2003),
++            ],
++            vec![0, 1, 2],
++        ),
++        (
++            r"\A(?:a*){1001}b\z",
++            vec![
++                "b".to_owned(),
++                "a".repeat(1001) + "b",
++                "a".repeat(2000) + "b",
++                "a".repeat(1001),
++            ],
++            vec![0, 1, 2],
++        ),
++    ];
++    for (pattern, texts, expected) in cases {
++        let yaml = rule(pattern);
++        let events = texts
++            .iter()
++            .map(|text| serde_json::json!({"Field": text}))
++            .collect::<Vec<_>>();
++        assert_eq!(evaluator_matches(&yaml, &events)?, expected, "{pattern}");
++        let query = one_query(&yaml, "default", &[])?;
++        let mut sql =
++            "CREATE TABLE security_events(id UInt32, Field String) ENGINE=Memory;".to_owned();
++        for (id, text) in texts.iter().enumerate() {
++            sql.push_str(&format!(
++                "INSERT INTO security_events VALUES ({id},{});",
++                str_literal(text)
++            ));
++        }
++        sql.push_str(&format!("SELECT id FROM ({query}) ORDER BY id;"));
++        let wanted = expected
++            .iter()
++            .map(|id| format!("{id}\n"))
++            .collect::<String>();
++        assert_eq!(execute(&sql)?, wanted, "{pattern}");
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/unicode.rs b/crates/rsigma-convert/tests/clickhouse_regressions/unicode.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..89683e39ba1af972a355d2052ead4d9e60551d5c
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/unicode.rs
+@@ -0,0 +1,167 @@
++use super::*;
++use rsigma_convert::backends::clickhouse::str_literal;
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn wildcard_case_closures_match_reference_in_shared_lists() -> TestResult<()> {
++    let chars = (0..=0x10ffff)
++        .filter_map(char::from_u32)
++        .filter(|ch| ch.to_lowercase().ne(ch.to_uppercase()))
++        .collect::<Vec<_>>();
++    for batch in chars.chunks(128) {
++        // Unique case-free prefixes prevent another pattern in the OR list
++        // from concealing a missing fold for this scalar's own equivalence class.
++        let patterns = batch
++            .iter()
++            .map(|ch| format!("{:x}:{ch}*", u32::from(*ch)))
++            .collect::<Vec<_>>();
++        let yaml = format!(
++            "title: unicode\nlogsource: {{category: test}}\ndetection: {{s: {{E: {}}}, condition: s}}",
++            serde_json::to_string(&patterns)?
++        );
++        let events = batch
++            .iter()
++            .flat_map(|ch| {
++                let text = ch.to_string();
++                [text.to_lowercase(), text.to_uppercase(), text]
++                    .map(|value| format!("{:x}:{value}", u32::from(*ch)))
++            })
++            .chain(["unrelated".into(), "".into()])
++            .map(|value| serde_json::json!({"E": value}))
++            .collect::<Vec<_>>();
++        let expected = evaluator_matches(&yaml, &events)?
++            .iter()
++            .map(|index| format!("{index}\n"))
++            .collect::<String>();
++        let query = one_query(&yaml, "default", &[])?;
++        // Verify the ordinary server query limit, not a relaxed test-only one.
++        assert!(query.len() < 262_144, "{} bytes", query.len());
++        let rows = events
++            .iter()
++            .enumerate()
++            .map(|(index, event)| {
++                event["E"]
++                    .as_str()
++                    .map(|value| format!("({index},{})", str_literal(value)))
++                    .ok_or(TestError::Missing("Unicode event string"))
++            })
++            .collect::<TestResult<Vec<_>>>()?
++            .join(",");
++        let sql = format!(
++            "CREATE TABLE security_events(id UInt32,E String) ENGINE=Memory; INSERT INTO security_events VALUES {rows}; SELECT id FROM ({query}) ORDER BY id;"
++        );
++        assert_eq!(execute(&sql)?, expected, "first scalar {:?}", batch.first());
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn wildcard_path_list_keeps_default_query_capacity() -> TestResult<()> {
++    let patterns = (0..400)
++        .map(|index| {
++            format!("*\\Program Files\\Vendor Product {index:04}\\Application\\bin\\helper.exe")
++        })
++        .collect::<Vec<_>>();
++    let yaml = format!(
++        "title: paths\nlogsource: {{category: test}}\ndetection: {{s: {{E: {}}}, condition: s}}",
++        serde_json::to_string(&patterns)?
++    );
++    let events = [
++        serde_json::json!({"E":"C:\\PROGRAM FILES\\VENDOR PRODUCT 0399\\APPLICATION\\BIN\\HELPER.EXE"}),
++        serde_json::json!({"E":"C:\\Program Files\\Vendor Product 0400\\Application\\bin\\helper.exe"}),
++    ];
++    check_wildcard_capacity(&yaml, &events)
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn long_wildcard_literal_keeps_default_query_capacity() -> TestResult<()> {
++    let pattern = format!("{}*", "a".repeat(10_000));
++    let yaml = format!(
++        "title: long\nlogsource: {{category: test}}\ndetection: {{s: {{E: {}}}, condition: s}}",
++        serde_json::to_string(&pattern)?
++    );
++    let events = [
++        serde_json::json!({"E": format!("{}\nend", "A".repeat(10_000))}),
++        serde_json::json!({"E": format!("{}b", "A".repeat(9_999))}),
++    ];
++    check_wildcard_capacity(&yaml, &events)
++}
++
++fn check_wildcard_capacity(yaml: &str, events: &[serde_json::Value]) -> TestResult<()> {
++    assert_eq!(evaluator_matches(yaml, events)?, vec![0]);
++    let query = one_query(yaml, "default", &[])?;
++    assert!(query.len() < 262_144, "{} bytes", query.len());
++    let rows = events
++        .iter()
++        .enumerate()
++        .map(|(index, event)| {
++            event["E"]
++                .as_str()
++                .map(|value| format!("({index},{})", str_literal(value)))
++                .ok_or(TestError::Missing("capacity event string"))
++        })
++        .collect::<TestResult<Vec<_>>>()?
++        .join(",");
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(id UInt32,E String) ENGINE=Memory; INSERT INTO security_events VALUES {rows}; SELECT id FROM ({query}) ORDER BY id;"
++        ))?,
++        "0\n"
++    );
++    Ok(())
++}
++
++/// Qualify the pinned engine's lowercase implementation against the same Rust
++/// standard library as the evaluator. Every scalar is checked, including ones
++/// Rust leaves unchanged. Separate probes cover contextual final sigma.
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn engine_lowercase_matches_rust_scalars_and_sigma_context() -> TestResult<()> {
++    let mut sql = String::from(
++        "CREATE TABLE lower_probe(original String, expected String) ENGINE=Memory; INSERT INTO lower_probe VALUES ",
++    );
++    let mut rows = 0;
++    let mut append = |value: &str| {
++        if rows > 0 {
++            sql.push(',');
++        }
++        rows += 1;
++        sql.push_str(&format!(
++            "({},{})",
++            str_literal(value),
++            str_literal(&value.to_lowercase())
++        ));
++    };
++    let mut block = String::new();
++    let mut scalars = 0;
++    for code in 0..=0x10ffff {
++        let Some(ch) = char::from_u32(code) else {
++            continue;
++        };
++        // Spaces prevent context from leaking between independent scalars.
++        block.push(ch);
++        block.push(' ');
++        scalars += 1;
++        if scalars % 256 == 0 {
++            append(&block);
++            block.clear();
++        }
++        let before = format!("AΣ{ch}");
++        let after = format!("AΣ{ch}A");
++        if before.to_lowercase().starts_with("aσ") || after.to_lowercase().starts_with("aσ") {
++            append(&before);
++            append(&after);
++        }
++    }
++    if !block.is_empty() {
++        append(&block);
++    }
++    for value in ["AΣ.", "AΣ.A", "AΣ'", "AΣ'A", "ΣΣ", "ΣΣA", "Σ", "AΣ́", "AΣ́A"] {
++        append(value);
++    }
++    sql.push_str("; SELECT countIf(lowerUTF8(original) != expected) FROM lower_probe;");
++    assert_eq!(execute(&sql)?, "0\n");
++    Ok(())
++}

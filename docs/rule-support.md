@@ -4,8 +4,8 @@ The pinned Antalya integration checks each rule against its declared schema,
 conversion profile and admitted source. Runtime guards check row values and
 resource bounds on execution.
 
-**`value_count` is approximate by default** (`distinct_mode=hll`). Select
-`distinct_mode=exact` for strict cardinality decisions and differential tests.
+**`value_count` is exact by default** (`distinct_mode=exact`). Select
+`distinct_mode=hll` only when estimated counts are acceptable.
 Estimation can change dependent alerts, suppression and reset; confirmation
 requires exact replay of the complete retained source/window and dependency graph.
 See the [cardinality policy](optimizations.md#distinct-cardinality-policy).

@@ -6,10 +6,8 @@ use lo_tasks::domain_task::{
     domain,
     model::{Binding, Invocation, Observation},
 };
-use rsigma_antalya_runner::{
-    execution::OwnedAttempt,
-    output::{BatchMatchRun, lo::BatchRunIntent},
-};
+use rsigma_antalya_lo::BatchRunIntent;
+use rsigma_antalya_runner::{execution::OwnedAttempt, output::BatchMatchRun};
 use std::{
     future::Future,
     pin::Pin,

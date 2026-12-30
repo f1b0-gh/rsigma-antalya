@@ -173,9 +173,12 @@ async fn correlation_metrics_evidence_accuracy_and_whole_batch_failure() -> Test
         let (approved, run) = prepared_correlations(&server.endpoint)?;
         let id = runner.admit_batch(approved)?;
         let receipt = runner.prepare(id).await?;
-        let intent =
-            rsigma_antalya_runner::lo::BatchRunIntent::new(&run, &receipt, "fixture:correlations")?;
-        rsigma_antalya_runner::lo::BatchRunIntent::restore(&intent.arguments()?)?.validate(&run)?;
+        #[cfg(feature = "lo-test")]
+        {
+            let intent =
+                rsigma_antalya_lo::BatchRunIntent::new(&run, &receipt, "fixture:correlations")?;
+            rsigma_antalya_lo::BatchRunIntent::restore(&intent.arguments()?)?.validate(&run)?;
+        }
         runner.complete(id).await?;
         let result = runner.take_verified(id)?;
         let mut cursor = run.decode(&result, &receipt)?;

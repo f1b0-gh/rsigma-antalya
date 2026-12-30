@@ -1,0 +1,4170 @@
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/cardinality.rs b/crates/rsigma-convert/src/backends/clickhouse/cardinality.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a26da8717bd09d03aebf53bfa73dbd0201317ea2
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/cardinality.rs
+@@ -0,0 +1,50 @@
++//! Cardinality policy for value_count; event and temporal counts stay exact.
++use serde::{Deserialize, Serialize};
++
++/// HLL uses ClickHouse's small-set/hash/HyperLogLog hybrid at precision 17.
++/// Estimates may change threshold decisions and downstream correlation replay.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum DistinctMode {
++    #[default]
++    Exact,
++    Hll,
++}
++
++#[derive(Debug, Clone, Copy, thiserror::Error)]
++#[error("distinct_mode must be exact or hll")]
++pub struct DistinctModeError;
++
++impl std::str::FromStr for DistinctMode {
++    type Err = DistinctModeError;
++    fn from_str(value: &str) -> Result<Self, Self::Err> {
++        match value {
++            "exact" => Ok(Self::Exact),
++            "hll" => Ok(Self::Hll),
++            _ => Err(DistinctModeError),
++        }
++    }
++}
++impl DistinctMode {
++    pub fn is_exact(&self) -> bool {
++        *self == Self::Exact
++    }
++    /// Explicit legacy default for retained artifacts without a policy field.
++    pub fn exact() -> Self {
++        Self::Exact
++    }
++    pub(super) fn function(self) -> &'static str {
++        match self {
++            Self::Exact => "uniqExact",
++            Self::Hll => "uniqCombined64(17)",
++        }
++    }
++    pub(super) fn mark(self, warnings: &mut Vec<String>) {
++        if self == Self::Hll && !warnings.iter().any(|w| w == DISTINCT_ESTIMATE_WARNING) {
++            warnings.push(DISTINCT_ESTIMATE_WARNING.into());
++        }
++    }
++}
++/// Machine-recognized diagnostic: this output or a dependency uses estimates.
++/// Hosts must retain this provenance even if they accept this diagnostic.
++pub const DISTINCT_ESTIMATE_WARNING: &str = "RSigma: estimated distinct cardinality (uniqCombined64(17)); thresholds and dependent correlations require full exact replay for confirmation";
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e54a001d5db140fe0f6715611a5843655174c90
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation.rs
+@@ -0,0 +1,1755 @@
++//! Correlation rules for the ClickHouse backend.
++//!
++//! The query shapes follow the PostgreSQL backend (same window methods,
++//! same column aliases), rendered in ClickHouse SQL:
++//!
++//! - `sliding` (default): the aggregate over a trailing window ending now
++//!   (`ts >= now() - INTERVAL n SECOND`); with `-f sliding_window`,
++//!   `event_count` uses prefix counts and a strict ASOF lower-cutoff lookup.
++//! - `tumbling`: epoch-aligned buckets with `toStartOfInterval`.
++//! - `session`: bounded exact greedy gap/span splitting; explicitly opted-in
++//!   approximation uses gaps-and-islands with `lagInFrame` and a running `sum`.
++//!
++//! Aggregate correlations read the referenced rules' converted queries as a
++//! `combined_events` CTE. Temporal correlations tag each referenced rule's
++//! query with a `rule_name` literal and `UNION ALL` them, so they need no
++//! pre-tagged table. Collection conversion can additionally replay bounded
++//! single-input count chains. Absent, malformed or unsupported dependencies
++//! are rejected rather than scanning an unrestricted events table.
++
++use std::collections::HashSet;
++
++use rsigma_eval::pipeline::state::PipelineState;
++use rsigma_parser::*;
++
++use super::{ClickHouseBackend, quote_ident, str_literal};
++use crate::error::{ConvertError, Result};
++
++mod chain;
++mod chain_count;
++mod chain_display;
++pub use chain_display::{CorrelationDisplayPolicy, Mode as CorrelationDisplayMode};
++mod chain_payload;
++mod chain_replay;
++mod chain_retention;
++mod chain_runtime;
++mod chain_temporal;
++mod distinct;
++mod shared;
++mod shared_evidence;
++pub use shared::{
++    SharedCorrelationError, SharedCorrelationMember, SharedCorrelationOutput,
++    SharedCorrelationQuery,
++};
++pub use shared_evidence::TumblingMemberPlan;
++
++pub(super) fn validate_display_dependency(rule: &CorrelationRule) -> Result<()> {
++    chain_runtime::Runtime::parse(&rule.custom_attributes).map(|_| ())
++}
++
++/// Invalid inputs to a ClickHouse correlation. Callers can distinguish absent
++/// dependencies from malformed internal state without parsing error messages.
++#[derive(Debug, thiserror::Error)]
++#[non_exhaustive]
++pub enum CorrelationError {
++    #[error(
++        "timestamp priority must contain at most 64 unique nonempty fields, at most 256 bytes each"
++    )]
++    TimestampPriority,
++    #[error("logical timestamp extraction on flat storage requires complete field metadata")]
++    TimestampSchema,
++    #[error("preconfigured timestamp clock differs from the qualified collection")]
++    TimestampPolicy,
++    #[error(
++        "native JSON timestamp inference is lossy; use retained JSON text or a tagged data contract"
++    )]
++    TimestampNativeJson,
++    #[error("flat timestamp path {field} exceeds 32 navigation steps")]
++    TimestampPath { field: String },
++    #[error("flat timestamp path {field} requires retained missing/null state")]
++    TimestampPathState { field: String },
++    #[error("invalid correlation display mode: {value}")]
++    DisplayMode { value: String },
++    #[error("correlation display requires an original JSON-text event column")]
++    DisplayOriginal,
++    #[error("invalid unsigned integer for {attribute}")]
++    RuntimeCount {
++        attribute: &'static str,
++        #[source]
++        source: std::num::ParseIntError,
++    },
++    #[error("invalid rsigma.suppress duration")]
++    RuntimeDuration {
++        #[source]
++        source: rsigma_parser::SigmaParserError,
++    },
++    #[error("unknown correlation_method '{method}'; available: sliding, tumbling, session")]
++    WindowMode { method: String },
++    #[error(
++        "session window requires a 'gap' (set it on the rule or pass -O gap=5m as a conversion default)"
++    )]
++    MissingGap,
++    #[error("exact session gap {seconds}s exceeds the evaluator's signed range")]
++    GapRange {
++        seconds: u64,
++        #[source]
++        source: std::num::TryFromIntError,
++    },
++    #[error("chained correlation profile: {reason}")]
++    ChainedProfile { reason: &'static str },
++    #[error("child correlation {child} field {field} requires original contribution projection")]
++    ChildContributionField { child: String, field: String },
++    #[error("correlation contributions require event_id_field")]
++    EvidenceIdentity,
++    #[error("per-event sliding_window contributions are not supported")]
++    PerEventEvidence,
++    #[error("correlation requires converted detection queries; convert its dependencies together")]
++    MissingQueries,
++    #[error("custom query templates cannot guarantee complete correlation inputs")]
++    CustomQueryTemplate,
++    #[error("a detection correlation source requires one query, received {actual}")]
++    DetectionQueryCount { actual: usize },
++    #[error("correlation query state must be an object of detection references to SQL strings")]
++    InvalidQueries,
++    #[error("correlation requires at least one detection reference")]
++    EmptyReferences,
++    #[error(
++        "rule reference {reference} has no converted detection query; unresolved and chained correlations are unsupported"
++    )]
++    UnresolvedReference { reference: String },
++    #[error("rule reference {reference} has an invalid or empty converted query")]
++    InvalidQuery { reference: String },
++    #[error("invalid detection identity metadata for {reference}")]
++    InvalidIdentities { reference: String },
++    #[error("group label {field} conflicts with a generated correlation column or is repeated")]
++    ConflictingGroupLabel { field: String },
++    #[error("correlation duration must be greater than zero")]
++    ZeroDuration,
++    #[error(
++        "session timespan splitting is unsupported by this SQL strategy; allow_approximate_session=true explicitly opts into dropping oversized sessions"
++    )]
++    SessionCapUnsupported,
++    #[error("correlation duration {seconds}s overflows the selected clock scale")]
++    DurationOverflow { seconds: u64 },
++    #[error("correlation duration {seconds}s exceeds the signed clock range")]
++    DurationRange {
++        seconds: u64,
++        #[source]
++        source: std::num::TryFromIntError,
++    },
++    #[error("correlation timestamp field {field} is missing from source metadata")]
++    MissingTimestamp { field: String },
++    #[error(
++        "correlation timestamp field {field} has unsupported type {actual}; use a DateTime precision supported by the evaluation clock"
++    )]
++    TimestampType { field: String, actual: String },
++    #[error("{kind:?} correlation requires condition.field")]
++    MissingValueFields { kind: CorrelationType },
++    #[error("{kind:?} correlation requires one value field, received {actual}")]
++    MultipleValueFields {
++        kind: CorrelationType,
++        actual: usize,
++    },
++}
++
++/// The parts of a correlation query that depend on the rule, shared by the
++/// window strategies.
++struct Ctx {
++    scale: super::TimeScale,
++    chained: bool,
++    session_history_start: Option<i64>,
++    ts: String,
++    window_secs: u64,
++    window_micros: i64,
++    as_of: String,
++    group_exprs: Vec<String>,
++    group_names: Vec<String>,
++    contributions: String,
++}
++
++/// A bounded aggregate state plus complete-row count prevents silent truncation.
++/// The same event may match distinct detections; duplicate detection/event pairs
++/// cannot represent distinct logical input occurrences in this evidence profile.
++fn contribution_select(limit: Option<u32>, scale: super::TimeScale) -> String {
++    let to_ticks = scale.read;
++    let Some(limit) = limit else {
++        return String::new();
++    };
++    // validate_options already established 1..=16384 before constructing Ctx.
++    let captured = limit + 1;
++    let entries = format!(
++        "groupArray({captured})((rule_name, assumeNotNull(__rsigma_event_id), {to_ticks}(__rsigma_timestamp)))"
++    );
++    format!(
++        ", if(throwIf(count() > {limit} OR countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024 OR length(rule_name) NOT BETWEEN 1 AND 256) > 0 OR length(arrayDistinct(arrayMap(x -> (x.1, x.2), {entries}))) != length({entries}), 'RSigma: invalid contribution identities or contribution limit exceeded') = 0, CAST(arraySort({entries}) AS Array(Tuple(detection String, event_id String, timestamp Int64))), []) AS __rsigma_contributions"
++    )
++}
++
++fn chain_contribution_select(limit: Option<u32>, rule: &CorrelationRule, fields: usize) -> String {
++    let Some(limit) = limit else {
++        return String::new();
++    };
++    let valid = match rule.correlation_type {
++        CorrelationType::ValueCount => format!("isNotNull({})", distinct_key(fields)),
++        CorrelationType::ValueSum
++        | CorrelationType::ValueAvg
++        | CorrelationType::ValueMedian
++        | CorrelationType::ValuePercentile => format!(
++            "isNotNull({})",
++            super::numeric::parse_float("__rsigma_value_0")
++        ),
++        _ => "true".into(),
++    };
++    let entries = format!(
++        "groupUniqArrayArrayIf({})(__chain_evidence, {valid})",
++        limit + 1
++    );
++    format!(
++        ", CAST({} AS Array(Tuple(detection String, event_id String, timestamp Int64))) AS __rsigma_contributions",
++        chain_payload::checked_evidence(&entries, limit)
++    )
++}
++
++impl Ctx {
++    fn group_select(&self) -> String {
++        if self.group_exprs.is_empty() {
++            String::new()
++        } else {
++            format!(
++                "{}, ",
++                self.group_exprs
++                    .iter()
++                    .zip(&self.group_names)
++                    .map(|(expr, name)| format!("{expr} AS {name}"))
++                    .collect::<Vec<_>>()
++                    .join(", ")
++            )
++        }
++    }
++
++    fn partition(&self) -> String {
++        if self.group_exprs.is_empty() {
++            String::new()
++        } else {
++            format!("PARTITION BY {} ", self.group_exprs.join(", "))
++        }
++    }
++
++    fn recent(&self) -> String {
++        let to_ticks = self.scale.read;
++        format!(
++            "toInt128({to_ticks}({ts})) >= toInt128({as_of}) - {window} AND {to_ticks}({ts}) <= {as_of}",
++            ts = self.ts,
++            as_of = self.as_of,
++            window = self.window_micros
++        )
++    }
++
++    fn bucket(&self) -> String {
++        let to_ticks = self.scale.read;
++        // Signed microsecond bucket identity avoids DateTime's pre-epoch clamp.
++        // Widen before modulo/subtraction and reject an out-of-range result.
++        format!(
++            "accurateCast(toInt128({to_ticks}({ts})) - positiveModulo(toInt128({to_ticks}({ts})), toInt128({window})), 'Int64')",
++            ts = self.ts,
++            window = self.window_micros
++        )
++    }
++}
++
++impl ClickHouseBackend {
++    pub(super) fn convert_correlation(
++        &self,
++        rule: &CorrelationRule,
++        output_format: &str,
++        pipeline_state: &PipelineState,
++        warnings: &mut Vec<String>,
++    ) -> Result<Vec<String>> {
++        if self.timestamp_clock.is_none()
++            && let Some(clock) = super::CorrelationClock::from_attributes(
++                [&rule.custom_attributes],
++                self.timestamp_fallback.clone(),
++            )?
++        {
++            let mut backend = self.clone();
++            backend.timestamp_clock = Some(clock);
++            return backend.convert_correlation(rule, output_format, pipeline_state, warnings);
++        }
++        if output_format == "correlation_events" {
++            return Err(chain::unsupported(
++                "correlation_events requires collection conversion",
++            ));
++        }
++        if (rule
++            .custom_attributes
++            .contains_key("rsigma.correlation_event_mode")
++            || rule
++                .custom_attributes
++                .contains_key("rsigma.max_correlation_events")
++            || rule.custom_attributes.contains_key("rsigma.suppress")
++            || rule.custom_attributes.contains_key("rsigma.action")
++            || rule
++                .custom_attributes
++                .contains_key("rsigma.max_group_entries"))
++            && chain_runtime::Runtime::parse(&rule.custom_attributes)?.requires_replay()
++        {
++            return Err(chain::unsupported(
++                "root runtime controls require correlation_events output",
++            ));
++        }
++        self.convert_correlation_input(
++            rule,
++            output_format,
++            pipeline_state,
++            warnings,
++            None,
++            &rsigma_eval::correlation::TemporalReferences::default(),
++        )
++    }
++
++    fn convert_correlation_input(
++        &self,
++        rule: &CorrelationRule,
++        output_format: &str,
++        pipeline_state: &PipelineState,
++        warnings: &mut Vec<String>,
++        input: Option<&str>,
++        temporal_references: &rsigma_eval::correlation::TemporalReferences,
++    ) -> Result<Vec<String>> {
++        self.validate_options()?;
++        if rule.correlation_type == CorrelationType::ValueCount {
++            self.distinct_mode.mark(warnings);
++        }
++        if self.correlation_evidence_limit.is_some() {
++            if self.event_id_field.is_none() {
++                return Err(CorrelationError::EvidenceIdentity.into());
++            }
++            if output_format == "sliding_window"
++                && rule.correlation_type == CorrelationType::EventCount
++            {
++                return Err(CorrelationError::PerEventEvidence.into());
++            }
++        }
++        if output_format == "materialized_view" {
++            return Err(ConvertError::UnsupportedCorrelation(
++                "a materialized view only sees each inserted block, so it cannot \
++                 evaluate a correlation window; use the default or view format"
++                    .into(),
++            ));
++        }
++        validate_group_labels(rule)?;
++        if rule.timespan.seconds == 0 {
++            return Err(CorrelationError::ZeroDuration.into());
++        }
++        let micros = rule
++            .timespan
++            .seconds
++            .checked_mul(self.time_scale().per_second)
++            .ok_or(CorrelationError::DurationOverflow {
++                seconds: rule.timespan.seconds,
++            })?;
++        let window_micros =
++            i64::try_from(micros).map_err(|source| CorrelationError::DurationRange {
++                seconds: rule.timespan.seconds,
++                source,
++            })?;
++        let ctx = Ctx {
++            scale: self.time_scale(),
++            chained: input.is_some(),
++            session_history_start: self.session_history_start,
++            contributions: if input.is_some() {
++                chain_contribution_select(
++                    self.correlation_evidence_limit,
++                    rule,
++                    self.value_fields(rule)?.len(),
++                )
++            } else {
++                contribution_select(self.correlation_evidence_limit, self.time_scale())
++            },
++            ts: "__rsigma_timestamp".into(),
++            window_secs: rule.timespan.seconds,
++            window_micros,
++            as_of: self.evaluation_time_expr(),
++            group_exprs: rule
++                .group_by
++                .iter()
++                .enumerate()
++                .map(|(index, _)| format!("__rsigma_group_{index}"))
++                .collect(),
++            group_names: rule
++                .group_by
++                .iter()
++                .map(|g| quote_ident(g))
++                .collect::<Result<_>>()?,
++        };
++        let temporal = matches!(
++            rule.correlation_type,
++            CorrelationType::Temporal | CorrelationType::TemporalOrdered
++        );
++        let having = match &rule.condition {
++            CorrelationCondition::Extended(expr) if temporal => {
++                format!(
++                    "({}) AND count() > 0",
++                    Self::temporal_expression(expr, rule, temporal_references)?
++                )
++            }
++            _ => build_having(&rule.condition)?,
++        };
++        let window = self.resolve_window_mode(rule)?;
++
++        let query = if temporal {
++            let matched = match input {
++                Some(sql) => sql.to_owned(),
++                None => self.temporal_matched(rule, pipeline_state)?,
++            };
++            match window {
++                WindowMode::Tumbling => self.temporal_tumbling(rule, &ctx, &matched, &having),
++                WindowMode::Session => {
++                    let gap = self.session_gap(rule)?;
++                    self.temporal_session(rule, &ctx, &matched, &having, gap, warnings)
++                }
++                _ => self.temporal_sliding(rule, &ctx, &matched, &having),
++            }
++        } else {
++            let source = match input {
++                Some(sql) => format!("WITH combined_events AS ({sql}) "),
++                None => self.direct_aggregate_source(rule, pipeline_state, window)?,
++            };
++            let (agg, alias) = self.aggregate(rule)?;
++            let numeric = matches!(
++                rule.correlation_type,
++                CorrelationType::ValueSum
++                    | CorrelationType::ValueAvg
++                    | CorrelationType::ValueMedian
++                    | CorrelationType::ValuePercentile
++            );
++            match window {
++                WindowMode::Sliding | WindowMode::Tumbling if numeric => {
++                    ordinary_numeric_aggregate(&ctx, &source, rule, alias, window)?
++                }
++                WindowMode::Tumbling => tumbling_aggregate(&ctx, &source, &agg, alias, &having),
++                WindowMode::Session => {
++                    let gap = self.session_gap(rule)?;
++                    if self.allow_approximate_session {
++                        session_aggregate(&ctx, &source, &agg, alias, &having, gap, warnings)
++                    } else {
++                        let guard = self.exact_session_input(rule)?;
++                        if matches!(
++                            rule.correlation_type,
++                            CorrelationType::EventCount | CorrelationType::ValueCount
++                        ) {
++                            exact_session_aggregate(
++                                &ctx,
++                                &source,
++                                &agg,
++                                alias,
++                                &having,
++                                gap,
++                                guard.as_ref(),
++                            )
++                        } else {
++                            exact_numeric_session(&ctx, &source, rule, alias, gap, guard.as_ref())?
++                        }
++                    }
++                }
++                _ if output_format == "sliding_window"
++                    && rule.correlation_type == CorrelationType::EventCount =>
++                {
++                    sliding_window_rows(
++                        &ctx,
++                        &source,
++                        &rule.condition,
++                        self.event_id_field.is_some(),
++                    )?
++                }
++                _ => format!(
++                    "{source}SELECT {}{agg} AS {alias}{} FROM combined_events WHERE {}{} HAVING {}",
++                    ctx.group_select(),
++                    ctx.contributions,
++                    ctx.recent(),
++                    group_by_clause(&ctx.group_exprs),
++                    having.replace("{agg}", &agg)
++                ),
++            }
++        };
++
++        let settings = self.correlation_settings_clause()?;
++        let query = match output_format {
++            "view" => format!(
++                "CREATE OR REPLACE VIEW {} AS {query}{settings}",
++                Self::view_name(rule.id.as_deref(), &rule.title)
++            ),
++            _ => format!("{query}{settings}"),
++        };
++        Ok(vec![query])
++    }
++
++    /// Same contract as the PostgreSQL backend: the `correlation_method`
++    /// option overrides the rule's own `window`.
++    fn resolve_window_mode(&self, rule: &CorrelationRule) -> Result<WindowMode> {
++        match self.correlation_method.as_deref() {
++            None => Ok(rule.window),
++            Some("sliding") => Ok(WindowMode::Sliding),
++            Some("tumbling") => Ok(WindowMode::Tumbling),
++            Some("session") => Ok(WindowMode::Session),
++            Some(method) => Err(CorrelationError::WindowMode {
++                method: method.into(),
++            }
++            .into()),
++        }
++    }
++
++    fn session_gap(&self, rule: &CorrelationRule) -> Result<u64> {
++        let seconds = rule
++            .gap
++            .as_ref()
++            .map(|g| g.seconds)
++            .or(self.session_gap_secs)
++            .ok_or(CorrelationError::MissingGap)?;
++        if !self.allow_approximate_session {
++            i64::try_from(seconds)
++                .map_err(|source| CorrelationError::GapRange { seconds, source })?;
++        }
++        Ok(seconds)
++    }
++
++    fn value_fields<'a>(&self, rule: &'a CorrelationRule) -> Result<&'a [String]> {
++        if matches!(
++            rule.correlation_type,
++            CorrelationType::EventCount
++                | CorrelationType::Temporal
++                | CorrelationType::TemporalOrdered
++        ) {
++            return Ok(&[]);
++        }
++        let fields = match &rule.condition {
++            CorrelationCondition::Threshold {
++                field: Some(fields),
++                ..
++            } if !fields.is_empty() => fields.as_slice(),
++            _ => {
++                return Err(CorrelationError::MissingValueFields {
++                    kind: rule.correlation_type,
++                }
++                .into());
++            }
++        };
++        if rule.correlation_type != CorrelationType::ValueCount && fields.len() != 1 {
++            return Err(CorrelationError::MultipleValueFields {
++                kind: rule.correlation_type,
++                actual: fields.len(),
++            }
++            .into());
++        }
++        Ok(fields)
++    }
++
++    // Only retained values anchor evaluator sessions. Other matching events
++    // remain triggers/evidence, but cannot advance the gap or timespan clock.
++    fn exact_session_input(&self, rule: &CorrelationRule) -> Result<Option<SessionInput>> {
++        if rule.correlation_type == CorrelationType::EventCount {
++            return Ok(None);
++        }
++        if rule.correlation_type == CorrelationType::ValueCount {
++            return Ok(Some(SessionInput {
++                valid: (0..self.value_fields(rule)?.len())
++                    .map(|i| format!("isNotNull(__rsigma_value_{i})"))
++                    .collect::<Vec<_>>()
++                    .join(" AND "),
++                number: None,
++            }));
++        }
++        Ok(Some(SessionInput {
++            valid: "isNotNull(__rsigma_number)".into(),
++            number: Some(super::numeric::parse_float("__rsigma_value_0")),
++        }))
++    }
++
++    /// Aggregates consume normalized scalar columns, never arbitrary source
++    /// column order or an unrelated alias chosen from a hash map.
++    fn aggregate(&self, rule: &CorrelationRule) -> Result<(String, &'static str)> {
++        let fields = self.value_fields(rule)?;
++        let num = "toFloat64OrNull(__rsigma_value_0)";
++        Ok(match rule.correlation_type {
++            CorrelationType::EventCount => ("count()".into(), "event_count"),
++            CorrelationType::ValueCount => {
++                let value = distinct_key(fields.len());
++                (
++                    format!("{}({value})", self.distinct_mode.function()),
++                    "value_count",
++                )
++            }
++            CorrelationType::ValueSum => (format!("ifNull(sum({num}), 0)"), "value_sum"),
++            CorrelationType::ValueAvg => {
++                (format!("if(count({num}) = 0, 0, avg({num}))"), "value_avg")
++            }
++            CorrelationType::ValuePercentile | CorrelationType::ValueMedian => {
++                let percentile = match &rule.condition {
++                    CorrelationCondition::Threshold {
++                        percentile: Some(p),
++                        ..
++                    } if rule.correlation_type == CorrelationType::ValuePercentile => {
++                        *p as f64 / 100.0
++                    }
++                    _ => 0.5,
++                };
++                (
++                    format!(
++                        "quantileExactInclusive({percentile})(if(isFinite({num}), {num}, NULL))"
++                    ),
++                    "pct_value",
++                )
++            }
++            CorrelationType::Temporal | CorrelationType::TemporalOrdered => {
++                return Err(ConvertError::UnsupportedCorrelation(
++                    "temporal correlations use the temporal builder".into(),
++                ));
++            }
++        })
++    }
++
++    /// Scalar group/value representation, qualified to avoid ClickHouse alias
++    /// substitution accidentally capturing a similarly named source column.
++    fn correlation_scalar(&self, field: &str) -> Result<String> {
++        if self.array_fields.contains(field) {
++            // Containers have no scalar key. Keep the physical read and state
++            // guard in the Dynamic expression rather than returning a constant
++            // NULL that would hide invalid rows or missing source columns.
++            let value = self.state_value(field, Some("__rsigma_source"))?;
++            return Ok(super::scalar::text(
++                &format!("CAST({value}, 'Dynamic')"),
++                true,
++            ));
++        }
++        let logical_field = field;
++        let field = if self.json_string_field.is_some() {
++            self.text_json_value(field, Some("__rsigma_source"))?
++        } else if !self.has_json_storage() {
++            self.state_value(field, Some("__rsigma_source"))?
++        } else {
++            format!("__rsigma_source.{}", self.field_expr(field)?)
++        };
++        if let Some(text) =
++            self.qualified_scalar_text(logical_field, &field, Some("__rsigma_source"))?
++        {
++            return Ok(text);
++        }
++        if self.has_json_storage() {
++            Ok(super::scalar::text(
++                &format!("CAST({field}, 'Dynamic')"),
++                true,
++            ))
++        } else {
++            Ok(format!(
++                "CAST({} AS Nullable(String))",
++                super::scalar::text(&field, false)
++            ))
++        }
++    }
++
++    fn source_identities<'a>(
++        &self,
++        reference: &'a str,
++        state: &'a PipelineState,
++    ) -> Result<Vec<&'a str>> {
++        let Some(registry) = state.state.get("_rule_identities") else {
++            return Ok(vec![reference]);
++        };
++        let invalid = || CorrelationError::InvalidIdentities {
++            reference: reference.into(),
++        };
++        let identities = registry
++            .as_object()
++            .and_then(|map| map.get(reference))
++            .and_then(serde_json::Value::as_array)
++            .ok_or_else(invalid)?;
++        if identities.is_empty() || identities.len() > 3 {
++            return Err(invalid().into());
++        }
++        identities
++            .iter()
++            .map(|value| {
++                value
++                    .as_str()
++                    .filter(|s| !s.is_empty())
++                    .ok_or_else(|| invalid().into())
++            })
++            .collect()
++    }
++
++    /// Validate the physical event clock against the selected query clock.
++    /// A nanosecond plan requires a non-nullable DateTime64(9) event column.
++    pub fn validate_correlation_timestamp<'a>(
++        &self,
++        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
++    ) -> Result<()> {
++        self.validate_timestamp_precision(columns, self.as_of_unix_nanos.is_some())
++    }
++
++    /// Check a typed fallback or priority candidate. These columns are read
++    /// into whole seconds and may be coarser than the physical event clock.
++    pub fn validate_clock_candidate<'a>(
++        &self,
++        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
++    ) -> Result<()> {
++        self.validate_timestamp_precision(columns, false)
++    }
++
++    fn validate_timestamp_precision<'a>(
++        &self,
++        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
++        require_nanos: bool,
++    ) -> Result<()> {
++        let (_, actual) = columns
++            .into_iter()
++            .find(|(name, _)| *name == self.timestamp_field)
++            .ok_or_else(|| CorrelationError::MissingTimestamp {
++                field: self.timestamp_field.clone(),
++            })?;
++        let scale = actual
++            .strip_prefix("DateTime64(")
++            .and_then(|s| s.strip_suffix(')'))
++            .and_then(|s| s.split(',').next())
++            .and_then(|p| p.parse::<u8>().ok());
++        let micros = actual == "DateTime"
++            || actual.starts_with("DateTime(")
++            || scale.is_some_and(|p| p <= 6);
++        let supported =
++            (scale == Some(9) && self.as_of_unix_nanos.is_some()) || (!require_nanos && micros);
++        if !supported {
++            return Err(CorrelationError::TimestampType {
++                field: self.timestamp_field.clone(),
++                actual: actual.into(),
++            }
++            .into());
++        }
++        Ok(())
++    }
++
++    fn correlation_timestamp(&self) -> Result<String> {
++        if self.timestamp_clock.is_some() && self.timestamp_clock_column.is_none() {
++            let scale = self.time_scale();
++            if self.as_of_unix_nanos.is_none() {
++                return Ok("fromUnixTimestamp64Micro(assumeNotNull(__rsigma_clock_seconds) * toInt64(1000000))".into());
++            }
++            return Ok(format!(
++                "{}(accurateCast(toInt128(assumeNotNull(__rsigma_clock_seconds)) * {}, 'Int64'))",
++                scale.write, scale.per_second
++            ));
++        }
++        let field = format!(
++            "__rsigma_source.{}",
++            match &self.timestamp_clock_column {
++                Some(field) => quote_ident(field)?,
++                None => self.timestamp_expr()?,
++            }
++        );
++        if self.as_of_unix_nanos.is_some() {
++            return Ok(super::clock::physical_nanos(&field, false));
++        }
++        Ok(super::clock::physical_time(&field, false))
++    }
++
++    fn correlation_value(&self, field: &str, distinct: bool) -> Result<String> {
++        let value = self.correlation_scalar(field)?;
++        if !distinct {
++            return Ok(value);
++        }
++        Ok(
++            if let Some((state, _)) = self.state_guard(field, Some("__rsigma_source"))? {
++                format!("if({state} = 1, 'null', {value})")
++            } else if self.json_string_field.is_some() {
++                self.text_json_distinct_value(field, Some("__rsigma_source"))?
++            } else if self.has_json_storage() {
++                format!(
++                    "if(throwIf(isNull({value}), 'RSigma: value_count requires non-null scalar JSON fields') = 0, {value}, NULL)"
++                )
++            } else if self.array_fields.contains(field) || self.optional_fields.contains(field) {
++                value
++            } else {
++                format!("ifNull({value}, 'null')")
++            },
++        )
++    }
++
++    /// Explicit semantic columns give every UNION arm the same order and types.
++    /// Invalid group keys are excluded just as GroupKey::extract does in eval.
++    fn normalized_events(&self, rule: &CorrelationRule, state: &PipelineState) -> Result<String> {
++        self.normalized_events_with_originals(rule, state, &[], false, false, None)
++    }
++
++    fn normalized_events_with_originals(
++        &self,
++        rule: &CorrelationRule,
++        state: &PipelineState,
++        originals: &[(String, bool)],
++        evidence: bool,
++        display: bool,
++        native_distinct_value: Option<&str>,
++    ) -> Result<String> {
++        let to_ticks = self.time_scale().read;
++        let fields = self.value_fields(rule)?;
++        // ARRAY JOIN of one element establishes one admitted String per source
++        // row. Repeating the full numeric parser for each projected key causes
++        // expensive analyzer expansion in nested correlation chains.
++        let reads_document = !rule.group_by.is_empty()
++            || !fields.is_empty()
++            || !originals.is_empty()
++            || (self.timestamp_clock.is_some() && self.timestamp_clock_column.is_none());
++        let document = self
++            .json_string_field
++            .as_ref()
++            .filter(|_| reads_document)
++            .map(|_| self.original_document(Some("__rsigma_source")))
++            .transpose()?;
++        let projected = self.with_json_document("__rsigma_json_normalized");
++        let input = if document.is_some() { &projected } else { self };
++        let mut sql = String::new();
++        let mut seen = HashSet::new();
++        for (name, query) in self.referenced_queries(rule, state)? {
++            let identities = self.source_identities(name, state)?;
++            let canonical =
++                identities
++                    .first()
++                    .copied()
++                    .ok_or_else(|| CorrelationError::InvalidIdentities {
++                        reference: name.into(),
++                    })?;
++            if !seen.insert(canonical) {
++                continue;
++            }
++            let tag = identities
++                .iter()
++                .copied()
++                .find(|identity| rule.rules.iter().any(|reference| reference == identity))
++                .unwrap_or(name);
++            if !sql.is_empty() {
++                sql.push_str(" UNION ALL ");
++            }
++            let mut columns = Vec::new();
++            if let Some(clock) = self
++                .timestamp_clock
++                .as_ref()
++                .filter(|_| self.timestamp_clock_column.is_none())
++            {
++                columns.push(format!(
++                    "{} AS __rsigma_clock_seconds",
++                    input.timestamp_clock_seconds(clock, Some("__rsigma_source"))?
++                ));
++            }
++            columns.push(format!(
++                "{} AS __rsigma_timestamp",
++                self.correlation_timestamp()?
++            ));
++            for (index, group) in rule.group_by.iter().enumerate() {
++                let field = rule
++                    .aliases
++                    .iter()
++                    .find(|alias| &alias.alias == group)
++                    .and_then(|alias| {
++                        identities
++                            .iter()
++                            .find_map(|identity| alias.mapping.get(*identity))
++                    })
++                    .map(String::as_str)
++                    .unwrap_or(group);
++                columns.push(format!(
++                    "{} AS __rsigma_group_{index}",
++                    input.correlation_scalar(field)?
++                ));
++            }
++            for (index, field) in fields.iter().enumerate() {
++                let value = match native_distinct_value {
++                    Some(value) => value.to_owned(),
++                    None => input.correlation_value(
++                        field,
++                        rule.correlation_type == CorrelationType::ValueCount,
++                    )?,
++                };
++                columns.push(format!("{value} AS __rsigma_value_{index}"));
++            }
++            let identity = match &self.event_id_field {
++                Some(field) => format!(
++                    "CAST(toString(__rsigma_source.{}) AS Nullable(String))",
++                    quote_ident(field)?
++                ),
++                None => "CAST(NULL AS Nullable(String))".into(),
++            };
++            columns.push(format!("{identity} AS __rsigma_event_id"));
++            if !originals.is_empty() || display {
++                let values = originals
++                    .iter()
++                    .map(|(field, distinct)| {
++                        input
++                            .correlation_value(field, *distinct)
++                            .map(|value| format!("CAST({value} AS Nullable(String))"))
++                    })
++                    .collect::<Result<Vec<_>>>()?
++                    .join(", ");
++                let values = if values.is_empty() {
++                    "CAST(NULL AS Nullable(String))".to_owned()
++                } else {
++                    values
++                };
++                let body = if display {
++                    format!(",{}", chain_display::original(self)?)
++                } else {
++                    String::new()
++                };
++                columns.push(format!("[(assumeNotNull(__rsigma_event_id),{to_ticks}(__rsigma_timestamp),tuple({values}){body})] AS __chain_origins"));
++            }
++            if evidence {
++                // A detection referenced by its ID in one branch and name in
++                // another still has one evidence identity across the graph.
++                columns.push(format!("[({},assumeNotNull(__rsigma_event_id),{to_ticks}(__rsigma_timestamp))] AS __chain_evidence", str_literal(canonical)));
++            }
++            columns.push(format!("{} AS rule_name", str_literal(tag)));
++            sql.push_str("SELECT * FROM (SELECT ");
++            sql.push_str(&columns.join(", "));
++            sql.push_str(" FROM (");
++            sql.push_str(query);
++            sql.push_str(") AS __rsigma_source");
++            if let Some(document) = &document {
++                sql.push_str(&format!(
++                    " ARRAY JOIN [{document}] AS __rsigma_json_normalized"
++                ));
++            }
++            sql.push(')');
++            sql.push_str(&format!(" WHERE {to_ticks}(__rsigma_timestamp) <= "));
++            sql.push_str(&self.evaluation_time_expr());
++            if self.timestamp_clock.is_some() && self.timestamp_clock_column.is_none() {
++                sql.push_str(" AND isNotNull(__rsigma_clock_seconds)");
++            }
++            if !rule.group_by.is_empty() {
++                sql.push_str(" AND ");
++                sql.push_str(
++                    &(0..rule.group_by.len())
++                        .map(|index| format!("__rsigma_group_{index} IS NOT NULL"))
++                        .collect::<Vec<_>>()
++                        .join(" AND "),
++                );
++            }
++        }
++        Ok(sql)
++    }
++
++    /// Borrow only the requested inputs; never deserialize/clone the entire
++    /// query registry or erase malformed state into an unrestricted fallback.
++    fn referenced_queries<'a>(
++        &self,
++        rule: &'a CorrelationRule,
++        pipeline_state: &'a PipelineState,
++    ) -> Result<Vec<(&'a str, &'a str)>> {
++        if rule.rules.is_empty() {
++            return Err(CorrelationError::EmptyReferences.into());
++        }
++        let map = pipeline_state
++            .state
++            .get("_rule_queries")
++            .ok_or(CorrelationError::MissingQueries)?
++            .as_object()
++            .ok_or(CorrelationError::InvalidQueries)?;
++        let settings = self.settings_clause()?;
++        rule.rules
++            .iter()
++            .map(|reference| {
++                let value =
++                    map.get(reference)
++                        .ok_or_else(|| CorrelationError::UnresolvedReference {
++                            reference: reference.clone(),
++                        })?;
++                let query = value
++                    .as_str()
++                    .filter(|q| !q.trim().is_empty())
++                    .ok_or_else(|| CorrelationError::InvalidQuery {
++                        reference: reference.clone(),
++                    })?;
++                Ok((reference.as_str(), self.inner_select(query, &settings)))
++            })
++            .collect()
++    }
++
++    fn combined_events(
++        &self,
++        rule: &CorrelationRule,
++        state: &PipelineState,
++        native_distinct_value: Option<&str>,
++    ) -> Result<String> {
++        Ok(format!(
++            "WITH combined_events AS ({}) ",
++            self.normalized_events_with_originals(
++                rule,
++                state,
++                &[],
++                false,
++                false,
++                native_distinct_value
++            )?
++        ))
++    }
++
++    /// Presence predicates are aggregates over the same tagged occurrences as
++    /// temporal counting. Use the resolved child identity and preserve group/window boundaries.
++    fn temporal_expression(
++        expr: &ConditionExpr,
++        rule: &CorrelationRule,
++        references: &rsigma_eval::correlation::TemporalReferences,
++    ) -> Result<String> {
++        match expr {
++            ConditionExpr::Identifier(name) => {
++                let name = references.canonical(name);
++                if !rule.rules.iter().any(|r| r == name) {
++                    return Err(ConvertError::UnsupportedCorrelation(format!(
++                        "temporal condition references undeclared rule '{name}'"
++                    )));
++                }
++                // Child aliases resolve to the same occurrence tag. Direct
++                // detections retain the identity supplied by their input stream.
++                Ok(format!("countIf(rule_name = {}) > 0", str_literal(name)))
++            }
++            ConditionExpr::And(children) | ConditionExpr::Or(children) => {
++                let parts = children
++                    .iter()
++                    .map(|child| {
++                        Self::temporal_expression(child, rule, references).map(|s| format!("({s})"))
++                    })
++                    .collect::<Result<Vec<_>>>()?;
++                if parts.is_empty() {
++                    return Ok(if matches!(expr, ConditionExpr::And(_)) {
++                        "true"
++                    } else {
++                        "false"
++                    }
++                    .into());
++                }
++                Ok(parts.join(if matches!(expr, ConditionExpr::And(_)) {
++                    " AND "
++                } else {
++                    " OR "
++                }))
++            }
++            ConditionExpr::Not(child) => Ok(format!(
++                "NOT ({})",
++                Self::temporal_expression(child, rule, references)?
++            )),
++            ConditionExpr::Selector {
++                quantifier,
++                pattern,
++            } => {
++                let selected = references.select(pattern, &rule.rules);
++                if selected.is_empty() {
++                    return Ok("false".into());
++                }
++                let threshold = match quantifier {
++                    Quantifier::Any => 1,
++                    Quantifier::All => selected.len() as u64,
++                    Quantifier::Count(n) => n.get(),
++                };
++                let names = selected
++                    .iter()
++                    .map(|name| str_literal(name))
++                    .collect::<Vec<_>>()
++                    .join(", ");
++                Ok(format!(
++                    "uniqExactIf(rule_name, rule_name IN ({names})) >= {threshold}"
++                ))
++            }
++        }
++    }
++
++    fn temporal_matched(&self, rule: &CorrelationRule, state: &PipelineState) -> Result<String> {
++        self.normalized_events(rule, state)
++    }
++
++    fn temporal_sliding(
++        &self,
++        rule: &CorrelationRule,
++        ctx: &Ctx,
++        matched: &str,
++        having: &str,
++    ) -> String {
++        let (steps, source, mut order_having) =
++            order_steps(rule, "matched", &ctx.ts, &ctx.group_exprs);
++        let agg = temporal_aggregate(rule, &mut order_having);
++        format!(
++            "WITH matched AS (SELECT * FROM ({matched}) WHERE {}){steps} \
++             SELECT {}{agg} AS distinct_rules, min({ts}) AS first_seen, max({ts}) AS last_seen{contributions} \
++             FROM {source}{} HAVING {}{order_having}",
++            ctx.recent(),
++            ctx.group_select(),
++            group_by_clause(&ctx.group_exprs),
++            having.replace("{agg}", &agg),
++            ts = ctx.ts,
++            contributions = ctx.contributions,
++        )
++    }
++
++    fn temporal_tumbling(
++        &self,
++        rule: &CorrelationRule,
++        ctx: &Ctx,
++        matched: &str,
++        having: &str,
++    ) -> String {
++        let bucket = ctx.bucket();
++        let mut gb = vec![bucket.clone()];
++        gb.extend(ctx.group_exprs.iter().cloned());
++        let (steps, source, mut order_having) = order_steps(rule, "matched", &ctx.ts, &gb);
++        let agg = temporal_aggregate(rule, &mut order_having);
++        format!(
++            "WITH matched AS ({matched}){steps} \
++             SELECT {bucket} AS correlation_bucket, {}{agg} AS distinct_rules, \
++             min({ts}) AS first_seen, max({ts}) AS last_seen{contributions} \
++             FROM {source}{} HAVING {}{order_having}",
++            ctx.group_select(),
++            group_by_clause(&gb),
++            having.replace("{agg}", &agg),
++            ts = ctx.ts,
++            contributions = ctx.contributions,
++        )
++    }
++
++    fn temporal_session(
++        &self,
++        rule: &CorrelationRule,
++        ctx: &Ctx,
++        matched: &str,
++        having: &str,
++        gap_secs: u64,
++        warnings: &mut Vec<String>,
++    ) -> String {
++        let mut agg = "uniqExact(rule_name)".to_string();
++        let mut final_group = ctx.group_exprs.clone();
++        final_group.push("session_id".to_string());
++        let (steps, source, mut order_having) =
++            order_steps(rule, "sessions", &ctx.ts, &final_group);
++        if !self.allow_approximate_session {
++            agg = temporal_aggregate(rule, &mut order_having);
++        }
++        let (ctes, cap) = if self.allow_approximate_session {
++            warnings.push(session_warning(gap_secs, ctx.window_secs));
++            (session_ctes(ctx, "matched", gap_secs), session_cap(ctx))
++        } else {
++            (
++                exact_session_ctes(ctx, "matched", gap_secs, None),
++                String::new(),
++            )
++        };
++        format!(
++            "WITH matched AS ({matched}), {}{steps} \
++             SELECT {}session_id, {agg} AS distinct_rules, \
++             min({ts}) AS first_seen, max({ts}) AS last_seen{contributions} \
++             FROM {source}{} HAVING {}{}{order_having}",
++            ctes,
++            ctx.group_select(),
++            group_by_clause(&final_group),
++            having.replace("{agg}", &agg),
++            cap,
++            ts = ctx.ts,
++            contributions = ctx.contributions,
++        )
++    }
++}
++
++fn group_by_clause(exprs: &[String]) -> String {
++    if exprs.is_empty() {
++        String::new()
++    } else {
++        format!(" GROUP BY {}", exprs.join(", "))
++    }
++}
++
++fn comparison(op: &ConditionOperator) -> &'static str {
++    match op {
++        ConditionOperator::Lt => "<",
++        ConditionOperator::Lte => "<=",
++        ConditionOperator::Gt => ">",
++        ConditionOperator::Gte => ">=",
++        ConditionOperator::Eq => "=",
++        ConditionOperator::Neq => "!=",
++    }
++}
++
++/// The evaluator exposes zero for incomplete ordered threshold windows.
++/// Extended boolean conditions additionally require the complete sequence.
++fn temporal_aggregate(rule: &CorrelationRule, order_having: &mut String) -> String {
++    if rule.correlation_type == CorrelationType::TemporalOrdered
++        && matches!(rule.condition, CorrelationCondition::Threshold { .. })
++    {
++        order_having.clear();
++        format!(
++            "if(isNotNull(max(__step_{})), uniqExact(rule_name), toUInt64(0))",
++            rule.rules.len()
++        )
++    } else {
++        "uniqExact(rule_name)".into()
++    }
++}
++
++fn validate_group_labels(rule: &CorrelationRule) -> Result<()> {
++    let mut group_labels = HashSet::new();
++    for field in &rule.group_by {
++        if field.starts_with("__rsigma_")
++            || field.starts_with("__step_")
++            || matches!(
++                field.as_str(),
++                "rule_name"
++                    | "event_count"
++                    | "value_count"
++                    | "value_sum"
++                    | "value_avg"
++                    | "pct_value"
++                    | "distinct_rules"
++                    | "first_seen"
++                    | "last_seen"
++                    | "session_id"
++                    | "correlation_bucket"
++                    | "correlation_timestamp"
++                    | "correlation_event_count"
++                    | "correlation_event_id"
++                    | "correlation_value"
++                    | "correlation_wave"
++                    | "correlation_order"
++                    | "correlation_dispatch"
++            )
++            || !group_labels.insert(field)
++        {
++            return Err(CorrelationError::ConflictingGroupLabel {
++                field: field.clone(),
++            }
++            .into());
++        }
++    }
++    Ok(())
++}
++
++/// HAVING predicates with `{agg}` standing for the aggregate.
++fn build_having(cond: &CorrelationCondition) -> Result<String> {
++    Ok(format!("{} AND count() > 0", threshold(cond, "{agg}")?))
++}
++
++fn threshold(cond: &CorrelationCondition, column: &str) -> Result<String> {
++    match cond {
++        CorrelationCondition::Threshold { predicates, .. } => Ok(predicates
++            .iter()
++            .map(|(op, val)| format!("{column} {} {val}", comparison(op)))
++            .collect::<Vec<_>>()
++            .join(" AND ")),
++        CorrelationCondition::Extended(_) => Err(ConvertError::UnsupportedCorrelation(
++            "extended boolean conditions not yet supported for ClickHouse".into(),
++        )),
++    }
++}
++
++fn tumbling_aggregate(ctx: &Ctx, source: &str, agg: &str, alias: &str, having: &str) -> String {
++    let bucket = ctx.bucket();
++    let mut gb = vec![bucket.clone()];
++    gb.extend(ctx.group_exprs.iter().cloned());
++    format!(
++        "{source}SELECT {bucket} AS correlation_bucket, {}{agg} AS {alias}{contributions} \
++         FROM combined_events{} HAVING {}",
++        ctx.group_select(),
++        group_by_clause(&gb),
++        having.replace("{agg}", agg),
++        contributions = ctx.contributions,
++    )
++}
++
++struct SessionInput {
++    valid: String,
++    number: Option<String>,
++}
++
++/// Exact greedy session boundaries over event-time-ordered hits. Bound unique
++/// timestamps before folding; original rows are joined back to retain every hit.
++/// The boundary vector can grow quadratically while folding, hence the cap.
++fn exact_session_ctes(ctx: &Ctx, src: &str, gap_secs: u64, guard: Option<&SessionInput>) -> String {
++    let to_ticks = ctx.scale.read;
++    let per_second = ctx.scale.per_second;
++    let groups = ctx.group_exprs.join(", ");
++    let prefix = if groups.is_empty() {
++        String::new()
++    } else {
++        format!("{groups}, ")
++    };
++    let join = if groups.is_empty() {
++        "CROSS JOIN __rsigma_session_boundaries AS b".into()
++    } else {
++        format!(
++            "INNER JOIN __rsigma_session_boundaries AS b ON {}",
++            ctx.group_exprs
++                .iter()
++                .map(|g| format!("s.{g} = b.{g}"))
++                .collect::<Vec<_>>()
++                .join(" AND ")
++        )
++    };
++    let (inputs, times, first_time, fold) = if let Some(input) = guard {
++        let source = input.number.as_ref().map_or_else(
++            || src.to_owned(),
++            |number| format!("(SELECT *, {number} AS __rsigma_number FROM {src})"),
++        );
++        let inputs = format!(
++            "SELECT *, toUInt8(ifNull({}, false)) AS __rsigma_session_valid FROM {source}",
++            input.valid
++        );
++        // Aggregate validity per timestamp before the bounded fold. All hits
++        // at one instant share a state epoch, independent of their value type.
++        let times = format!(
++            "SELECT {prefix}arraySort(groupArray(4097)(({to_ticks}({ts}), __rsigma_tick_valid))) AS __rsigma_times FROM (SELECT {prefix}{ts}, max(__rsigma_session_valid) AS __rsigma_tick_valid FROM __rsigma_session_inputs GROUP BY {prefix}{ts}){gb}",
++            ts = ctx.ts,
++            gb = group_by_clause(&ctx.group_exprs),
++        );
++        let reset = format!(
++            "a.4 AND (toInt128(t.1) - toInt128(a.1) > toInt128({gap_secs}) * {per_second} OR toInt128(t.1) - toInt128(a.2) > {})",
++            ctx.window_micros,
++        );
++        // (last retained hit, first retained hit, epoch starts, has state).
++        // An invalid hit can clear expired state, but cannot create an anchor.
++        let fold = format!(
++            "arrayFold((a, t) -> arrayElement(arrayMap(reset -> (if(t.2, t.1, a.1), if(t.2 AND (NOT a.4 OR reset), t.1, a.2), if(empty(a.3) OR reset, arrayPushBack(a.3, t.1), a.3), toUInt8(t.2 OR (a.4 AND NOT reset))), [{reset}]), 1), __rsigma_times, (toInt64(0), toInt64(0), CAST([] AS Array(Int64)), toUInt8(0))).3"
++        );
++        (inputs, times, "__rsigma_times[1].1", fold)
++    } else {
++        let reset = format!(
++            "empty(a.3) OR toInt128(t) - toInt128(a.1) > toInt128({gap_secs}) * {per_second} OR toInt128(t) - toInt128(a.2) > {}",
++            ctx.window_micros,
++        );
++        (
++            format!("SELECT * FROM {src}"),
++            format!(
++                "SELECT {prefix}arraySort(groupUniqArray(4097)({to_ticks}({ts}))) AS __rsigma_times FROM __rsigma_session_inputs{gb}",
++                ts = ctx.ts,
++                gb = group_by_clause(&ctx.group_exprs)
++            ),
++            "__rsigma_times[1]",
++            format!(
++                "arrayFold((a, t) -> (t, if({reset}, t, a.2), if({reset}, arrayPushBack(a.3, t), a.3)), __rsigma_times, (toInt64(0), toInt64(0), CAST([] AS Array(Int64)))).3"
++            ),
++        )
++    };
++    let history_guard = ctx.session_history_start.map(|origin| format!(" + throwIf(notEmpty(__rsigma_times) AND toInt128({first_time}) <= toInt128({origin}) + toInt128({gap_secs}) * {per_second}, 'RSigma: incomplete session history; initial quiet gap required')")).unwrap_or_default();
++    format!(
++        "__rsigma_session_inputs AS ({inputs}), \
++         __rsigma_session_times AS ({times}), \
++         __rsigma_session_boundaries AS (SELECT {prefix}if(throwIf(length(__rsigma_times) > 4096, 'RSigma: session timestamp limit exceeded'){history_guard} = 0, {fold}, CAST([] AS Array(Int64))) AS __rsigma_starts FROM __rsigma_session_times), \
++         sessions AS (SELECT s.*, arrayCount(t -> t <= {to_ticks}(s.{ts}), b.__rsigma_starts) AS session_id FROM __rsigma_session_inputs AS s {join})",
++        ts = ctx.ts,
++    )
++}
++
++fn exact_session_aggregate(
++    ctx: &Ctx,
++    source: &str,
++    agg: &str,
++    alias: &str,
++    having: &str,
++    gap_secs: u64,
++    guard: Option<&SessionInput>,
++) -> String {
++    let mut groups = ctx.group_exprs.clone();
++    groups.push("session_id".into());
++    let first = if guard.is_some() {
++        format!("minOrNullIf({}, __rsigma_session_valid)", ctx.ts)
++    } else {
++        format!("min({})", ctx.ts)
++    };
++    let last = if guard.is_some() {
++        format!("maxOrNullIf({}, __rsigma_session_valid)", ctx.ts)
++    } else {
++        format!("max({})", ctx.ts)
++    };
++    format!(
++        "{}, {} SELECT {}session_id, {agg} AS {alias}, {first} AS first_seen, {last} AS last_seen{contributions} FROM sessions{} HAVING {}",
++        source.trim_end(),
++        exact_session_ctes(ctx, "combined_events", gap_secs, guard),
++        ctx.group_select(),
++        group_by_clause(&groups),
++        having.replace("{agg}", agg),
++        contributions = ctx.contributions
++    )
++}
++
++/// Match the evaluator's numeric arithmetic in canonical event-time order.
++/// Bound retained hits separately from unique timestamps; duplicate hits still count.
++fn exact_numeric_session(
++    ctx: &Ctx,
++    source: &str,
++    rule: &CorrelationRule,
++    alias: &str,
++    gap_secs: u64,
++    guard: Option<&SessionInput>,
++) -> Result<String> {
++    let mut groups = ctx.group_exprs.clone();
++    groups.push("session_id".into());
++    let group_columns = groups.join(", ");
++    let entries = format!(
++        "groupArrayIf(16385)({}, __rsigma_session_valid)",
++        numeric_entry(ctx.chained, ctx.scale)
++    );
++    let ambiguity = numeric_ambiguity(rule, ctx.chained);
++    let values = numeric_values(rule, ctx.chained);
++    let calculation = numeric_calculation(rule);
++    let having = numeric_having(rule)?;
++    let evidence = if ctx.contributions.is_empty() {
++        ""
++    } else {
++        ", __rsigma_contributions"
++    };
++    Ok(format!(
++        "{}, {}, __rsigma_numeric_groups AS (SELECT {group_columns}, {entries} AS __rsigma_entries, count() AS __rsigma_n, minOrNullIf({ts}, __rsigma_session_valid) AS first_seen, maxOrNullIf({ts}, __rsigma_session_valid) AS last_seen{contributions} FROM sessions{}), \
++         __rsigma_numeric_values AS (SELECT *, if(throwIf(__rsigma_n > 16384 OR ({ambiguity}), 'RSigma: numeric session hit limit or ambiguous event order') = 0, {values}, CAST([] AS Array(Float64))) AS __rsigma_values FROM __rsigma_numeric_groups), \
++         __rsigma_numeric_results AS (SELECT *, {calculation} AS __rsigma_result FROM __rsigma_numeric_values) \
++         SELECT {}session_id, __rsigma_result AS {alias}, first_seen, last_seen{evidence} FROM __rsigma_numeric_results WHERE NOT isNaN(__rsigma_result) AND ({having})",
++        source.trim_end(),
++        exact_session_ctes(ctx, "combined_events", gap_secs, guard),
++        group_by_clause(&groups),
++        ctx.group_select(),
++        ts = ctx.ts,
++        contributions = ctx.contributions,
++    ))
++}
++
++/// Chain occurrences include the evaluator dispatch wave and route. A physical
++/// event can emit distinct child metrics without losing their relative order.
++fn numeric_entry(chained: bool, scale: super::TimeScale) -> String {
++    let to_ticks = scale.read;
++    if chained {
++        format!(
++            "({to_ticks}(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, assumeNotNull(__rsigma_number), __chain_wave, __chain_order, __chain_occurrence, __chain_projection)"
++        )
++    } else {
++        format!(
++            "({to_ticks}(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), rule_name, assumeNotNull(__rsigma_number))"
++        )
++    }
++}
++
++fn numeric_ambiguity(rule: &CorrelationRule, chained: bool) -> String {
++    if chained {
++        // Distinct emitted groups/routes are separate occurrences. Repeated full
++        // identities or one physical event assigned different times are invalid.
++        return "length(arrayDistinct(arrayMap(x -> (x.2,x.3,x.5,x.6,x.7,x.8), __rsigma_entries))) != length(__rsigma_entries) OR length(arrayDistinct(arrayMap(x -> x.2, __rsigma_entries))) != length(arrayDistinct(arrayMap(x -> (x.1,x.2), __rsigma_entries))) OR length(arrayDistinct(arrayMap(x -> x.2, arrayFilter(x -> x.5 = 0, __rsigma_entries)))) != length(arrayDistinct(arrayMap(x -> (x.2,reinterpretAsUInt64(x.4)), arrayFilter(x -> x.5 = 0, __rsigma_entries))))".into();
++    }
++    if matches!(
++        rule.correlation_type,
++        CorrelationType::ValueSum | CorrelationType::ValueAvg
++    ) {
++        format!(
++            "(length(arrayDistinct(arrayMap(x -> (x.1, x.2), __rsigma_entries))) != length(arrayDistinct(arrayMap(x -> (x.1, x.2, x.4), __rsigma_entries)))) AND NOT ({})",
++            super::numeric::order_independent("arrayMap(x -> x.4, __rsigma_entries)")
++        )
++    } else {
++        "false".into()
++    }
++}
++
++fn numeric_values(rule: &CorrelationRule, chained: bool) -> &'static str {
++    if matches!(
++        rule.correlation_type,
++        CorrelationType::ValueSum | CorrelationType::ValueAvg
++    ) {
++        if chained {
++            "arrayMap(x -> x.4, arraySort(x -> (x.1,x.2,x.5,x.6,x.3,x.7,x.8), __rsigma_entries))"
++        } else {
++            "arrayMap(x -> x.4, arraySort(__rsigma_entries))"
++        }
++    } else {
++        "arraySort(x -> (x, if(reinterpretAsUInt64(x) = toUInt64(9223372036854775808), 0, 1)), arrayFilter(x -> isFinite(x), arrayMap(x -> x.4, __rsigma_entries)))"
++    }
++}
++
++fn numeric_calculation(rule: &CorrelationRule) -> String {
++    let rank = match &rule.condition {
++        CorrelationCondition::Threshold {
++            percentile: Some(p),
++            ..
++        } => (*p).min(100) as f64 / 100.0,
++        _ => 0.5,
++    };
++    let pos = format!(
++        "(toFloat64({rank}) * toFloat64(greatest(toInt64(length(__rsigma_values)) - 1, 0)))"
++    );
++    let low = format!("__rsigma_values[toUInt64(floor({pos})) + 1]");
++    let high = format!("__rsigma_values[toUInt64(ceil({pos})) + 1]");
++    match rule.correlation_type {
++        CorrelationType::ValueSum => "arrayFold((a, x) -> a + x, __rsigma_values, reinterpretAsFloat64(toUInt64(9223372036854775808)))".into(),
++        CorrelationType::ValueAvg => "if(empty(__rsigma_values), toFloat64(0), arrayFold((a, x) -> a + x, __rsigma_values, reinterpretAsFloat64(toUInt64(9223372036854775808))) / toFloat64(length(__rsigma_values)))".into(),
++        CorrelationType::ValueMedian => "if(modulo(length(__rsigma_values), 2) = 0, (__rsigma_values[intDiv(length(__rsigma_values), 2)] + __rsigma_values[intDiv(length(__rsigma_values), 2) + 1]) / toFloat64(2), __rsigma_values[intDiv(length(__rsigma_values), 2) + 1])".into(),
++        _ => format!("if(floor({pos}) = ceil({pos}), {low}, {low} + ({pos} - floor({pos})) * ({high} - {low}))"),
++    }
++}
++
++fn numeric_having(rule: &CorrelationRule) -> Result<String> {
++    let mut having = numeric_threshold(&rule.condition)?;
++    if matches!(
++        rule.correlation_type,
++        CorrelationType::ValueMedian | CorrelationType::ValuePercentile
++    ) {
++        having.push_str(" AND notEmpty(__rsigma_values)");
++    }
++    Ok(having)
++}
++
++/// Ordinary numeric windows retain every occurrence and use the engine's memory
++/// and time budgets. The session hit cap must not truncate or limit these arrays.
++fn ordinary_numeric_aggregate(
++    ctx: &Ctx,
++    source: &str,
++    rule: &CorrelationRule,
++    alias: &str,
++    window: WindowMode,
++) -> Result<String> {
++    let tumbling = window == WindowMode::Tumbling;
++    let bucket = if tumbling {
++        format!("{} AS correlation_bucket, ", ctx.bucket())
++    } else {
++        String::new()
++    };
++    let bucket_output = if tumbling { "correlation_bucket, " } else { "" };
++    let mut groups = ctx.group_exprs.clone();
++    if tumbling {
++        groups.push("correlation_bucket".into());
++    }
++    let group_prefix = if ctx.group_exprs.is_empty() {
++        String::new()
++    } else {
++        format!("{}, ", ctx.group_exprs.join(", "))
++    };
++    let recent = if tumbling {
++        String::new()
++    } else {
++        format!(" WHERE {}", ctx.recent())
++    };
++    let number = super::numeric::parse_float("__rsigma_value_0");
++    let entries = format!(
++        "groupArrayIf({}, isNotNull(__rsigma_number))",
++        numeric_entry(ctx.chained, ctx.scale)
++    );
++    let ambiguity = numeric_ambiguity(rule, ctx.chained);
++    let values = numeric_values(rule, ctx.chained);
++    let calculation = numeric_calculation(rule);
++    let having = numeric_having(rule)?;
++    let evidence = if ctx.contributions.is_empty() {
++        ""
++    } else {
++        ", __rsigma_contributions"
++    };
++    Ok(format!(
++        "{}, __rsigma_numeric_inputs AS (SELECT *, {number} AS __rsigma_number FROM combined_events{recent}), \
++         __rsigma_numeric_groups AS (SELECT {bucket}{group_prefix}{entries} AS __rsigma_entries, count() AS __rsigma_n{contributions} FROM __rsigma_numeric_inputs{}), \
++         __rsigma_numeric_values AS (SELECT *, if(throwIf({ambiguity}, 'RSigma: numeric window has ambiguous event order') = 0, {values}, CAST([] AS Array(Float64))) AS __rsigma_values FROM __rsigma_numeric_groups), \
++         __rsigma_numeric_results AS (SELECT *, {calculation} AS __rsigma_result FROM __rsigma_numeric_values) \
++         SELECT {bucket_output}{}__rsigma_result AS {alias}{evidence} FROM __rsigma_numeric_results WHERE __rsigma_n > 0 AND NOT isNaN(__rsigma_result) AND ({having})",
++        source.trim_end(),
++        group_by_clause(&groups),
++        ctx.group_select(),
++        contributions = ctx.contributions,
++    ))
++}
++
++fn numeric_threshold(condition: &CorrelationCondition) -> Result<String> {
++    let CorrelationCondition::Threshold { predicates, .. } = condition else {
++        return Err(ConvertError::UnsupportedCorrelation(
++            "numeric correlations require threshold predicates".into(),
++        ));
++    };
++    Ok(predicates
++        .iter()
++        .map(|(op, value)| match op {
++            ConditionOperator::Eq => {
++                format!("abs(__rsigma_result - toFloat64({value})) < 2.220446049250313e-16")
++            }
++            ConditionOperator::Neq => {
++                format!("abs(__rsigma_result - toFloat64({value})) >= 2.220446049250313e-16")
++            }
++            _ => format!("__rsigma_result {} toFloat64({value})", comparison(op)),
++        })
++        .collect::<Vec<_>>()
++        .join(" AND "))
++}
++
++/// `marked` flags the first event of each session; `sessions` numbers them.
++fn session_ctes(ctx: &Ctx, src: &str, gap_secs: u64) -> String {
++    let to_ticks = ctx.scale.read;
++    let per_second = ctx.scale.per_second;
++    let ts = &ctx.ts;
++    let partition = ctx.partition();
++    format!(
++        "marked AS (SELECT *, \
++         if(row_number() OVER w = 1 OR toInt128({to_ticks}({ts})) - toInt128({to_ticks}(lagInFrame({ts}) OVER w)) > toInt128({gap_secs}) * {per_second}, 1, 0) \
++         AS is_new_session FROM {src} \
++         WINDOW w AS ({partition}ORDER BY {ts} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)), \
++         sessions AS (SELECT *, sum(is_new_session) OVER \
++         ({partition}ORDER BY {ts} ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) \
++         AS session_id FROM marked)"
++    )
++}
++
++fn session_cap(ctx: &Ctx) -> String {
++    let to_ticks = ctx.scale.read;
++    format!(
++        " AND toInt128({to_ticks}(max({ts}))) - toInt128({to_ticks}(min({ts}))) <= {}",
++        ctx.window_micros,
++        ts = ctx.ts
++    )
++}
++
++fn session_warning(gap_secs: u64, window_secs: u64) -> String {
++    format!(
++        "ClickHouse session window: the {gap_secs}s gap is exact, but the {window_secs}s \
++         'timespan' cap is enforced as a post-aggregation filter (sessions exceeding it are \
++         dropped, not split)"
++    )
++}
++
++fn session_aggregate(
++    ctx: &Ctx,
++    source: &str,
++    agg: &str,
++    alias: &str,
++    having: &str,
++    gap_secs: u64,
++    warnings: &mut Vec<String>,
++) -> String {
++    warnings.push(session_warning(gap_secs, ctx.window_secs));
++    let mut final_group = ctx.group_exprs.clone();
++    final_group.push("session_id".to_string());
++    format!(
++        "{}, {} SELECT {}session_id, {agg} AS {alias}, \
++         min({ts}) AS first_seen, max({ts}) AS last_seen{contributions} FROM sessions{} HAVING {}{}",
++        source.trim_end(),
++        session_ctes(ctx, "combined_events", gap_secs),
++        ctx.group_select(),
++        group_by_clause(&final_group),
++        having.replace("{agg}", agg),
++        session_cap(ctx),
++        ts = ctx.ts,
++        contributions = ctx.contributions,
++    )
++}
++
++/// Inclusive lower cutoff, saturating only below the representable clock.
++/// Antalya's compiled greatest(Int128, Int128) can return the wrong operand;
++/// keep the comparison explicit and widen before subtracting.
++fn sliding_cutoff(micros: &str, window: i64) -> String {
++    let difference = format!("toInt128({micros}) - {window}");
++    format!(
++        "accurateCast(if({difference} < toInt128(-9223372036854775808), toInt128(-9223372036854775808), {difference}), 'Int64')"
++    )
++}
++
++/// `event_count` as a per-row trailing window: every event whose window
++/// crosses the threshold is returned with its running count.
++fn sliding_window_rows(
++    ctx: &Ctx,
++    source: &str,
++    cond: &CorrelationCondition,
++    has_identity: bool,
++) -> Result<String> {
++    let to_ticks = ctx.scale.read;
++    let filter = threshold(cond, "correlation_event_count")?;
++    let mut peer_keys = ctx.group_exprs.clone();
++    if has_identity {
++        // An event may match several detections, but one detection must not
++        // receive duplicate logical events (e.g. undeduplicated hot/cold rows).
++        peer_keys = vec!["__rsigma_event_id".into(), "rule_name".into()];
++    } else {
++        peer_keys.push(ctx.ts.clone());
++    }
++    let guard = if has_identity {
++        "throwIf(isNull(__rsigma_event_id) OR __rsigma_peers > 1, 'RSigma: duplicate or missing correlation event identity')"
++    } else {
++        "throwIf(__rsigma_peers > 1, 'RSigma: event_id_field is required for tied timestamps')"
++    };
++    let groups = if ctx.group_exprs.is_empty() {
++        String::new()
++    } else {
++        format!("{}, ", ctx.group_exprs.join(", "))
++    };
++    let selected_groups = ctx
++        .group_exprs
++        .iter()
++        .map(|group| format!("p.{group} AS {group}, "))
++        .collect::<String>();
++    let join_groups = ctx
++        .group_exprs
++        .iter()
++        .map(|group| format!(" AND p.{group} = h.{group}"))
++        .collect::<String>();
++    // Prefix counts plus a strict ASOF lookup subtract all hits before the
++    // inclusive lower bound. This preserves tied-event order without copying
++    // each row's entire trailing frame into an array.
++    Ok(format!(
++        "{source}, __rsigma_checked AS (SELECT *, count() OVER (PARTITION BY {peers}) AS __rsigma_peers FROM combined_events), \
++         __rsigma_prefixes AS (SELECT *, toUInt8(1) AS __rsigma_key, {to_ticks}({ts}) AS __rsigma_time, \
++         {cutoff} AS __rsigma_cutoff, \
++         if({guard} = 0, count() OVER ({partition}ORDER BY {ts}, __rsigma_event_id, rule_name ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), toUInt64(0)) AS __rsigma_prefix \
++         FROM __rsigma_checked), __rsigma_history AS (SELECT {groups}__rsigma_time, toUInt8(1) AS __rsigma_key, max(__rsigma_prefix) AS __rsigma_before \
++         FROM __rsigma_prefixes GROUP BY {groups}__rsigma_time), \
++         event_counts AS (SELECT {selected_groups}p.{ts} AS {ts}, p.__rsigma_event_id AS __rsigma_event_id, p.rule_name AS rule_name, \
++         p.__rsigma_prefix - ifNull(h.__rsigma_before, toUInt64(0)) AS correlation_event_count FROM __rsigma_prefixes AS p \
++         ASOF LEFT JOIN __rsigma_history AS h ON p.__rsigma_key = h.__rsigma_key{join_groups} AND p.__rsigma_cutoff > h.__rsigma_time) \
++         SELECT {group_select}{ts} AS correlation_timestamp, __rsigma_event_id AS correlation_event_id, rule_name, correlation_event_count FROM event_counts WHERE {filter}",
++        source = source.trim_end(),
++        peers = peer_keys.join(", "),
++        ts = ctx.ts,
++        cutoff = sliding_cutoff(&format!("{to_ticks}({})", ctx.ts), ctx.window_micros),
++        partition = ctx.partition(),
++        group_select = ctx.group_select(),
++    ))
++}
++
++/// CTEs enforcing `temporal_ordered`: each step takes the earliest hit of the
++/// next referenced rule at or after the previous step, within the group. The
++/// chain exists exactly when the last step is not NULL. Empty for `temporal`.
++fn order_steps(
++    rule: &CorrelationRule,
++    source: &str,
++    ts: &str,
++    partition: &[String],
++) -> (String, String, String) {
++    if rule.correlation_type != CorrelationType::TemporalOrdered || rule.rules.is_empty() {
++        return (String::new(), source.to_string(), String::new());
++    }
++    let over = if partition.is_empty() {
++        "()".to_string()
++    } else {
++        format!("(PARTITION BY {})", partition.join(", "))
++    };
++    let mut ctes = String::new();
++    let mut prev = source.to_string();
++    for (i, rule_ref) in rule.rules.iter().enumerate() {
++        let step = i + 1;
++        let after = if i == 0 {
++            String::new()
++        } else {
++            format!(" AND {ts} >= __step_{i}")
++        };
++        ctes.push_str(&format!(
++            ", ordered_{step} AS (SELECT *, \
++             min(if(rule_name = {}{after}, {ts}, NULL)) OVER {over} \
++             AS __step_{step} FROM {prev})",
++            str_literal(rule_ref)
++        ));
++        prev = format!("ordered_{step}");
++    }
++    let having = format!(" AND max(__step_{}) IS NOT NULL", rule.rules.len());
++    (ctes, prev, having)
++}
++
++/// Match evaluator tuple boundaries without reserving a character in user data.
++/// ClickHouse length(String) and Rust str::len both count UTF-8 bytes. Nullable
++/// concat propagates a missing component, excluding that tuple from the count.
++fn distinct_key(fields: usize) -> String {
++    if fields == 1 {
++        return "__rsigma_value_0".into();
++    }
++    format!(
++        "concat({})",
++        (0..fields)
++            .map(|i| format!("toString(length(__rsigma_value_{i})), ':', __rsigma_value_{i}"))
++            .collect::<Vec<_>>()
++            .join(", ")
++    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d50e7cf2ef406319bee33556a81386ac96fb78d3
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain.rs
+@@ -0,0 +1,630 @@
++//! Bounded, deterministic count-alert replay for correlation dependencies.
++//! Final root aggregates still use the ordinary ClickHouse window strategies.
++use std::collections::{HashMap, HashSet};
++
++use rsigma_eval::correlation::{ChildReferences, TemporalReferences};
++use rsigma_eval::pipeline::apply_pipelines_to_correlation;
++use rsigma_eval::pipeline::state::PipelineState;
++use rsigma_parser::{CorrelationRule, CorrelationType};
++
++use super::chain_payload::{Layout, group_field, metric};
++use super::{ClickHouseBackend, CorrelationError, group_by_clause};
++use crate::backend::CorrelationSources;
++use crate::backends::clickhouse::str_literal;
++use crate::error::{ConvertError, Result};
++
++pub(super) fn unsupported(reason: &'static str) -> ConvertError {
++    CorrelationError::ChainedProfile { reason }.into()
++}
++
++impl ClickHouseBackend {
++    pub(in crate::backends::clickhouse) fn convert_chained_correlation(
++        &self,
++        rule: &CorrelationRule,
++        format: &str,
++        state: &PipelineState,
++        warnings: &mut Vec<String>,
++        sources: &CorrelationSources<'_>,
++    ) -> Result<Vec<String>> {
++        if self.timestamp_clock.is_none() {
++            let mut clock_correlations = sources.correlations.to_vec();
++            for correlation in &mut clock_correlations {
++                apply_pipelines_to_correlation(sources.pipelines, correlation)?;
++            }
++            if let Some(clock) = super::super::CorrelationClock::from_attributes(
++                sources
++                    .detections
++                    .iter()
++                    .map(|d| &d.custom_attributes)
++                    .chain(clock_correlations.iter().map(|c| &c.custom_attributes)),
++                self.timestamp_fallback.clone(),
++            )? {
++                let mut backend = self.clone();
++                backend.timestamp_clock = Some(clock);
++                return backend.convert_chained_correlation(rule, format, state, warnings, sources);
++            }
++        }
++        let chained = rule.rules.iter().any(|reference| {
++            sources
++                .correlations
++                .iter()
++                .any(|c| identifies(c, reference))
++        });
++        if !chained && format != "correlation_events" {
++            let mut correlations = sources.correlations.to_vec();
++            for correlation in &mut correlations {
++                apply_pipelines_to_correlation(sources.pipelines, correlation)?;
++            }
++            let controls = |attributes: &HashMap<String, yaml_serde::Value>| {
++                attributes.contains_key("rsigma.correlation_event_mode")
++                    || attributes.contains_key("rsigma.max_correlation_events")
++                    || attributes.contains_key("rsigma.suppress")
++                    || attributes.contains_key("rsigma.action")
++                    || attributes.contains_key("rsigma.max_group_entries")
++            };
++            if sources
++                .detections
++                .iter()
++                .any(|d| controls(&d.custom_attributes))
++                || correlations.iter().any(|c| controls(&c.custom_attributes))
++            {
++                let defaults = super::chain_runtime::Runtime::defaults(sources, &correlations)?;
++                let mut effective = rule.clone();
++                defaults.apply(&mut effective);
++                if super::chain_runtime::Runtime::parse(&effective.custom_attributes)?
++                    .requires_replay()
++                {
++                    return Err(unsupported(
++                        "root runtime controls require correlation_events output",
++                    ));
++                }
++            }
++            return self.convert_correlation(rule, format, state, warnings);
++        }
++        if (self.as_of_unix_micros.is_none() && self.as_of_unix_nanos.is_none())
++            || self.event_id_field.is_none()
++        {
++            return Err(unsupported(
++                "fixed evaluation time and event_id_field are required",
++            ));
++        }
++        if self.allow_approximate_session
++            || !matches!(format, "default" | "view" | "correlation_events")
++        {
++            return Err(unsupported(
++                "approximation or the requested output format is unsupported",
++            ));
++        }
++        // Runtime attributes can affect the evaluator globally, including on
++        // unreferenced declarations. Inspect transformed metadata before replay.
++        let mut correlations = sources.correlations.to_vec();
++        for correlation in &mut correlations {
++            apply_pipelines_to_correlation(sources.pipelines, correlation)?;
++            correlation.window = self.resolve_window_mode(correlation)?;
++        }
++        let defaults = super::chain_runtime::Runtime::defaults(sources, &correlations)?;
++        for correlation in &mut correlations {
++            defaults.apply(correlation);
++        }
++        let references = ChildReferences::new(
++            correlations
++                .iter()
++                .map(|c| (c.id.as_deref(), c.name.as_deref())),
++            sources
++                .detections
++                .iter()
++                .map(|d| (d.id.as_deref(), d.name.as_deref())),
++        );
++        let (mut normalized, temporal_references) = resolve_references(rule, &references)?;
++        normalized.window = self.resolve_window_mode(&normalized)?;
++        defaults.apply(&mut normalized);
++        if format != "correlation_events"
++            && super::chain_runtime::Runtime::parse(&normalized.custom_attributes)?
++                .requires_replay()
++        {
++            return Err(unsupported(
++                "root runtime controls require correlation_events output",
++            ));
++        }
++        if super::chain_runtime::Runtime::parse(&normalized.custom_attributes)?.display
++            != super::chain_display::Mode::None
++        {
++            for field in &normalized.group_by {
++                if matches!(
++                    field.as_str(),
++                    "correlation_events" | "correlation_event_refs"
++                ) {
++                    return Err(CorrelationError::ConflictingGroupLabel {
++                        field: field.clone(),
++                    }
++                    .into());
++                }
++            }
++        }
++        let rule = &normalized;
++        validate_rule(rule, self.time_scale())?;
++        let mut builder = Builder {
++            backend: self,
++            sources,
++            correlations: &correlations,
++            reference_catalog: &references,
++            active: HashSet::new(),
++            visited: HashSet::new(),
++            cache: HashMap::new(),
++            ctes: Vec::new(),
++            payload: Layout::collect(self, rule, &correlations)?,
++        };
++        let input = builder.input(rule, 1)?;
++        if rule.correlation_type == CorrelationType::ValueCount
++            || builder
++                .visited
++                .iter()
++                .any(|index| correlations[*index].correlation_type == CorrelationType::ValueCount)
++        {
++            self.distinct_mode.mark(warnings);
++        }
++        if format == "correlation_events" {
++            self.validate_options()?;
++            let query = super::chain_replay::replay(
++                self,
++                rule,
++                &input,
++                &group_columns(rule),
++                &temporal_references,
++                &builder.payload,
++                super::chain_replay::Output::Events { chained },
++            )?;
++            let ctes = if builder.ctes.is_empty() {
++                String::new()
++            } else {
++                format!("WITH {} ", builder.ctes.join(", "))
++            };
++            return Ok(vec![format!(
++                "{ctes}{query}{}",
++                self.correlation_settings_clause()?
++            )]);
++        }
++        let matched = format!("WITH {} {input}", builder.ctes.join(", "));
++        self.convert_correlation_input(
++            rule,
++            format,
++            state,
++            warnings,
++            Some(&matched),
++            &temporal_references,
++        )
++    }
++}
++
++fn identifies(rule: &CorrelationRule, reference: &str) -> bool {
++    rule.id.as_deref() == Some(reference) || rule.name.as_deref() == Some(reference)
++}
++
++fn resolve_references(
++    rule: &CorrelationRule,
++    references: &ChildReferences,
++) -> Result<(CorrelationRule, TemporalReferences)> {
++    references.resolve(rule).map_err(|error| match error {
++        rsigma_eval::EvalError::AmbiguousCorrelationReference { reference } => {
++            ConvertError::AmbiguousRuleReference { reference }
++        }
++        other => other.into(),
++    })
++}
++
++fn validate_rule(rule: &CorrelationRule, scale: super::super::TimeScale) -> Result<()> {
++    super::validate_group_labels(rule)?;
++    super::chain_runtime::Runtime::parse(&rule.custom_attributes)?;
++    if rule.timespan.seconds == 0 {
++        return Err(CorrelationError::ZeroDuration.into());
++    }
++    duration_ticks(rule.timespan.seconds, scale)?;
++    Ok(())
++}
++
++fn duration_ticks(seconds: u64, scale: super::super::TimeScale) -> Result<i64> {
++    let value = seconds
++        .checked_mul(scale.per_second)
++        .ok_or(CorrelationError::DurationOverflow { seconds })?;
++    i64::try_from(value)
++        .map_err(|source| CorrelationError::DurationRange { seconds, source }.into())
++}
++
++struct Builder<'a, 'b> {
++    backend: &'a ClickHouseBackend,
++    sources: &'a CorrelationSources<'b>,
++    correlations: &'a [CorrelationRule],
++    reference_catalog: &'a ChildReferences,
++    active: HashSet<usize>,
++    visited: HashSet<usize>,
++    cache: HashMap<usize, (String, usize)>,
++    ctes: Vec<String>,
++    payload: Layout,
++}
++
++impl Builder<'_, '_> {
++    fn input(&mut self, owner: &CorrelationRule, depth: usize) -> Result<String> {
++        let from_ticks = self.backend.time_scale().write;
++        if owner.rules.is_empty() {
++            return Err(CorrelationError::EmptyReferences.into());
++        }
++        let mut arms = Vec::new();
++        let mut seen_references = HashSet::new();
++        let mut seen_detections = HashSet::new();
++        let groups = group_columns(owner);
++        let prefix = columns_prefix(&groups);
++        let value_columns = (0..self.backend.value_fields(owner)?.len())
++            .map(|i| format!(", __rsigma_value_{i}"))
++            .collect::<String>();
++        for reference in &owner.rules {
++            if !seen_references.insert(reference) {
++                continue;
++            }
++            let candidates = self
++                .correlations
++                .iter()
++                .enumerate()
++                .filter(|(_, rule)| identifies(rule, reference))
++                .map(|(i, _)| i)
++                .collect::<Vec<_>>();
++            let detections = self
++                .sources
++                .detections
++                .iter()
++                .enumerate()
++                .filter(|(_, d)| {
++                    d.id.as_deref() == Some(reference) || d.name.as_deref() == Some(reference)
++                })
++                .map(|(i, _)| i)
++                .collect::<Vec<_>>();
++            if candidates.len() + detections.len() > 1 {
++                return Err(ConvertError::AmbiguousRuleReference {
++                    reference: reference.clone(),
++                });
++            }
++            let (source, tag) = if let Some(&index) = candidates.first() {
++                let child = &self.correlations[index];
++                let identities = child.id.iter().chain(child.name.iter()).collect::<Vec<_>>();
++                let reference_order = identities
++                    .iter()
++                    .position(|id| *id == reference)
++                    .ok_or_else(|| CorrelationError::InvalidIdentities {
++                        reference: reference.clone(),
++                    })?;
++                let mut needs_original = false;
++                let mapped = owner
++                    .group_by
++                    .iter()
++                    .enumerate()
++                    .map(|(position, group)| {
++                        let field = group_field(owner, group, child);
++                        let value = if let Some(index) =
++                            child.group_by.iter().position(|name| name == field)
++                        {
++                            format!("__rsigma_child.__rsigma_group_{index}")
++                        } else if metric(field, child) {
++                            super::super::scalar::text("__rsigma_child.__chain_metric", false)
++                        } else {
++                            needs_original = true;
++                            self.payload.field(field, false).ok_or_else(|| {
++                                CorrelationError::ChildContributionField {
++                                    child: reference.clone(),
++                                    field: field.to_owned(),
++                                }
++                            })?
++                        };
++                        Ok(format!("{value} AS __rsigma_group_{position}"))
++                    })
++                    .collect::<Result<Vec<_>>>()?;
++                let distinct = owner.correlation_type == CorrelationType::ValueCount;
++                let projected_values = self
++                    .backend
++                    .value_fields(owner)?
++                    .iter()
++                    .enumerate()
++                    .map(|(position, field)| {
++                        let value = if let Some(index) =
++                            child.group_by.iter().position(|group| group == field)
++                        {
++                            format!("__rsigma_child.__rsigma_group_{index}")
++                        } else if metric(field, child) {
++                            if distinct {
++                                super::super::scalar::text("__rsigma_child.__chain_metric", false)
++                            } else {
++                                "toString(__rsigma_child.__chain_metric)".to_owned()
++                            }
++                        } else {
++                            needs_original = true;
++                            self.payload.field(field, distinct).ok_or_else(|| {
++                                CorrelationError::ChildContributionField {
++                                    child: reference.clone(),
++                                    field: field.clone(),
++                                }
++                            })?
++                        };
++                        Ok(format!(
++                            "CAST({value} AS Nullable(String)) AS __rsigma_value_{position}"
++                        ))
++                    })
++                    .collect::<Result<Vec<_>>>()?;
++                let source = self.stream(index, depth + 1)?;
++                let origin_join = if needs_original {
++                    " ARRAY JOIN __rsigma_child.__chain_origins AS __chain_original, arrayEnumerate(__rsigma_child.__chain_origins) AS __chain_origin_rank"
++                } else {
++                    ""
++                };
++                let rank = if needs_original {
++                    "__chain_origin_rank"
++                } else {
++                    "toUInt64(0)"
++                };
++                let origins = if self.payload.enabled() {
++                    if needs_original {
++                        ", [__chain_original] AS __chain_origins"
++                    } else {
++                        ", __rsigma_child.__chain_origins AS __chain_origins"
++                    }
++                } else {
++                    ""
++                };
++                let evidence = if self.payload.evidence {
++                    if needs_original {
++                        ", arrayFilter(e -> e.2 = __chain_original.1, __rsigma_child.__chain_evidence) AS __chain_evidence"
++                    } else {
++                        ", __rsigma_child.__chain_evidence AS __chain_evidence"
++                    }
++                } else {
++                    ""
++                };
++                let mut projected = format!(
++                    "SELECT {}{}__rsigma_child.__rsigma_timestamp AS __rsigma_timestamp, __rsigma_child.__rsigma_event_id AS __rsigma_event_id, __rsigma_child.__chain_wave AS __chain_wave, __rsigma_child.__chain_occurrence AS __chain_occurrence, arrayPushBack(__rsigma_child.__chain_order, toUInt32({reference_order})) AS __chain_order, {rank} AS __chain_projection{origins}{evidence} FROM ({source}) AS __rsigma_child{origin_join}",
++                    columns_prefix(&mapped),
++                    columns_prefix(&projected_values)
++                );
++                if !groups.is_empty() {
++                    projected = format!(
++                        "SELECT * FROM ({projected}) WHERE {}",
++                        groups
++                            .iter()
++                            .map(|group| format!("isNotNull({group})"))
++                            .collect::<Vec<_>>()
++                            .join(" AND ")
++                    );
++                }
++                if needs_original
++                    && matches!(
++                        owner.correlation_type,
++                        CorrelationType::EventCount
++                            | CorrelationType::Temporal
++                            | CorrelationType::TemporalOrdered
++                    )
++                {
++                    let mut identity = groups.clone();
++                    identity.extend(
++                        [
++                            "__rsigma_timestamp",
++                            "__rsigma_event_id",
++                            "__chain_wave",
++                            "__chain_occurrence",
++                            "__chain_order",
++                        ]
++                        .map(str::to_owned),
++                    );
++                    let evidence = if self.payload.evidence {
++                        format!(
++                            ", groupUniqArrayArray({})(__chain_evidence) AS __chain_evidence",
++                            super::super::MAX_CORRELATION_CONTRIBUTIONS + 1
++                        )
++                    } else {
++                        String::new()
++                    };
++                    projected = format!(
++                        "SELECT {}, min(__chain_projected.__chain_projection) AS __chain_projection, arrayDistinct(arrayFlatten(arrayMap(p -> p.2, arraySort(p -> p.1, groupArray((__chain_projected.__chain_projection, __chain_projected.__chain_origins)))))) AS __chain_origins{evidence} FROM ({projected}) AS __chain_projected{}",
++                        identity.join(", "),
++                        group_by_clause(&identity)
++                    );
++                }
++                (projected, reference.clone())
++            } else {
++                let index =
++                    *detections
++                        .first()
++                        .ok_or_else(|| CorrelationError::UnresolvedReference {
++                            reference: reference.clone(),
++                        })?;
++                if !seen_detections.insert(index) {
++                    continue;
++                }
++                let declaration = &self.sources.detections[index];
++                let identities = declaration
++                    .id
++                    .iter()
++                    .chain(declaration.name.iter())
++                    .cloned()
++                    .collect::<Vec<_>>();
++                let tag = identities
++                    .iter()
++                    .find(|id| owner.rules.contains(id))
++                    .ok_or_else(|| CorrelationError::InvalidIdentities {
++                        reference: reference.clone(),
++                    })?;
++                let query = declaration.query.as_ref().ok_or_else(|| {
++                    CorrelationError::UnresolvedReference {
++                        reference: reference.clone(),
++                    }
++                })?;
++                let mut state = PipelineState::default();
++                state.set_state("_rule_queries".into(), serde_json::json!({tag:query}));
++                state.set_state(
++                    "_rule_identities".into(),
++                    serde_json::json!({tag:identities}),
++                );
++                let mut detection = owner.clone();
++                detection.rules = vec![tag.clone()];
++                let normalized = self.backend.normalized_events_with_originals(
++                    &detection,
++                    &state,
++                    &self.payload.fields,
++                    self.payload.evidence,
++                    self.payload.display,
++                    None,
++                )?;
++                // Intermediate replay validates its complete input stream:
++                // capacity, time/ID validity, detection occurrence uniqueness and
++                // physical source consistency. Wrapping every leaf in the same
++                // aggregate guard duplicates both validation and large field
++                // projections. Roots use ordinary aggregate strategies, so their
++                // direct detection inputs still need this admission guard.
++                let source = if depth > 1 {
++                    normalized
++                } else {
++                    let value_count = self.backend.value_fields(owner)?.len();
++                    let entries = guarded_entries(
++                        &normalized,
++                        &groups,
++                        value_count,
++                        &self.payload,
++                        self.backend.time_scale(),
++                    );
++                    let values = (0..value_count)
++                        .map(|i| format!(", __chain_hit.{} AS __rsigma_value_{i}", i + 3))
++                        .collect::<String>();
++                    let origins = if self.payload.enabled() {
++                        format!(", __chain_hit.{} AS __chain_origins", value_count + 3)
++                    } else {
++                        String::new()
++                    };
++                    let evidence = if self.payload.evidence {
++                        format!(
++                            ", __chain_hit.{} AS __chain_evidence",
++                            value_count + 3 + usize::from(self.payload.enabled())
++                        )
++                    } else {
++                        String::new()
++                    };
++                    format!(
++                        "SELECT {prefix}{from_ticks}(__chain_hit.1) AS __rsigma_timestamp, CAST(__chain_hit.2 AS Nullable(String)) AS __rsigma_event_id{values}{origins}{evidence} FROM ({entries}) ARRAY JOIN __chain_entries AS __chain_hit"
++                    )
++                };
++                let source = format!(
++                    "SELECT *, toUInt64(0) AS __chain_projection, toUInt32(0) AS __chain_wave, '' AS __chain_occurrence, [toUInt32({index})] AS __chain_order FROM ({source})"
++                );
++                (source, tag.clone())
++            };
++            let origins = if self.payload.enabled() {
++                ", __chain_origins"
++            } else {
++                ""
++            };
++            let evidence = if self.payload.evidence {
++                ", __chain_evidence"
++            } else {
++                ""
++            };
++            arms.push(format!("SELECT {prefix}__rsigma_timestamp, __rsigma_event_id{value_columns}, __chain_wave, __chain_occurrence, __chain_order, __chain_projection{origins}{evidence}, {} AS rule_name FROM ({source})", str_literal(&tag)));
++        }
++        Ok(arms.join(" UNION ALL "))
++    }
++
++    fn stream(&mut self, index: usize, depth: usize) -> Result<String> {
++        if depth > 10 {
++            return Err(unsupported("chain depth exceeds 10 correlation levels"));
++        }
++        if self.active.contains(&index) {
++            return Err(unsupported("correlation cycle"));
++        }
++        if let Some((query, height)) = self.cache.get(&index) {
++            if depth + height - 1 > 10 {
++                return Err(unsupported("chain depth exceeds 10 correlation levels"));
++            }
++            return Ok(query.clone());
++        }
++        self.visited.insert(index);
++        if self.visited.len() > 64 {
++            return Err(unsupported("chain exceeds 64 intermediate nodes"));
++        }
++        self.active.insert(index);
++        let (rule, temporal_references) =
++            resolve_references(&self.correlations[index], self.reference_catalog)?;
++        validate_rule(&rule, self.backend.time_scale())?;
++        let input = self.input(&rule, depth)?;
++        let groups = group_columns(&rule);
++        let query = super::chain_replay::replay(
++            self.backend,
++            &rule,
++            &input,
++            &groups,
++            &temporal_references,
++            &self.payload,
++            super::chain_replay::Output::Child(index),
++        )?;
++        let name = format!("__rsigma_chain_{index}");
++        self.ctes.push(format!("{name} AS ({query})"));
++        let query = format!("SELECT * FROM {name}");
++        self.active.remove(&index);
++        let height = 1 + rule
++            .rules
++            .iter()
++            .filter_map(|reference| {
++                self.correlations
++                    .iter()
++                    .position(|c| identifies(c, reference))
++                    .and_then(|child| self.cache.get(&child).map(|(_, height)| *height))
++            })
++            .max()
++            .unwrap_or(0);
++        self.cache.insert(index, (query.clone(), height));
++        Ok(query)
++    }
++}
++
++fn group_columns(rule: &CorrelationRule) -> Vec<String> {
++    (0..rule.group_by.len())
++        .map(|i| format!("__rsigma_group_{i}"))
++        .collect()
++}
++
++fn columns_prefix(groups: &[String]) -> String {
++    if groups.is_empty() {
++        String::new()
++    } else {
++        format!("{}, ", groups.join(", "))
++    }
++}
++
++/// Bound retained state before sorting and reject ambiguous replay identities.
++/// A fixed as_of filter has already been applied by detection normalization.
++fn guarded_entries(
++    input: &str,
++    groups: &[String],
++    value_count: usize,
++    payload: &Layout,
++    scale: super::super::TimeScale,
++) -> String {
++    let to_ticks = scale.read;
++    let values = (0..value_count)
++        .map(|i| format!(", __rsigma_value_{i}"))
++        .collect::<String>();
++    let mut types = ", Nullable(String)".repeat(value_count);
++    let origins = if payload.enabled() {
++        types.push_str(&format!(", Array({})", payload.event_type()));
++        ", __chain_origins"
++    } else {
++        ""
++    };
++    let evidence = if payload.evidence {
++        types.push_str(&format!(", {}", super::chain_payload::EVIDENCE_TYPE));
++        ", __chain_evidence"
++    } else {
++        ""
++    };
++    let entries = format!(
++        "groupArray(4097)(({to_ticks}(__rsigma_timestamp), ifNull(__rsigma_event_id, ''){values}{origins}{evidence}))"
++    );
++    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024) > 0";
++    format!(
++        "SELECT {}if(throwIf(count() > 4096 OR {invalid} OR length(groupUniqArray(4097)(ifNull(__rsigma_event_id, ''))) != count(), 'RSigma: chain input exceeds capacity or has invalid replay identity/time') = 0, arraySort({entries}), CAST([] AS Array(Tuple(Int64, String{types})))) AS __chain_entries FROM ({input}){}",
++        columns_prefix(groups),
++        group_by_clause(groups)
++    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_count.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_count.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..eab35696be1853adf725449ea21f06d2911e370f
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_count.rs
+@@ -0,0 +1,67 @@
++//! Direct sliding counts without copying an ever-growing replay alert array.
++use super::{quote_ident, sliding_cutoff, threshold};
++use crate::error::Result;
++use rsigma_parser::CorrelationRule;
++
++/// Consume the same bounded, identity-checked entries as replay. Only the
++/// stateless direct count profile reaches here; evidence, display, retention,
++/// suppression, reset and child inputs retain their existing replay path.
++pub(super) fn events(
++    rule: &CorrelationRule,
++    guarded: &str,
++    groups: &[String],
++    window: i64,
++    scale: super::super::TimeScale,
++) -> Result<String> {
++    let from_ticks = scale.write;
++    let group_prefix = if groups.is_empty() {
++        String::new()
++    } else {
++        format!("{}, ", groups.join(", "))
++    };
++    let partition = if groups.is_empty() {
++        String::new()
++    } else {
++        format!("PARTITION BY {} ", groups.join(", "))
++    };
++    let selected_groups = groups
++        .iter()
++        .map(|group| format!("p.{group} AS {group}, "))
++        .collect::<String>();
++    let join_groups = groups
++        .iter()
++        .map(|group| format!(" AND p.{group} = h.{group}"))
++        .collect::<String>();
++    let labels = rule
++        .group_by
++        .iter()
++        .enumerate()
++        .map(|(index, label)| {
++            Ok(format!(
++                "__rsigma_group_{index} AS {}, ",
++                quote_ident(label)?
++            ))
++        })
++        .collect::<Result<Vec<_>>>()?
++        .join("");
++    let cutoff = sliding_cutoff("__chain_entry.1", window);
++    let filter = threshold(&rule.condition, "correlation_value")?;
++    // Preserve replay's complete tie order, including reference priority before
++    // rule name. The strict ASOF subtracts every event before the inclusive
++    // cutoff, while the prefix includes only entries dispatched so far.
++    Ok(format!(
++        "SELECT {labels}{from_ticks}(__rsigma_counted.__chain_entry.1) AS correlation_timestamp, \
++         __rsigma_counted.__chain_entry.2 AS correlation_event_id, toFloat64(__rsigma_counted.__chain_count) AS correlation_value, \
++         toUInt32(__rsigma_counted.__chain_entry.3 + 1) AS correlation_wave, arrayPushBack(__rsigma_counted.__chain_entry.9,toUInt32(0)) AS correlation_order, \
++         toJSONString(tuple(correlation_wave,correlation_order)) AS correlation_dispatch FROM (\
++         WITH __chain_count_input AS (SELECT {group_prefix}__chain_entry FROM ({guarded}) ARRAY JOIN __chain_entries AS __chain_entry), \
++         __chain_prefixes AS (SELECT *, toUInt8(1) AS __chain_key, __chain_entry.1 AS __chain_time, {cutoff} AS __chain_cutoff, \
++         count() OVER ({partition}ORDER BY (__chain_entry.1,__chain_entry.2,__chain_entry.3,__chain_entry.9,__chain_entry.4,__chain_entry.5) \
++         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS __chain_prefix FROM __chain_count_input), \
++         __chain_history AS (SELECT {group_prefix}__chain_time,toUInt8(1) AS __chain_key,max(__chain_prefix) AS __chain_before \
++         FROM __chain_prefixes GROUP BY {group_prefix}__chain_time) \
++         SELECT {selected_groups}p.__chain_entry AS __chain_entry,p.__chain_prefix - ifNull(h.__chain_before,toUInt64(0)) AS __chain_count \
++         FROM __chain_prefixes AS p ASOF LEFT JOIN __chain_history AS h ON p.__chain_key = h.__chain_key{join_groups} \
++         AND p.__chain_cutoff > h.__chain_time) AS __rsigma_counted WHERE {filter}"
++    ))
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_display.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_display.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f94e0d47f1c6a09536f933dfe2edaa8e5ccabb0
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_display.rs
+@@ -0,0 +1,148 @@
++//! Display policy and original JSON admission, independent of computational state.
++use super::{ClickHouseBackend, CorrelationError};
++use crate::error::Result;
++
++/// Original-event display selected independently from computational evidence.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum Mode {
++    #[default]
++    None,
++    Full,
++    Refs,
++}
++impl Mode {
++    pub fn parse(value: &str) -> Result<Self> {
++        match value.to_ascii_lowercase().as_str() {
++            "none" | "off" | "false" => Ok(Self::None),
++            "full" | "true" => Ok(Self::Full),
++            "refs" | "references" => Ok(Self::Refs),
++            _ => Err(CorrelationError::DisplayMode {
++                value: value.into(),
++            }
++            .into()),
++        }
++    }
++}
++/// Effective local display policy; collection metadata does not supply defaults.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct CorrelationDisplayPolicy {
++    pub mode: Mode,
++    pub max_events: usize,
++}
++impl CorrelationDisplayPolicy {
++    /// Parse and validate the rule's runtime controls using the SQL compiler.
++    pub fn from_rule(rule: &rsigma_parser::CorrelationRule) -> Result<Self> {
++        let runtime = super::chain_runtime::Runtime::parse(&rule.custom_attributes)?;
++        Ok(Self {
++            mode: runtime.display,
++            max_events: runtime.max_events.unwrap_or(10),
++        })
++    }
++}
++impl Default for CorrelationDisplayPolicy {
++    fn default() -> Self {
++        Self {
++            mode: Mode::None,
++            max_events: 10,
++        }
++    }
++}
++pub(super) fn original(backend: &ClickHouseBackend) -> Result<String> {
++    let field = backend
++        .correlation_event_field
++        .as_ref()
++        .or_else(|| {
++            if backend.tagged_json.is_none() {
++                backend.json_string_field.as_ref()
++            } else {
++                None
++            }
++        })
++        .ok_or(CorrelationError::DisplayOriginal)?;
++    if backend.tagged_json.is_some() && backend.json_string_field.as_ref() == Some(field) {
++        return Err(CorrelationError::DisplayOriginal.into());
++    }
++    let column = format!("__rsigma_source.{}", super::super::quote_ident(field)?);
++    let encoded = super::super::json_text::path::encode("__display_body");
++    let tokens = super::super::str_literal(&format!(
++        "{}|[ \\t\\r\\n]+",
++        super::super::json_text::path::TOKENS
++    ));
++    // The lexer consumes a quoted member name together with its colon. A
++    // remaining colon would let numeric tagging turn a malformed key into text.
++    let grammar = format!(
++        "has(extractAll(__display_body,{}), ':')",
++        super::super::str_literal(super::super::json_text::path::TOKENS)
++    );
++    // Bound the input before allocating token arrays, including eager branches.
++    let admitted = format!(
++        "if(throwIf(toTypeName({column}) != 'String' OR length(ifNull({column},'')) > 1048576, 'RSigma: original event requires bounded String storage') = 0, substring(ifNull({column},''),1,1048576), '')"
++    );
++    Ok(format!(
++        "arrayElement(arrayMap(__display_body -> arrayElement(arrayMap(__display_document -> if(throwIf({grammar} OR arrayStringConcat(extractAll(__display_body,{tokens})) != __display_body OR NOT isValidJSON(__display_document) OR JSONType(__display_document) != 'Object' OR length(JSONExtractKeys(__display_document)) != length(arrayDistinct(JSONExtractKeys(__display_document))), 'RSigma: display requires bounded unambiguous original object JSON') = 0, __display_body, ''), [{encoded}]),1), [{admitted}]),1)"
++    ))
++}
++
++pub(super) fn columns(mode: Mode, position: usize) -> String {
++    match mode {
++        Mode::None => String::new(),
++        Mode::Full => format!(",arrayMap(o -> o.4,__chain_alert.{position}) AS correlation_events"),
++        Mode::Refs => {
++            let id = reference_id("o.4");
++            format!(
++                ",CAST(arrayMap(o -> (o.2,{id}),__chain_alert.{position}) AS Array(Tuple(timestamp Int64,id Nullable(String)))) AS correlation_event_refs"
++            )
++        }
++    }
++}
++fn bind(name: &str, value: &str, body: &str) -> String {
++    format!("arrayElement(arrayMap({name} -> {body}, [{value}]),1)")
++}
++
++fn reference_id(body: &str) -> String {
++    let mut selected = "''".to_owned();
++    for key in ["event.id", "EventRecordID", "event_id", "_id", "id"] {
++        let key = super::super::str_literal(key);
++        selected = format!(
++            "if(JSONHas(__display_document,{key}),JSONExtractRaw(__display_document,{key}),{selected})"
++        );
++    }
++    // Numbers are reversibly tagged before JSON extraction: native extraction
++    // normalizes floats and rejects integers larger than UInt64.
++    let raw = "substring(JSONExtractString(__display_id),2)";
++    let integer = "match(__display_number,'^-?(0|[1-9][0-9]*)$') AND __display_number != '-0' AND if(startsWith(__display_number,'-'),length(__display_number) < 20 OR (length(__display_number) = 20 AND substring(__display_number,2) <= '9223372036854775808'),length(__display_number) < 20 OR (length(__display_number) = 20 AND __display_number <= '18446744073709551615'))";
++    let numeric = bind(
++        "__display_number",
++        &format!("if(startsWith(__display_id,'\"n'),{raw},'0')"),
++        &format!(
++            "if({integer},__display_number,{})",
++            super::super::json_text::number::render_float("__display_number")
++        ),
++    );
++    let value = format!(
++        "multiIf(startsWith(__display_id,'\"s'),{raw},startsWith(__display_id,'\"n'),{numeric},CAST(NULL AS Nullable(String)))"
++    );
++    bind(
++        "__display_document",
++        &super::super::json_text::path::encode(body),
++        &bind("__display_id", &selected, &value),
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn display_review_tagged_carrier_cannot_claim_original_bytes() {
++        let mut backend = ClickHouseBackend::new();
++        backend.tagged_json = Some(crate::backends::clickhouse::TaggedJsonSchema {
++            contract_id: "test".into(),
++            fields: Default::default(),
++        });
++        backend.json_string_field = Some("payload".into());
++        backend.correlation_event_field = Some("payload".into());
++        assert!(original(&backend).is_err());
++        backend.correlation_event_field = Some("original".into());
++        assert!(original(&backend).is_ok());
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..faff614dbe8afe806de05a76150e3c2de21f84a4
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_payload.rs
+@@ -0,0 +1,123 @@
++//! Original fields and detection evidence carried through correlation occurrences.
++use std::collections::HashSet;
++
++use rsigma_parser::{CorrelationRule, CorrelationType};
++
++use super::ClickHouseBackend;
++use crate::error::Result;
++
++#[derive(Default)]
++pub(super) struct Layout {
++    pub fields: Vec<(String, bool)>,
++    pub evidence: bool,
++    pub display: bool,
++}
++
++pub(super) fn metric(field: &str, child: &CorrelationRule) -> bool {
++    child.emits_metric_field(field)
++}
++
++pub(super) fn group_field<'a>(
++    owner: &'a CorrelationRule,
++    group: &'a str,
++    child: &CorrelationRule,
++) -> &'a str {
++    owner
++        .aliases
++        .iter()
++        .find(|alias| alias.alias == group)
++        .and_then(|alias| {
++            child
++                .id
++                .iter()
++                .chain(child.name.iter())
++                .find_map(|id| alias.mapping.get(id))
++        })
++        .map(String::as_str)
++        .unwrap_or(group)
++}
++
++impl Layout {
++    pub fn collect(
++        backend: &ClickHouseBackend,
++        root: &CorrelationRule,
++        correlations: &[CorrelationRule],
++    ) -> Result<Self> {
++        let mut layout = Self {
++            evidence: backend.correlation_evidence_limit.is_some(),
++            display: super::chain_runtime::Runtime::parse(&root.custom_attributes)?.display
++                != super::chain_display::Mode::None,
++            ..Self::default()
++        };
++        let mut pending = vec![root];
++        let mut visited = HashSet::new();
++        while let Some(owner) = pending.pop() {
++            for reference in &owner.rules {
++                for (index, child) in correlations.iter().enumerate().filter(|(_, child)| {
++                    child.id.as_deref() == Some(reference)
++                        || child.name.as_deref() == Some(reference)
++                }) {
++                    for group in &owner.group_by {
++                        let field = group_field(owner, group, child);
++                        layout.require(child, field, false);
++                    }
++                    for field in backend.value_fields(owner)? {
++                        layout.require(
++                            child,
++                            field,
++                            owner.correlation_type == CorrelationType::ValueCount,
++                        );
++                    }
++                    if visited.insert(index) {
++                        pending.push(child);
++                    }
++                }
++            }
++        }
++        Ok(layout)
++    }
++
++    fn require(&mut self, child: &CorrelationRule, field: &str, distinct: bool) {
++        if !child.group_by.iter().any(|group| group == field)
++            && !metric(field, child)
++            && !self
++                .fields
++                .iter()
++                .any(|(name, mode)| name == field && *mode == distinct)
++        {
++            self.fields.push((field.to_owned(), distinct));
++        }
++    }
++
++    pub fn enabled(&self) -> bool {
++        !self.fields.is_empty() || self.display
++    }
++
++    pub fn field(&self, name: &str, distinct: bool) -> Option<String> {
++        self.fields
++            .iter()
++            .position(|(field, mode)| field == name && *mode == distinct)
++            .map(|index| format!("__chain_original.3.{}", index + 1))
++    }
++
++    pub fn event_type(&self) -> String {
++        format!(
++            "Tuple(String,Int64,Tuple({}){})",
++            vec!["Nullable(String)"; self.fields.len().max(1)].join(","),
++            if self.display { ",String" } else { "" }
++        )
++    }
++
++    pub fn empty(&self) -> String {
++        format!("CAST([] AS Array({}))", self.event_type())
++    }
++}
++
++/// Canonical evidence is independent from original value projection multiplicity.
++pub(super) const EVIDENCE_TYPE: &str = "Array(Tuple(String,String,Int64))";
++
++pub(super) fn checked_evidence(entries: &str, limit: u32) -> String {
++    format!(
++        "if(throwIf(length({entries}) > {limit} OR arrayExists(e -> length(e.1) NOT BETWEEN 1 AND 256 OR length(e.2) NOT BETWEEN 1 AND 1024, {entries}) OR length(arrayDistinct(arrayMap(e -> (e.1,e.2), {entries}))) != length({entries}) OR length(arrayDistinct(arrayMap(e -> e.2, {entries}))) != length(arrayDistinct(arrayMap(e -> (e.2,e.3), {entries}))), 'RSigma: invalid chain contribution identities or contribution limit exceeded') = 0, arraySort({entries}), CAST([] AS {EVIDENCE_TYPE}))"
++    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e6b9b69d96417626f4b41a0067d267d7bad176b
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_replay.rs
+@@ -0,0 +1,479 @@
++//! Replay intermediate count/distinct/numeric state before emitting child occurrences.
++use super::chain_payload::Layout;
++use super::{
++    ClickHouseBackend, CorrelationError, distinct_key, group_by_clause, numeric_calculation,
++    numeric_threshold, threshold,
++};
++use crate::error::Result;
++use rsigma_parser::{CorrelationCondition, CorrelationRule, CorrelationType, WindowMode};
++
++#[derive(Clone, Copy)]
++pub(super) enum Output {
++    Child(usize),
++    Events { chained: bool },
++}
++
++pub(super) fn replay(
++    backend: &ClickHouseBackend,
++    rule: &CorrelationRule,
++    input: &str,
++    groups: &[String],
++    references: &rsigma_eval::correlation::TemporalReferences,
++    payload: &Layout,
++    output: Output,
++) -> Result<String> {
++    let to_ticks = backend.time_scale().read;
++    let from_ticks = backend.time_scale().write;
++    let per_second = backend.time_scale().per_second;
++    let node = match output {
++        Output::Child(node) => node,
++        Output::Events { .. } => 0,
++    };
++    let prefix = if groups.is_empty() {
++        String::new()
++    } else {
++        format!("{}, ", groups.join(", "))
++    };
++    let runtime = super::chain_runtime::Runtime::parse(&rule.custom_attributes)?;
++    let display = matches!(output, Output::Events { .. })
++        && runtime.display != super::chain_display::Mode::None;
++    let direct_display = display && matches!(output, Output::Events { chained: false });
++    let display_empty = payload.empty();
++    let cap = runtime.max_events.unwrap_or(10);
++    let display_slice = |events: &str| {
++        format!(
++            "arraySlice({events}, -toInt64(least(toUInt64('{cap}'),toUInt64('9223372036854775807'))))"
++        )
++    };
++
++    let fields = backend.value_fields(rule)?;
++    let count = rule.correlation_type == CorrelationType::EventCount;
++    let distinct = rule.correlation_type == CorrelationType::ValueCount;
++    let temporal = matches!(
++        rule.correlation_type,
++        CorrelationType::Temporal | CorrelationType::TemporalOrdered
++    );
++    let key = if distinct {
++        distinct_key(fields.len())
++    } else if temporal {
++        "rule_name".into()
++    } else {
++        "''".into()
++    };
++    let parsed_input;
++    let input = if count || distinct || temporal {
++        input
++    } else {
++        parsed_input = format!(
++            "SELECT *, {} AS __chain_number FROM ({input})",
++            super::super::numeric::parse_float("__rsigma_value_0")
++        );
++        &parsed_input
++    };
++    let number = if count || distinct || temporal {
++        "toFloat64(0)"
++    } else {
++        "__chain_number"
++    };
++    let valid = if count || temporal {
++        "true".into()
++    } else if distinct {
++        format!("isNotNull({key})")
++    } else {
++        format!("isNotNull({number})")
++    };
++    let batch_input;
++    let input = if payload.enabled() {
++        let mut partition = groups.to_vec();
++        partition.extend(
++            [
++                "__rsigma_timestamp",
++                "__rsigma_event_id",
++                "__chain_wave",
++                "rule_name",
++                "__chain_occurrence",
++                "__chain_order",
++            ]
++            .map(str::to_owned),
++        );
++        let partition = partition.join(", ");
++        batch_input = format!(
++            "SELECT *, min(__chain_projection) OVER (PARTITION BY {partition}) AS __chain_first_projection, toUInt8(__chain_projection = max(__chain_projection) OVER (PARTITION BY {partition})) AS __chain_batch_end FROM ({input})"
++        );
++        &batch_input
++    } else {
++        input
++    };
++    let extra = if payload.enabled() {
++        ", __chain_origins, __chain_projection, __chain_first_projection, __chain_batch_end"
++    } else {
++        ""
++    };
++    let evidence_type = if payload.evidence {
++        format!(",{}", super::chain_payload::EVIDENCE_TYPE)
++    } else {
++        String::new()
++    };
++    let evidence_input = if payload.evidence {
++        ", __chain_evidence"
++    } else {
++        ""
++    };
++    let entry_type = if payload.enabled() {
++        format!(
++            "Tuple(Int64,String,UInt32,String,String,String,Float64,UInt8,Array(UInt32),Array({}),UInt64,UInt64,UInt8{evidence_type})",
++            payload.event_type()
++        )
++    } else {
++        format!(
++            "Tuple(Int64,String,UInt32,String,String,String,Float64,UInt8,Array(UInt32){evidence_type})"
++        )
++    };
++    let entries = format!(
++        "groupArray(4097)(({to_ticks}(__rsigma_timestamp), ifNull(__rsigma_event_id, ''), __chain_wave, rule_name, __chain_occurrence, ifNull({key}, ''), ifNull({number}, toFloat64(0)), toUInt8({valid}), __chain_order{extra}{evidence_input}))"
++    );
++    let invalid = "countIf(isNull(__rsigma_event_id) OR length(ifNull(__rsigma_event_id, '')) NOT BETWEEN 1 AND 1024) > 0";
++    // Every occurrence of a physical event shares its timestamp. Raw detection
++    // inputs must additionally agree on that event's value; child occurrences
++    // can carry different metrics or groups for that same triggering event.
++    let source_consistency = if temporal {
++        "false".to_owned()
++    } else {
++        format!(
++            "length(groupUniqArrayIf(4097)(ifNull(__rsigma_event_id, ''), __chain_wave = 0)) != length(groupUniqArrayIf(4097)((ifNull(__rsigma_event_id, ''), ifNull({key}, ''), reinterpretAsUInt64(ifNull({number}, toFloat64(0))), toUInt8({valid})), __chain_wave = 0))"
++        )
++    };
++    // Validate only the identity columns in each bounded aggregate. Repeating
++    // the whole payload tuple here expands nested JSON/value projections in the
++    // SQL AST even though the guard needs only identities and timestamps.
++    let identities = if payload.enabled() {
++        "length(groupUniqArray(4097)((ifNull(__rsigma_event_id, ''), __chain_wave, rule_name, __chain_occurrence, __chain_projection))) != count()"
++    } else {
++        "length(groupUniqArray(4097)((ifNull(__rsigma_event_id, ''), __chain_wave, rule_name, __chain_occurrence))) != count()"
++    };
++    let original_consistency = if payload.enabled() {
++        "length(groupUniqArrayIf(4097)(ifNull(__rsigma_event_id, ''), __chain_wave = 0)) != length(groupUniqArrayIf(4097)((ifNull(__rsigma_event_id, ''), __chain_origins), __chain_wave = 0))"
++    } else {
++        "false"
++    };
++    let order = if payload.enabled() {
++        "(e.1,e.2,e.3,e.9,e.4,e.5,e.11)"
++    } else {
++        "(e.1,e.2,e.3,e.9,e.4,e.5)"
++    };
++    let times = format!(
++        "length(groupUniqArray(4097)(ifNull(__rsigma_event_id, ''))) != length(groupUniqArray(4097)(({to_ticks}(__rsigma_timestamp), ifNull(__rsigma_event_id, ''))))"
++    );
++    let guarded = format!(
++        "SELECT {prefix}if(throwIf(count() > 4096 OR {invalid} OR {identities} OR {times} OR ({source_consistency}) OR ({original_consistency}), 'RSigma: chain input exceeds capacity or has invalid replay identity/time') = 0, arraySort(e -> {order}, {entries}), CAST([] AS Array({entry_type}))) AS __chain_entries FROM ({input}){}",
++        group_by_clause(groups)
++    );
++    let window = i64::try_from(
++        rule.timespan
++            .seconds
++            .checked_mul(backend.time_scale().per_second)
++            .ok_or(CorrelationError::DurationOverflow {
++                seconds: rule.timespan.seconds,
++            })?,
++    )
++    .map_err(|source| CorrelationError::DurationRange {
++        seconds: rule.timespan.seconds,
++        source,
++    })?;
++    if count
++        && rule.window == WindowMode::Sliding
++        && matches!(output, Output::Events { chained: false })
++        && !runtime.requires_replay()
++        && !payload.enabled()
++        && !payload.evidence
++        && backend.direct_count_asof_compatible()
++    {
++        return super::chain_count::events(rule, &guarded, groups, window, backend.time_scale());
++    }
++    let empty = if payload.enabled() {
++        format!(
++            "CAST([] AS Array(Tuple(Int64,String,Float64,Array({}){evidence_type})))",
++            payload.event_type()
++        )
++    } else {
++        format!("CAST([] AS Array(Tuple(Int64,String,Float64{evidence_type})))")
++    };
++    let retained = match rule.window {
++        WindowMode::Sliding => {
++            format!("arrayFilter(t -> toInt128(t.1) >= toInt128(e.1) - {window}, a.1)")
++        }
++        WindowMode::Tumbling => {
++            // Integer division rounds toward zero; use signed epoch-aligned
++            // buckets so [-window, 0) never merges with [0, window).
++            let bucket = |time: &str| {
++                format!("toInt128({time}) - positiveModulo(toInt128({time}), toInt128({window}))")
++            };
++            format!(
++                "if(empty(a.1) OR ({}) != ({}), {empty}, a.1)",
++                bucket("e.1"),
++                bucket("a.1[1].1")
++            )
++        }
++        WindowMode::Session => {
++            let gap = backend.session_gap(rule)?;
++            format!(
++                "if(empty(a.1) OR toInt128(e.1) - toInt128(a.1[-1].1) > toInt128({gap}) * {per_second} OR toInt128(e.1) - toInt128(a.1[1].1) > {window}, {empty}, a.1)"
++            )
++        }
++    };
++    let display_queue = if direct_display {
++        let retained_display = if rule.window == WindowMode::Sliding {
++            format!("arrayFilter(o -> toInt128(o.2) >= toInt128(e.1) - {window}, a.4)")
++        } else {
++            format!("if(NOT empty(a.1) AND empty({retained}), {display_empty}, a.4)")
++        };
++        display_slice(&format!(
++            "arrayPushBack({retained_display},arrayElement(e.10,1))"
++        ))
++    } else {
++        String::new()
++    };
++    let origins = if payload.enabled() { ",e.10" } else { "" };
++    let evidence_entry = if payload.evidence {
++        if payload.enabled() { ",e.14" } else { ",e.10" }
++    } else {
++        ""
++    };
++    let queue = format!(
++        "if(e.8 = 1, arrayPushBack({retained}, (e.1,e.6,e.7{origins}{evidence_entry})), {retained})"
++    );
++    let queue =
++        super::chain_retention::retain(&queue, runtime.max_group_entries, rule.window, temporal);
++    let aggregate = if temporal {
++        super::chain_temporal::aggregate(rule)
++    } else if count {
++        "toFloat64(length(q))".into()
++    } else if distinct {
++        if backend.distinct_mode.is_exact() {
++            "toFloat64(length(arrayDistinct(arrayMap(t -> t.2, q))))".into()
++        } else {
++            format!(
++                "toFloat64(arrayReduce('{}', arrayMap(t -> t.2, q)))",
++                backend.distinct_mode.function()
++            )
++        }
++    } else {
++        numeric(rule)
++    };
++    let value = aggregate;
++    let origins = if payload.enabled() {
++        let events = "arrayDistinct(arrayFlatten(arrayMap(t -> t.4, q)))";
++        format!(
++            ", if(throwIf(length(arrayDistinct(arrayMap(original -> original.1, {events}))) != length({events}), 'RSigma: conflicting original event payload') = 0, {events}, {})",
++            payload.empty()
++        )
++    } else {
++        String::new()
++    };
++    let evidence = if payload.evidence {
++        let position = if payload.enabled() { 5 } else { 4 };
++        let limit = super::super::MAX_CORRELATION_CONTRIBUTIONS;
++        let entries = format!(
++            "arrayReduce('groupUniqArrayArray({})',arrayMap(t -> t.{position}, q))",
++            limit + 1
++        );
++        format!(
++            ",{}",
++            super::chain_payload::checked_evidence(&entries, limit)
++        )
++    } else {
++        String::new()
++    };
++    let route = if !payload.fields.is_empty() {
++        "arrayPushBack(e.9,accurateCast(e.12,'UInt32'))"
++    } else {
++        "e.9"
++    };
++    let displayed = if direct_display {
++        ",shown".to_owned()
++    } else if display {
++        format!(
++            ",{}",
++            display_slice(
++                "arraySort(o -> (o.2,o.1), arrayDistinct(arrayFlatten(arrayMap(t -> t.4,q))))"
++            )
++        )
++    } else {
++        String::new()
++    };
++    let emitted = format!(
++        "arrayPushBack(a.2,(e.1,e.2,{value},toUInt32(e.3 + 1),arrayPushBack({route},toUInt32({node})){origins}{evidence}{displayed}))"
++    );
++    let emitted = if payload.enabled() {
++        format!("if(e.13 = 1, {emitted}, a.2)")
++    } else {
++        emitted
++    };
++    let emitted = if let Some(condition) = super::chain_temporal::condition(rule, references)? {
++        format!("if({condition}, {emitted}, a.2)")
++    } else {
++        emitted
++    };
++    let emitted = if matches!(
++        rule.correlation_type,
++        CorrelationType::ValueMedian | CorrelationType::ValuePercentile
++    ) {
++        format!("if(arrayExists(t -> isFinite(t.3), q), {emitted}, a.2)")
++    } else {
++        emitted
++    };
++    let display_type = if display {
++        format!(",Array({})", payload.event_type())
++    } else {
++        String::new()
++    };
++    let alert_type = if payload.enabled() {
++        format!(
++            "Tuple(Int64,String,Float64,UInt32,Array(UInt32),Array({}){evidence_type}{display_type})",
++            payload.event_type()
++        )
++    } else {
++        format!("Tuple(Int64,String,Float64,UInt32,Array(UInt32){evidence_type})")
++    };
++    let having = if temporal && matches!(rule.condition, CorrelationCondition::Extended(_)) {
++        "true".to_owned()
++    } else if count || distinct || temporal {
++        threshold(&rule.condition, "__chain_alert.3")?
++    } else {
++        numeric_threshold(&rule.condition)?.replace("__rsigma_result", "__chain_alert.3")
++    };
++    let fold = if runtime.active() || direct_display {
++        let admitted = if let Some(seconds) = runtime.suppress {
++            let micros = i128::from(seconds) * i128::from(backend.time_scale().per_second);
++            format!(
++                "(isNull(a.3) OR toInt128(e.1) - toInt128(ifNull(a.3,e.1)) >= toInt128({micros}))"
++            )
++        } else {
++            "true".into()
++        };
++        let condition = having.replace("__chain_alert.3", &format!("({value})"));
++        let next =
++            format!("if(NOT isNaN({value}) AND ({condition}) AND {admitted}, {emitted}, a.2)");
++        let retained = if runtime.reset == Some(true) {
++            format!("if(length(next) > length(a.2), {empty}, q)")
++        } else {
++            "q".into()
++        };
++        let display_state = if direct_display {
++            if runtime.reset == Some(true) {
++                format!(",if(length(next) > length(a.2), {display_empty}, shown)")
++            } else {
++                ",shown".to_owned()
++            }
++        } else {
++            String::new()
++        };
++        let step = format!(
++            "arrayElement(arrayMap(q -> arrayElement(arrayMap(next -> ({retained}, next, if(length(next) > length(a.2), CAST(e.1 AS Nullable(Int64)), a.3){display_state}), [{next}]),1), [{queue}]),1)"
++        );
++        let (step, initial_display) = if direct_display {
++            (
++                format!("arrayElement(arrayMap(shown -> {step}, [{display_queue}]),1)"),
++                format!(",{display_empty}"),
++            )
++        } else {
++            (step, String::new())
++        };
++        format!(
++            "arrayFold((a,e) -> {step}, __chain_entries, ({empty},CAST([] AS Array({alert_type})),CAST(NULL AS Nullable(Int64)){initial_display}))"
++        )
++    } else {
++        format!(
++            "arrayFold((a,e) -> arrayElement(arrayMap(q -> (q, {emitted}), [{queue}]),1), __chain_entries, ({empty},CAST([] AS Array({alert_type}))))"
++        )
++    };
++    if matches!(output, Output::Events { .. }) {
++        let labels = rule
++            .group_by
++            .iter()
++            .enumerate()
++            .map(|(index, label)| {
++                Ok(format!(
++                    "__rsigma_group_{index} AS {}, ",
++                    super::super::quote_ident(label)?
++                ))
++            })
++            .collect::<Result<Vec<_>>>()?
++            .join("");
++        let evidence = if let Some(limit) = backend.correlation_evidence_limit {
++            format!(
++                ", CAST({} AS Array(Tuple(detection String,event_id String,timestamp Int64))) AS __rsigma_contributions",
++                super::chain_payload::checked_evidence(
++                    if payload.enabled() {
++                        "__chain_alert.7"
++                    } else {
++                        "__chain_alert.6"
++                    },
++                    limit,
++                )
++            )
++        } else {
++            String::new()
++        };
++        let displayed = if display {
++            super::chain_display::columns(
++                runtime.display,
++                6 + usize::from(payload.enabled()) + usize::from(payload.evidence),
++            )
++        } else {
++            String::new()
++        };
++        // A root alert is observable at every dispatch. Only child propagation
++        // below deduplicates a physical event/group/wave.
++        return Ok(format!(
++            "SELECT {labels}{from_ticks}(__chain_alert.1) AS correlation_timestamp, __chain_alert.2 AS correlation_event_id, __chain_alert.3 AS correlation_value, __chain_alert.4 AS correlation_wave, __chain_alert.5 AS correlation_order, toJSONString(tuple(__chain_alert.4,__chain_alert.5)) AS correlation_dispatch{evidence}{displayed} FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having})"
++        ));
++    }
++    // Propagate once per emitted group, physical input and wave. Preserve the
++    // child group identity when a later node merges several groups together.
++    let occurrence = if groups.is_empty() {
++        "''".to_owned()
++    } else {
++        format!("toJSONString(tuple({}))", groups.join(", "))
++    };
++    let mut output_groups = groups.to_vec();
++    output_groups.extend([
++        "__rsigma_timestamp".to_owned(),
++        "__rsigma_event_id".to_owned(),
++        "__chain_wave".to_owned(),
++    ]);
++    let output_group_by = group_by_clause(&output_groups);
++    let origin_output = if payload.enabled() {
++        ", argMin(__chain_alert.6, __chain_alert.5) AS __chain_origins"
++    } else {
++        ""
++    };
++    let evidence_output = if payload.evidence {
++        format!(
++            ", argMin(__chain_alert.{}, __chain_alert.5) AS __chain_evidence",
++            if payload.enabled() { 7 } else { 6 }
++        )
++    } else {
++        String::new()
++    };
++    Ok(format!(
++        "SELECT {prefix}{from_ticks}(__chain_alert.1) AS __rsigma_timestamp, CAST(__chain_alert.2 AS Nullable(String)) AS __rsigma_event_id, __chain_alert.4 AS __chain_wave, {occurrence} AS __chain_occurrence, min(__chain_alert.5) AS __chain_order, argMin(__chain_alert.3, __chain_alert.5) AS __chain_metric{origin_output}{evidence_output} FROM (SELECT {prefix}({fold}).2 AS __chain_alerts FROM ({guarded})) ARRAY JOIN __chain_alerts AS __chain_alert WHERE NOT isNaN(__chain_alert.3) AND ({having}){output_group_by}"
++    ))
++}
++fn numeric(rule: &CorrelationRule) -> String {
++    let values = "arrayMap(t -> t.3, q)";
++    let values = if matches!(
++        rule.correlation_type,
++        CorrelationType::ValueSum | CorrelationType::ValueAvg
++    ) {
++        values.into()
++    } else {
++        format!(
++            "arraySort(x -> (x, if(reinterpretAsUInt64(x) = toUInt64(9223372036854775808), 0, 1)), arrayFilter(x -> isFinite(x), {values}))"
++        )
++    };
++    format!(
++        "arrayElement(arrayMap(__rsigma_values -> {}, [{values}]), 1)",
++        numeric_calculation(rule)
++    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_retention.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_retention.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..812281415209df5f455af13ad7fbbc0919553b8f
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_retention.rs
+@@ -0,0 +1,37 @@
++//! Computational retention, independent from displayed evidence limits.
++use rsigma_parser::WindowMode;
++
++pub(super) fn retain(
++    queue: &str,
++    cap: Option<usize>,
++    window: WindowMode,
++    temporal: bool,
++) -> String {
++    let Some(cap) = cap.map(|cap| cap.max(1)).filter(|cap| *cap < 4096) else {
++        // Replay admission already limits the complete input to 4096 entries.
++        return queue.to_owned();
++    };
++    let session = window == WindowMode::Session;
++    let retained = if temporal {
++        // Each reference owns its own deque. Rank from both ends without sorting
++        // tuples: original order and computational/evidence association survive.
++        let predicate = if session {
++            format!("first_rank = 1 OR last_rank < {cap}")
++        } else {
++            format!("last_rank <= {cap}")
++        };
++        format!(
++            "arrayFilter((entry,first_rank,last_rank) -> {predicate}, retained, arrayEnumerateUniq(arrayMap(entry -> entry.2, retained)), arrayReverse(arrayEnumerateUniq(arrayReverse(arrayMap(entry -> entry.2, retained)))))"
++        )
++    } else if session && cap == 1 {
++        "arraySlice(retained,1,1)".to_owned()
++    } else if session {
++        format!(
++            "if(length(retained) <= {cap}, retained, arrayConcat(arraySlice(retained,1,1),arraySlice(retained,-{})))",
++            cap - 1
++        )
++    } else {
++        format!("arraySlice(retained,-{cap})")
++    };
++    format!("arrayElement(arrayMap(retained -> {retained}, [{queue}]),1)")
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..731e8b4d1e716f0a3d50f0b28c87e2213715f445
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_runtime.rs
+@@ -0,0 +1,134 @@
++//! Effective runtime controls for deterministic bounded replay.
++use super::chain::unsupported;
++use crate::backend::CorrelationSources;
++use crate::error::Result;
++use rsigma_parser::CorrelationRule;
++use std::collections::HashMap;
++
++#[derive(Clone, Copy, Default)]
++pub(super) struct Runtime {
++    pub suppress: Option<u64>,
++    pub reset: Option<bool>,
++    pub max_group_entries: Option<usize>,
++    pub display: super::chain_display::Mode,
++    pub max_events: Option<usize>,
++}
++impl Runtime {
++    pub fn parse(attributes: &HashMap<String, yaml_serde::Value>) -> Result<Self> {
++        Self::parse_attributes(attributes, true)
++    }
++    fn parse_attributes(
++        attributes: &HashMap<String, yaml_serde::Value>,
++        local: bool,
++    ) -> Result<Self> {
++        let mut runtime = Self::default();
++        for (key, value) in attributes {
++            match key.as_str() {
++                "rsigma.suppress" => {
++                    let value = value
++                        .as_str()
++                        .ok_or_else(|| unsupported("rsigma.suppress requires a duration string"))?;
++                    runtime.suppress = Some(
++                        rsigma_parser::Timespan::parse(value)
++                            .map_err(|source| super::CorrelationError::RuntimeDuration { source })?
++                            .seconds,
++                    );
++                }
++                "rsigma.action" => {
++                    runtime.reset = Some(match value.as_str() {
++                        Some("alert") => false,
++                        Some("reset") => true,
++                        _ => return Err(unsupported("rsigma.action requires alert or reset")),
++                    })
++                }
++                "rsigma.correlation_event_mode" if local => {
++                    runtime.display =
++                        super::chain_display::Mode::parse(value.as_str().ok_or_else(|| {
++                            unsupported("rsigma.correlation_event_mode requires a string")
++                        })?)?;
++                }
++                "rsigma.max_correlation_events" if local => {
++                    runtime.max_events = Some(value.as_str().ok_or_else(|| unsupported("rsigma.max_correlation_events requires an unsigned integer string"))?.parse::<usize>().map_err(|source| super::CorrelationError::RuntimeCount { attribute: "rsigma.max_correlation_events", source })?.max(1));
++                }
++                "rsigma.max_group_entries" if local => {
++                    let value = value.as_str().ok_or_else(|| {
++                        unsupported("rsigma.max_group_entries requires an unsigned integer string")
++                    })?;
++                    runtime.max_group_entries = Some(
++                        value
++                            .parse::<usize>()
++                            .map_err(|source| super::CorrelationError::RuntimeCount {
++                                attribute: "rsigma.max_group_entries",
++                                source,
++                            })?
++                            .max(1),
++                    );
++                }
++                // This evaluator option only attaches the original event to a
++                // DetectionResult. SQL returns rows; correlation evidence is
++                // controlled independently by correlation_event_mode.
++                "rsigma.include_event" => {}
++                // Clock extraction is resolved collection-wide before replay.
++                "rsigma.timestamp_field" => {}
++                // Local computational limits never configure global defaults.
++                "rsigma.max_group_entries"
++                | "rsigma.correlation_event_mode"
++                | "rsigma.max_correlation_events" => {}
++                key if key.starts_with("rsigma.") || key.starts_with("clickhouse.") => {
++                    return Err(unsupported(
++                        "unsupported custom runtime attribute in replay",
++                    ));
++                }
++                _ => {}
++            }
++        }
++        Ok(runtime)
++    }
++    pub fn defaults(
++        sources: &CorrelationSources<'_>,
++        correlations: &[CorrelationRule],
++    ) -> Result<Self> {
++        let mut defaults = Self::default();
++        for detection in sources.detections {
++            // Collection conversion retains already-transformed metadata.
++            defaults.inherit(Self::parse_attributes(&detection.custom_attributes, false)?);
++        }
++        for correlation in correlations {
++            defaults.inherit(Self::parse_attributes(
++                &correlation.custom_attributes,
++                false,
++            )?);
++        }
++        Ok(defaults)
++    }
++    fn inherit(&mut self, other: Self) {
++        self.suppress = self.suppress.or(other.suppress);
++        // The evaluator accepts defaults until the action ceases to be Alert.
++        if self.reset != Some(true) {
++            self.reset = other.reset.or(self.reset);
++        }
++    }
++    pub fn apply(self, rule: &mut CorrelationRule) {
++        if let Some(seconds) = self.suppress {
++            rule.custom_attributes
++                .entry("rsigma.suppress".into())
++                .or_insert_with(|| yaml_serde::Value::String(format!("{seconds}s")));
++        }
++        if let Some(reset) = self.reset {
++            rule.custom_attributes
++                .entry("rsigma.action".into())
++                .or_insert_with(|| {
++                    yaml_serde::Value::String(if reset { "reset" } else { "alert" }.into())
++                });
++        }
++    }
++    /// Unlike suppress/action, computational caps never become global defaults.
++    pub fn requires_replay(self) -> bool {
++        self.active()
++            || self.max_group_entries.is_some()
++            || self.display != super::chain_display::Mode::None
++    }
++    pub fn active(self) -> bool {
++        self.reset == Some(true) || self.suppress.is_some_and(|seconds| seconds > 0)
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_temporal.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_temporal.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba5df11999830b41864ae0ea2b7429c09ea517c1
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/chain_temporal.rs
+@@ -0,0 +1,96 @@
++//! Temporal conditions evaluated against each intermediate replay queue.
++
++use rsigma_parser::{
++    ConditionExpr, CorrelationCondition, CorrelationRule, CorrelationType, Quantifier,
++};
++
++use super::ClickHouseBackend;
++use crate::backends::clickhouse::str_literal;
++use crate::error::Result;
++
++pub(super) fn aggregate(rule: &CorrelationRule) -> String {
++    let count = "toFloat64(length(arrayDistinct(arrayMap(t -> t.2, q))))";
++    if rule.correlation_type != CorrelationType::TemporalOrdered {
++        return count.to_owned();
++    }
++    let refs = rule
++        .rules
++        .iter()
++        .map(|r| str_literal(r))
++        .collect::<Vec<_>>()
++        .join(", ");
++    // Greedily choose the earliest timestamp at or after the previous choice.
++    // Equal timestamps may satisfy successive steps, as in the evaluator.
++    let ordered = format!(
++        "arrayFold((step, ref) -> arrayElement(arrayMap(hits -> (if(empty(hits), step.1, arrayMin(hits)), toUInt8(step.2 = 1 AND notEmpty(hits))), [arrayMap(t -> t.1, arrayFilter(t -> t.2 = ref AND t.1 >= step.1, q))]), 1), [{refs}], (toInt64('-9223372036854775808'), toUInt8(1))).2 = 1"
++    );
++    format!("if({ordered}, {count}, toFloat64(0))")
++}
++
++pub(super) fn condition(
++    rule: &CorrelationRule,
++    references: &rsigma_eval::correlation::TemporalReferences,
++) -> Result<Option<String>> {
++    let CorrelationCondition::Extended(expr) = &rule.condition else {
++        return Ok(None);
++    };
++    // Reuse ordinary temporal validation, including undeclared references.
++    ClickHouseBackend::temporal_expression(expr, rule, references)?;
++    let condition = expression(expr, rule, references);
++    Ok(Some(
++        if rule.correlation_type == CorrelationType::TemporalOrdered {
++            format!("({condition}) AND ({}) >= 1", aggregate(rule))
++        } else {
++            condition
++        },
++    ))
++}
++
++fn expression(
++    expr: &ConditionExpr,
++    rule: &CorrelationRule,
++    references: &rsigma_eval::correlation::TemporalReferences,
++) -> String {
++    match expr {
++        ConditionExpr::Identifier(name) => {
++            format!(
++                "has(arrayMap(t -> t.2, q), {})",
++                str_literal(references.canonical(name))
++            )
++        }
++        ConditionExpr::And(children) | ConditionExpr::Or(children) => {
++            let and = matches!(expr, ConditionExpr::And(_));
++            if children.is_empty() {
++                return if and { "true" } else { "false" }.to_owned();
++            }
++            children
++                .iter()
++                .map(|child| format!("({})", expression(child, rule, references)))
++                .collect::<Vec<_>>()
++                .join(if and { " AND " } else { " OR " })
++        }
++        ConditionExpr::Not(child) => format!("NOT ({})", expression(child, rule, references)),
++        ConditionExpr::Selector {
++            quantifier,
++            pattern,
++        } => {
++            let selected = references.select(pattern, &rule.rules);
++            if selected.is_empty() {
++                return "false".to_owned();
++            }
++            let threshold = match quantifier {
++                Quantifier::Any => 1,
++                Quantifier::All => selected.len() as u64,
++                Quantifier::Count(n) => n.get(),
++            };
++            let names = selected
++                .iter()
++                .map(|r| str_literal(r))
++                .collect::<Vec<_>>()
++                .join(", ");
++            format!(
++                "length(arrayDistinct(arrayMap(t -> t.2, arrayFilter(t -> t.2 IN ({names}), q)))) >= {threshold}"
++            )
++        }
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/distinct.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/distinct.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3375da4a493655f49e7b69fa098a5c5d764352d9
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/distinct.rs
+@@ -0,0 +1,94 @@
++//! Native keys for qualified, direct single-field cardinality.
++use super::*;
++
++impl ClickHouseBackend {
++    pub(super) fn direct_aggregate_source(
++        &self,
++        rule: &CorrelationRule,
++        state: &PipelineState,
++        window: WindowMode,
++    ) -> Result<String> {
++        let key = match window {
++            WindowMode::Session => None,
++            _ => self.native_distinct_key(rule)?,
++        };
++        let Some((column, ty)) = key else {
++            return self.combined_events(rule, state, None);
++        };
++        if window == WindowMode::Tumbling
++            && rule.rules.len() == 1
++            && self.correlation_evidence_limit.is_none()
++        {
++            // A CAST around the aggregate key prevents MergeTree from matching
++            // a projection on the physical column, even for a no-op CAST.
++            let rows = self.normalized_events_with_originals(
++                rule,
++                state,
++                &[],
++                false,
++                false,
++                Some(&column),
++            )?;
++            return Ok(format!(
++                "WITH combined_events AS ({rows} AND throwIf(toTypeName(__rsigma_value_0) != {ty}, \
++                 'RSigma: scalar source schema changed') = 0) "
++            ));
++        }
++        self.combined_events(rule, state, Some(&checked_value(&column, &ty)))
++    }
++
++    pub(super) fn native_distinct_value(&self, rule: &CorrelationRule) -> Result<Option<String>> {
++        Ok(self
++            .native_distinct_key(rule)?
++            .map(|(column, ty)| checked_value(&column, &ty)))
++    }
++
++    fn native_distinct_key(&self, rule: &CorrelationRule) -> Result<Option<(String, String)>> {
++        if rule.correlation_type != CorrelationType::ValueCount {
++            return Ok(None);
++        }
++        let [field] = self.value_fields(rule)? else {
++            return Ok(None);
++        };
++        if self.has_json_storage()
++            || self.json_string_field.is_some()
++            || self.json_scope.is_some()
++            || self.array_fields.contains(field)
++            || self.state_fields.contains_key(field)
++            || self.optional_fields.contains(field)
++        {
++            return Ok(None);
++        }
++        let Some(expected) = self.scalar_schema.get(field) else {
++            return Ok(None);
++        };
++        // Canonical rendering is injective within each of these non-null
++        // domains. Nullable/wrapped, floating and mixed keys retain text.
++        if !matches!(
++            expected.as_str(),
++            "Int8"
++                | "Int16"
++                | "Int32"
++                | "Int64"
++                | "UInt8"
++                | "UInt16"
++                | "UInt32"
++                | "UInt64"
++                | "Bool"
++        ) {
++            return Ok(None);
++        }
++        let value = self.state_value(field, Some("__rsigma_source"))?;
++        Ok(Some((value, str_literal(expected))))
++    }
++}
++
++fn checked_value(value: &str, expected: &str) -> String {
++    let matches = format!("toTypeName({value}) = {expected}");
++    let target = format!("if({matches}, {expected}, 'String')");
++    // UNION arms need a common native output type even when the source drifts.
++    format!(
++        "CAST(if({matches}, CAST({value}, {target}), CAST(throwIf(NOT ({matches}), \
++         'RSigma: scalar source schema changed'), {target})), {expected})"
++    )
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/shared.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e19021935dd7d864c38500e80b03417e8a551119
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared.rs
+@@ -0,0 +1,252 @@
++//! Explicit experimental batching of aggregate-only fixed-window correlations.
++use super::super::DistinctMode;
++use super::*;
++use crate::backend::Backend;
++
++/// One output identity, independent of the optional Sigma rule ID.
++#[derive(Debug, Clone, Copy)]
++pub struct SharedCorrelationMember<'a> {
++    pub key: &'a str,
++    pub rule: &'a CorrelationRule,
++    pub distinct_mode: DistinctMode,
++}
++
++/// Interpretation of a member's `__rsigma_metric` column.
++#[derive(Debug, Clone, serde::Serialize)]
++pub struct SharedCorrelationOutput {
++    pub key: String,
++    pub metric: &'static str,
++    pub distinct_mode: Option<DistinctMode>,
++}
++
++/// Experimental aggregate output, not a runner finding/evidence batch.
++/// Forward every setting and retain the member mapping and warnings.
++#[derive(Debug, Clone, serde::Serialize)]
++pub struct SharedCorrelationQuery {
++    pub sql: String,
++    pub settings: Vec<(String, String)>,
++    pub members: Vec<SharedCorrelationOutput>,
++    pub warnings: Vec<String>,
++}
++
++#[derive(Debug, thiserror::Error)]
++#[non_exhaustive]
++pub enum SharedCorrelationError {
++    #[error("shared correlation requires 2–16 members and SQL at most 1 MiB")]
++    Limit,
++    #[error("shared correlation keys must be unique, nonempty and at most 256 bytes")]
++    Identity,
++    #[error("shared correlation members differ in source, window, groups or distinct field")]
++    Incompatible,
++    #[error("unsupported shared correlation profile: {0}")]
++    Unsupported(&'static str),
++    #[error("shared correlation conversion failed")]
++    Conversion(#[from] ConvertError),
++}
++
++impl ClickHouseBackend {
++    /// Compile one explicitly selected batch of aggregate-only correlations.
++    ///
++    /// Experimental: one detection (referenced by the same ID or name), native
++    /// String groups, fixed tumbling window/cutoff, event_count and qualified
++    /// single native integer/Bool value_count only. The caller must qualify the
++    /// physical schema, source authority and snapshot before executing. No
++    /// pipeline is applied; pass already transformed rules and a fresh backend.
++    /// Does not enable automatic collection or runner batching.
++    ///
++    /// Rows contain `correlation_bucket`, the group fields, `__rsigma_rule_key`
++    /// and `__rsigma_metric`. Each member's threshold is applied independently.
++    /// A failed query invalidates the whole batch; it is never partial success.
++    ///
++    /// # Errors
++    /// Refuses incompatible/unqualified profiles, evidence/replay controls,
++    /// previously transported settings, size/identity violations, and retains
++    /// the typed cause of ordinary conversion failures.
++    pub fn compile_shared_tumbling(
++        &self,
++        detection: &SigmaRule,
++        members: &[SharedCorrelationMember<'_>],
++    ) -> std::result::Result<SharedCorrelationQuery, SharedCorrelationError> {
++        if !(2..=16).contains(&members.len()) {
++            return Err(SharedCorrelationError::Limit);
++        }
++        let first = members.first().ok_or(SharedCorrelationError::Limit)?.rule;
++        let mut keys = HashSet::new();
++        for member in members {
++            if member.key.trim().is_empty() || member.key.len() > 256 || !keys.insert(member.key) {
++                return Err(SharedCorrelationError::Identity);
++            }
++        }
++        self.validate_options()?;
++        if self.has_json_storage()
++            || self.json_string_field.is_some()
++            || self.tagged_json.is_some()
++            || self.timestamp_clock.is_some()
++            || self.correlation_evidence_limit.is_some()
++            || self.correlation_event_field.is_some()
++            || (self.as_of_unix_micros.is_none() && self.as_of_unix_nanos.is_none())
++            || !self.emit_required_settings
++            || !detection.custom_attributes.is_empty()
++        {
++            return Err(SharedCorrelationError::Unsupported(
++                "native aggregate-only source, fixed cutoff and untransferred settings required",
++            ));
++        }
++        let [reference] = first.rules.as_slice() else {
++            return Err(SharedCorrelationError::Unsupported(
++                "exactly one detection reference required",
++            ));
++        };
++        if detection.name.as_ref() != Some(reference) && detection.id.as_ref() != Some(reference) {
++            return Err(SharedCorrelationError::Incompatible);
++        }
++        let mut representative = first;
++        let mut value_fields = None;
++        for member in members {
++            let rule = member.rule;
++            if rule.rules != first.rules
++                || rule.group_by != first.group_by
++                || rule.timespan.seconds != first.timespan.seconds
++            {
++                return Err(SharedCorrelationError::Incompatible);
++            }
++            if self.resolve_window_mode(rule)? != WindowMode::Tumbling
++                || rule.gap.is_some()
++                || !rule.aliases.is_empty()
++                || !rule.custom_attributes.is_empty()
++                || rule.metric_fields.is_some()
++                || !matches!(
++                    rule.correlation_type,
++                    CorrelationType::EventCount | CorrelationType::ValueCount
++                )
++            {
++                return Err(SharedCorrelationError::Unsupported(
++                    "plain tumbling count/value_count members required",
++                ));
++            }
++            for group in &rule.group_by {
++                if self.scalar_schema.get(group).map(String::as_str) != Some("String")
++                    || self.array_fields.contains(group)
++                    || self.optional_fields.contains(group)
++                    || self.state_fields.contains_key(group)
++                {
++                    return Err(SharedCorrelationError::Unsupported(
++                        "qualified native String groups required",
++                    ));
++                }
++            }
++            if rule.correlation_type == CorrelationType::ValueCount {
++                if self.native_distinct_value(rule)?.is_none() {
++                    return Err(SharedCorrelationError::Unsupported(
++                        "qualified non-null native integer distinct field required",
++                    ));
++                }
++                let fields = self.value_fields(rule)?;
++                if value_fields.is_some_and(|previous| previous != fields) {
++                    return Err(SharedCorrelationError::Incompatible);
++                }
++                value_fields = Some(fields);
++                representative = rule;
++            }
++        }
++        let mut backend = self.clone();
++        let settings = backend.take_correlation_query_settings()?;
++        let mut state = PipelineState::default();
++        let source = backend
++            .convert_correlation_source(detection, &state)?
++            .ok_or(SharedCorrelationError::Unsupported(
++                "detection SELECT required",
++            ))?;
++        if source.len() > 1024 * 1024 {
++            return Err(SharedCorrelationError::Limit);
++        }
++        state.state.insert(
++            "_rule_queries".into(),
++            serde_json::json!({reference: source}),
++        );
++        let mut warnings = Vec::new();
++        let mut outputs = Vec::new();
++        let mut aggregates = Vec::new();
++        let mut entries = Vec::new();
++        // Reuse all ordinary rule validation, including group labels, durations,
++        // native type guards and threshold parsing, before emitting a batch.
++        for (index, member) in members.iter().enumerate() {
++            backend.distinct_mode = member.distinct_mode;
++            backend.convert_correlation(member.rule, "default", &state, &mut warnings)?;
++            let (aggregate, metric) = backend.aggregate(member.rule)?;
++            let alias = format!("__rsigma_aggregate_{index}");
++            aggregates.push(format!("{aggregate} AS {alias}"));
++            entries.push(format!(
++                "({}, {alias}, ({}))",
++                str_literal(member.key),
++                threshold(&member.rule.condition, &alias)?
++            ));
++            outputs.push(SharedCorrelationOutput {
++                key: member.key.into(),
++                metric,
++                distinct_mode: (member.rule.correlation_type == CorrelationType::ValueCount)
++                    .then_some(member.distinct_mode),
++            });
++        }
++        let micros = first
++            .timespan
++            .seconds
++            .checked_mul(self.time_scale().per_second)
++            .ok_or(CorrelationError::DurationOverflow {
++                seconds: first.timespan.seconds,
++            })
++            .map_err(ConvertError::from)?;
++        let window_micros = i64::try_from(micros).map_err(|source| {
++            ConvertError::from(CorrelationError::DurationRange {
++                seconds: first.timespan.seconds,
++                source,
++            })
++        })?;
++        let ctx = Ctx {
++            scale: self.time_scale(),
++            chained: false,
++            session_history_start: None,
++            contributions: String::new(),
++            ts: "__rsigma_timestamp".into(),
++            window_secs: first.timespan.seconds,
++            window_micros,
++            as_of: backend.evaluation_time_expr(),
++            group_exprs: first
++                .group_by
++                .iter()
++                .enumerate()
++                .map(|(i, _)| format!("__rsigma_group_{i}"))
++                .collect(),
++            group_names: first
++                .group_by
++                .iter()
++                .map(|name| quote_ident(name))
++                .collect::<Result<_>>()?,
++        };
++        let native = backend.native_distinct_value(representative)?;
++        let source = backend.combined_events(representative, &state, native.as_deref())?;
++        let bucket = ctx.bucket();
++        let groups = if ctx.group_exprs.is_empty() {
++            String::new()
++        } else {
++            format!(", {}", ctx.group_exprs.join(", "))
++        };
++        let sql = format!(
++            "{source}SELECT correlation_bucket, {}__rsigma_member.1 AS __rsigma_rule_key, __rsigma_member.2 AS __rsigma_metric FROM \
++             (SELECT {bucket} AS correlation_bucket{groups}, {} FROM combined_events GROUP BY {bucket}{groups} HAVING count() > 0) \
++             ARRAY JOIN arrayFilter(x -> x.3, [{}]) AS __rsigma_member",
++            ctx.group_select(),
++            aggregates.join(", "),
++            entries.join(", ")
++        );
++        if sql.len() > 1024 * 1024 {
++            return Err(SharedCorrelationError::Limit);
++        }
++        Ok(SharedCorrelationQuery {
++            sql,
++            settings,
++            members: outputs,
++            warnings,
++        })
++    }
++}
+diff --git a/crates/rsigma-convert/src/backends/clickhouse/correlation/shared_evidence.rs b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared_evidence.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7468f9c82b31c8d253828b9443fc9f5dd012b5b
+--- /dev/null
++++ b/crates/rsigma-convert/src/backends/clickhouse/correlation/shared_evidence.rs
+@@ -0,0 +1,227 @@
++//! Structured plans for sharing the ordinary bounded-evidence tumbling path.
++use super::*;
++use crate::backend::Backend;
++use std::sync::Arc;
++
++/// A validated member of a possible shared scan. Constructed by the backend;
++/// callers cannot inject fragments or change the ordinary distinct key domain.
++#[derive(Debug)]
++pub struct TumblingMemberPlan {
++    base_source: Arc<str>,
++    source: Arc<str>,
++    bucket: String,
++    groups: String,
++    selected_groups: String,
++    contributions: String,
++    aggregate: String,
++    condition: CorrelationCondition,
++    has_value: bool,
++}
++impl TumblingMemberPlan {
++    /// Compatibility is pairwise: compare every member, including distinct
++    /// fields, rather than comparing distinct members only against a count.
++    pub fn compatible(&self, other: &Self) -> bool {
++        self.base_source == other.base_source
++            && self.bucket == other.bucket
++            && self.groups == other.groups
++            && self.selected_groups == other.selected_groups
++            && self.contributions == other.contributions
++            && (!self.has_value || !other.has_value || self.source == other.source)
++    }
++    /// Retained fragment bytes, charged separately from the ordinary query.
++    pub fn retained_bytes(&self) -> usize {
++        let condition = match &self.condition {
++            CorrelationCondition::Threshold { predicates, .. } => {
++                predicates.capacity() * std::mem::size_of::<(ConditionOperator, u64)>()
++            }
++            CorrelationCondition::Extended(_) => 0, // Never constructed by this planner.
++        };
++        self.base_source.len()
++            + if Arc::ptr_eq(&self.base_source, &self.source) {
++                0
++            } else {
++                self.source.len()
++            }
++            + self.bucket.capacity()
++            + self.groups.capacity()
++            + self.selected_groups.capacity()
++            + self.contributions.capacity()
++            + self.aggregate.capacity()
++            + condition
++    }
++    /// Render 2–16 compatible members in the supplied ordinal order. The result
++    /// includes complete contributions and UInt64 metric columns for the runner.
++    pub fn render(members: &[&Self]) -> std::result::Result<String, SharedCorrelationError> {
++        if !(2..=16).contains(&members.len()) {
++            return Err(SharedCorrelationError::Limit);
++        }
++        let first = members.first().ok_or(SharedCorrelationError::Limit)?;
++        for (index, member) in members.iter().enumerate() {
++            if members[..index]
++                .iter()
++                .any(|prior| !member.compatible(prior))
++            {
++                return Err(SharedCorrelationError::Incompatible);
++            }
++        }
++        let source = members
++            .iter()
++            .find(|m| m.has_value)
++            .copied()
++            .unwrap_or(first);
++        let mut aggregates = Vec::new();
++        let mut entries = Vec::new();
++        let mut thresholds = Vec::new();
++        for (ordinal, member) in members.iter().enumerate() {
++            let alias = format!("__rsigma_aggregate_{ordinal}");
++            aggregates.push(format!("{} AS {alias}", member.aggregate));
++            let having = threshold(&member.condition, &alias)?;
++            entries.push(format!("(toUInt16({ordinal}), {alias}, ({having}))"));
++            thresholds.push(format!("({having})"));
++        }
++        // HAVING precedes contribution projection just as in individual queries:
++        // a rejected oversized group must not become an evidence failure.
++        let sql = format!(
++            "{}SELECT correlation_bucket, {}__rsigma_member.1 AS __rsigma_batch_rule, __rsigma_member.2 AS event_count, __rsigma_member.2 AS value_count, __rsigma_contributions FROM \
++             (SELECT {} AS correlation_bucket{}, {}{} FROM combined_events GROUP BY {}{} HAVING count() > 0 AND ({})) \
++             ARRAY JOIN arrayFilter(x -> x.3, [{}]) AS __rsigma_member",
++            source.source,
++            first.selected_groups,
++            first.bucket,
++            first.groups,
++            aggregates.join(", "),
++            first.contributions,
++            first.bucket,
++            first.groups,
++            thresholds.join(" OR "),
++            entries.join(", ")
++        );
++        if sql.len() > 1024 * 1024 {
++            return Err(SharedCorrelationError::Limit);
++        }
++        Ok(sql)
++    }
++}
++impl ClickHouseBackend {
++    /// Capture the ordinary SQL normalization and complete evidence contract.
++    /// Unsupported shapes return `None` for individual execution. Conversion
++    /// failures retain their typed cause. Pass already expanded/transformed rules.
++    pub fn plan_shared_tumbling_member(
++        &self,
++        detection: &SigmaRule,
++        rule: &CorrelationRule,
++    ) -> Result<Option<TumblingMemberPlan>> {
++        if self.has_json_storage()
++            || self.json_string_field.is_some()
++            || self.tagged_json.is_some()
++            || self.timestamp_clock.is_some()
++            || self.correlation_evidence_limit.is_none()
++            || self.correlation_event_field.is_some()
++            || (self.as_of_unix_micros.is_none() && self.as_of_unix_nanos.is_none())
++            || !detection.custom_attributes.is_empty()
++            || !rule.custom_attributes.is_empty()
++            || !rule.aliases.is_empty()
++            || rule.gap.is_some()
++            || rule.metric_fields.is_some()
++            || !matches!(
++                rule.correlation_type,
++                CorrelationType::EventCount | CorrelationType::ValueCount
++            )
++            || self.resolve_window_mode(rule)? != WindowMode::Tumbling
++        {
++            return Ok(None);
++        }
++        let [reference] = rule.rules.as_slice() else {
++            return Ok(None);
++        };
++        if detection.name.as_ref() != Some(reference) && detection.id.as_ref() != Some(reference) {
++            return Ok(None);
++        }
++        if self.value_fields(rule)?.len() > 1 {
++            return Ok(None);
++        }
++        let mut backend = self.clone();
++        // Already transported settings remain on the runner draft. A fresh
++        // backend is also accepted; neither case embeds SETTINGS in the SQL.
++        backend.take_correlation_query_settings()?;
++        let mut state = PipelineState::default();
++        let Some(query) = backend.convert_correlation_source(detection, &state)? else {
++            return Ok(None);
++        };
++        state.state.insert(
++            "_rule_queries".into(),
++            serde_json::json!({reference: query}),
++        );
++        backend.convert_correlation(rule, "default", &state, &mut Vec::new())?;
++        let micros = rule
++            .timespan
++            .seconds
++            .checked_mul(self.time_scale().per_second)
++            .ok_or(CorrelationError::DurationOverflow {
++                seconds: rule.timespan.seconds,
++            })?;
++        let window_micros =
++            i64::try_from(micros).map_err(|source| CorrelationError::DurationRange {
++                seconds: rule.timespan.seconds,
++                source,
++            })?;
++        let ctx = Ctx {
++            scale: self.time_scale(),
++            chained: false,
++            session_history_start: None,
++            ts: "__rsigma_timestamp".into(),
++            window_secs: rule.timespan.seconds,
++            window_micros,
++            as_of: backend.evaluation_time_expr(),
++            group_exprs: rule
++                .group_by
++                .iter()
++                .enumerate()
++                .map(|(i, _)| format!("__rsigma_group_{i}"))
++                .collect(),
++            group_names: rule
++                .group_by
++                .iter()
++                .map(|g| quote_ident(g))
++                .collect::<Result<_>>()?,
++            contributions: contribution_select(
++                backend.correlation_evidence_limit,
++                backend.time_scale(),
++            ),
++        };
++        let mut base = rule.clone();
++        base.correlation_type = CorrelationType::EventCount;
++        let base_source: Arc<str> = backend.combined_events(&base, &state, None)?.into();
++        let has_value = rule.correlation_type == CorrelationType::ValueCount;
++        let source = if has_value {
++            let native = backend.native_distinct_value(rule)?;
++            Arc::from(backend.combined_events(rule, &state, native.as_deref())?)
++        } else {
++            Arc::clone(&base_source)
++        };
++        let groups = if ctx.group_exprs.is_empty() {
++            String::new()
++        } else {
++            format!(", {}", ctx.group_exprs.join(", "))
++        };
++        let CorrelationCondition::Threshold { predicates, .. } = &rule.condition else {
++            return Ok(None);
++        };
++        let condition = CorrelationCondition::Threshold {
++            predicates: predicates.clone(),
++            field: None,
++            percentile: None,
++        };
++        Ok(Some(TumblingMemberPlan {
++            base_source,
++            source,
++            bucket: ctx.bucket(),
++            groups,
++            selected_groups: ctx.group_select(),
++            contributions: ctx.contributions,
++            aggregate: backend.aggregate(rule)?.0,
++            condition,
++            has_value,
++        }))
++    }
++}

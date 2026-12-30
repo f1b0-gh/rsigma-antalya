@@ -1,5 +1,7 @@
-//! Bounded Antalya execution adapter. LO owns durable intent and result acceptance.
-//! SQL conversion remains sans-I/O; this crate has no persistence backend.
+//! Bounded Antalya execution adapter. The host retains durable intent and
+//! accepts results. References to LO describe this contract for hosts using
+//! the separate `rsigma-antalya-lo` dispatch adapter.
+//! SQL conversion requires no I/O. This crate has no persistence backend.
 #![forbid(unsafe_code)]
 #![deny(
     clippy::unwrap_used,
@@ -16,8 +18,6 @@ pub mod data;
 pub mod deployment;
 pub mod execution;
 pub mod output;
-#[cfg(feature = "lo")]
-pub use output::lo;
 pub mod registry;
 pub mod scheduler;
 pub mod source;

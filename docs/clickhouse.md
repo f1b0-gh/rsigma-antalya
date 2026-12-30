@@ -24,11 +24,11 @@ checks these cases against explicit expected results.
 
 ## Backend options
 
-Pass options via `-O key=value`. Unknown keys are ignored.
+Pass each option once via `-O key=value`. The CLI rejects unknown keys, duplicate keys and arguments without `=`. The Rust backend reports unknown keys through `validate_options()` and conversion.
 
 | Option | Default | Effect |
 |--------|---------|--------|
-| `distinct_mode` | `hll` | `value_count` uses hybrid `uniqCombined64(17)`; `exact` uses `uniqExact`. Event and temporal identity counts stay exact. Estimated dependencies propagate provenance; [exact confirmation](optimizations.md#distinct-cardinality-policy) requires full replay. |
+| `distinct_mode` | `exact` | `value_count` uses `uniqExact`. Set `hll` for hybrid `uniqCombined64(17)`. Event and temporal identity counts stay exact. Estimated dependencies propagate provenance; [exact confirmation](optimizations.md#distinct-cardinality-policy) requires full replay. |
 | `table` | `security_events` | Events table. Quoted as one identifier, so an Iceberg table name such as `security.windows` stays whole. Overridden by pipeline `set_state` (`table`) and the per-rule `clickhouse.table` custom attribute. |
 | `database` | unset | Database qualifying the table (`database.table`), typically a `DataLakeCatalog` database on Antalya. Overridden by pipeline state (`database`, or `schema`) and the `clickhouse.database` custom attribute. |
 | `timestamp_field` | `timestamp` | `DateTime`/`DateTime64` column used by correlation windows. |
@@ -752,8 +752,8 @@ retain their general normalization.
 
 Direct single-field `value_count` checkpoints with sliding/tumbling windows
 preserve native plain Int/UInt8–64 or Bool keys when scalar qualification proves
-the domain. The selected distinct mode uses explicit `uniqCombined64(17)` (default)
-or `uniqExact` (`distinct_mode=exact`), independently of the server's
+the domain. The selected distinct mode uses explicit `uniqExact` (default)
+or `uniqCombined64(17)` (`distinct_mode=hll`), independently of the server's
 `count_distinct_implementation` setting, and retains schema-drift refusals and
 contribution evidence. Nullable/LowCardinality wrappers, floats, JSON, arrays,
 optional/state-tagged fields, multi-field keys, sessions, per-trigger outputs and

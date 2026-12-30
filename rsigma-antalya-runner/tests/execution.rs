@@ -26,14 +26,16 @@ use tokio::{
 enum TestError {
     #[error(transparent)]
     Catalog(#[from] rsigma_antalya_runner::catalog::CatalogError),
+    #[cfg(feature = "lo-test")]
     #[error(transparent)]
     Engine(#[from] lo_tasks::domain_task::domain::Error),
     #[error(transparent)]
     Clock(#[from] std::time::SystemTimeError),
     #[error(transparent)]
     Utf8(#[from] std::string::FromUtf8Error),
+    #[cfg(feature = "lo-test")]
     #[error(transparent)]
-    Lo(#[from] rsigma_antalya_runner::lo::Error),
+    Lo(#[from] rsigma_antalya_lo::Error),
     #[error(transparent)]
     DetectionBatch(#[from] rsigma_antalya_runner::batch::BatchError),
     #[error(transparent)]
@@ -95,6 +97,7 @@ async fn guarded_start_consumes_refused_preparation_without_dispatch() -> TestRe
         }
         assert_eq!(server.responses.data_calls.load(Ordering::Acquire), 0);
         assert_eq!(runner.occupied_slots(), 0);
+        assert_eq!(runner.quarantined_slots(), 0);
         server.finish().await?;
     }
     Ok(())
@@ -541,14 +544,17 @@ fn approved_rule_at(endpoint: &Endpoint, as_of: i64, rule: &str) -> TestResult<A
 #[tokio::test]
 async fn separately_observed_owned_completion_has_no_control_io() -> TestResult {
     let server = Server::new(0, 200, false, "fixture", Duration::ZERO).await?;
-    let mut runner = Runner::new(server.config()?, RunnerLimits::default())?;
+    // Keep client setup outside the attempt deadline. This test checks the
+    // number of control requests when accepting an existing observation.
+    let timeout = Duration::from_secs(3);
+    let control = antalya_rs::AntalyaClient::new(server.config()?.timeout(timeout))?;
+    let mut runner = Runner::new(server.config()?.timeout(timeout), RunnerLimits::default())?;
     let id = runner.admit(approved(&server.endpoint)?)?;
     let receipt = runner.prepare(id).await?;
     runner.ready_transport(id).await?;
     let mut owned = runner.detach_ready(id)?;
     owned.start()?;
     while owned.poll_response().await? == RunState::Running {}
-    let control = antalya_rs::AntalyaClient::new(server.config()?)?;
     let proof = control.observe_terminal(&receipt).await?;
     let calls = server.responses.control_calls.load(Ordering::Acquire);
     assert_eq!(owned.accept_completion(&proof)?, RunState::Succeeded);
@@ -768,9 +774,11 @@ async fn dropping_owned_response_wait_quarantines_original_slot_without_replay()
         }
     })
     .await?;
+    assert_eq!(runner.quarantined_slots(), 0);
     waiting.abort();
     assert!(waiting.await.is_err_and(|e| e.is_cancelled()));
     assert_eq!(runner.occupied_slots(), 1);
+    assert_eq!(runner.quarantined_slots(), 1);
     assert_eq!(runner.buffered_bytes(), 0);
     assert!(matches!(
         runner.admit(approved(&server.endpoint)?),

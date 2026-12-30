@@ -8,6 +8,7 @@ use rsigma_antalya_runner::{
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+#[cfg(feature = "lo-test")]
 #[path = "hot_copy/lo.rs"]
 mod lo;
 #[path = "hot_copy/native.rs"]
@@ -21,8 +22,10 @@ const RULE: &str = "title: selected\nid: 49f487da-7466-4025-9ee0-55ac847e418c\nl
 enum TestError {
     #[error(transparent)]
     Data(#[from] rsigma_data::Error),
+    #[cfg(feature = "lo-test")]
     #[error("LO source intake failed")]
-    Lo(#[from] rsigma_antalya_runner::lo::Error),
+    Lo(#[from] rsigma_antalya_lo::Error),
+    #[cfg(feature = "lo-test")]
     #[error("LO engine failed")]
     Engine(#[from] lo_tasks::domain_task::domain::Error),
     #[error("fixture I/O failed")]
@@ -113,7 +116,7 @@ fn input_schema_rejects_duplicates_missing_fields_and_nullable_time() {
 }
 
 #[tokio::test]
-#[ignore = "requires pinned ../antalya-rs/scripts/fixture.py"]
+#[ignore = "requires the bundled Antalya bearer fixture"]
 async fn live_copy_restores_original_identity_and_checks_proof_and_replacement()
 -> Result<(), TestError> {
     use antalya_rs::{

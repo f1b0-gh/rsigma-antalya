@@ -1,0 +1,2141 @@
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f23a463e2070ba65ca9ebdf435873b4ad59e6dec
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/chains.rs
+@@ -0,0 +1,836 @@
++use super::*;
++
++fn yaml() -> &'static str {
++    "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {gte: 2}}\n---\ntitle: corr\ncorrelation: {type: event_count, rules: [child], group-by: [User], timespan: 20s, condition: {gte: 1}}\n"
++}
++fn backend() -> ClickHouseBackend {
++    let mut b = ClickHouseBackend::new();
++    b.event_id_field = Some("id".into());
++    b.as_of_unix_micros = Some(5_000_000_000);
++    b
++}
++#[test]
++fn chain_profiles_refuse_ambiguous_or_unrepresented_state() -> TestResult<()> {
++    let cases = [
++        yaml().replacen("group-by: [User]", "group-by: [rule_name]", 1),
++        yaml().replacen("group-by: [User]", "group-by: [User,User]", 1),
++        yaml().replace("rules: [a]", "rules: [a, child]"),
++        yaml().replace("rules: [a]", "rules: [child]"),
++        yaml()
++            .replace("name: child", "name: a")
++            .replace("rules: [child]", "rules: [a]"),
++        yaml().replace("name: child", "name: child\nrsigma.suppress: 1h"),
++    ];
++    for source in cases {
++        let parsed = parse_sigma_yaml(&source)?;
++        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
++        let output = convert_collection(&backend(), &parsed, &[], "default")?;
++        assert!(!output.errors.is_empty(), "accepted {source}");
++        assert!(
++            !output.queries.iter().any(|q| q.rule_title == "corr"),
++            "{output:?}"
++        );
++    }
++    for option in ["clock", "identity", "approximation", "invalid_override"] {
++        let mut b = backend();
++        match option {
++            "clock" => b.as_of_unix_micros = None,
++            "identity" => b.event_id_field = None,
++            "approximation" => b.allow_approximate_session = true,
++            _ => b.correlation_method = Some("invalid".into()),
++        }
++        let output = convert_collection(&b, &parse_sigma_yaml(yaml())?, &[], "default")?;
++        assert!(!output.errors.is_empty(), "accepted {option}");
++    }
++    Ok(())
++}
++#[test]
++fn shared_chain_still_enforces_depth_on_every_path() -> TestResult<()> {
++    let mut source = "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n".to_owned();
++    let mut previous = "a".to_owned();
++    for family in ["s", "h"] {
++        for i in 0..5 {
++            let name = format!("{family}{i}");
++            source.push_str(&format!("---\ntitle: {name}\nname: {name}\ncorrelation: {{type: event_count, rules: [{previous}], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n"));
++            previous = name;
++        }
++    }
++    source.push_str("---\ntitle: corr\ncorrelation: {type: event_count, rules: [s4,h4], group-by: [User], timespan: 10s, condition: {gte: 1}}\n");
++    let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], "default")?;
++    assert!(
++        output
++            .errors
++            .iter()
++            .any(|(name, e)| name == "corr" && e.to_string().contains("depth")),
++        "{output:?}"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn chain_replay_refuses_capacity_identity_and_time_drift() -> TestResult<()> {
++    let options = [
++        ("event_id_field", "id"),
++        ("as_of_unix_micros", "5000000000"),
++    ];
++    let header = "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory;";
++    for threshold in ["1", "999999"] {
++        let query = one_query(
++            &yaml().replace("gte: 1", &format!("gte: {threshold}")),
++            "default",
++            &options,
++        )?;
++        let sql = format!(
++            "{header} INSERT INTO security_events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000),'alice','a' FROM numbers(4097); SELECT * FROM ({query});"
++        );
++        let err = execute(&sql)
++            .err()
++            .ok_or(TestError::Missing("chain overflow refusal"))?;
++        assert!(err.to_string().contains("chain input"), "{err}");
++    }
++    let query = one_query(yaml(), "default", &options)?;
++    for values in [
++        "('same',fromUnixTimestamp64Micro(1000000),'alice','a'),('same',fromUnixTimestamp64Micro(2000000),'alice','a')",
++        "(NULL,fromUnixTimestamp64Micro(1000000),'alice','a')",
++        "('',fromUnixTimestamp64Micro(1000000),'alice','a')",
++    ] {
++        let err = execute(&format!(
++            "{header} INSERT INTO security_events VALUES {values}; SELECT * FROM ({query});"
++        ))
++        .err()
++        .ok_or(TestError::Missing("invalid replay refusal"))?;
++        assert!(err.to_string().contains("chain input"), "{err}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn chain_replay_accepts_full_capacity_and_excludes_future_bad_identity() -> TestResult<()> {
++    let query = one_query(
++        yaml(),
++        "default",
++        &[
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "4095000000"),
++        ],
++    )?;
++    let data = "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events SELECT toString(number),fromUnixTimestamp64Micro(toInt64(number)*1000000),'alice','a' FROM numbers(4096); INSERT INTO security_events VALUES (NULL,fromUnixTimestamp64Micro(5000000000),'alice','a');";
++    assert_eq!(
++        execute(&format!("{data} SELECT User,event_count FROM ({query});"))?,
++        "alice\t21\n"
++    );
++    Ok(())
++}
++
++#[test]
++fn chain_graph_limits_and_literal_aliases_are_explicit() -> TestResult<()> {
++    let mut source = "title: a\nname: a\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}\n".to_owned();
++    for i in 0..65 {
++        source.push_str(&format!("---\ntitle: child{i}\nname: child{i}\ncorrelation: {{type: event_count, rules: [a], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n"));
++    }
++    let refs = (0..65)
++        .map(|i| format!("child{i}"))
++        .collect::<Vec<_>>()
++        .join(",");
++    source.push_str(&format!("---\ntitle: corr\ncorrelation: {{type: event_count, rules: [{refs}], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n"));
++    let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], "default")?;
++    assert!(
++        output
++            .errors
++            .iter()
++            .any(|(name, e)| name == "corr" && e.to_string().contains("64 intermediate"))
++    );
++    let source = yaml()
++        .replace(
++            "name: child",
++            "name: child\nid: 22222222-2222-4222-8222-222222222222",
++        )
++        .replace(
++            "rules: [child]",
++            "rules: [child,22222222-2222-4222-8222-222222222222]",
++        );
++    let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    assert!(
++        output
++            .queries
++            .iter()
++            .any(|query| query.rule_title == "corr")
++    );
++    Ok(())
++}
++
++#[test]
++fn chain_references_require_declared_identity_before_query_lookup() -> TestResult<()> {
++    let title_only = yaml()
++        .replace("title: a\n", "title: title_only\n")
++        .replace("rules: [a]", "rules: [title_only]");
++    let collision = "---\ntitle: colliding\nname: child\nlogsource: {category: test}\nfields: ['']\ndetection: {sel: {E: a}, condition: sel}\n";
++    let failed = yaml().replace("---\ntitle: corr", &format!("{collision}---\ntitle: corr"));
++    let duplicated = yaml().replace(
++        "---\ntitle: corr",
++        &format!(
++            "{}{}---\ntitle: corr",
++            collision.replace("fields: ['']\n", ""),
++            collision.replace("fields: ['']\n", "")
++        ),
++    );
++    for source in [title_only, failed, duplicated] {
++        let collection = parse_sigma_yaml(&source)?;
++        assert!(
++            collection.diagnostics.is_empty(),
++            "{:?}",
++            collection.diagnostics
++        );
++        let output = convert_collection(&backend(), &collection, &[], "default")?;
++        assert!(
++            output.errors.iter().any(|(title, _)| title == "corr"),
++            "root was accepted"
++        );
++        assert!(!output.queries.iter().any(|q| q.rule_title == "corr"));
++    }
++    Ok(())
++}
++
++#[test]
++fn checkpoint_chains_refuse_global_runtime_controls_even_on_unreferenced_rules() -> TestResult<()> {
++    for source in [
++        yaml().replace("name: a", "name: a\nrsigma.action: reset"),
++        yaml().replace("name: a", "name: a\nclickhouse.table: elsewhere"),
++        format!(
++            "{}---\ntitle: unrelated\nname: unrelated\nrsigma.suppress: 1m\nlogsource: {{category: test}}\ndetection: {{sel: {{E: b}}, condition: sel}}\n",
++            yaml()
++        ),
++        format!(
++            "{}---\ntitle: unrelated\nrsigma.action: reset\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}\n",
++            yaml()
++        ),
++    ] {
++        let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], "default")?;
++        assert!(
++            output
++                .errors
++                .iter()
++                .any(|(title, e)| title == "corr" && matches!(e, rsigma_convert::ConvertError::ClickHouseCorrelation(rsigma_convert::backends::clickhouse::CorrelationError::ChainedProfile { .. }))),
++            "custom behavior accepted"
++        );
++        assert!(!output.queries.iter().any(|q| q.rule_title == "corr"));
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_intermediate_nonfinite_inputs_preserve_threshold_semantics() -> TestResult<()> {
++    for kind in ["value_sum", "value_avg", "value_median", "value_percentile"] {
++        let yaml = yaml()
++            .replacen("type: event_count", &format!("type: {kind}"), 1)
++            .replacen(
++                "condition: {gte: 2}",
++                "condition: {field: Value, gte: 1}",
++                1,
++            );
++        let mut b = backend();
++        b.as_of_unix_micros = Some(1_000_000);
++        let output = convert_collection(&b, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++        assert!(output.errors.is_empty());
++        let q = output
++            .queries
++            .iter()
++            .find(|r| r.rule_title == "corr")
++            .and_then(|r| r.queries.first())
++            .ok_or(TestError::Missing("root"))?;
++        for value in ["1e999", "inf", "-inf", "NaN"] {
++            let expected =
++                if matches!(kind, "value_sum" | "value_avg") && matches!(value, "1e999" | "inf") {
++                    "1\n"
++                } else {
++                    "0\n"
++                };
++            assert_eq!(
++                execute(&format!(
++                    "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),id String,E String,User String,Value String) ENGINE=Memory;INSERT INTO security_events VALUES(fromUnixTimestamp64Micro(1000000),'1','a','alice',{});SELECT count() FROM ({q});",
++                    rsigma_convert::backends::clickhouse::str_literal(value)
++                ))?,
++                expected,
++                "{kind}/{value}"
++            );
++        }
++    }
++    Ok(())
++}
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn overlapping_inputs_must_observe_one_value_for_each_physical_event() -> TestResult<()> {
++    let yaml=yaml().replace("---\ntitle: child","---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: b}, condition: s}\n---\ntitle: child").replace("rules: [a]","rules: [a,b]").replacen("type: event_count","type: value_count",1).replacen("condition: {gte: 2}","condition: {field: Value, gte: 2}",1);
++    let mut b = backend();
++    b.as_of_unix_micros = Some(1_000_000);
++    let output = convert_collection(&b, &parse_sigma_yaml(&yaml)?, &[], "default")?;
++    assert!(output.errors.is_empty());
++    let q = output
++        .queries
++        .iter()
++        .find(|r| r.rule_title == "corr")
++        .and_then(|r| r.queries.first())
++        .ok_or(TestError::Missing("root"))?;
++    let error=execute(&format!("CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),id String,E String,User String,Value String) ENGINE=Memory;INSERT INTO security_events VALUES(fromUnixTimestamp64Micro(1000000),'1','a','alice','1'),(fromUnixTimestamp64Micro(1000000),'1','b','alice','2');SELECT * FROM ({q});")).err().ok_or(TestError::Missing("overlap refusal"))?;
++    assert!(
++        error.to_string().contains("invalid replay identity/time"),
++        "{error}"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_chain_direct_inputs_require_valid_replay_identity() -> TestResult<()> {
++    let source = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: b}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [b], group-by: [User], timespan: 10s, condition: {gte: 1}}\n---\ntitle: corr\ncorrelation: {type: value_sum, rules: [child,a], group-by: [User], timespan: 20s, condition: {field: sigma_metric, gte: 1}}\n";
++    let query = one_query(
++        source,
++        "default",
++        &[("event_id_field", "id"), ("as_of_unix_micros", "2000000")],
++    )?;
++    for (id, time) in [("NULL", 1_000_000), ("''", 1_000_000)] {
++        let sql = format!(
++            "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String,sigma_metric String) ENGINE=Memory; INSERT INTO security_events VALUES ({id},fromUnixTimestamp64Micro({time}),'alice','a','2'); SELECT * FROM ({query});"
++        );
++        let error = execute(&sql).err().ok_or(TestError::Missing(
++            "invalid direct numeric chain input refusal",
++        ))?;
++        assert!(
++            error.to_string().contains("invalid replay identity/time"),
++            "{id}/{time}: {error}"
++        );
++    }
++    // Signed microseconds are valid, including direct inputs mixed with children.
++    for time in [-1_000_001, -1_000_000, 1_000_001] {
++        let sql = format!(
++            "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String,sigma_metric String) ENGINE=Memory; INSERT INTO security_events VALUES ('one',fromUnixTimestamp64Micro({time}),'alice','a','2'); SELECT User,value_sum FROM ({query});"
++        );
++        assert_eq!(execute(&sql)?, "alice\t2\n");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_chain_direct_detections_must_agree_on_source_value() -> TestResult<()> {
++    let source = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E: b}, condition: s}\n---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [b], group-by: [User], timespan: 10s, condition: {gte: 1}}\n---\ntitle: corr\ncorrelation: {type: value_sum, rules: [child,a,b], group-by: [User], timespan: 20s, condition: {field: sigma_metric, gte: 1}}\n";
++    let query = one_query(
++        source,
++        "default",
++        &[("event_id_field", "id"), ("as_of_unix_micros", "1000000")],
++    )?;
++    let error = execute(&format!("CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),User String,E String,sigma_metric String) ENGINE=Memory; INSERT INTO security_events VALUES ('one',fromUnixTimestamp64Micro(1000000),'alice','a','2'),('one',fromUnixTimestamp64Micro(1000000),'alice','b','3'); SELECT * FROM ({query});"))
++        .err().ok_or(TestError::Missing("conflicting physical source value refusal"))?;
++    assert!(
++        error.to_string().contains("ambiguous event order"),
++        "{error}"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn chain_evidence_limits_count_original_pairs_and_reject_invalid_sources() -> TestResult<()> {
++    let header = "CREATE TABLE security_events(id Nullable(String),timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory;";
++    let values = "('0',fromUnixTimestamp64Micro(1000000),'alice','a'),('1',fromUnixTimestamp64Micro(2000000),'alice','a'),('2',fromUnixTimestamp64Micro(3000000),'alice','a')";
++    for mixed in [false, true] {
++        let source = if mixed {
++            yaml().replace("rules: [child]", "rules: [child,a]")
++        } else {
++            yaml().to_owned()
++        };
++        for (limit, accepted) in [("2", false), ("3", true)] {
++            let query = one_query(
++                &source,
++                "default",
++                &[
++                    ("event_id_field", "id"),
++                    ("as_of_unix_micros", "3000000"),
++                    ("correlation_evidence_limit", limit),
++                ],
++            )?;
++            let result = execute(&format!(
++                "{header} INSERT INTO security_events VALUES {values}; SELECT event_count,arrayStringConcat(arrayMap(e -> concat(e.1,':',e.2),__rsigma_contributions),'|') FROM ({query});"
++            ));
++            if accepted {
++                assert_eq!(
++                    result?,
++                    format!("{}\ta:0|a:1|a:2\n", if mixed { 5 } else { 2 })
++                );
++            } else {
++                assert!(
++                    matches!(result,Err(TestError::Engine { ref stderr,.. }) if stderr.contains("chain contribution identities or contribution limit exceeded")),
++                    "{result:?}"
++                );
++            }
++        }
++    }
++    let query = one_query(
++        yaml(),
++        "default",
++        &[
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "3000000"),
++            ("correlation_evidence_limit", "3"),
++        ],
++    )?;
++    for bad in ["NULL", "''", "repeat('x',1025)", "'0'"] {
++        let values = values.replace("('2',", &format!("({bad},"));
++        let result = execute(&format!(
++            "{header} INSERT INTO security_events VALUES {values}; SELECT * FROM ({query});"
++        ));
++        assert!(
++            matches!(result,Err(TestError::Engine { ref stderr,.. }) if stderr.contains("chain input")),
++            "{result:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn chain_evidence_rejects_conflicting_original_clocks_across_branches() -> TestResult<()> {
++    let source = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E|contains: a}, condition: s}\n---\ntitle: b\nname: b\nlogsource: {category: test}\ndetection: {s: {E|contains: b}, condition: s}\n---\ntitle: ca\nname: ca\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n---\ntitle: cb\nname: cb\ncorrelation: {type: event_count, rules: [b], timespan: 10s, condition: {gte: 1}}\n---\ntitle: corr\ncorrelation: {type: event_count, rules: [ca,cb], timespan: 10s, condition: {gte: 1}}\n";
++    let query = one_query(
++        source,
++        "default",
++        &[
++            ("event_id_field", "id"),
++            ("as_of_unix_micros", "3000000"),
++            ("correlation_evidence_limit", "3"),
++        ],
++    )?;
++    let result = execute(&format!(
++        "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),E String) ENGINE=Memory; INSERT INTO security_events VALUES ('same',fromUnixTimestamp64Micro(1000000),'a'),('same',fromUnixTimestamp64Micro(2000000),'b'); SELECT * FROM ({query});"
++    ));
++    assert!(
++        matches!(result,Err(TestError::Engine {ref stderr,..}) if stderr.contains("chain contribution identities")),
++        "{result:?}"
++    );
++    let valid = execute(&format!(
++        "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),E String) ENGINE=Memory; INSERT INTO security_events VALUES ('same',fromUnixTimestamp64Micro(1000000),'ab'); SELECT event_count,length(__rsigma_contributions) FROM ({query});"
++    ))?;
++    assert_eq!(valid, "2\t2\n");
++    Ok(())
++}
++
++#[test]
++fn checkpoint_output_refuses_runtime_controls_instead_of_ignoring_them() -> TestResult<()> {
++    let detection =
++        "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n";
++    let root = "---\ntitle: corr\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n";
++    for source in [
++        format!(
++            "{detection}{}",
++            root.replace("title: corr", "title: corr\nrsigma.action: reset")
++        ),
++        format!(
++            "{}{root}",
++            detection.replace("name: a", "name: a\nrsigma.suppress: 2s")
++        ),
++    ] {
++        let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], "default")?;
++        assert!(output.errors.iter().any(|(title, error)| title == "corr"
++            && matches!(error, rsigma_convert::error::ConvertError::ClickHouseCorrelation(
++                rsigma_convert::backends::clickhouse::CorrelationError::ChainedProfile { .. }
++            ))), "runtime controls silently ignored: {output:?}");
++    }
++    Ok(())
++}
++
++#[test]
++fn retention_policy_is_typed_local_and_requires_replay_at_roots() -> TestResult<()> {
++    use rsigma_convert::{ConvertError, backends::clickhouse::CorrelationError};
++    for invalid in ["bad", "-1", "18446744073709551616"] {
++        let source = yaml().replace(
++            "name: child",
++            &format!("name: child\nrsigma.max_group_entries: '{invalid}'"),
++        );
++        let output = convert_collection(
++            &backend(),
++            &parse_sigma_yaml(&source)?,
++            &[],
++            "correlation_events",
++        )?;
++        assert!(output.errors.iter().any(|(_, error)| matches!(
++            error,
++            ConvertError::ClickHouseCorrelation(CorrelationError::RuntimeCount {
++                attribute: "rsigma.max_group_entries",
++                ..
++            })
++        )));
++        for (_, error) in &output.errors {
++            if let ConvertError::ClickHouseCorrelation(
++                inner @ CorrelationError::RuntimeCount { .. },
++            ) = error
++            {
++                assert!(std::error::Error::source(inner).is_some());
++            }
++        }
++    }
++    for literal in ["2", "true", "[]", "null"] {
++        let source = yaml().replace(
++            "name: child",
++            &format!("name: child\nrsigma.max_group_entries: {literal}"),
++        );
++        let output = convert_collection(
++            &backend(),
++            &parse_sigma_yaml(&source)?,
++            &[],
++            "correlation_events",
++        )?;
++        assert!(output.errors.iter().any(|(_, error)| matches!(
++            error,
++            ConvertError::ClickHouseCorrelation(CorrelationError::ChainedProfile { .. })
++        )));
++    }
++    let source = yaml().replace("title: corr", "title: corr\nrsigma.max_group_entries: '2'");
++    for format in ["default", "view"] {
++        let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], format)?;
++        assert!(output.errors.iter().any(|(name, error)| name == "corr"
++            && matches!(
++                error,
++                ConvertError::ClickHouseCorrelation(CorrelationError::ChainedProfile { .. })
++            )));
++        assert!(!output.queries.iter().any(|q| q.rule_title == "corr"));
++    }
++    let source = yaml().replace("name: child", "name: child\nrsigma.max_group_entries: '0'");
++    for format in ["default", "view", "correlation_events"] {
++        let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], format)?;
++        assert!(output.errors.is_empty(), "{output:?}");
++        assert!(output.queries.iter().any(|q| q.rule_title == "corr"));
++    }
++    Ok(())
++}
++
++#[test]
++fn retention_direct_api_preserves_requested_output() -> TestResult<()> {
++    use rsigma_convert::{
++        Backend,
++        backend::{CorrelationDetectionSource, CorrelationSources},
++    };
++    use rsigma_eval::pipeline::state::PipelineState;
++    let collection = parse_sigma_yaml(yaml())?;
++    let query = "SELECT * FROM security_events WHERE E = 'a'";
++    let detections = [CorrelationDetectionSource {
++        id: None,
++        name: Some("a".into()),
++        custom_attributes: Default::default(),
++        query: Some(query.into()),
++    }];
++    let sources = CorrelationSources {
++        correlations: &collection.correlations,
++        detections: &detections,
++        pipelines: &[],
++    };
++    let b = backend();
++    let mut state = PipelineState::new(Default::default());
++    state.set_state("_rule_queries".into(), serde_json::json!({"a": query}));
++    for rule in collection
++        .correlations
++        .iter()
++        .filter(|r| r.title == "child")
++    {
++        for format in ["default", "view", "unknown"] {
++            let expected = b.convert_correlation_rule(rule, format, &state);
++            let actual =
++                b.convert_correlation_with_sources(rule, format, &state, &mut Vec::new(), &sources);
++            assert_eq!(actual.is_ok(), expected.is_ok(), "format: {format}");
++            if let Ok(expected) = expected {
++                assert_eq!(actual?, expected);
++            }
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn retention_invalid_local_policy_does_not_poison_independent_roots() -> TestResult<()> {
++    let source = format!(
++        "{}---\ntitle: independent\ncorrelation: {{type: event_count, rules: [a], timespan: 10s, condition: {{gte: 1}}}}\n",
++        yaml().replace(
++            "name: child",
++            "name: child\nrsigma.max_group_entries: 'bad'"
++        )
++    );
++    for format in ["default", "correlation_events"] {
++        let output = convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], format)?;
++        assert!(
++            output.queries.iter().any(|q| q.rule_title == "independent"),
++            "{output:?}"
++        );
++        for title in ["child", "corr"] {
++            assert!(
++                output.errors.iter().any(|(name, _)| name == title),
++                "{output:?}"
++            );
++        }
++        assert_eq!(output.errors.len(), 2, "{output:?}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn display_reference_ids_preserve_first_present_scalar_and_numeric_rendering() -> TestResult<()> {
++    let yaml = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: corr\nrsigma.correlation_event_mode: refs\nrsigma.max_correlation_events: '1'\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n";
++    let query = one_query(
++        yaml,
++        "correlation_events",
++        &[
++            ("event_id_field", "id"),
++            ("correlation_event_field", "data"),
++            ("as_of_unix_micros", "1000000"),
++        ],
++    )?;
++    let cases = [
++        (r#""id":null,"_id":"fallback""#, None),
++        (r#""id":{},"_id":"fallback""#, None),
++        (r#""_id":5"#, Some("5")),
++        (r#""id":"""#, Some("")),
++        (r#""id":1.0"#, Some("1.0")),
++        (r#""id":1e-7"#, Some("1e-7")),
++        (r#""id":1e20"#, Some("1e+20")),
++        (r#""id":-0.0"#, Some("-0.0")),
++        (r#""id":18446744073709551615"#, Some("18446744073709551615")),
++        (
++            r#""id":18446744073709551616"#,
++            Some("1.8446744073709552e+19"),
++        ),
++        (r#""event.id":"dotted""#, Some("dotted")),
++        (r#""event":{"id":"nested"}"#, None),
++    ];
++    for (fields, expected) in cases {
++        let body = format!(r#"{{"E":"a",{fields}}}"#);
++        let output = execute(&format!(
++            "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),data String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('physical',fromUnixTimestamp64Micro(1000000),{},'a'); SELECT correlation_event_refs[1].id AS id FROM ({query}) FORMAT JSONEachRow;",
++            rsigma_convert::backends::clickhouse::str_literal(&body)
++        ))?;
++        assert_eq!(
++            serde_json::from_str::<serde_json::Value>(output.trim())?,
++            serde_json::json!({"id":expected}),
++            "{body}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn display_policy_is_local_typed_and_child_output_is_discarded() -> TestResult<()> {
++    use rsigma_convert::{
++        ConvertError,
++        backends::clickhouse::{
++            CorrelationDisplayMode, CorrelationDisplayPolicy, CorrelationError,
++        },
++    };
++    for (mode, expected) in [
++        ("none", CorrelationDisplayMode::None),
++        ("OFF", CorrelationDisplayMode::None),
++        ("false", CorrelationDisplayMode::None),
++        ("FULL", CorrelationDisplayMode::Full),
++        ("true", CorrelationDisplayMode::Full),
++        ("Refs", CorrelationDisplayMode::Refs),
++        ("references", CorrelationDisplayMode::Refs),
++    ] {
++        let source = yaml().replace("name: child", &format!("name: child\nrsigma.correlation_event_mode: '{mode}'\nrsigma.max_correlation_events: '0'"));
++        let collection = parse_sigma_yaml(&source)?;
++        let child = collection
++            .correlations
++            .first()
++            .ok_or(TestError::Missing("child"))?;
++        assert_eq!(CorrelationDisplayPolicy::from_rule(child)?.mode, expected);
++        assert_eq!(CorrelationDisplayPolicy::from_rule(child)?.max_events, 1);
++        // Parent never publishes the child's display. Physical columns require no raw body.
++        for format in ["default", "view", "correlation_events"] {
++            let result = convert_collection(&backend(), &collection, &[], format)?;
++            assert!(
++                result.queries.iter().any(|q| q.rule_title == "corr"),
++                "{result:?}"
++            );
++        }
++    }
++    for bad in ["-1", "nope", "18446744073709551616"] {
++        let source = yaml().replace(
++            "title: corr",
++            &format!("title: corr\nrsigma.max_correlation_events: '{bad}'"),
++        );
++        let result = convert_collection(
++            &backend(),
++            &parse_sigma_yaml(&source)?,
++            &[],
++            "correlation_events",
++        )?;
++        assert!(result.errors.iter().any(|(_, e)| matches!(
++            e,
++            ConvertError::ClickHouseCorrelation(CorrelationError::RuntimeCount {
++                attribute: "rsigma.max_correlation_events",
++                ..
++            })
++        )));
++    }
++    for attr in [
++        "rsigma.correlation_event_mode: unknown",
++        "rsigma.correlation_event_mode: true",
++        "rsigma.max_correlation_events: 2",
++    ] {
++        let source = yaml().replace("title: corr", &format!("title: corr\n{attr}"));
++        let result = convert_collection(
++            &backend(),
++            &parse_sigma_yaml(&source)?,
++            &[],
++            "correlation_events",
++        )?;
++        assert!(result.errors.iter().any(|(title, _)| title == "corr"));
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn display_review_preserves_dispatch_and_refuses_invalid_originals() -> TestResult<()> {
++    let root = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: corr\nrsigma.correlation_event_mode: MODE\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n";
++    let options = [
++        ("event_id_field", "id"),
++        ("correlation_event_field", "data"),
++        ("as_of_unix_micros", "1000000"),
++    ];
++    for chained in [false, true] {
++        let yaml = if chained {
++            root.replace("---\ntitle: corr", "---\ntitle: child\nname: child\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n---\ntitle: corr").replacen("title: corr\nrsigma.correlation_event_mode: MODE\ncorrelation: {type: event_count, rules: [a]", "title: corr\nrsigma.correlation_event_mode: MODE\ncorrelation: {type: event_count, rules: [child]", 1)
++        } else {
++            root.into()
++        };
++        let mut previous = None;
++        for mode in ["none", "full", "refs"] {
++            let source = yaml.replace("MODE", mode);
++            let query = one_query(&source, "correlation_events", &options)?;
++            let annotated = source.replace("name: a", "name: a\nrsigma.include_event: 'true'");
++            assert_eq!(
++                query,
++                one_query(&annotated, "correlation_events", &options)?
++            );
++            let actual = execute(&format!(
++                "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),data String,E String) ENGINE=Memory; INSERT INTO security_events VALUES ('physical',fromUnixTimestamp64Micro(1000000),'{{\"id\":\"original\"}}','a'); SELECT correlation_event_id,correlation_value,correlation_wave,correlation_order,correlation_dispatch FROM ({query}) FORMAT JSONEachRow;"
++            ))?;
++            if let Some(previous) = &previous {
++                assert_eq!(&actual, previous, "{mode}; chained={chained}");
++            }
++            previous = Some(actual);
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn display_review_refuses_malformed_original_keys_and_nullable_carriers() -> TestResult<()> {
++    let yaml = "title: a\nname: a\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: corr\nrsigma.correlation_event_mode: refs\ncorrelation: {type: event_count, rules: [a], timespan: 10s, condition: {gte: 1}}\n";
++    let query = one_query(
++        yaml,
++        "correlation_events",
++        &[
++            ("event_id_field", "id"),
++            ("correlation_event_field", "data"),
++            ("as_of_unix_micros", "1000000"),
++        ],
++    )?;
++    for (body, ty) in [
++        (r#"{1:2,"id":"ok"}"#, "String"),
++        (r#"{"x":{1:2},"id":"ok"}"#, "String"),
++        (r#"{"id":"ok"}"#, "Nullable(String)"),
++    ] {
++        let result = execute(&format!(
++            "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),data {ty},E String) ENGINE=Memory; INSERT INTO security_events VALUES ('physical',fromUnixTimestamp64Micro(1000000),{},'a'); SELECT correlation_event_refs FROM ({query}) FORMAT JSONEachRow;",
++            rsigma_convert::backends::clickhouse::str_literal(body)
++        ));
++        assert!(
++            matches!(result, Err(TestError::Engine { .. })),
++            "accepted {body} as {ty}: {result:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn display_review_root_output_aliases_are_reserved_only_when_active() -> TestResult<()> {
++    for name in ["correlation_events", "correlation_event_refs"] {
++        for mode in ["none", "full", "refs"] {
++            let source = yaml()
++                .replace(
++                    "title: corr",
++                    &format!("title: corr\nrsigma.correlation_event_mode: {mode}"),
++                )
++                .replace("group-by: [User]", &format!("group-by: [{name}]"));
++            let mut backend = backend();
++            backend.correlation_event_field = Some("original".into());
++            let result = convert_collection(
++                &backend,
++                &parse_sigma_yaml(&source)?,
++                &[],
++                "correlation_events",
++            )?;
++            assert_eq!(
++                result.queries.iter().any(|q| q.rule_title == "corr"),
++                mode == "none",
++                "{mode} {name}: {result:?}"
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn include_event_metadata_does_not_configure_correlation_replay() -> TestResult<()> {
++    let unrelated = "---\ntitle: unused\nname: unused\nlogsource: {category: test}\ndetection: {s: {E: unused}, condition: s}\n";
++    for format in ["default", "view", "correlation_events"] {
++        for scope in ["name: a", "name: unused", "title: corr"] {
++            let source = format!("{}{unrelated}", yaml());
++            let baseline =
++                convert_collection(&backend(), &parse_sigma_yaml(&source)?, &[], format)?;
++            assert!(baseline.errors.is_empty(), "{baseline:?}");
++            for value in ["'true'", "'false'", "true", "null", "'TRUE'"] {
++                let annotated =
++                    source.replacen(scope, &format!("{scope}\nrsigma.include_event: {value}"), 1);
++                let actual =
++                    convert_collection(&backend(), &parse_sigma_yaml(&annotated)?, &[], format)?;
++                assert!(
++                    actual.errors.is_empty(),
++                    "{scope}={value}; {format}: {actual:?}"
++                );
++                assert_eq!(actual.queries.len(), baseline.queries.len());
++                for (actual, expected) in actual.queries.iter().zip(&baseline.queries) {
++                    assert_eq!(actual.rule_title, expected.rule_title);
++                    assert_eq!(
++                        actual.queries, expected.queries,
++                        "{scope}={value}; {format}"
++                    );
++                }
++            }
++        }
++    }
++    let source = yaml().replace("name: a", "name: a\nrsigma.unknown: 'true'");
++    let actual = convert_collection(
++        &backend(),
++        &parse_sigma_yaml(&source)?,
++        &[],
++        "correlation_events",
++    )?;
++    assert!(actual.errors.iter().any(|(title, _)| title == "corr"));
++    Ok(())
++}
++
++#[test]
++fn include_event_metadata_preserves_detection_fields_projection() -> TestResult<()> {
++    let source = "title: detection\nfields: [E]\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n";
++    let baseline = one_query(source, "default", &[])?;
++    assert!(baseline.starts_with("SELECT E FROM "));
++    for value in ["true", "false"] {
++        let source = format!("rsigma.include_event: '{value}'\n{source}");
++        assert_eq!(one_query(&source, "default", &[])?, baseline);
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/contributions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/contributions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4c48678643e77685228ac2875b4e456e56db3b0
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/contributions.rs
+@@ -0,0 +1,127 @@
++use super::*;
++
++fn bundle(kind: &str) -> String {
++    let field = if kind.starts_with("value_") {
++        "field: Value, "
++    } else {
++        ""
++    };
++    format!(
++        "title: a\nname: a\nlogsource: {{category: test}}\ndetection: {{sel: {{E|contains: a}}, condition: sel}}\n---\ntitle: b\nname: b\nlogsource: {{category: test}}\ndetection: {{sel: {{E|contains: b}}, condition: sel}}\n---\ntitle: corr\ncorrelation:\n  type: {kind}\n  rules: [a,b]\n  group-by: [User]\n  timespan: 1s\n  condition: {{{field}gte: 1}}\n"
++    )
++}
++
++const DATA: &str = "CREATE TABLE security_events(id Nullable(String), timestamp DateTime64(6,'UTC'), User String, E String, Value Int64) ENGINE=Memory; INSERT INTO security_events VALUES ('3','1970-01-01 00:00:00.300000','alice','ab',5),('2','1970-01-01 00:00:00.100000','alice','b',3),('1','1970-01-01 00:00:00.100000','alice','a',2),('4','1970-01-01 00:00:00.150000','bob','ab',47),('5','1970-01-01 00:00:02.000000','alice','ab',99);";
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_contributions_cover_every_aggregate_and_temporal_window() -> TestResult<()> {
++    for kind in [
++        "event_count",
++        "value_count",
++        "value_sum",
++        "value_avg",
++        "value_percentile",
++        "value_median",
++        "temporal",
++        "temporal_ordered",
++    ] {
++        for window in ["sliding", "tumbling", "session"] {
++            let query = one_query(
++                &bundle(kind),
++                "default",
++                &[
++                    ("event_id_field", "id"),
++                    ("correlation_evidence_limit", "4"),
++                    ("as_of_unix_micros", "1000000"),
++                    ("correlation_method", window),
++                    ("allow_approximate_session", "true"),
++                    ("gap", "1s"),
++                ],
++            )?;
++            let actual = execute(&format!(
++                "{DATA} SELECT arrayStringConcat(arrayMap(x -> concat(x.1, ':', x.2, ':', toString(x.3)), __rsigma_contributions), '|') FROM ({query}) WHERE User='alice';"
++            ))?;
++            assert_eq!(
++                actual, "a:1:100000|a:3:300000|b:2:100000|b:3:300000\n",
++                "{kind}/{window}"
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_contributions_refuse_truncation_and_invalid_logical_identities() -> TestResult<()> {
++    for (data, limit) in [
++        (DATA.to_owned(), "3"),
++        (DATA.replace("('3',", "(NULL,"), "4"),
++        (DATA.replace("('3',", "('',"), "4"),
++        (DATA.replace("('3',", "('1',"), "4"),
++        (DATA.replace("('3',", "(repeat('x',1025),"), "4"),
++    ] {
++        let query = one_query(
++            &bundle("event_count"),
++            "default",
++            &[
++                ("event_id_field", "id"),
++                ("correlation_evidence_limit", limit),
++                ("as_of_unix_micros", "1000000"),
++            ],
++        )?;
++        let result = execute(&format!("{data} {query};"));
++        assert!(
++            matches!(result, Err(TestError::Engine { ref stderr, .. }) if stderr.contains("RSigma: invalid contribution identities or contribution limit exceeded")),
++            "{result:?}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn contribution_option_changes_only_explicit_correlation_output() -> TestResult<()> {
++    let plain = one_query(COUNT, "default", &[])?;
++    assert!(!plain.contains("__rsigma_contributions"));
++    let query = one_query(
++        COUNT,
++        "default",
++        &[
++            ("event_id_field", "id"),
++            ("correlation_evidence_limit", "2"),
++        ],
++    )?;
++    assert!(query.contains("__rsigma_contributions"));
++    Ok(())
++}
++
++#[test]
++fn contribution_limits_and_missing_identity_are_refused() -> TestResult<()> {
++    for limit in ["0", "16385", "-1", "bad"] {
++        let backend = ClickHouseBackend::from_options(&HashMap::from([(
++            "correlation_evidence_limit".into(),
++            limit.into(),
++        )]));
++        assert!(backend.validate_options().is_err(), "limit {limit}");
++    }
++    for (format, identity) in [("default", false), ("sliding_window", true)] {
++        let mut options = HashMap::from([("correlation_evidence_limit".into(), "2".into())]);
++        if identity {
++            options.insert("event_id_field".into(), "id".into());
++        }
++        let output = convert_collection(
++            &ClickHouseBackend::from_options(&options),
++            &parse_sigma_yaml(COUNT)?,
++            &[],
++            format,
++        )?;
++        assert!(matches!(
++            output.errors.first(),
++            Some((
++                _,
++                rsigma_convert::error::ConvertError::ClickHouseCorrelation(_)
++            ))
++        ));
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/correlation_planning.rs b/crates/rsigma-convert/tests/clickhouse_regressions/correlation_planning.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8adf23d4fcc5c533286de578b1fd1c6033ca1d41
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/correlation_planning.rs
+@@ -0,0 +1,110 @@
++use super::*;
++
++const RULES: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: correlation\ncorrelation: {type: event_count, rules: [source], group-by: [User], timespan: 1m, condition: {gte: 2}}";
++
++#[test]
++fn correlation_planning_defaults_reach_generated_sql() -> TestResult<()> {
++    let output = convert_collection(
++        &ClickHouseBackend::new(),
++        &parse_sigma_yaml(RULES)?,
++        &[],
++        "default",
++    )?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    let query = output
++        .queries
++        .iter()
++        .find(|query| query.rule_title == "correlation")
++        .and_then(|query| query.queries.first())
++        .ok_or(TestError::Missing("correlation query"))?;
++    assert!(query.contains("optimize_group_by_function_keys = 0"));
++    assert!(query.contains("optimize_and_compare_chain = 0"));
++
++    let detection = one_query(
++        "title: source\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}",
++        "default",
++        &[],
++    )?;
++    assert!(!detection.contains("optimize_group_by_function_keys"));
++    assert!(!detection.contains("optimize_and_compare_chain"));
++    Ok(())
++}
++
++#[test]
++fn correlation_planning_overrides_survive_inline_and_transport_conversion() -> TestResult<()> {
++    let rules = parse_sigma_yaml(RULES)?;
++    let options = HashMap::from([
++        ("json_string_field".into(), "data".into()),
++        (
++            "settings".into(),
++            "optimize_group_by_function_keys=1,optimize_and_compare_chain=1".into(),
++        ),
++    ]);
++    let mut backend = ClickHouseBackend::from_options(&options);
++    let inline = convert_collection(&backend, &rules, &[], "default")?;
++    assert!(inline.errors.is_empty(), "{:?}", inline.errors);
++    let query = inline
++        .queries
++        .iter()
++        .find(|query| query.rule_title == "correlation")
++        .and_then(|query| query.queries.first())
++        .ok_or(TestError::Missing("inline correlation"))?;
++    for name in [
++        "optimize_group_by_function_keys",
++        "optimize_and_compare_chain",
++    ] {
++        assert!(query.contains(&format!("{name} = 1")));
++        assert_eq!(query.matches(name).count(), 1);
++    }
++    let settings = backend.take_correlation_query_settings()?;
++    for (name, value) in [
++        ("optimize_group_by_function_keys", "1"),
++        ("optimize_and_compare_chain", "1"),
++        ("precise_float_parsing", "1"),
++        ("short_circuit_function_evaluation", "disable"),
++    ] {
++        assert_eq!(settings.iter().filter(|(key, _)| key == name).count(), 1);
++        assert!(
++            settings
++                .iter()
++                .any(|(key, actual)| key == name && actual == value)
++        );
++    }
++    let transported = convert_collection(&backend, &rules, &[], "default")?;
++    assert!(transported.errors.is_empty(), "{:?}", transported.errors);
++    assert!(
++        transported
++            .queries
++            .iter()
++            .flat_map(|query| &query.queries)
++            .all(|query| !query.contains(" SETTINGS "))
++    );
++    Ok(())
++}
++
++#[test]
++fn correlation_planning_defaults_survive_transport_conversion() -> TestResult<()> {
++    let mut backend = ClickHouseBackend::new();
++    let settings = backend.take_correlation_query_settings()?;
++    for name in [
++        "optimize_group_by_function_keys",
++        "optimize_and_compare_chain",
++    ] {
++        assert_eq!(settings.iter().filter(|(key, _)| key == name).count(), 1);
++        assert!(
++            settings
++                .iter()
++                .any(|(key, value)| key == name && value == "0")
++        );
++    }
++    let output = convert_collection(&backend, &parse_sigma_yaml(RULES)?, &[], "default")?;
++    assert!(output.errors.is_empty(), "{:?}", output.errors);
++    assert!(
++        output
++            .queries
++            .iter()
++            .flat_map(|query| &query.queries)
++            .all(|query| !query.contains(" SETTINGS "))
++    );
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/distinct_estimate.rs b/crates/rsigma-convert/tests/clickhouse_regressions/distinct_estimate.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..483eee273b50fe3593f56acad7c72dc8ed20d3b9
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/distinct_estimate.rs
+@@ -0,0 +1,235 @@
++use super::*;
++
++const RULE: &str = "title: source\nname: source\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: distinct\ncorrelation: {type: value_count, rules: [source], group-by: [User], timespan: 10s, window: tumbling, condition: {field: Value, gte: 1}}\n";
++
++fn converted(
++    mode: Option<&str>,
++    yaml: &str,
++    format: &str,
++) -> TestResult<rsigma_convert::ConversionOutput> {
++    let mut options = HashMap::from([
++        ("table".into(), "events".into()),
++        ("as_of_unix_micros".into(), "108000000".into()),
++        ("event_id_field".into(), "id".into()),
++    ]);
++    if let Some(mode) = mode {
++        options.insert("distinct_mode".into(), mode.into());
++    }
++    let backend = ClickHouseBackend::from_options(&options);
++    let collection = parse_sigma_yaml(yaml)?;
++    assert!(
++        collection.diagnostics.is_empty(),
++        "{:?}",
++        collection.diagnostics
++    );
++    let result = convert_collection(&backend, &collection, &[], format)?;
++    assert!(result.errors.is_empty(), "{:?}", result.errors);
++    Ok(result)
++}
++
++#[test]
++fn exact_is_default_and_only_explicit_hll_emits_estimates() -> TestResult<()> {
++    for mode in [None, Some("exact"), Some("hll")] {
++        let result = converted(mode, RULE, "default")?;
++        let row = result
++            .queries
++            .first()
++            .ok_or(TestError::Missing("distinct query"))?;
++        let estimated = mode == Some("hll");
++        assert_eq!(row.queries[0].contains("uniqCombined64(17)("), estimated);
++        assert_eq!(row.queries[0].contains("uniqExact("), !estimated);
++        assert_eq!(row.warnings.len(), usize::from(estimated));
++    }
++    Ok(())
++}
++
++#[test]
++fn misspelled_options_preserve_the_unknown_key() {
++    use rsigma_convert::backends::clickhouse::ConfigurationError;
++    let backend = ClickHouseBackend::from_options(&HashMap::from([
++        ("distinct_mod".into(), "exact".into()),
++        ("distinct_mode".into(), "hll".into()),
++        ("unknown".into(), "other".into()),
++    ]));
++    assert!(matches!(
++        backend.validate_options(),
++        Err(rsigma_convert::ConvertError::ClickHouseConfiguration(error))
++            if matches!(error.as_ref(), ConfigurationError::UnknownOption(key) if key == "distinct_mod")
++    ));
++}
++
++#[test]
++fn invalid_distinct_mode_is_refused() {
++    let backend = ClickHouseBackend::from_options(&HashMap::from([(
++        "distinct_mode".into(),
++        "fastest".into(),
++    )]));
++    assert!(backend.validate_options().is_err());
++}
++
++#[test]
++fn exact_and_event_count_do_not_emit_estimates() -> TestResult<()> {
++    let exact = converted(Some("exact"), RULE, "default")?;
++    let row = exact.queries.first().ok_or(TestError::Missing("query"))?;
++    assert!(row.queries[0].contains("uniqExact("));
++    assert!(row.warnings.is_empty());
++    let events = converted(
++        None,
++        &RULE
++            .replace("type: value_count", "type: event_count")
++            .replace("field: Value, ", ""),
++        "default",
++    )?;
++    assert!(events.queries.iter().all(|q| q.warnings.is_empty()));
++    assert!(!events.queries[0].queries[0].contains("uniqCombined"));
++    Ok(())
++}
++
++#[test]
++fn chain_ancestry_and_event_output_retain_estimate_provenance() -> TestResult<()> {
++    let yaml = format!(
++        "{}---\ntitle: parent\ncorrelation: {{type: event_count, rules: [distinct], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n---\ntitle: independent\ncorrelation: {{type: event_count, rules: [source], timespan: 10s, condition: {{gte: 1}}}}\n",
++        RULE.replace("title: distinct", "title: distinct\nname: distinct")
++    );
++    for format in ["default", "correlation_events"] {
++        for mode in ["exact", "hll"] {
++            let result = converted(Some(mode), &yaml, format)?;
++            for row in &result.queries {
++                let estimated =
++                    mode == "hll" && matches!(row.rule_title.as_str(), "distinct" | "parent");
++                assert_eq!(
++                    row.warnings.len(),
++                    usize::from(estimated),
++                    "{} {format} {mode}: {:?}",
++                    row.rule_title,
++                    row.warnings
++                );
++                assert_eq!(row.queries[0].contains("uniqCombined64(17)"), estimated);
++            }
++        }
++    }
++    Ok(())
++}
++
++fn sql(mode: &str, yaml: &str, format: &str) -> TestResult<String> {
++    converted(Some(mode), yaml, format)?
++        .queries
++        .into_iter()
++        .find(|q| q.rule_title == "distinct")
++        .and_then(|mut q| q.queries.pop())
++        .ok_or(TestError::Missing("query"))
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn estimated_windows_and_replay_preserve_small_set_identity() -> TestResult<()> {
++    for window in ["tumbling", "sliding", "session, gap: 3s"] {
++        let yaml = RULE.replace("window: tumbling", &format!("window: {window}"));
++        for format in ["default", "correlation_events"] {
++            for fields in ["Value", "[Value, Other]"] {
++                let yaml = yaml.replace("field: Value", &format!("field: {fields}"));
++                let exact = sql("exact", &yaml, format)?;
++                let estimated = sql("hll", &yaml, format)?;
++                let setup = "CREATE TABLE events(id String,timestamp DateTime64(6,'UTC'),E String,User String,Value Nullable(String),Other String) ENGINE=Memory; INSERT INTO events VALUES ('1',toDateTime64(100,6),'a','g','1','a'),('2',toDateTime64(101,6),'a','g','1','b'),('3',toDateTime64(102,6),'a','g','2','a'),('4',toDateTime64(103,6),'a','g',NULL,'a'),('5',toDateTime64(104,6),'a','g','','a');";
++                for jit in [0, 1] {
++                    let settings = format!(
++                        "SET compile_expressions={jit},min_count_to_compile_expression=0,count_distinct_implementation='uniqHLL12';"
++                    );
++                    let expected = execute(&format!("{setup}{settings}{exact};"))?;
++                    for _ in 0..2 {
++                        assert_eq!(
++                            execute(&format!("{setup}{settings}{estimated};"))?,
++                            expected,
++                            "{window} {format} {fields} jit={jit}"
++                        );
++                    }
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn threshold_estimation_can_add_and_remove_findings() -> TestResult<()> {
++    let source = "CREATE TABLE events(id UInt64,timestamp DateTime64(6,'UTC'),E String,User String,Value UInt64) ENGINE=Memory; INSERT INTO events SELECT number,toDateTime64(100,6),'a','g',number FROM numbers(1000000);";
++    let query = |mode: &str, condition: &str| -> TestResult<String> {
++        let mut backend = ClickHouseBackend::from_options(&HashMap::from([
++            ("table".into(), "events".into()),
++            ("as_of_unix_micros".into(), "108000000".into()),
++            ("event_id_field".into(), "id".into()),
++            ("distinct_mode".into(), mode.into()),
++        ]));
++        backend.set_scalar_schema(&std::collections::BTreeMap::from([
++            ("E".into(), "String".into()),
++            ("User".into(), "String".into()),
++            ("Value".into(), "UInt64".into()),
++        ]));
++        let result = convert_collection(
++            &backend,
++            &parse_sigma_yaml(&RULE.replace("gte: 1", condition))?,
++            &[],
++            "default",
++        )?;
++        assert!(result.errors.is_empty(), "{:?}", result.errors);
++        result
++            .queries
++            .into_iter()
++            .find(|q| q.rule_title == "distinct")
++            .and_then(|mut q| q.queries.pop())
++            .ok_or(TestError::Missing("native query"))
++    };
++    let hll = query("hll", "gte: 1")?;
++    let exact = query("exact", "gte: 1")?;
++    let result = execute(&format!(
++        "{source} SELECT value_count FROM ({exact}); SELECT value_count FROM ({hll});"
++    ))?;
++    let counts: Vec<f64> = result.lines().map(str::parse).collect::<Result<_, _>>()?;
++    assert_eq!(counts.len(), 2);
++    assert_eq!(counts[0], 1000000.0);
++    assert_ne!(
++        counts[0], counts[1],
++        "pinned high-cardinality estimate must expose threshold risk"
++    );
++    let threshold = counts[0].min(counts[1]) + 1.0;
++    for comparison in ["gte", "lt"] {
++        let condition = format!("{comparison}: {threshold:.0}");
++        let exact = query("exact", &condition)?;
++        let estimated = query("hll", &condition)?;
++        let rows = execute(&format!(
++            "{source} SELECT count() FROM ({exact}); SELECT count() FROM ({estimated});"
++        ))?;
++        let expected = match (comparison, counts[1] > counts[0]) {
++            ("gte", true) | ("lt", false) => "0\n1\n",
++            _ => "1\n0\n",
++        };
++        assert_eq!(rows, expected);
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn estimated_child_replay_matches_exact_on_small_sets() -> TestResult<()> {
++    let yaml = format!(
++        "{}---\ntitle: parent\ncorrelation: {{type: event_count, rules: [distinct], group-by: [User], timespan: 10s, condition: {{gte: 1}}}}\n",
++        RULE.replace("title: distinct", "title: distinct\nname: distinct")
++    );
++    let setup = "CREATE TABLE events(id String,timestamp DateTime64(6,'UTC'),E String,User String,Value Nullable(String)) ENGINE=Memory; INSERT INTO events VALUES ('1',toDateTime64(100,6),'a','g','1'),('2',toDateTime64(101,6),'a','g','1'),('3',toDateTime64(102,6),'a','g','2'),('4',toDateTime64(103,6),'a','g',NULL);";
++    for format in ["default", "correlation_events"] {
++        let mut rows = Vec::new();
++        for mode in ["exact", "hll"] {
++            let query = converted(Some(mode), &yaml, format)?
++                .queries
++                .into_iter()
++                .find(|q| q.rule_title == "parent")
++                .and_then(|mut q| q.queries.pop())
++                .ok_or(TestError::Missing("parent SQL"))?;
++            rows.push(execute(&format!("{setup}{query};"))?);
++        }
++        assert!(!rows[0].is_empty());
++        assert_eq!(rows[0], rows[1], "{format}");
++    }
++    Ok(())
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/distinct_native.rs b/crates/rsigma-convert/tests/clickhouse_regressions/distinct_native.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a64fe4c774d6d969c20d07e95f0d032ba2af435
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/distinct_native.rs
+@@ -0,0 +1,308 @@
++use super::*;
++use std::collections::BTreeMap;
++
++fn rule(window: &str, fields: &str) -> String {
++    let gap = if window == "session" { ", gap: 3s" } else { "" };
++    format!(
++        "title: source\nname: source\nlogsource: {{category: test}}\ndetection: {{s: {{E: a}}, condition: s}}\n---\ntitle: distinct\ncorrelation: {{type: value_count, rules: [source], group-by: [User], timespan: 10s, window: {window}{gap}, condition: {{field: {fields}, gte: 1}}}}"
++    )
++}
++
++fn query(
++    yaml: &str,
++    ty: Option<&str>,
++    format: &str,
++    options: &[(&str, &str)],
++) -> TestResult<String> {
++    let opts: HashMap<String, String> = [
++        ("table", "events"),
++        ("distinct_mode", "exact"),
++        ("event_id_field", "id"),
++        ("as_of_unix_micros", "108000000"),
++    ]
++    .into_iter()
++    .chain(options.iter().copied())
++    .map(|(k, v)| (k.into(), v.into()))
++    .collect();
++    let mut backend = ClickHouseBackend::from_options(&opts);
++    let mut schema = BTreeMap::from([
++        ("E".into(), "String".into()),
++        ("User".into(), "String".into()),
++    ]);
++    if let Some(ty) = ty {
++        schema.insert("Value".into(), ty.into());
++    }
++    backend.set_scalar_schema(&schema);
++    let collection = parse_sigma_yaml(yaml)?;
++    assert!(
++        collection.diagnostics.is_empty(),
++        "{:?}",
++        collection.diagnostics
++    );
++    assert_eq!(collection.correlations.len(), 1);
++    let mut result = convert_collection(&backend, &collection, &[], format)?;
++    if let Some((_, error)) = result.errors.pop() {
++        return Err(error.into());
++    }
++    result
++        .queries
++        .iter()
++        .find(|q| q.rule_title == "distinct")
++        .and_then(|q| q.queries.first())
++        .cloned()
++        .ok_or(TestError::Missing("distinct SQL"))
++}
++
++#[test]
++fn grouped_native_distinct_preserves_the_physical_projection_key() -> TestResult<()> {
++    for mode in ["hll", "exact"] {
++        let sql = query(
++            &rule("tumbling", "Value"),
++            Some("Int64"),
++            "default",
++            &[("distinct_mode", mode)],
++        )?;
++        assert!(
++            sql.contains("__rsigma_source.`Value` AS __rsigma_value_0"),
++            "{sql}"
++        );
++        assert!(
++            sql.contains("throwIf(toTypeName(__rsigma_value_0) != 'Int64'"),
++            "{sql}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn tumbling_distinct_uses_the_matching_aggregate_projection() -> TestResult<()> {
++    let setup = "CREATE TABLE events (id UInt64, timestamp DateTime64(6,'UTC'), E String, User String, Value Int64, \
++                 PROJECTION p_distinct (SELECT timestamp,E,User,uniqCombined64(17)(Value),uniqExact(Value),count() GROUP BY timestamp,E,User)) \
++                 ENGINE=MergeTree ORDER BY id; \
++                 INSERT INTO events SELECT number,toDateTime64(100,6),'a','g',toInt64(number%2) FROM numbers(131072); \
++                 SET optimize_use_projections=1,force_optimize_projection_name='p_distinct';";
++    for mode in ["hll", "exact"] {
++        let sql = query(
++            &rule("tumbling", "Value"),
++            Some("Int64"),
++            "default",
++            &[("distinct_mode", mode)],
++        )?;
++        assert_eq!(
++            execute(&format!("{setup} SELECT User,value_count FROM ({sql});"))?,
++            "g\t2\n",
++        );
++    }
++    Ok(())
++}
++
++#[test]
++fn observed_integer_distinct_avoids_string_keys() -> TestResult<()> {
++    for ty in [
++        "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Bool",
++    ] {
++        for window in ["sliding", "tumbling"] {
++            let sql = query(&rule(window, "Value"), Some(ty), "default", &[])?;
++            assert!(sql.contains("uniqExact(__rsigma_value_0)"), "{sql}");
++            assert!(
++                !sql.contains("toString(__rsigma_source.`Value`)"),
++                "{ty} {window}: {sql}"
++            );
++            assert!(sql.contains("scalar source schema changed"), "{sql}");
++        }
++    }
++    Ok(())
++}
++
++#[test]
++fn distinct_other_domains_and_replay_keep_canonical_keys() -> TestResult<()> {
++    for ty in [
++        "Nullable(Int64)",
++        "Float64",
++        "Dynamic",
++        "Array(Int64)",
++        "LowCardinality(Int64)",
++    ] {
++        let sql = query(&rule("tumbling", "Value"), Some(ty), "default", &[])?;
++        assert!(
++            sql.contains("toString(__rsigma_source.`Value`)") || sql.contains("__rsigma_float"),
++            "{ty}: {sql}"
++        );
++    }
++    for (window, fields, format) in [
++        ("session", "Value", "default"),
++        ("sliding", "Value", "correlation_events"),
++        ("tumbling", "[Value, Other]", "default"),
++    ] {
++        let sql = query(&rule(window, fields), Some("Int64"), format, &[])?;
++        assert!(
++            sql.contains("toString(__rsigma_source.`Value`)"),
++            "{window} {format}: {sql}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_distinct_preserves_endpoints_windows_and_evidence() -> TestResult<()> {
++    for (ty, values, count) in [
++        ("Int8", "'-128','-1','0','127','0'", 4),
++        ("Int16", "'-32768','-1','0','32767','0'", 4),
++        ("Int32", "'-2147483648','-1','0','2147483647','0'", 4),
++        (
++            "Int64",
++            "'-9223372036854775808','-1','0','9007199254740992','9007199254740993','9223372036854775807','0'",
++            6,
++        ),
++        (
++            "UInt64",
++            "'0','9007199254740992','9007199254740993','18446744073709551614','18446744073709551615','0'",
++            5,
++        ),
++        ("Bool", "'0','1','0'", 2),
++    ] {
++        for window in ["sliding", "tumbling"] {
++            let yaml = rule(window, "Value");
++            let sql = query(&yaml, Some(ty), "default", &[])?;
++            let generic = query(&yaml, None, "default", &[])?;
++            let evidence = query(
++                &yaml,
++                Some(ty),
++                "default",
++                &[("correlation_evidence_limit", "32")],
++            )?;
++            let reference = query(
++                &yaml,
++                None,
++                "default",
++                &[("correlation_evidence_limit", "32")],
++            )?;
++            let setup = format!(
++                "CREATE TABLE events(id UInt64,timestamp DateTime64(6,'UTC'),E String,User String,Value {ty}) ENGINE=Memory; INSERT INTO events SELECT number,fromUnixTimestamp64Micro(toInt64(100000000+number*1000000)),'a','Éva',accurateCast([{values}][number+1],'{ty}') FROM numbers(length([{values}]));"
++            );
++            let mut checks = String::new();
++            for compile in [0, 1] {
++                for _ in 0..3 {
++                    checks.push_str(&format!("SELECT User,value_count FROM ({sql}) SETTINGS compile_expressions={compile},min_count_to_compile_expression=0;"));
++                }
++            }
++            checks.push_str(&format!("SELECT User,value_count FROM ({generic});"));
++            assert_eq!(
++                execute(&(setup.clone() + &checks))?,
++                format!("Éva\t{count}\n").repeat(7),
++                "{ty} {window}"
++            );
++            let result = execute(
++                &(setup + &format!("SELECT * FROM ({evidence}); SELECT * FROM ({reference});")),
++            )?;
++            let rows = result.lines().collect::<Vec<_>>();
++            assert_eq!(rows.len(), 2, "{result}");
++            assert_eq!(rows.first(), rows.last(), "{ty} {window}: {result}");
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_distinct_drift_retains_explicit_schema_refusal() -> TestResult<()> {
++    let sql = query(&rule("tumbling", "Value"), Some("Int64"), "default", &[])?;
++    for ty in [
++        "UInt64",
++        "Float64",
++        "String",
++        "Nullable(Int64)",
++        "Array(Int64)",
++        "Tuple(Int64)",
++    ] {
++        match execute(&format!(
++            "SET short_circuit_function_evaluation='disable'; CREATE TABLE events(id UInt64,timestamp DateTime64(6,'UTC'),E String,User String,Value {ty}) ENGINE=Memory; INSERT INTO events(id,timestamp,E,User) VALUES(1,toDateTime64(100,6),'a','g'); {sql};"
++        )) {
++            Err(TestError::Engine { stderr, .. }) => {
++                assert!(is_schema_refusal(&stderr), "{ty}: {stderr}")
++            }
++            Err(error) => return Err(error),
++            Ok(_) => return Err(TestError::Missing("schema drift refusal")),
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_distinct_keeps_union_identity_groups_and_empty_input() -> TestResult<()> {
++    let yaml=rule("tumbling","Value").replace("---\ntitle: distinct", "---\ntitle: other\nname: other\nlogsource: {category: test}\ndetection: {s: {E: a}, condition: s}\n---\ntitle: distinct").replace("rules: [source]", "rules: [source, other]");
++    let fast = query(
++        &yaml,
++        Some("Int64"),
++        "default",
++        &[("correlation_evidence_limit", "32")],
++    )?;
++    let generic = query(
++        &yaml,
++        None,
++        "default",
++        &[("correlation_evidence_limit", "32")],
++    )?;
++    let setup = "CREATE TABLE events(id UInt64,timestamp DateTime64(6,'UTC'),E String,User String,Value Int64) ENGINE=Memory; INSERT INTO events VALUES (1,toDateTime64(100,6),'a','g',0),(2,toDateTime64(101,6),'a','g',1),(3,toDateTime64(102,6),'a','g',0),(4,toDateTime64(102,6),'a','h',2);";
++    assert_eq!(
++        execute(&format!(
++            "{setup} SELECT User,value_count,length(__rsigma_contributions) FROM ({fast}) ORDER BY User;"
++        ))?,
++        "g\t2\t6\nh\t1\t2\n"
++    );
++    let result = execute(&format!(
++        "{setup} SELECT * FROM ({fast}) ORDER BY User; SELECT * FROM ({generic}) ORDER BY User;"
++    ))?;
++    let rows = result.lines().collect::<Vec<_>>();
++    assert_eq!(rows.len(), 4, "{result}");
++    assert_eq!(rows.get(..2), rows.get(2..), "{result}");
++    for grouped in [true, false] {
++        let yaml = if grouped {
++            rule("sliding", "Value")
++        } else {
++            rule("sliding", "Value").replace("group-by: [User]", "group-by: []")
++        }
++        .replace("gte: 1", "gte: 0");
++        let sql = query(&yaml, Some("Int64"), "default", &[])?;
++        assert_eq!(
++            execute(&format!(
++                "CREATE TABLE events(id UInt64,timestamp DateTime64(6,'UTC'),E String,User String,Value Int64) ENGINE=Memory; SELECT count() FROM ({sql});"
++            ))?,
++            "0\n"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires pinned Antalya via RSIGMA_CLICKHOUSE_LOCAL"]
++fn native_distinct_remains_exact_under_approximate_count_setting() -> TestResult<()> {
++    let sql = query(&rule("tumbling", "Value"), Some("Int64"), "default", &[])?;
++    assert_eq!(
++        execute(&format!(
++            "SET count_distinct_implementation='uniqHLL12'; CREATE TABLE events(id UInt64,timestamp DateTime64(6,'UTC'),E String,User String,Value Int64) ENGINE=Memory; INSERT INTO events SELECT number,toDateTime64(100,6),'a','g',toInt64(number) FROM numbers(10000); SELECT value_count FROM ({sql});"
++        ))?,
++        "10000\n"
++    );
++    Ok(())
++}
++
++fn is_schema_refusal(stderr: &str) -> bool {
++    stderr.lines().any(|line| {
++        line.starts_with("Code: 395.")
++            && line.contains("DB::Exception: RSigma: scalar source schema changed")
++            && line.contains("(FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)")
++    })
++}
++
++#[test]
++fn schema_refusal_diagnostic_rejects_query_echo() {
++    let stderr = "Code: 386. DB::Exception: There is no supertype. (NO_COMMON_TYPE)\n(query: SELECT throwIf(0, 'RSigma: scalar source schema changed');)\n";
++    assert!(
++        !is_schema_refusal(stderr),
++        "query echo is not the exception cause"
++    );
++}
+diff --git a/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs b/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..92c2bb67411a1f707eee4f3fcb0f2983b1fbc679
+--- /dev/null
++++ b/crates/rsigma-convert/tests/clickhouse_regressions/sessions.rs
+@@ -0,0 +1,489 @@
++use super::*;
++
++fn rule(kind: &str) -> String {
++    let field = if kind.starts_with("value_") {
++        "field: Value, "
++    } else {
++        ""
++    };
++    format!(
++        "title: a\nname: a\nlogsource: {{category: test}}\ndetection: {{sel: {{E: a}}, condition: sel}}\n---\ntitle: corr\ncorrelation:\n  type: {kind}\n  rules: [a]\n  group-by: [User]\n  timespan: 5s\n  window: session\n  gap: 3s\n  condition: {{{field}gte: 1}}\n"
++    )
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn numeric_windows_preserve_rust_float_bits_and_session_anchors() -> TestResult<()> {
++    let mut inputs: Vec<String> = [
++        "0",
++        "-0",
++        "+0",
++        "0e9999999999999999999999999999999999999999",
++        "-0e-9999999999999999999999999999999999999999",
++        "1e-999",
++        "-1e-999",
++        "+000.0002e-999",
++        "0002.e-999",
++        ".2e-999",
++        "1e-325",
++        "2.4703282292062327e-324",
++        "2.4703282292062328e-324",
++        "4.9406564584124654e-324",
++        "-4.9406564584124654e-324",
++        "1.7976931348623157e308",
++        "1.7976931348623158e308",
++        "1.7976931348623159e308",
++        "-1.7976931348623159e308",
++        "1e999",
++        "-1e999",
++        "NaN",
++        "+NaN",
++        "-NaN",
++        "+nAn",
++        "-nAn",
++        "Inf",
++        "-Infinity",
++        "+iNfInItY",
++        "-iNfInItY",
++        ".5",
++        "+.5",
++        "2.",
++        "0002.000",
++        "1_2",
++        " 2",
++        "2 ",
++        "",
++    ]
++    .into_iter()
++    .map(str::to_owned)
++    .collect();
++    inputs.extend([
++        format!("{}e-9999", "9".repeat(10_000)),
++        format!("-0.{}2e10001", "0".repeat(10_000)),
++        format!("1e{}", i128::MAX),
++        format!("-1e{}", i128::MIN),
++        format!("1e{}", "9".repeat(1000)),
++        format!("-1e-{}", "9".repeat(1000)),
++    ]);
++    for exponent in [
++        "4294967296",
++        "18446744073709551616",
++        "170141183460469231731687303715884105728",
++        "340282366920938463463374607431768211456",
++    ] {
++        inputs.push(format!("1e{exponent}"));
++        inputs.push(format!("-1e-{exponent}"));
++    }
++    inputs.push("179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497791".into());
++    inputs.push("179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792".into());
++    inputs.push("179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497793".into());
++    // Compare decimal conversion against the independent Rust parser across
++    // subnormal rounding boundaries and signs; expected bits are not SQL-derived.
++    for index in 0_u64..256 {
++        let coefficient = 1_234_567_890_123_456_u64 + index * 987_654_321;
++        let sign = if index % 2 == 0 { "" } else { "-" };
++        let exponent = -340 + i64::try_from(index % 35)?;
++        inputs.push(format!("{sign}{coefficient}e{exponent}"));
++    }
++    let query = one_query(
++        &rule("value_median").replace("gte: 1", "neq: 1"),
++        "default",
++        &[("as_of_unix_micros", "1000000")],
++    )?;
++    let mut setup = String::from(
++        "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value String) ENGINE=Memory; INSERT INTO security_events VALUES ",
++    );
++    let mut expected = String::new();
++    for (index, value) in inputs.iter().enumerate() {
++        if index != 0 {
++            setup.push(',');
++        }
++        setup.push_str(&format!(
++            "(fromUnixTimestamp64Micro(0),'{index:04}','a','{value}')"
++        ));
++        if let Ok(parsed) = value.parse::<f64>()
++            && parsed.is_finite()
++            && (parsed - 1.0).abs() >= f64::EPSILON
++        {
++            expected.push_str(&format!("{index:04}\t{}\n", parsed.to_bits()));
++        }
++    }
++    for window in ["session", "sliding", "tumbling"] {
++        let query = if window == "session" {
++            query.clone()
++        } else {
++            one_query(
++                &rule("value_median")
++                    .replace("gte: 1", "neq: 1")
++                    .replace("window: session\n  gap: 3s", &format!("window: {window}")),
++                "default",
++                &[("as_of_unix_micros", "1000000")],
++            )?
++        };
++        assert_eq!(
++            execute(&format!(
++                "{setup}; SELECT User,reinterpretAsUInt64(pct_value) FROM ({query}) ORDER BY User;"
++            ))?,
++            expected,
++            "{window}"
++        );
++    }
++    // A percentile drops nonfinite calculation values, so its scalar output
++    // alone cannot distinguish them from NULL. They must still anchor state:
++    // a finite hit after the gap belongs to epoch 2, not the initial empty epoch.
++    let query = one_query(
++        &rule("value_median"),
++        "default",
++        &[("as_of_unix_micros", "4000000")],
++    )?;
++    let mut setup = String::from(
++        "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value String) ENGINE=Memory; INSERT INTO security_events VALUES ",
++    );
++    let mut expected = String::new();
++    for (index, value) in inputs.iter().enumerate() {
++        if value.parse::<f64>().is_ok_and(|number| !number.is_finite()) {
++            if !expected.is_empty() {
++                setup.push(',');
++            }
++            setup.push_str(&format!("(fromUnixTimestamp64Micro(0),'{index:04}','a','{value}'),(fromUnixTimestamp64Micro(4000000),'{index:04}','a','2')"));
++            expected.push_str(&format!("{index:04}\t2\t4000000\t4000000\n"));
++        }
++    }
++    assert!(!expected.is_empty());
++    assert_eq!(
++        execute(&format!(
++            "{setup}; SELECT User,session_id,toUnixTimestamp64Micro(first_seen),toUnixTimestamp64Micro(last_seen) FROM ({query}) ORDER BY User;"
++        ))?,
++        expected
++    );
++    Ok(())
++}
++
++#[test]
++fn exact_sessions_convert_without_approximation_warnings() -> TestResult<()> {
++    for kind in [
++        "event_count",
++        "value_count",
++        "value_sum",
++        "value_avg",
++        "value_percentile",
++        "value_median",
++        "temporal",
++        "temporal_ordered",
++    ] {
++        let out = convert_collection(
++            &ClickHouseBackend::from_options(&HashMap::from([(
++                "distinct_mode".into(),
++                "exact".into(),
++            )])),
++            &parse_sigma_yaml(&rule(kind))?,
++            &[],
++            "default",
++        )?;
++        assert!(out.errors.is_empty(), "{kind}: {:?}", out.errors);
++        assert_eq!(out.queries.len(), 1);
++        assert!(out.queries[0].warnings.is_empty());
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_session_boundaries_and_duplicate_hits_preserve_evidence() -> TestResult<()> {
++    let query = one_query(
++        &rule("event_count"),
++        "default",
++        &[
++            ("event_id_field", "id"),
++            ("correlation_evidence_limit", "16"),
++            ("as_of_unix_micros", "20000000"),
++        ],
++    )?;
++    let data = "CREATE TABLE security_events(id String,timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events SELECT toString(number),fromUnixTimestamp64Micro(arrayElement([0,3000000,5000000,5000000,5000001,8000001,11000002],number+1)),'alice','a' FROM numbers(7);";
++    assert_eq!(
++        execute(&format!(
++            "{data} SELECT session_id,event_count,length(__rsigma_contributions),toUnixTimestamp64Micro(first_seen),toUnixTimestamp64Micro(last_seen) FROM ({query}) ORDER BY session_id;"
++        ))?,
++        "1\t4\t4\t0\t5000000\n2\t2\t2\t5000001\t8000001\n3\t1\t1\t11000002\t11000002\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_sessions_bound_timestamp_work_without_truncation() -> TestResult<()> {
++    for threshold in ["1", "999999"] {
++        let yaml = rule("event_count").replace("gte: 1", &format!("gte: {threshold}"));
++        let query = one_query(&yaml, "default", &[("as_of_unix_micros", "5000000000")])?;
++        let data = "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events SELECT fromUnixTimestamp64Micro(toInt64(number)*1000000),'alice','a' FROM numbers(4097);";
++        let error = execute(&format!("{data} SELECT * FROM ({query});"))
++            .err()
++            .ok_or(TestError::Missing("session limit error"))?;
++        assert!(
++            error.to_string().contains("session timestamp limit"),
++            "{error}"
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_sessions_skip_invalid_values_without_bridging_a_gap() -> TestResult<()> {
++    for value in ["NULL", "'invalid'", "' 2'", "'true'"] {
++        let query = one_query(
++            &rule("value_sum"),
++            "default",
++            &[("as_of_unix_micros", "20000000")],
++        )?;
++        let data = format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value Nullable(String)) ENGINE=Memory; INSERT INTO security_events VALUES (fromUnixTimestamp64Micro(0),'alice','a','1'),(fromUnixTimestamp64Micro(3000000),'alice','a',{value}),(fromUnixTimestamp64Micro(6000000),'alice','a','2');"
++        );
++        assert_eq!(
++            execute(&format!(
++                "{data} SELECT session_id,value_sum,toUnixTimestamp64Micro(first_seen),toUnixTimestamp64Micro(last_seen) FROM ({query}) ORDER BY session_id;"
++            ))?,
++            "1\t1\t0\t0\n2\t2\t6000000\t6000000\n"
++        );
++    }
++    for value in ["'NaN'", "'Inf'", "'1e999'"] {
++        let query = one_query(
++            &rule("value_sum"),
++            "default",
++            &[("as_of_unix_micros", "20000000")],
++        )?;
++        let data = format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value Nullable(String)) ENGINE=Memory; INSERT INTO security_events VALUES (fromUnixTimestamp64Micro(0),'alice','a','1'),(fromUnixTimestamp64Micro(3000000),'alice','a',{value}),(fromUnixTimestamp64Micro(6000000),'alice','a','2');"
++        );
++        let first = if value == "'NaN'" {
++            ""
++        } else {
++            "1\tinf\t0\t3000000\n"
++        };
++        assert_eq!(
++            execute(&format!(
++                "{data} SELECT session_id,value_sum,toUnixTimestamp64Micro(first_seen),toUnixTimestamp64Micro(last_seen) FROM ({query}) ORDER BY session_id;"
++            ))?,
++            format!("{first}2\t2\t6000000\t6000000\n")
++        );
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_session_arithmetic_preserves_signed_microseconds() -> TestResult<()> {
++    let query = one_query(
++        &rule("event_count"),
++        "default",
++        &[("as_of_unix_micros", "10000000")],
++    )?;
++    assert_eq!(
++        execute(&format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory; INSERT INTO security_events SELECT fromUnixTimestamp64Micro(arrayJoin([-6000000,-3000000,-1000000,0,3000000])),'alice','a'; SELECT event_count,toUnixTimestamp64Micro(first_seen),toUnixTimestamp64Micro(last_seen) FROM ({query}) ORDER BY session_id;"
++        ))?,
++        "3\t-6000000\t-1000000\n2\t0\t3000000\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_sessions_accept_capacity_and_widen_timestamp_differences() -> TestResult<()> {
++    let query = one_query(
++        &rule("event_count"),
++        "default",
++        &[("as_of_unix_micros", "9223372036854775807")],
++    )?;
++    let setup = "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String) ENGINE=Memory;";
++    assert_eq!(
++        execute(&format!(
++            "{setup} INSERT INTO security_events SELECT fromUnixTimestamp64Micro(toInt64(number)*1000000),'alice','a' FROM numbers(4096); SELECT sum(event_count) FROM ({query});"
++        ))?,
++        "4096\n"
++    );
++    assert_eq!(
++        execute(&format!(
++            "{setup} INSERT INTO security_events SELECT fromUnixTimestamp64Micro(arrayJoin(CAST([-9223372036854775808,9223372036854775807] AS Array(Int64)))),'alice','a'; SELECT session_id,event_count FROM ({query}) ORDER BY session_id;"
++        ))?,
++        "1\t1\n2\t1\n"
++    );
++    Ok(())
++}
++
++#[test]
++fn exact_sessions_reject_gaps_outside_evaluator_signed_range() -> TestResult<()> {
++    let yaml = rule("event_count").replace("gap: 3s", "gap: 9223372036854775808s");
++    let output = convert_collection(
++        &ClickHouseBackend::new(),
++        &parse_sigma_yaml(&yaml)?,
++        &[],
++        "default",
++    )?;
++    assert!(output.queries.is_empty());
++    assert_eq!(output.errors.len(), 1);
++    assert!(output.errors[0].1.to_string().contains("signed range"));
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_numeric_sessions_refuse_ambiguous_order() -> TestResult<()> {
++    for (kind, input, reason) in [
++        (
++            "value_sum",
++            "(0,'alice','a',1e16),(0,'alice','a',1),(0,'alice','a',-1e16)",
++            "ambiguous event order",
++        ),
++        (
++            "value_avg",
++            "(0,'alice','a',1e16),(0,'alice','a',1),(0,'alice','a',-1e16)",
++            "ambiguous event order",
++        ),
++    ] {
++        let query = one_query(&rule(kind), "default", &[("as_of_unix_micros", "20000000")])?;
++        let error = execute(&format!("CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value Float64) ENGINE=Memory; INSERT INTO security_events VALUES {input}; SELECT * FROM ({query});")).err().ok_or(TestError::Missing("numeric session refusal"))?;
++        assert!(error.to_string().contains(reason), "{kind}: {error}");
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_numeric_sessions_bound_duplicate_hits() -> TestResult<()> {
++    let query = one_query(
++        &rule("value_sum"),
++        "default",
++        &[("as_of_unix_micros", "20000000")],
++    )?;
++    for (count, ok) in [(16384, true), (16385, false)] {
++        let result = execute(&format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value Float64) ENGINE=Memory; INSERT INTO security_events SELECT toDateTime64(0,6,'UTC'),'alice','a',1 FROM numbers({count}); SELECT value_sum FROM ({query});"
++        ));
++        if ok {
++            assert_eq!(result?, "16384\n");
++        } else {
++            assert!(
++                result
++                    .err()
++                    .ok_or(TestError::Missing("numeric session capacity error"))?
++                    .to_string()
++                    .contains("numeric session hit limit")
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_numeric_sessions_bound_excluded_hits_too() -> TestResult<()> {
++    let query = one_query(
++        &rule("value_sum").replace("gte: 1", "gte: 0"),
++        "default",
++        &[("as_of_unix_micros", "20000000")],
++    )?;
++    for (count, ok) in [(16384, true), (16385, false)] {
++        let result = execute(&format!(
++            "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value String) ENGINE=Memory; INSERT INTO security_events SELECT fromUnixTimestamp64Micro(0),'alice','a','invalid' FROM numbers({count}); SELECT reinterpretAsUInt64(value_sum),isNull(first_seen),isNull(last_seen) FROM ({query});"
++        ));
++        if ok {
++            assert_eq!(result?, "9223372036854775808\t1\t1\n");
++        } else {
++            assert!(
++                result
++                    .err()
++                    .ok_or(TestError::Missing("excluded session capacity error"))?
++                    .to_string()
++                    .contains("numeric session hit limit")
++            );
++        }
++    }
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_session_value_guards_apply_after_checkpoint_filtering() -> TestResult<()> {
++    let query = one_query(
++        &rule("value_sum"),
++        "default",
++        &[("as_of_unix_micros", "108000000")],
++    )?;
++    let data = "CREATE TABLE security_events(timestamp DateTime64(6,'UTC'),User String,E String,Value String) ENGINE=Memory; INSERT INTO security_events VALUES ('1970-01-01 00:01:40','alice','a','2'),('1970-01-01 00:01:51','alice','a','Inf');";
++    assert_eq!(
++        execute(&format!("{data} SELECT value_sum FROM ({query});"))?,
++        "2\n"
++    );
++    Ok(())
++}
++
++#[test]
++#[ignore = "requires real ClickHouse via RSIGMA_CLICKHOUSE_LOCAL"]
++fn exact_sessions_skip_missing_distinct_inputs_for_presence_profiles() -> TestResult<()> {
++    use rsigma_convert::backends::clickhouse::FieldState;
++    for profile in ["json", "state", "optional"] {
++        let mut options = HashMap::from([
++            ("event_id_field".into(), "id".into()),
++            ("as_of_unix_micros".into(), "1000000".into()),
++        ]);
++        if profile == "json" {
++            options.insert("json_string_field".into(), "data".into());
++        }
++        let mut backend = ClickHouseBackend::from_options(&options);
++        if profile != "json" {
++            backend.optional_fields.insert("Value".into());
++        }
++        if profile == "state" {
++            backend.state_fields.insert(
++                "Value".into(),
++                FieldState {
++                    column: "Value_state".into(),
++                    optional: true,
++                    nullable: true,
++                    array: false,
++                },
++            );
++        }
++        let collection = parse_sigma_yaml(&rule("value_count"))?;
++        let output = convert_collection(&backend, &collection, &[], "default")?;
++        assert!(output.errors.is_empty(), "{profile}: {:?}", output.errors);
++        let query = output
++            .queries
++            .first()
++            .and_then(|q| q.queries.first())
++            .ok_or(TestError::Missing("session distinct query"))?;
++        let (schema, rows) = match profile {
++            "json" => (
++                "data String",
++                "('{\"E\":\"a\",\"User\":\"alice\"}'),('{\"E\":\"a\",\"User\":\"alice\",\"Value\":\"x\"}')",
++            ),
++            "state" => (
++                "E String,User String,Value Nullable(String),Value_state UInt8",
++                "('a','alice',NULL,0),('a','alice','x',2)",
++            ),
++            _ => (
++                "E String,User String,Value Nullable(String)",
++                "('a','alice',NULL),('a','alice','x')",
++            ),
++        };
++        let data = format!(
++            "CREATE TABLE security_events({schema},id String DEFAULT generateUUIDv4(),timestamp DateTime64(6,'UTC') DEFAULT fromUnixTimestamp64Micro(0)) ENGINE=Memory; INSERT INTO security_events ({}) VALUES {rows};",
++            if profile == "json" {
++                "data"
++            } else if profile == "state" {
++                "E,User,Value,Value_state"
++            } else {
++                "E,User,Value"
++            }
++        );
++        assert_eq!(
++            execute(&format!(
++                "{data} SELECT value_count,toUnixTimestamp64Micro(first_seen),toUnixTimestamp64Micro(last_seen) FROM ({query});"
++            ))?,
++            "1\t0\t0\n",
++            "{profile}"
++        );
++    }
++    Ok(())
++}

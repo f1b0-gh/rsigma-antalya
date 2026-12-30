@@ -287,7 +287,7 @@ backend. Prebound metadata must match exactly, and changed columns require
 requalification. Every dependency in a chain must qualify. Runtime limits
 still apply to history, identity and group size. [Chain limits](clickhouse.md#chained-correlations)
 
-The backend defaults to hybrid HLL for `value_count`. Affected rules and
+The backend defaults to exact `value_count`. With hybrid HLL enabled, affected rules and
 dependent correlations carry `distinct_mode: "hll"` in a version 2 report.
 Exact-only reports use version 1 and omit the field. Other converter warnings
 block qualification. For strict comparisons set `distinct_mode=exact`.

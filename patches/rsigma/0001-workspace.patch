@@ -1,0 +1,81 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 2f54e1b6c560c14a7a6ca74e00abe2146ff4088c..5fdbe65c330f8e81f5e9b94bedb0cc306e871109 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4336,9 +4336,9 @@ checksum = "b6a15a2fa0bfda9361941c45550896ae87b15cc6c8c939ea350079670332e211"
+ 
+ [[package]]
+ name = "regex-syntax"
+-version = "0.8.11"
++version = "0.8.12"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
++checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+ 
+ [[package]]
+ name = "rend"
+@@ -4604,9 +4604,11 @@ dependencies = [
+  "insta",
+  "log",
+  "regex",
++ "regex-syntax",
+  "rsigma-eval",
+  "rsigma-ir",
+  "rsigma-parser",
++ "serde",
+  "serde_json",
+  "testcontainers",
+  "testcontainers-modules",
+diff --git a/Cargo.toml b/Cargo.toml
+index f2a301f50fd1b758bac2cfa0f0b86573638b11d0..e5e71ac76325b803d1d1dadfd08ed3bf5564df12 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -16,7 +16,7 @@ exclude = ["fuzz", "ci/wasm-smoke"]
+ [workspace.package]
+ version = "0.27.0"
+ edition = "2024"
+-rust-version = "1.97.1"
++rust-version = "1.99.1"
+ license = "MIT"
+ repository = "https://github.com/timescale/rsigma"
+ homepage = "https://github.com/timescale/rsigma"
+diff --git a/fuzz/Cargo.lock b/fuzz/Cargo.lock
+index 40a7dad4e7c519243577ed6538c4006269dc0f39..0a0796058ffaa6535f11ca4076ea388f4f0404f4 100644
+--- a/fuzz/Cargo.lock
++++ b/fuzz/Cargo.lock
+@@ -2448,9 +2448,9 @@ checksum = "b6a15a2fa0bfda9361941c45550896ae87b15cc6c8c939ea350079670332e211"
+ 
+ [[package]]
+ name = "regex-syntax"
+-version = "0.8.11"
++version = "0.8.12"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
++checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+ 
+ [[package]]
+ name = "reqwest"
+@@ -2516,9 +2516,11 @@ version = "0.27.0"
+ dependencies = [
+  "log",
+  "regex",
++ "regex-syntax",
+  "rsigma-eval",
+  "rsigma-ir",
+  "rsigma-parser",
++ "serde",
+  "serde_json",
+  "thiserror",
+  "yaml_serde",
+diff --git a/rust-toolchain.toml b/rust-toolchain.toml
+index 6043162090eeab02647fb43406b13048a1a2a015..1ef9e529ec9ea10426b10de5bd1f6b3691df8e19 100644
+--- a/rust-toolchain.toml
++++ b/rust-toolchain.toml
+@@ -8,6 +8,6 @@
+ # CI and release workflows use, so toolchain drift is reproducible
+ # locally before a PR reaches CI.
+ [toolchain]
+-channel = "1.97.1"
++channel = "1.99.1"
+ components = ["rustfmt", "clippy", "rust-analyzer"]
+ profile = "minimal"

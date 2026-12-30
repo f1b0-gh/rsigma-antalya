@@ -1,0 +1,66 @@
+name: Core build and offline tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  runner:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Reconstruct the verified sources
+        run: |
+          python3 scripts/upstream.py prepare
+          python3 rsigma-antalya-runner/scripts/source_bundle.py restore \
+            --release rsigma-antalya-runner/dependencies --destination local/rsigma-dependencies
+      - name: Fetch locked dependencies
+        run: |
+          cargo fetch --locked --manifest-path rsigma-antalya-runner/Cargo.toml
+          cargo fetch --locked --manifest-path rsigma-data/Cargo.toml
+      - name: Build and test the public crates offline
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s rsigma-antalya-runner/scripts -v
+          python3 rsigma-antalya-runner/scripts/check_adapter_boundary.py
+          cargo build --locked --no-default-features --manifest-path rsigma-antalya-runner/Cargo.toml
+          cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml --all-targets
+          cargo test --locked --manifest-path rsigma-data/Cargo.toml
+  converter:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build the patched CLI and converter tests
+        run: |
+          python3 scripts/upstream.py prepare
+          cargo test --locked --manifest-path local/upstream/rsigma/Cargo.toml \
+            -p rsigma-convert --test clickhouse_regressions --test clickhouse_tagged_options \
+            --test golden_clickhouse --no-run
+          cargo test --locked --manifest-path local/upstream/rsigma/Cargo.toml \
+            -p rsigma --test cli_convert --no-run
+      - name: Test SQL conversion offline
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          cargo test --locked --manifest-path local/upstream/rsigma/Cargo.toml \
+            -p rsigma-convert --test clickhouse_regressions --test clickhouse_tagged_options \
+            --test golden_clickhouse
+          cargo test --locked --manifest-path local/upstream/rsigma/Cargo.toml \
+            -p rsigma --test cli_convert clickhouse

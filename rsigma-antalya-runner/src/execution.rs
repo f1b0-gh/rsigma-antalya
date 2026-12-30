@@ -121,12 +121,18 @@ impl Charge {
 
 // The logical attempt slot follows ownership out of the Runner. A lost admitted
 // owner leaves its slot unavailable, matching the client's remote quarantine.
+struct Slots {
+    used: AtomicUsize,
+    quarantined: AtomicUsize,
+    limit: usize,
+}
+
 struct Slot {
-    budget: Arc<Budget>,
+    budget: Arc<Slots>,
     uncertain: bool,
 }
 impl Slot {
-    fn acquire(budget: Arc<Budget>) -> Result<Self, RunError> {
+    fn acquire(budget: Arc<Slots>) -> Result<Self, RunError> {
         budget
             .used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
@@ -141,7 +147,10 @@ impl Slot {
 }
 impl Drop for Slot {
     fn drop(&mut self) {
-        if !self.uncertain {
+        if self.uncertain {
+            // Each slot can be lost only once and stays charged against limit.
+            self.budget.quarantined.fetch_add(1, Ordering::Release);
+        } else {
             let _ = self
                 .budget
                 .used
@@ -618,7 +627,6 @@ impl OwnedAttempt {
     pub fn state(&self) -> Result<RunState, RunError> {
         Ok(self.attempt()?.state)
     }
-    #[cfg(feature = "lo")]
     pub(crate) fn matches_binding(
         &self,
         fingerprint: &[u8; 32],
@@ -700,7 +708,7 @@ pub struct Runner {
     client: AntalyaClient,
     catalogs: Option<crate::catalog::Catalogs>,
     budget: Arc<Budget>,
-    slots: Arc<Budget>,
+    slots: Arc<Slots>,
     attempts: Vec<Attempt>,
 }
 impl Runner {
@@ -762,7 +770,8 @@ impl Runner {
                 used: AtomicUsize::new(0),
                 limit: limits.max_buffered_bytes,
             }),
-            slots: Arc::new(Budget {
+            slots: Arc::new(Slots {
+                quarantined: AtomicUsize::new(0),
                 used: AtomicUsize::new(0),
                 limit: limits.max_attempts,
             }),
@@ -819,8 +828,15 @@ impl Runner {
     pub fn buffered_bytes(&self) -> usize {
         self.budget.used.load(Ordering::Acquire)
     }
+    /// Includes detached owners and permanently quarantined slots.
     pub fn occupied_slots(&self) -> usize {
         self.slots.used.load(Ordering::Acquire)
+    }
+    /// Slots lost when an admitted attempt was dropped without terminal proof.
+    /// This count cannot decrease for this runner. Alert on any increase and
+    /// reconcile the retained receipts before replacing the runner.
+    pub fn quarantined_slots(&self) -> usize {
+        self.slots.quarantined.load(Ordering::Acquire)
     }
     pub fn state(&self, id: AttemptId) -> Result<RunState, RunError> {
         Ok(self

@@ -9,6 +9,7 @@ use rsigma_antalya_runner::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+#[cfg(feature = "lo-test")]
 #[path = "output/lo.rs"]
 mod lo;
 
@@ -16,12 +17,14 @@ const RULE: &str = "title: output\nid: 49f487da-7466-4025-9ee0-55ac847e418c\nlog
 
 #[derive(Debug, thiserror::Error)]
 enum TestError {
+    #[cfg(feature = "lo-test")]
     #[error("LO engine failed")]
     Engine(#[from] lo_tasks::domain_task::domain::Error),
     #[error("fixture I/O failed")]
     Io(#[from] std::io::Error),
+    #[cfg(feature = "lo-test")]
     #[error("LO run binding failed")]
-    Lo(#[from] rsigma_antalya_runner::lo::Error),
+    Lo(#[from] rsigma_antalya_lo::Error),
     #[error(transparent)]
     Deployment(#[from] DeploymentError),
     #[error(transparent)]
@@ -110,6 +113,12 @@ fn run_descriptor_pins_content_sources_contracts_and_logical_identity() -> Resul
             mapping: [2; 32],
         }),
     )?;
+    let binding = run.dispatch_binding().ok_or(TestError::Missing)?;
+    assert_eq!(binding.logical_run, "lo-run-1");
+    assert_eq!(binding.tenant, "tenant-a");
+    assert_eq!(binding.dataset, "windows");
+    assert_eq!(binding.query_id, approved.query_id());
+    assert_eq!(binding.principal, "reader");
     let descriptor = serde_json::to_value(run.descriptor())?;
     assert_eq!(descriptor["version"], 1);
     assert_eq!(descriptor["logical_run"], "lo-run-1");

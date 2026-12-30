@@ -1,0 +1,262 @@
+diff --git a/docs/content/cli/engine/daemon.md b/docs/content/cli/engine/daemon.md
+index e4d9f546041fe0ac7693127901cb3a4722b7bd72..89f93287a155d2c7fd57f43d0905aaea986dc7ed 100644
+--- a/docs/content/cli/engine/daemon.md
++++ b/docs/content/cli/engine/daemon.md
+@@ -164,8 +164,8 @@ See [TLS deployment](../../reference/security.md#tls-termination-for-the-api-lis
+ | `--action <ACTION>` | `alert` | Post-fire action: `alert` (keep state, re-alert on next match) or `reset` (clear window state). |
+ | `--emit-detections` | off | Emit output for rules that only feed correlations, including correlations referenced by another correlation. By default, referenced rules are emitted only when a referencing correlation has top-level `generate: true`. {{ added "0.24.0" }} |
+ | `--no-detections` | off | Deprecated compatibility flag. Correlation-only detections are suppressed by default. |
+-| `--correlation-event-mode <MODE>` | `none` | `none`, `full` (deflate-compressed full bodies), `refs` (timestamp + ID only). |
+-| `--max-correlation-events <N>` | `10` | Cap on stored events per correlation window. |
++| `--correlation-event-mode <MODE>` | `none` | `none` (omit display), `full` (original bodies), `refs` (original timestamp + ID). Computational originals remain retained in all modes. |
++| `--max-correlation-events <N>` | `10` | Cap on displayed events per correlation group; does not truncate computational provenance. |
+ | `--max-state-entries <N>` | `100000` | Hard cap on correlation state entries across all correlations and group keys. When reached, the stalest entries are evicted to 90% capacity and a warning is logged. |
+ | `--max-group-entries <N>` | unset | Cap on retained entries within a single correlation group's window state. Bounds within-window growth of chatty groups; oldest entries are dropped (session windows keep their span anchor). Unset = unbounded, and a correlation with a `timespan` longer than one hour and no `rsigma.max_group_entries` logs a warning at load. {{ added "0.25.0" }} |
+ | `--timestamp-field <FIELD>` | unset | Field name to prepend to the timestamp extraction list. Repeatable. |
+@@ -176,9 +176,50 @@ See [TLS deployment](../../reference/security.md#tls-termination-for-the-api-lis
+ | Flag | Default | Description |
+ |------|---------|-------------|
+ | `--state-db <PATH>` | unset | SQLite database for persisting correlation, alert-pipeline, and risk-accumulator state across restarts. When set, state is loaded on startup and saved periodically and on shutdown. |
++| `--state-source-namespace <ID>` | unset | Tenant/account namespace of the logical input stream. |
++| `--state-source-stream <ID>` | unset | Stable logical stream identifier, independent of its connection URL. |
++| `--state-source-generation <ID>` | unset | Stream incarnation; change when history is replaced or the stream is recreated. |
+ | `--state-save-interval <SECONDS>` | `30` | Periodic snapshot interval. No effect without `--state-db`. |
+ | `--clear-state` | off | Clear stored state on startup. With `--replay-from-*`, forces a clean slate even if the replay starts after the stored position. |
+-| `--keep-state` | off | Force restore stored state even during replay. Use for forward catch-up where you want to preserve cross-boundary correlation windows. Mutually exclusive with `--clear-state`. |
++| `--keep-state` | off | Request restoration even during replay; source and semantic compatibility checks still apply. Use for forward catch-up where you want to preserve cross-boundary correlation windows. Mutually exclusive with `--clear-state`. |
++
++Correlation-state restoration requires all three source identity fields. Keep them
++unchanged across restarts of the same stream. Without a declaration the daemon can
++process events, but it rejects retained correlation snapshots. A partial or blank
++declaration is a startup error. The operator must associate the actual input with
++this identity; URLs and rule paths do not establish source continuity. Credentials
++must not be included in identifiers.
++
++The equivalent configuration is:
++
++```yaml
++daemon:
++  state:
++    db: /var/lib/rsigma/state.db
++    source:
++      namespace: tenant-a
++      stream: security-events
++      generation: "1"
++```
++
++Explicit CLI fields override individual configuration fields. Select this file with
++`--config`; automatically discovered project configuration cannot set the state
++source identity. Saved correlation state also binds the configured parser, syslog
++options and complete jq/JSONPath expressions. A changed decoder or filter rejects
++the retained snapshot, including with `--keep-state`. Filter expressions are compared
++as declared contracts; equivalent-looking rewrites do not automatically share state.
++
++Live rule reload preserves compatible correlation windows, contributing events and
++suppression timers. A changed rule resets its state and the state of correlations
++that depend on it; independent branches continue. Newly required fields that were
++not captured in retained events also reset the affected branch. Reset causes are
++logged, and the runtime API exposes them through `last_state_migration()`. Source,
++parser, routing or global configuration mismatches reject the transfer and start
++the replacement with empty state. Failed rule loading keeps the current engine.
++Restart restoration remains strict; selective reload does not make an incompatible
++persisted snapshot valid or replay historical events. Duplicate JSON object keys
++in saved snapshots or compressed event bodies are rejected before restoration;
++keys with equivalent Unicode escapes count as duplicates.
+ 
+ ### Throughput
+ 
+@@ -346,6 +387,8 @@ Accepts `POST /api/v1/events`; detections write to stdout. Default `--input stdi
+ rsigma engine daemon -r rules/ \
+     --input http \
+     --state-db /var/lib/rsigma/state.db \
++    --state-source-namespace tenant-a --state-source-stream security-events \
++    --state-source-generation 1 \
+     --pipeline ecs_windows
+ ```
+ 
+@@ -360,6 +403,8 @@ rsigma engine daemon -r /etc/rsigma/rules/ \
+     --output "nats://nats.internal:4222/detections" \
+     --dlq "file:///var/log/rsigma/dlq.ndjson" \
+     --state-db /var/lib/rsigma/state.db \
++    --state-source-namespace tenant-a --state-source-stream security-events \
++    --state-source-generation 1 \
+     --buffer-size 50000 \
+     --batch-size 128 \
+     --drain-timeout 30 \
+@@ -430,6 +475,8 @@ rsigma engine daemon -r rules/ \
+     --input "nats://localhost:4222/events.>" \
+     --replay-from-sequence 1001 \
+     --state-db /var/lib/rsigma/replay-state.db \
++    --state-source-namespace tenant-a --state-source-stream security-events \
++    --state-source-generation 1 \
+     --timestamp-fallback skip
+ ```
+ 
+diff --git a/docs/content/cli/engine/eval.md b/docs/content/cli/engine/eval.md
+index 35ee9e86b6c7680e6eb72b7f26c96075b079d238..39d56b71fa9598ca60ed9621576742552003087a 100644
+--- a/docs/content/cli/engine/eval.md
++++ b/docs/content/cli/engine/eval.md
+@@ -75,8 +75,8 @@ The global `--output-format`, `--color`, `--quiet`, and `--no-stats` flags apply
+ |------|---------|-------------|
+ | `--suppress <DURATION>` | unset | Suppress duplicate correlation alerts within the window (`5m`, `1h`, `30s`). |
+ | `--action <ACTION>` | `alert` | Post-fire action for correlations: `alert` (keep state, re-alert on next match) or `reset` (clear window state). |
+-| `--correlation-event-mode <MODE>` | `none` | Whether to embed contributing events in correlation output: `none`, `full` (deflate-compressed full bodies), `refs` (timestamp + ID only). |
+-| `--max-correlation-events <N>` | `10` | Cap on stored events per correlation window when `--correlation-event-mode` is not `none`. Oldest evicted. |
++| `--correlation-event-mode <MODE>` | `none` | Whether to embed contributing events in correlation output: `none`, `full` (original bodies), `refs` (original timestamp + ID). Computational originals remain retained in all modes. |
++| `--max-correlation-events <N>` | `10` | Cap on displayed events per correlation group. Chained outputs keep the most recent retained originals by arrival order; computational provenance is independent. |
+ | `--max-state-entries <N>` | `100000` | Hard cap on correlation state entries across all correlations and group keys. When reached, the stalest entries are evicted to 90% capacity and a warning is logged. |
+ | `--max-group-entries <N>` | unset | Cap on retained entries within a single correlation group's window state. Bounds within-window growth of chatty groups; oldest entries are dropped (session windows keep their span anchor). Unset = unbounded. Equivalent to the `rsigma.max_group_entries` custom attribute. |
+ | `--timestamp-field <FIELD>` | unset | Field name to prepend to the timestamp extraction priority list. Default list: `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`. Repeatable. |
+diff --git a/docs/content/guide/enrichers.md b/docs/content/guide/enrichers.md
+index 24d2a3631d91ca02dd4ae0dc65b1fc7495e875a4..d7bac2fa62a15a6479d72861dd2517e6f8fe203a 100644
+--- a/docs/content/guide/enrichers.md
++++ b/docs/content/guide/enrichers.md
+@@ -185,7 +185,7 @@ Query modes (at least one required):
+ |-------|----------|
+ | `stix_id` | Template-expanded STIX id → direct store `get`. |
+ | `text_search` | Template-expanded substring → [`StixQuery::text_search`](../library/rstix.md#rstix-graph-marking-store). |
+-| `attack_technique: true` | Uses the first `attack.t*` technique tag on the firing rule (for example `attack.t1059.001` → search `1059.001`). |
++| `attack_technique: true` | Matches the first `attack.t*` technique tag against the exact `mitre-attack` external reference (for example `attack.t1059.001` → `T1059.001`), before applying `max_results`. Parent techniques do not match their sub-techniques. |
+ 
+ Optional `type_filter` restricts to known STIX 2.1 type names (`indicator`, `attack-pattern`, …). Custom `x_*` MITRE types are matched via `text_search` without a filter. `max_results` defaults to `1`. On miss, `default` overrides `on_error` (same contract as `lookup`).
+ 
+diff --git a/docs/content/guide/evaluating-rules.md b/docs/content/guide/evaluating-rules.md
+index d4067a8f9f3df4146f96188d12def5258d622f18..f70d80a521d0045d9b05cf6e4aa8bb003a1a873d 100644
+--- a/docs/content/guide/evaluating-rules.md
++++ b/docs/content/guide/evaluating-rules.md
+@@ -129,12 +129,44 @@ The same applies to a correlation referenced by another correlation. In a chain
+ | `--action <alert,reset>` | After a correlation fires: `alert` keeps state and can re-fire; `reset` clears the window. |
+ | `--emit-detections` | Emit detection and correlation matches even when they only feed correlations. |
+ | `--no-detections` | Deprecated compatibility flag. Correlation-only detections are already suppressed by default. |
+-| `--correlation-event-mode <none,full,refs>` | Include contributing events: `none` (zero overhead), `full` (deflate-compressed bodies), `refs` (timestamp + ID only). |
+-| `--max-correlation-events N` | Cap events stored per correlation window. Default 10. |
++| `--correlation-event-mode <none,full,refs>` | Display contributing events: `none` (omit), `full` (original bodies), `refs` (original timestamp + ID). |
++| `--max-correlation-events N` | Cap displayed events per correlation group. Default 10; computational provenance remains independent. |
+ | `--max-state-entries N` | Hard cap on correlation state entries across all correlations and group keys. Default 100,000. |
+ | `--max-group-entries N` | Cap retained entries within a single group's window. Unset = unbounded. |
+ | `--timestamp-field FIELD` | Prepend a field name to the timestamp extraction list (default `@timestamp`, `timestamp`, `EventTime`, `TimeCreated`, `eventTime`). |
+ 
++Sliding correlations use a monotone evaluation watermark shared by the engine's
++input stream. Every timestamped input advances it, including inputs that match
++no rule; an older arrival cannot rewind it. A rule admits original timestamps in
++the inclusive interval `[watermark - timespan, watermark]`. Older inputs still
++receive stateless detection evaluation, but do not update or trigger that sliding
++correlation. Expiry removes old entries anywhere in the arrival sequence and
++preserves survivor order, including the order used for floating-point reductions.
++For a five-second count of two, arrivals `10, 0, 11` produce the pair `10, 11`.
++
++Child correlation occurrences and alert suppression use evaluation time. Displayed
++originals keep their physical timestamps. Snapshots and compatible live reloads
++retain the watermark even after reset/expiry or when only unmatched inputs were
++seen; importing a snapshot does not expire it against wall clock. This policy is
++not historical replay: arrivals outside the retained interval need a separate
++replay/reconciliation policy. It does not establish general late-event equivalence
++for tumbling or session windows. Timestamp precision and the existing admitted
++range remain unchanged.
++
++Chained results display unique original inputs, including inputs inherited through
++several correlation levels or mixed with direct detections. Identity is the
++physical input occurrence, so separate arrivals with equal bodies or external IDs
++remain separate. Results retain arrival order and apply the display cap to the
++most recent retained originals. Reference timestamps are original event times,
++not child-emission times. Parent windows select child occurrences; their original
++inputs can therefore precede the parent's trailing time boundary.
++
++Original bodies and timestamps remain with computational provenance even in
++`none` mode, allowing later parents to display existing history. This adds retained
++memory independently of the display cap. Window/group/state limits govern its
++lifetime. An intermediate output cap does not truncate evidence passed onward.
++Snapshots retain this data; older snapshots without it cannot reconstruct it.
++
+ For continuous correlation, see [streaming detection](streaming-detection.md).
+ 
+ ## Detection output
+diff --git a/docs/content/guide/input-formats.md b/docs/content/guide/input-formats.md
+index 6966117fe43560d4a47d754e7ea5b98741c976b8..f30f48845fb9ff1cd3d281ba568a1406ab074455 100644
+--- a/docs/content/guide/input-formats.md
++++ b/docs/content/guide/input-formats.md
+@@ -267,11 +267,11 @@ transformations:
+ | ISO 8601 without zone | `2026-05-15T14:30:00`, `2026-05-15T14:30:00.123` |
+ | Space-separated | `2026-05-15 14:30:00`, `2026-05-15 14:30:00.123` |
+ | Epoch seconds | `1747315800` |
+-| Epoch milliseconds | `1747315800000` (auto-detected when value > 10^12) |
++| Epoch milliseconds | `1747315800000` (auto-detected when magnitude > 10^12) |
+ 
+ The time-part modifiers (`|minute`, `|hour`, `|day`, `|week`, `|month`, `|year`) read a field value with the same formats. {{ added "0.25.0" }}
+ 
+-When an event has no parseable timestamp, the correlation engine falls back to the wall clock by default. A value before 1970, a non-finite number, or a date past the representable range is not parseable; the engine tries the next timestamp field instead. {{ added "0.25.0" }} Pass `--timestamp-fallback skip` to instead drop the event from correlation state updates (detections still fire). The `skip` mode is the right choice for forensic replay of historical data, where wall-clock substitution would corrupt the temporal windows.
++When an event has no parseable timestamp, the correlation engine falls back to the wall clock by default. Pre-epoch dates are retained; fractional epochs floor to the earlier second. Non-finite numbers and dates outside the representable range are not parseable; the engine tries the next timestamp field instead. {{ added "0.25.0" }} Pass `--timestamp-fallback skip` to instead drop the event from correlation state updates (detections still fire). The `skip` mode is the right choice for forensic replay of historical data, where wall-clock substitution would corrupt the temporal windows.
+ 
+ ## When to use which format
+ 
+diff --git a/docs/content/guide/performance-tuning.md b/docs/content/guide/performance-tuning.md
+index 4b6c9927810ede597b9ba1af9d0e5b5333e6a2b0..b15b4d4d7ee53f0cac724764a435a80149a03ec6 100644
+--- a/docs/content/guide/performance-tuning.md
++++ b/docs/content/guide/performance-tuning.md
+@@ -208,7 +208,7 @@ Tune by:
+ - Setting `--max-group-entries` (or `rsigma.max_group_entries` per-rule) to cap within-window growth on chatty groups, e.g. `value_count` rules over high-rate telemetry.
+ - Lowering `--max-state-entries` on memory-constrained deployments, or raising it when the eviction warning fires during legitimate high-cardinality traffic.
+ - Setting `--max-correlation-events 5` (or via `rsigma.max_correlation_events` per-rule) to cap the per-window event list.
+-- Setting `--correlation-event-mode refs` to store lightweight references instead of full event bodies. `refs` mode keeps timestamps and event IDs only; `full` retains the deflate-compressed event JSON. `none` (the default) keeps no events.
++- Setting `--correlation-event-mode refs` reduces display-buffer and output size; `none` omits displayed evidence. All modes retain computational originals, including their bodies, for chained evaluation and later parents. The display cap does not bound that provenance; use window, group-entry and state-entry limits.
+ 
+ See [Evaluating Rules](evaluating-rules.md#correlation-in-eval-mode) for the matching `engine eval` flags and [Streaming Detection](streaming-detection.md#state-persistence) for the daemon's SQLite snapshot path.
+ 
+@@ -247,7 +247,7 @@ For an end-to-end measurement on a real corpus rather than synthetic inputs, `sc
+ | Eval latency still too high at 5k+ pure-substring rules | Benchmark `--cross-rule-ac` (needs the `daachorse-index` build) against routing alone; it usually loses. |
+ | Eval latency too high on substring-heavy rules with mostly-non-matching events | `--bloom-prefilter`. |
+ | Daemon queue depth (`rsigma_input_queue_depth`) climbing under load | Raise `--batch-size` toward 512 for sustained load (default is already 128), then raise `--buffer-size` to absorb bursts. |
+-| `rsigma_correlation_state_entries` near 100k and growing | Shorter `timespan`, `--max-group-entries`, lower `max_correlation_events`, or `--correlation-event-mode refs`. Raise `--max-state-entries` if the traffic is legitimately high-cardinality. |
++| `rsigma_correlation_state_entries` near 100k and growing | Shorter `timespan`, `--max-group-entries` and an explicit `--max-state-entries` budget. Display mode and display caps do not reduce the number of active state entries. |
+ | `rsigma_back_pressure_events_total` increasing rapidly | Upstream input is faster than the engine. Raise `--batch-size`, scale horizontally with NATS consumer groups (see [NATS Streaming](nats-streaming.md#consumer-groups)), or shed load upstream. |
+ | Tail latency too high after raising `--batch-size` | Lower the batch size; the trade-off has reached the wrong side of the curve. |
+ 
+diff --git a/docs/content/guide/processing-pipelines.md b/docs/content/guide/processing-pipelines.md
+index 362232cdab20eda25c82bca14ed47f4116c49733..6b963f05981f1a34476c5d328b489124c20f8303 100644
+--- a/docs/content/guide/processing-pipelines.md
++++ b/docs/content/guide/processing-pipelines.md
+@@ -295,7 +295,7 @@ Transformations can write per-rule attributes that the engine and backends read.
+ | `rsigma.action` | correlation engine | `alert` or `reset` after a correlation fires. |
+ | `rsigma.include_event` | detection engine | Embed the full event JSON in detection output for this rule. |
+ | `rsigma.correlation_event_mode` | correlation engine | `none`, `full`, `refs` for one rule. |
+-| `rsigma.max_correlation_events` | correlation engine | Per-window event cap for one rule. |
++| `rsigma.max_correlation_events` | correlation engine | Per-group display cap for one rule; computational provenance is independent. |
+ | `rsigma.max_group_entries` | correlation engine | Per-group window-state entry cap for one rule. |
+ | `postgres.table` | PostgreSQL backend | Override the target table for one rule. |
+ | `postgres.schema` | PostgreSQL backend | Override the schema. |
+diff --git a/docs/content/library/eval.md b/docs/content/library/eval.md
+index d477f0f024afc5e25aa3315d31aef34d4dfdfe64..1d726402c8f28514b0860744c1fed2141651fb5d 100644
+--- a/docs/content/library/eval.md
++++ b/docs/content/library/eval.md
+@@ -184,6 +184,16 @@ for raw in events {
+ }
+ ```
+ 
++The engine retains an `EvaluationClock` in its correlation snapshot. Sliding
++windows use its monotone watermark instead of rewinding to a late input's time;
++original timestamps and arrival order remain intact. All timestamped inputs
++advance this clock, whether they match a rule or not. `evict_expired(time)` also
++advances it and expires all groups; passing an older time cannot rewind it.
++Choose explicit eviction times from the same evaluation-time policy as ingestion.
++Normal event processing maintains touched groups lazily; inactive groups can
++remain allocated until explicit or capacity-driven eviction. Schema 6 snapshots
++require the clock because retained entries alone cannot reconstruct it.
++
+ `process_with_detections(event, Vec<EvaluationResult>, timestamp_secs)` is the lower-overhead variant for hot loops (pre-compute detections in parallel, feed sequentially to correlation). `CorrelationConfig` enforces `max_state_entries` (default 100,000) and the 10-deep correlation-chain limit; see [Security Hardening](../reference/security.md#input-size-and-depth-caps). A correlation whose `rules:` list other correlations (for example a `temporal` of two `event_count` rules) emits the parent result when the chain condition is met, the same way a temporal of detections does. The referenced child correlations update the parent's state but are output only when a referencing correlation has `generate: true` or `emit_detections` is on. {{ added "0.24.0" }}
+ 
+ An `EvaluationResult` carries the rule `id` but not its `name`, so `process_with_detections` and `correlate_detections` match a detection from a rule without an `id` to its rule by title. When two such rules share a title, neither feeds the correlations that reference it by `name`. Give those rules unique titles, or use `process_event`, `process_event_at`, or `process_batch`, which evaluate detections themselves and keep each compiled rule's `id` and `name`. {{ added "0.24.0" }}
+diff --git a/docs/content/reference/custom-attributes.md b/docs/content/reference/custom-attributes.md
+index 62856f747b2c68c4be8f75edfe91fd910b7215f6..93e5d75243e7fd3be99b2926e5220bd298462587 100644
+--- a/docs/content/reference/custom-attributes.md
++++ b/docs/content/reference/custom-attributes.md
+@@ -19,8 +19,8 @@ CLI flags and library API calls always take precedence over `custom_attributes`
+ | `rsigma.suppress` | Suppression window for repeated correlation alerts. Duration string: `5m`, `1h`, `30s`. | `--suppress` | Engine + per-correlation |
+ | `rsigma.action` | Post-fire action: `alert` (keep state, re-alert) or `reset` (clear window). | `--action` | Engine + per-correlation |
+ | `rsigma.include_event` | Embed the full event JSON in detection output for this rule. `"true"` or `"false"`. | `--include-event` | Per-rule |
+-| `rsigma.correlation_event_mode` | Correlation event inclusion: `none`, `full` (deflate-compressed bodies), `refs` (timestamp + ID only). | `--correlation-event-mode` | Per-correlation |
+-| `rsigma.max_correlation_events` | Cap on events stored per correlation window for this rule. Integer. | `--max-correlation-events` | Per-correlation |
++| `rsigma.correlation_event_mode` | Correlation output: `none`, `full` (original bodies), `refs` (original timestamp + ID). Computational originals remain retained. | `--correlation-event-mode` | Per-correlation |
++| `rsigma.max_correlation_events` | Display cap per correlation group for this rule. Computational provenance is independent. Integer. | `--max-correlation-events` | Per-correlation |
+ | `rsigma.max_group_entries` | Cap on retained entries within a single group's window state for this rule (timestamps, value pairs, or per-rule hits). Oldest entries are dropped; session windows keep their span anchor. Integer, quoted. | `--max-group-entries` | Per-correlation |
+ | `rsigma.exemplars` | Embedded example events that should or should not match this rule. The engine never interprets them at match time; [`rule test`](../cli/rule/test.md) executes them. | `rule test` | Per-rule |
+ 

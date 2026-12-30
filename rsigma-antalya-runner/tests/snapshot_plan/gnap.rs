@@ -15,14 +15,14 @@ fn original() -> Result<SnapshotPlan, Error> {
 #[test]
 fn existing_gnap_signer_preserves_original_body_and_limits_signature_expiry() -> Result<(), Error> {
     let plan = original()?;
-    let original_intent = rsigma_antalya_runner::lo::SnapshotIntent::new(
+    let original_intent = rsigma_antalya_lo::SnapshotIntent::new(
         &plan,
         "events",
         "cold",
         Change::Acquire,
         "evidence/original-plan",
     )?;
-    let intent = rsigma_antalya_runner::lo::SnapshotIntent::restore(&original_intent.arguments()?)?;
+    let intent = rsigma_antalya_lo::SnapshotIntent::restore(&original_intent.arguments()?)?;
     intent.validate(&plan, "events", "cold")?;
     let key = lo_appkey::MlDsa44Key::from_seed(&[7; 32]);
     let binding = lo_appkey::Binding::new(
@@ -83,7 +83,7 @@ fn existing_gnap_signer_preserves_original_body_and_limits_signature_expiry() ->
     use lo_tasks::domain_task::Provider as _;
     let mut binding = super::lo::host::Provider.binding()?;
     binding.target = invocation.target.clone();
-    use rsigma_antalya_runner::catalog::retention::dispatch::SnapshotRequest;
+    use rsigma_antalya_lo::retention::SnapshotRequest;
     let shared = std::sync::Arc::new(plan);
     SnapshotRequest::new(
         std::sync::Arc::clone(&shared),

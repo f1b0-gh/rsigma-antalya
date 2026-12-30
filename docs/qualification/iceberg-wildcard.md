@@ -1,5 +1,10 @@
 # Iceberg wildcard sidecar qualification
 
+> **Historical procedure.** These commands use the [qualification sources at
+> `7ff0200b`](https://github.com/f1b0-gh/rsigma-antalya/tree/7ff0200b83593edd6926971161668bc70a2296e8/experimental/iceberg-wildcard). Run them in a separate
+> checkout of that revision using its dependency and setup instructions.
+> The current distribution omits this harness.
+
 This standalone Rust binary builds a libwildcard 0.2.3 Puffin file and serves candidate file guards through the runner's maintained wildcard module. Its Cargo lock resolves public crates. The caller keeps the complete Sigma row predicate on the same pinned snapshot for every query.
 
 ```sh

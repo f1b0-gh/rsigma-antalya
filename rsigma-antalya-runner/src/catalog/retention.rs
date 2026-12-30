@@ -9,10 +9,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::TryReserveError, fmt, io};
 use uuid::Uuid;
-#[cfg(feature = "lo")]
-pub mod dispatch;
-#[cfg(feature = "lo")]
-pub(crate) mod lo;
 
 /// Bound host reads to this size plus one sentinel byte before restoration.
 pub const MAX_PLAN_BYTES: usize = 8192;
@@ -301,6 +297,16 @@ impl SnapshotPlan {
             return Err(RetentionError::Mismatch);
         }
         Self::checked(serde_json::from_slice(bytes)?, deployment, logical_run)
+    }
+    pub fn logical_run(&self) -> Uuid {
+        self.saved.logical_run
+    }
+    pub fn tenant(&self) -> &str {
+        &self.saved.tenant
+    }
+    /// The canonical plan used by encode(), for streaming a bounded digest.
+    pub fn descriptor(&self) -> &impl Serialize {
+        &self.saved
     }
     pub fn tag(&self) -> &str {
         &self.tag

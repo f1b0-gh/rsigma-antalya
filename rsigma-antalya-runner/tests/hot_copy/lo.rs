@@ -1,6 +1,6 @@
 use super::*;
 use antalya_rs::{Endpoint, RecoveryReceipt};
-use rsigma_antalya_runner::lo::{Error, SourceIntent, SourceOperation};
+use rsigma_antalya_lo::{Error, SourceIntent, SourceOperation};
 #[path = "../output/lo_host.rs"]
 mod host;
 use lo_tasks::domain_task::{self as task, domain, model::*};

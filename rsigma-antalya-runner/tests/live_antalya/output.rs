@@ -55,8 +55,7 @@ pub(super) async fn qualify(
             columns,
         )?],
     )?;
-    // The fixture owner excludes writers during these reads. The prototype's
-    // acquisition/retention service is not used or implicitly recreated here.
+    // The fixture owner retains the table and excludes writers during these reads.
     let detection = "title: output\nid: 49f487da-7466-4025-9ee0-55ac847e418c\nname: selected\nlogsource: {category: test}\ndetection: {sel: {E: a}, condition: sel}";
     let empty = detection.replace("E: a", "E: z");
     let mut cases = vec![
@@ -326,6 +325,7 @@ pub(super) async fn qualify(
         assert_eq!(runner.buffered_bytes(), 0);
     }
     qualify_events(runner, endpoint, &source, detection).await?;
+    #[cfg(feature = "lo-test")]
     super::dispatch::qualify(reader, endpoint, &source, detection).await?;
     Ok(())
 }

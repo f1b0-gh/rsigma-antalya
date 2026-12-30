@@ -87,7 +87,12 @@ fn exact_confirmation_binds_context_and_replays_estimated_dependencies() -> Resu
             CorrelationOutput::WindowAggregates,
             CorrelationOutput::Events,
         ] {
-            let deployment = Deployment::compile_with_output(config(rule), YAML, output)?;
+            let deployment = Deployment::compile_with_distinct_mode(
+                config(rule),
+                YAML,
+                output,
+                DistinctMode::Hll,
+            )?;
             let source = source(1)?;
             let interval = deployment
                 .schedule()
@@ -198,8 +203,17 @@ fn retained_exact_bundles_and_new_mode_are_unambiguous() -> Result<(), Error> {
             ));
         }
     }
-    // A mode-4 bundle with omitted policy must not inherit the new global default.
-    let deployment = Deployment::compile(config("distinct"), YAML)?;
+    assert_eq!(
+        Deployment::compile(config("distinct"), YAML)?.distinct_mode(),
+        DistinctMode::Exact
+    );
+    // A version-4 bundle must carry its explicit estimate policy.
+    let deployment = Deployment::compile_with_distinct_mode(
+        config("distinct"),
+        YAML,
+        CorrelationOutput::WindowAggregates,
+        DistinctMode::Hll,
+    )?;
     let mut json: serde_json::Value = serde_json::from_slice(&deployment.encode()?)?;
     if let Some(object) = json.as_object_mut() {
         object.remove("distinct_mode");

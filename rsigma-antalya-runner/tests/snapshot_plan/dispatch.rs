@@ -8,7 +8,7 @@ use lo_tasks::domain_task::{
     domain,
     model::*,
 };
-use rsigma_antalya_runner::catalog::retention::dispatch::{
+use rsigma_antalya_lo::retention::{
     ChangeWait, DispatchError, ReadySnapshotChange, SnapshotRequest,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -52,7 +52,7 @@ enum TestError {
     #[error(transparent)]
     Retention(#[from] RetentionError),
     #[error(transparent)]
-    Intake(#[from] rsigma_antalya_runner::lo::Error),
+    Intake(#[from] rsigma_antalya_lo::Error),
     #[error(transparent)]
     AppKey(#[from] lo_appkey::Error),
     #[error(transparent)]
@@ -143,7 +143,7 @@ fn client_config() -> Result<Arc<rustls::ClientConfig>, TestError> {
         roots.add(cert?)?;
     }
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_root_certificates(roots)
@@ -166,7 +166,7 @@ async fn receive(
         "../fixtures/snapshot-tls/test-only-server-key.pem"
     ))?;
     let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])?
     .with_no_client_auth()
@@ -236,7 +236,7 @@ async fn actual_lo_permit_bounds_signed_emission_and_retains_lost_reply() -> Res
             &format!("{origin}/v1/tables/events"),
             SnapshotInput::new("ice", "security.events", Uuid::from_u128(1), 42)?,
         )?);
-        let intent = rsigma_antalya_runner::lo::SnapshotIntent::new(
+        let intent = rsigma_antalya_lo::SnapshotIntent::new(
             &plan,
             "windows",
             "cold",

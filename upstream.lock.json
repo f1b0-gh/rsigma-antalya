@@ -4,9 +4,77 @@
   "revision": "59d20e22830ba2c5dc941df34c3de544c55d33b6",
   "patches": [
     {
-      "path": "patches/rsigma/0001-clickhouse-antalya.patch",
-      "sha256": "d5611f014316f326ae12a4fd7ed1fea896eda7b47a08bc98e05169fde08253f2"
+      "path": "patches/rsigma/0001-workspace.patch",
+      "sha256": "e57ec32562f98dfd26005a657d170691611653734109ecc2c145ea11ab22d284"
+    },
+    {
+      "path": "patches/rsigma/0010-parser-and-ir.patch",
+      "sha256": "07d6b7ba19f4ccb34196d53d20de7e014a474550c00be244ebac19031ea16dd4"
+    },
+    {
+      "path": "patches/rsigma/0015-evaluator-snapshots.patch",
+      "sha256": "f08be7dc09485614bece72bb10d876bef3cd0e5fc47f3bf8f5f15990481729c6"
+    },
+    {
+      "path": "patches/rsigma/0016-evaluator-correlations.patch",
+      "sha256": "fc47cd4d5c522e142dbcd9ead736ab84afbaa760f0e041edcf3b559134840d02"
+    },
+    {
+      "path": "patches/rsigma/0020-evaluator.patch",
+      "sha256": "374911f7358d493b7beb252711c4d76a4f4b86b4d5b11bf80408edf24092ef6d"
+    },
+    {
+      "path": "patches/rsigma/0030-runtime.patch",
+      "sha256": "e4f577e32edaac4a07518f67f1970a3a103735b9eae9b053f04f2d7cbc8c523d"
+    },
+    {
+      "path": "patches/rsigma/0040-stix-and-mcp.patch",
+      "sha256": "3ef09bf25fcfb5b773ba084e65605a52d32f50565a49c55045fe22769fa1513d"
+    },
+    {
+      "path": "patches/rsigma/0050-clickhouse-correlation.patch",
+      "sha256": "2168de0814069b191fab84c23aeadf2766c0a1deda8e01824ce2fde2ff2fa10b"
+    },
+    {
+      "path": "patches/rsigma/0051-correlation-tests.patch",
+      "sha256": "d7336bc20dd394a9375f94f08bf5ecfb0a5449ec6165c6817b6c83babe8e99a4"
+    },
+    {
+      "path": "patches/rsigma/0055-clickhouse-clocks.patch",
+      "sha256": "9f38608b197b273768ecd15df09e58dd02471c92e7a7f8ae40a1f64083c5acf1"
+    },
+    {
+      "path": "patches/rsigma/0060-clickhouse-json.patch",
+      "sha256": "8eb9a94ce7ff881dd38c9187ce26c0688ee6be8e23843c2d80ca7b2b34e15719"
+    },
+    {
+      "path": "patches/rsigma/0061-clickhouse-numbers.patch",
+      "sha256": "182e41e2ffeae1945ee710f5c93b5741989c3c86217990241f1cc0dedc0def03"
+    },
+    {
+      "path": "patches/rsigma/0062-clickhouse-strings.patch",
+      "sha256": "7a8d4723cec646afaf5de0ede01539b95d51acc231919396f7fac4f42f74e65e"
+    },
+    {
+      "path": "patches/rsigma/0070-clickhouse-regressions.patch",
+      "sha256": "b595f9381d8414c56e9660b201ea478d40905ff142e821f9cec578fd3971a923"
+    },
+    {
+      "path": "patches/rsigma/0080-conversion-fixtures.patch",
+      "sha256": "9c0077b78e66667a2b76e7afa87c6424c70dd0e85f44e46b763c8962b863c78c"
+    },
+    {
+      "path": "patches/rsigma/0090-converter.patch",
+      "sha256": "9f535d5bc4c6b0e4aa1f19746497b66e9fbbf9c38904b4ff9288f3fbd972f21e"
+    },
+    {
+      "path": "patches/rsigma/0100-cli.patch",
+      "sha256": "4955ff2b88ac25d34ac8011f79983a4140e5a2e1981bfb9a375704927b92872f"
+    },
+    {
+      "path": "patches/rsigma/0110-documentation.patch",
+      "sha256": "2a7f46ca7f7288a8b48681c9d9d95c0a44265692241659d458035cbf52089380"
     }
   ],
-  "tree": "986774a9edee7f4936b2187ae7fd35e1af387f96"
+  "tree": "10fffec7ed312bbcde3eb90cf5b002b1f7837560"
 }

@@ -1,0 +1,3 @@
+[registries.kellnr]
+index = "sparse+https://crates.gnappy.org/api/v1/crates/"
+credential-provider = ["cargo:token"]

@@ -1,6 +1,6 @@
 # Documentation
 
-For installation and the performance comparison, see the [project README](../README.md).
+See the [project README](../README.md) for installation and performance, and the [architecture guide](../ARCHITECTURE.md) for component boundaries and data flow.
 
 | Task | Guides |
 |---|---|

@@ -1,0 +1,108 @@
+[package]
+readme = "../docs/runner.md"
+name = "rsigma-antalya-lo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+license = "Apache-2.0"
+publish = false
+repository = "https://github.com/f1b0-gh/rsigma-antalya"
+description = "Promise task intake and GNAP dispatch for the Antalya runner"
+
+[workspace]
+
+[features]
+lo-test = []
+
+[dependencies]
+rsigma-antalya-runner = { path = "../rsigma-antalya-runner" }
+antalya-rs = { version = "=0.1.1", path = "../local/rsigma-dependencies/antalya-rs", default-features = false, features = ["arrow"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "=0.11.1"
+serde = { version = ">=1.0.229, <=1.0.230", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["raw_value"] }
+reqwest = { version = "=0.13.5", default-features = false }
+lo-tasks = { git = "https://github.com/f1b0-gh/promise.git", rev = "5330797d25dcb7c8aaff39c5236ad7afdbbdf281", default-features = false, features = ["adaptive-tasks"] }
+lo-gnap-client = { git = "https://github.com/f1b0-gh/gnap.git", rev = "2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d" }
+
+[dev-dependencies]
+rsigma-data = { path = "../rsigma-data" }
+rsigma-convert = { path = "../local/upstream/rsigma/crates/rsigma-convert" }
+rsigma-parser = { path = "../local/upstream/rsigma/crates/rsigma-parser" }
+arrow-array = "=59.3.3"
+arrow-schema = "=59.3.3"
+arrow-ipc = "=59.3.3"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
+lo-gnap-core = { git = "https://github.com/f1b0-gh/gnap.git", rev = "2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d" }
+lo-appkey = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-kernel = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[[test]]
+name = "output"
+path = "../rsigma-antalya-runner/tests/output.rs"
+required-features = ["lo-test"]
+
+[[test]]
+name = "hot_copy"
+path = "../rsigma-antalya-runner/tests/hot_copy.rs"
+required-features = ["lo-test"]
+
+[[test]]
+name = "snapshot_plan"
+path = "../rsigma-antalya-runner/tests/snapshot_plan.rs"
+required-features = ["lo-test"]
+
+[[test]]
+name = "live_antalya"
+path = "../rsigma-antalya-runner/tests/live_antalya.rs"
+required-features = ["lo-test"]
+
+[[test]]
+name = "execution"
+path = "../rsigma-antalya-runner/tests/execution.rs"
+required-features = ["lo-test"]
+
+# Preserve LO's reviewed dependency overrides in this standalone workspace.
+[patch.crates-io]
+object_store = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
+pingora-proxy = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+rustls = { registry = "kellnr", version = "=0.23.49" }
+slh-dsa = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+
+[patch.kellnr]
+lo-crypto-profiles = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
+lo-did = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-gnap-core = { git = "https://github.com/f1b0-gh/gnap.git", rev = "2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d" }
+lo-gnap-validation = { git = "https://github.com/f1b0-gh/gnap.git", rev = "2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d" }
+lo-kernel = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-mtc = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-parser = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
+lo-service-syntax = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-sharedlog = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
+lo-sig = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
+lo-sig-appkey = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-storage-core = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
+lo-wimse-identifier = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-x509 = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-appkey = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-hop = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-proxy = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-proxy-pkix = { git = "https://github.com/f1b0-gh/lo.git", rev = "38ab852c716f93a406f20080818135cd90808880" }
+lo-routing = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
+lo-storage-ha = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }
+lo-storage-slate-core = { git = "https://github.com/f1b0-gh/lo-commons.git", rev = "98f96ff9eacae0f6696897551bcb55a95236d739" }

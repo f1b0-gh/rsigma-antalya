@@ -57,7 +57,7 @@ fn plan(
 }
 
 #[tokio::test]
-#[ignore = "requires ../antalya-rs/scripts/fixture.py and scripts/iceberg_fixture.py"]
+#[ignore = "requires the bundled Antalya bearer fixture and scripts/iceberg_fixture.py"]
 async fn live_conditional_mutations_restore_original_snapshot_and_reconcile_lost_replies()
 -> Result<(), LiveError> {
     let url = std::env::var("RSIGMA_ICEBERG_CATALOG_URL")?;

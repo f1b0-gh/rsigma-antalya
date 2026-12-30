@@ -8,37 +8,31 @@ crate has its own Cargo workspace and no Detect dependency.
 
 ## Setup
 
-From the repository root, reconstruct RSigma and restore the verified Antalya
-client into a fresh sibling directory. Use the repository's Rust toolchain.
-Use unused paths for both `../rsigma-dependencies` and `../antalya-rs`.
+From the repository root, reconstruct RSigma and restore the bundled Antalya
+client with Git, Python 3.10+ and rustup. The restore destination must be new.
+If the verified client is already in place, skip the restore command.
 
 ```sh
 python3 scripts/upstream.py prepare
 python3 rsigma-antalya-runner/scripts/source_bundle.py restore \
-  --release rsigma-antalya-runner/dependencies --destination ../rsigma-dependencies
-python3 - <<'PYTHON'
-from pathlib import Path
-target = Path('../antalya-rs')
-if target.exists() or target.is_symlink():
-    raise SystemExit(f'Destination exists: {target}')
-Path('../rsigma-dependencies/antalya-rs').rename(target)
-PYTHON
-cargo test --locked --manifest-path rsigma-antalya-runner/Cargo.toml --features lo-test --all-targets
+  --release rsigma-antalya-runner/dependencies --destination local/rsigma-dependencies
+cargo build --locked --manifest-path rsigma-antalya-runner/Cargo.toml --no-default-features
 ```
 
-The restore command checks file membership and hashes before publishing the
-directory. Cargo pins Git and registry dependencies. Defaults enable TLS and LO.
-Use `--no-default-features` for core SQL and `--offline` with a populated cache.
-[Build dependencies](runner-dependencies.md)
+The runner enables TLS by default. Omit `--no-default-features` for HTTPS.
+The runner and its tests use public dependencies. The [LO adapter](runner-dependencies.md)
+has its own manifest and requires additional access.
 
 ## Checks
 
-Run these from the repository root. Install the runner's
-`scripts/catalogue-test-requirements.lock` in the Python environment for catalogue tests.
+From the repository root, fetch the locked dependencies once, then run the tests
+offline. The adapter boundary check includes optional features and test dependencies.
 
 ```sh
+cargo fetch --locked --manifest-path rsigma-antalya-runner/Cargo.toml
+cargo test --offline --locked --manifest-path rsigma-antalya-runner/Cargo.toml --all-targets
 cargo clippy --locked --manifest-path rsigma-antalya-runner/Cargo.toml \
-  --features lo-test --all-targets --no-deps -- -D warnings
+  --all-targets --no-deps -- -D warnings
 cargo fmt --manifest-path rsigma-antalya-runner/Cargo.toml \
   --package rsigma-antalya-runner --check
 python3 rsigma-antalya-runner/scripts/check_adapter_boundary.py
@@ -48,12 +42,12 @@ python3 -m unittest discover -s rsigma-antalya-runner/scripts -p 'test_*.py'
 Run live checks from `rsigma-antalya-runner/` with Docker and the fixture images.
 
 ```sh
-python3 ../../antalya-rs/scripts/fixture.py \
-  cargo test --locked --features lo-test --test live_antalya -- --ignored --test-threads=1
-python3 ../../antalya-rs/scripts/fixture.py python3 scripts/iceberg_fixture.py \
+python3 ../local/rsigma-dependencies/antalya-rs/scripts/fixture.py \
+  cargo test --locked --test live_antalya -- --ignored --test-threads=1
+python3 ../local/rsigma-dependencies/antalya-rs/scripts/fixture.py python3 scripts/iceberg_fixture.py \
   cargo test --locked --test detection_batch_live -- --ignored --nocapture
 RSIGMA_ICEBERG_ECSPECT_MAPS=1 \
-  python3 ../../antalya-rs/scripts/fixture.py python3 scripts/iceberg_fixture.py \
+  python3 ../local/rsigma-dependencies/antalya-rs/scripts/fixture.py python3 scripts/iceberg_fixture.py \
   cargo test --locked --test projected_iceberg ecspect_maps:: -- --ignored --test-threads=1 --nocapture
 ```
 
@@ -61,10 +55,23 @@ List cases with `cargo test --test projected_iceberg -- --list` and select the
 fixture flag named by each case in its `#[ignore]` attribute. For example,
 use `RSIGMA_ICEBERG_ECSPECT_TUPLES=1` for `qualified_tuples_survive_` or
 `RSIGMA_ICEBERG_MAPPING=1` for differing hot/cold column names. Run one
-projected case per fixture invocation to stay within the 20-minute child deadline. `output`, `execution`, `hot_copy`,
-`snapshot_plan` and `live_antalya` require `lo-test`. For local engine coverage,
+projected case per fixture invocation to stay within the 20-minute child deadline. The [LO adapter](runner-dependencies.md)
+also runs dispatch cases in five of these targets. For local engine coverage,
 use `rule_support_engine` with the executable in `RSIGMA_CLICKHOUSE_LOCAL` and
 the mounts specified by the selected test.
+
+## Monitoring attempts
+
+`Runner::occupied_slots()` counts all charged attempts, including detached
+owners. Alert on any increase in `Runner::quarantined_slots()`. It counts the
+subset permanently lost when the owner was dropped before proving termination.
+The default budget is eight attempts. Once all slots are occupied, admission
+returns `RunError::Capacity`.
+
+Keep the owner through completion, cancellation or reconciliation. If an owner
+is lost, reconcile the original receipt under host authority before replacing
+the runner. Recreating a runner alone cannot prove the old query stopped.
+Never replay a SELECT solely because the client stopped waiting.
 
 ## Preparing scans
 
@@ -95,9 +102,8 @@ complete contribution manifest. Aggregate output keeps integer counts and finite
 floats as JSON numbers and emits nonfinite values as the strings `"Infinity"`,
 `"-Infinity"` and `"NaN"`. [Backend output contract](clickhouse.md#per-trigger-correlation-output)
 
-`value_count` defaults to HLL (`uniqCombined64(17)`). Select
-`DistinctMode::Exact` with `Deployment::compile_with_distinct_mode` for exact
-counts. To confirm an estimate, call `prepare_exact_confirmation` with the
+`value_count` defaults to exact counts. To opt in to estimates, select
+`DistinctMode::Hll` with `Deployment::compile_with_distinct_mode`. To confirm an estimate, call `prepare_exact_confirmation` with the
 approved request, original frozen source and interval. This replays the full
 dependency graph and links the new request through `confirmation_of`. Authorize
 it under a separate logical invocation. A confirmation can add or remove findings.
@@ -163,7 +169,7 @@ parent. This filter uses the disposable Antalya service and a fixture journal.
 ```sh
 mkdir -p local/scheduled-replay
 RSIGMA_SCHEDULE_EVIDENCE="$PWD/local/scheduled-replay/run-001" \
-  python3 ../antalya-rs/scripts/fixture.py \
+  python3 local/rsigma-dependencies/antalya-rs/scripts/fixture.py \
   cargo test --manifest-path rsigma-antalya-runner/Cargo.toml --locked \
     --test projected_iceberg scheduled_event_replay_ -- --ignored --nocapture
 ```
