@@ -15,6 +15,8 @@ env:
 jobs:
   benchmark-dependencies:
     runs-on: ubuntu-latest
+    outputs:
+      snapshot: ${{ steps.graph.outputs.snapshot }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -22,13 +24,39 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - name: Check the locked benchmark environment and converters
+      - name: Verify the benchmark lock and prepare the dependency graph
+        id: graph
         run: |
           python -m venv local/performance-venv
           source local/performance-venv/bin/activate
-          python -m pip install --only-binary=:all: --require-hashes -r tests/performance/requirements.txt
+          python -m pip install --only-binary=:all: --require-hashes \
+            --report "$RUNNER_TEMP/benchmark.json" -r tests/performance/requirements.txt
           python -m pip check
-          python -m unittest discover -s tests/performance -v
+          snapshot=$(python tests/performance/dependency_snapshot.py "$RUNNER_TEMP/benchmark.json")
+          echo "snapshot=$snapshot" >> "$GITHUB_OUTPUT"
+      - name: Check the benchmark converters and dependency report
+        run: local/performance-venv/bin/python -m unittest discover -s tests/performance -v
+
+  submit-benchmark-dependencies:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: benchmark-dependencies
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Keep the write token away from the checkout and all installed packages.
+      - name: Submit the verified Python dependencies for the current main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SNAPSHOT: ${{ needs.benchmark-dependencies.outputs.snapshot }}
+        run: |
+          head=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$head" == "$GITHUB_SHA" ]]; then
+            test -n "$SNAPSHOT"
+            printf '%s' "$SNAPSHOT" | gh api --method POST \
+              "repos/$GITHUB_REPOSITORY/dependency-graph/snapshots" --input -
+          fi
+
   runner:
     runs-on: ubuntu-latest
     steps:

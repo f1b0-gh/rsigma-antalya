@@ -21,6 +21,13 @@ uses pySigma 2.5.0 with the Elasticsearch 2.3.0 and ClickHouse 1.1.1 backends.
 The [published comparison](../performance.md#dataset-physical-access-and-timing-contract)
 used older versions. Record the lock and generated queries with any new measurements.
 
+CI checks the hash-locked wheels in a clean Python 3.13 environment. It compares
+the pip installation report with both pin files and reads dependency edges from
+the installed wheel metadata. After the benchmark tests pass on `main`, an
+isolated job submits that snapshot to GitHub for `tests/performance/requirements.txt`.
+This keeps Dependabot's graph in sync even when the automatic Python scan misses
+a lock update. Pull requests validate the report without publishing it.
+
 ```sh
 uv venv --python 3.13.13 local/performance-venv
 uv pip sync --python local/performance-venv/bin/python \
