@@ -16,8 +16,10 @@ HTTP and JSON decoding; process startup and ingestion are outside those interval
 ## Run
 
 Requires Linux, Docker, uv, the repository Rust toolchain and a prepared upstream
-checkout (`python3 scripts/upstream.py prepare`). The Python lock targets CPython
-3.13; pySigma 1.5.1 satisfies the released Elasticsearch backend's `<2` constraint.
+checkout (`python3 scripts/upstream.py prepare`). The current CPython 3.13 lock
+uses pySigma 2.5.0 with the Elasticsearch 2.3.0 and ClickHouse 1.1.1 backends.
+The [published comparison](../performance.md#dataset-physical-access-and-timing-contract)
+used older versions. Record the lock and generated queries with any new measurements.
 
 ```sh
 uv venv --python 3.13.13 local/performance-venv
