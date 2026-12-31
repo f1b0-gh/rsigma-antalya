@@ -43,7 +43,7 @@ python3 rsigma-antalya-runner/scripts/source_bundle.py restore \
 cargo build --locked --manifest-path rsigma-antalya-runner/Cargo.toml --no-default-features
 ```
 
-Omit `--no-default-features` to enable TLS. Only the separate [LO dispatch adapter](docs/runner-dependencies.md#lo-dispatch) requires Promise, GNAP and Kellnr. See [runner checks](docs/runner.md#checks) and the [architecture guide](ARCHITECTURE.md).
+Omit `--no-default-features` to enable TLS. Only the separate [LO dispatch adapter](docs/runner-dependencies.md#lo-dispatch) requires Promise, GNAP and Gitea. See [runner checks](docs/runner.md#checks) and the [architecture guide](ARCHITECTURE.md).
 
 ## Performance comparison
 
