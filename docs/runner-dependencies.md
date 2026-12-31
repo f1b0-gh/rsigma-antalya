@@ -24,8 +24,8 @@ The [adapter lockfile](../rsigma-antalya-lo/Cargo.lock) pins Promise, GNAP,
 LO, LO Commons and the LO Rustls provider. Update the adapter manifest and
 lockfile together when changing a dependency.
 
-Run from the root so Cargo finds the [Kellnr index](../.cargo/config.toml).
-You need access to those Git revisions and the Kellnr registry. Use Cargo's
+Run from the root so Cargo finds the [Gitea index](../.cargo/config.toml).
+You need access to those Git revisions and the Gitea registry. Use Cargo's
 token credential provider if authentication is required.
 
 After runner setup, prepare the adapter's [pinned LO Commons checkout](../rsigma-antalya-lo/lo-commons.lock.json).

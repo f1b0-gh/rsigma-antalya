@@ -143,12 +143,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.105"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
-
-[[package]]
 name = "ar_archive_writer"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -318,39 +312,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "async-recursion"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d7d78656ba01f1b93024b7c3a0467f1608e4be67d725749fdcd7d2c7678fd7a2"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.109",
-]
-
-[[package]]
-name = "async-stream"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b5a71a6f37880a80d1d7f19efd781e4b5de42c88f0722cc13bcb6cc2cfe8476"
-dependencies = [
- "async-stream-impl",
- "futures-core",
- "pin-project-lite",
-]
-
-[[package]]
-name = "async-stream-impl"
-version = "0.3.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7c24de15d275a1ecfd47a380fb4d5ec9bfe0933f309ed5e705b775596a3574d"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -359,15 +320,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "atomic"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89cbf775b137e9b968e67227ef7f775587cde3fd31b0d8599dbd0f598a48340"
-dependencies = [
- "bytemuck",
 ]
 
 [[package]]
@@ -403,64 +355,6 @@ dependencies = [
  "dunce",
  "fs_extra",
  "pkg-config",
-]
-
-[[package]]
-name = "axum"
-version = "0.7.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edca88bc138befd0323b20752846e6587272d3b03b0343c8ea28a6f819e6e71f"
-dependencies = [
- "async-trait",
- "axum-core",
- "bytes",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "itoa",
- "matchit",
- "memchr",
- "mime",
- "percent-encoding",
- "pin-project-lite",
- "rustversion",
- "serde",
- "sync_wrapper",
- "tower 0.5.3",
- "tower-layer",
- "tower-service",
-]
-
-[[package]]
-name = "axum-core"
-version = "0.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09f2bd6146b97ae3359fa0cc6d6b376d9539582c7b4220f041a33ec24c226199"
-dependencies = [
- "async-trait",
- "bytes",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "mime",
- "pin-project-lite",
- "rustversion",
- "sync_wrapper",
- "tower-layer",
- "tower-service",
-]
-
-[[package]]
-name = "backon"
-version = "1.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cffb0e931875b666fc4fcb20fee52e9bbd1ef836fd9e9e04ec21555f9f85f7ef"
-dependencies = [
- "fastrand",
- "gloo-timers",
- "tokio",
 ]
 
 [[package]]
@@ -612,12 +506,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
-name = "bytemuck"
-version = "1.25.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
-
-[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -736,7 +624,7 @@ dependencies = [
  "num-traits",
  "serde",
  "wasm-bindgen",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -924,6 +812,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "convert_case"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
+dependencies = [
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -994,30 +891,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "crossbeam-epoch"
-version = "0.9.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
 name = "crossbeam-queue"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
 dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-skiplist"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df29de440c58ca2cc6e587ec3d22347551a32435fbde9d2bff64e78a9ffa151b"
-dependencies = [
- "crossbeam-epoch",
  "crossbeam-utils",
 ]
 
@@ -1194,14 +1072,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "derive-new"
-version = "0.5.9"
+name = "derive_more"
+version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3418329ca0ad70234b9735dc4ceed10af4df60eff9c8e7b06cb5e520d92c3535"
+checksum = "d751e9e49156b02b44f9c1815bcb94b984cdcc4396ecc32521c739452808b134"
 dependencies = [
+ "derive_more-impl",
+]
+
+[[package]]
+name = "derive_more-impl"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
+dependencies = [
+ "convert_case",
  "proc-macro2",
  "quote",
- "syn 1.0.109",
+ "rustc_version",
+ "syn 2.0.119",
+ "unicode-xid",
 ]
 
 [[package]]
@@ -1240,29 +1130,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "dotenvy"
-version = "0.15.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
-
-[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
-
-[[package]]
-name = "duration-str"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f88959de2d447fd3eddcf1909d1f19fe084e27a056a6904203dc5d8b9e771c1e"
-dependencies = [
- "rust_decimal",
- "serde",
- "thiserror 2.0.21",
- "time",
- "winnow 0.6.26",
-]
 
 [[package]]
 name = "dyn-clone"
@@ -1382,29 +1253,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fail"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5e43d0f78a42ad591453aedb1d7ae631ce7ee445c7643691055a9ed8d3b01c"
-dependencies = [
- "log",
- "once_cell",
- "rand 0.8.8",
-]
-
-[[package]]
-name = "fail-parallel"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c29b33a0187823f1fa88b36980227dc96c7504ede2288e7d2a77d9d6d88b260c"
-dependencies = [
- "log",
- "once_cell",
- "rand 0.9.5",
- "tokio",
-]
-
-[[package]]
 name = "fancy-regex"
 version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1447,22 +1295,6 @@ name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
-
-[[package]]
-name = "figment"
-version = "0.10.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cb01cd46b0cf372153850f4c6c272d9cbea2da513e07538405148f95bd789f3"
-dependencies = [
- "atomic",
- "pear",
- "serde",
- "serde_json",
- "serde_yaml",
- "toml",
- "uncased",
- "version_check",
-]
 
 [[package]]
 name = "find-msvc-tools"
@@ -1711,18 +1543,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gloo-timers"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbb143cf96099802033e0d4f4963b19fd2e0b728bcf076cd9cf7f6634f092994"
-dependencies = [
- "futures-channel",
- "futures-core",
- "js-sys",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "group"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1775,12 +1595,6 @@ name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-
-[[package]]
-name = "hashbrown"
-version = "0.15.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 
 [[package]]
 name = "hashbrown"
@@ -1912,9 +1726,7 @@ checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
 dependencies = [
  "atomic-waker",
  "bytes",
- "futures-channel",
  "futures-core",
- "h2",
  "http",
  "http-body",
  "httparse",
@@ -1943,19 +1755,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hyper-timeout"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
-dependencies = [
- "hyper",
- "hyper-util",
- "pin-project-lite",
- "tokio",
- "tower-service",
-]
-
-[[package]]
 name = "hyper-util"
 version = "0.1.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1973,7 +1772,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.6.5",
+ "socket2",
  "tokio",
  "tower-service",
  "tracing",
@@ -1991,7 +1790,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core",
 ]
 
 [[package]]
@@ -2137,12 +1936,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "inlinable_string"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8fae54786f62fb2918dcfae3d568594e50eb9b5c25bf04371af6fe7516452fb"
-
-[[package]]
 name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2153,15 +1946,6 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
-
-[[package]]
-name = "itertools"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba291022dbbd398a455acf126c1e341954079855bc60dfdda641363bd6922569"
-dependencies = [
- "either",
-]
 
 [[package]]
 name = "itertools"
@@ -2200,7 +1984,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -2253,7 +2037,7 @@ dependencies = [
  "simd_cesu8",
  "thiserror 2.0.21",
  "walkdir",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -2489,9 +2273,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
+name = "lo-accounting"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "ba8063fac576c482790f4fc6395dff309f77a07674fa643154d480965eb3569c"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "lo-appkey"
-version = "0.1.1"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.3+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "d79ac66d78e7bd9ebe9a1a625e0f9579f5995d47d1a827c0cac96f8533c21a22"
 dependencies = [
  "lo-appkey-crypto",
  "lo-crypto-profiles",
@@ -2501,22 +2295,24 @@ dependencies = [
 
 [[package]]
 name = "lo-appkey-crypto"
-version = "0.1.0"
-source = "sparse+https://crates.gnappy.org/api/v1/crates/"
-checksum = "cb94ed2719209220d4742ef89544bafa4b9bfca2b4c9338ac8e46756e2911033"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "ce7246bfd9cf5c415d89a776af9fa1f5de781d0bf569f5491c56a06c6e758e99"
 dependencies = [
  "ml-dsa",
 ]
 
 [[package]]
 name = "lo-crypto-profiles"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo-commons.git?rev=98f96ff9eacae0f6696897551bcb55a95236d739#98f96ff9eacae0f6696897551bcb55a95236d739"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "e180288af40737da956337dcece017e265f44ed8553bedd3a1a2036b0acbe1db"
 
 [[package]]
 name = "lo-did"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.2+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "4f4a743f072788528da0bc920a47568a13d1fdf4cab47d8bcc2e5fbc9dafa034"
 dependencies = [
  "lo-appkey",
  "lo-kernel",
@@ -2528,8 +2324,9 @@ dependencies = [
 
 [[package]]
 name = "lo-events"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.2+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "9cd0e0a800f660508fa38ac4cb027ac136c5c93779d9ba6a8dab0b3dfa2f5fcc"
 dependencies = [
  "chrono",
  "lo-did",
@@ -2543,7 +2340,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-as"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d#2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=489d833929d34a024e3d3f7735c2d46f828eb1eb#489d833929d34a024e3d3f7735c2d46f828eb1eb"
 dependencies = [
  "base64 0.22.1",
  "lo-appkey",
@@ -2571,7 +2368,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-authority"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d#2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=489d833929d34a024e3d3f7735c2d46f828eb1eb#489d833929d34a024e3d3f7735c2d46f828eb1eb"
 dependencies = [
  "bytes",
  "cedar-policy",
@@ -2599,7 +2396,7 @@ dependencies = [
 [[package]]
 name = "lo-gnap-client"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d#2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d"
+source = "git+https://github.com/f1b0-gh/gnap.git?rev=489d833929d34a024e3d3f7735c2d46f828eb1eb#489d833929d34a024e3d3f7735c2d46f828eb1eb"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2631,8 +2428,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-core"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d#2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d"
+version = "0.1.2+lo.g8d2bda7bb769"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "f3a1a7a3522ae353bd19bd17688f1ec07ee042d2b3a666dbd4f17c49630addb8"
 dependencies = [
  "base64 0.22.1",
  "lo-parser",
@@ -2644,8 +2442,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-db"
-version = "0.1.1"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d#2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d"
+version = "0.1.3+lo.g8d2bda7bb769"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "e7f8c6e3cdee58d2ece6786547ea4207de5f74b3259755769e7d9d94c75b9d94"
 dependencies = [
  "bytes",
  "futures",
@@ -2654,9 +2453,9 @@ dependencies = [
  "lo-gnap-jwt",
  "lo-gnap-supervisor",
  "lo-gnap-validation",
+ "lo-ledger-vsr",
  "lo-policy-journal",
  "lo-sig",
- "lo-storage-tikv",
  "lo-x509",
  "minicbor",
  "object_store",
@@ -2665,15 +2464,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tikv-client",
  "tokio",
  "url",
 ]
 
 [[package]]
 name = "lo-gnap-http"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d#2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d"
+version = "0.1.0+lo.g8d2bda7bb769"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "77ac141377e6f563ab19da5e64da36f692f1fbc717bd636e98a8e3741e5b2f9c"
 dependencies = [
  "base64 0.22.1",
  "lo-appkey",
@@ -2700,14 +2499,16 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-jwt"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d#2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d"
+version = "0.1.2+lo.g8d2bda7bb769"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "4a46bd6f8eb49b7441a022f29e14feb1443300ff03f9f7822b23669bb29813e5"
 dependencies = [
  "base64 0.22.1",
  "jsonschema",
  "lo-appkey-crypto",
  "lo-crypto-profiles",
  "lo-gnap-core",
+ "miniz_oxide",
  "serde",
  "serde_json",
  "sha2",
@@ -2715,8 +2516,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-policy"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d#2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d"
+version = "0.1.2+lo.g8d2bda7bb769"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "834e4f3714cf61de53bfc41d7c11ee5ccc3f08bddfb4ebfcf6898c171845fe86"
 dependencies = [
  "cedar-policy",
  "lo-gnap-core",
@@ -2729,8 +2531,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-supervisor"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d#2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d"
+version = "0.1.0+lo.g8d2bda7bb769"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "8ded656435cff2430d229cf1ea510d7cbceea755fc3fe575cd3fd84467b5151d"
 dependencies = [
  "getrandom 0.4.3",
  "rustix",
@@ -2742,8 +2545,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-validation"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d#2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d"
+version = "0.1.2+lo.g8d2bda7bb769"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "7833b56cfafb38f82629f54fd91758a27e379b3c7be9dcfb856cf1208dc508c8"
 dependencies = [
  "jsonschema",
  "lo-gnap-core",
@@ -2754,8 +2558,9 @@ dependencies = [
 
 [[package]]
 name = "lo-hop"
-version = "0.1.1"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.1+lo.g10f16dd0a593"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "fec7653a17779fd031d164c8245d5bc98e35406d44238ee62d55f7f600935864"
 dependencies = [
  "lo-crypto-profiles",
  "lo-did",
@@ -2771,18 +2576,18 @@ dependencies = [
 
 [[package]]
 name = "lo-host-input"
-version = "0.1.0"
-source = "sparse+https://crates.gnappy.org/api/v1/crates/"
-checksum = "b87d95266261275e764be06e4b0819e7bd5b6e33b2b2f1c1f3959ed6954555d2"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "1c222fb04cac672d9be089872977e2fa3c86e3aa55a1549fdc2366e6b7ef06ca"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "lo-host-validation"
-version = "0.1.0"
-source = "sparse+https://crates.gnappy.org/api/v1/crates/"
-checksum = "17c975fffe756525474e0cf82a7d13e81202bc2ecc41c23003dccded2d3f4161"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "a5b6ce34388f8064bc52f943f37458efe63ac49beb24906918eee11d84a713db"
 dependencies = [
  "jsonschema",
  "lo-parser",
@@ -2791,13 +2596,15 @@ dependencies = [
 
 [[package]]
 name = "lo-hsm"
-version = "0.1.1"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.3+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "232e6cc5bc9e6a93f1a1127554d5862fc0f99c0c411558c3f80641abe094bee2"
 
 [[package]]
 name = "lo-kernel"
-version = "0.1.1"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.3+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "61730f4f3ff96d75fc7eb8d6810f320d60d33e30a458cf5723b9e51eb5fe2227"
 dependencies = [
  "lo-crypto-profiles",
  "slh-dsa",
@@ -2807,16 +2614,63 @@ dependencies = [
 
 [[package]]
 name = "lo-keyset"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.2+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "d047ed68d3d59dc861f3c9dfbd6eae333bce30e140d676d19f96d06a28e700a2"
 dependencies = [
  "lo-kernel",
 ]
 
 [[package]]
+name = "lo-ledger-core"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "9d8df65df1e1bc37ac2a6c18278ca95614e57ec8545ec5d2786fe1d13ecb713d"
+dependencies = [
+ "lo-accounting",
+ "lo-storage-core",
+ "lo-transaction",
+ "serde",
+]
+
+[[package]]
+name = "lo-ledger-engine"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "fb8e36afd7eb121a37b268237e8a365985c6b9d2a838551a910c760e728750cc"
+dependencies = [
+ "bytes",
+ "lo-accounting",
+ "lo-ledger-core",
+ "lo-transaction",
+ "serde",
+ "serde_json",
+ "sha2",
+ "viewstamp-proto",
+]
+
+[[package]]
+name = "lo-ledger-vsr"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "0a0f4b350bebcfafcb8019c7229d362813883c6f71562048877be60427037dbc"
+dependencies = [
+ "getrandom 0.4.3",
+ "lo-ledger-engine",
+ "lo-routing",
+ "quinn",
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "lo-mtc"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.2+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "1be7f2dc11f45c2da167996839d0ad8bfd9e7e07eb63744987d06f6a3d34d372"
 dependencies = [
  "lo-crypto-profiles",
  "lo-kernel",
@@ -2826,16 +2680,18 @@ dependencies = [
 
 [[package]]
 name = "lo-parser"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo-commons.git?rev=98f96ff9eacae0f6696897551bcb55a95236d739#98f96ff9eacae0f6696897551bcb55a95236d739"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "c56ea38d1dab5c0163191555550e35e4e724f9a4710dd4519a1877a09e1be480"
 dependencies = [
  "lo-parser-json",
 ]
 
 [[package]]
 name = "lo-parser-json"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo-commons.git?rev=98f96ff9eacae0f6696897551bcb55a95236d739#98f96ff9eacae0f6696897551bcb55a95236d739"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "0bc3d9ec157d2e27c1bb0b3cee9d883f22e260525b7a214c20fd177c6875aead"
 dependencies = [
  "serde",
  "serde_json",
@@ -2843,17 +2699,18 @@ dependencies = [
 
 [[package]]
 name = "lo-pdp"
-version = "0.1.0"
-source = "sparse+https://crates.gnappy.org/api/v1/crates/"
-checksum = "4059dc874768af7c4cdbcbe9724bb2d943723f237ae958e0827abc1997798171"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "4d2e7db7ab39855987be536f5ddb881aed7086c2ecf1bac799b5344afa3a65d1"
 dependencies = [
  "cedar-policy",
 ]
 
 [[package]]
 name = "lo-pdp-sdk"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d#2a57ee9584dcfb3f0e19e83139ae3e6ab9e0087d"
+version = "0.1.0+lo.g8d2bda7bb769"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "6a9279d2287c4a5e94ae5e011039576ceee051ff36c6780d2628985aefc3bacc"
 dependencies = [
  "lo-gnap-policy",
  "lo-parser",
@@ -2865,9 +2722,9 @@ dependencies = [
 
 [[package]]
 name = "lo-policy-journal"
-version = "0.1.0"
-source = "sparse+https://crates.gnappy.org/api/v1/crates/"
-checksum = "6632c1b1ef15d4bd12c40e8cd091160a770c408ddd18a153f3035d99a0c618b5"
+version = "0.1.2+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "3a28c4ec2a7a5576c0f4eaba543ebb3a0c4d811bb00fa40010bd634b33e5f2e8"
 dependencies = [
  "serde",
  "serde_json",
@@ -2876,8 +2733,9 @@ dependencies = [
 
 [[package]]
 name = "lo-promise"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/promise.git?rev=5330797d25dcb7c8aaff39c5236ad7afdbbdf281#5330797d25dcb7c8aaff39c5236ad7afdbbdf281"
+version = "0.1.2+lo.g7fa7959cd410"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "1d58141b2c05330d3a373856a9f29a9141e08a415710679789569d88f91e426b"
 dependencies = [
  "lo-sharedlog",
  "rpds",
@@ -2887,7 +2745,7 @@ dependencies = [
 [[package]]
 name = "lo-promise-runtime"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/promise.git?rev=5330797d25dcb7c8aaff39c5236ad7afdbbdf281#5330797d25dcb7c8aaff39c5236ad7afdbbdf281"
+source = "git+https://github.com/f1b0-gh/promise.git?rev=ed496e33dddf81ffed47c5574060da781c267301#ed496e33dddf81ffed47c5574060da781c267301"
 dependencies = [
  "chrono",
  "cron",
@@ -2898,9 +2756,8 @@ dependencies = [
  "lo-gnap-validation",
  "lo-promise",
  "lo-storage-core",
- "lo-storage-read-lease",
- "lo-storage-slate-core",
- "lo-storage-tikv",
+ "lo-storage-ha",
+ "lo-storage-host",
  "serde",
  "serde_json",
  "sha2",
@@ -2909,8 +2766,9 @@ dependencies = [
 
 [[package]]
 name = "lo-proxy"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.1+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "db286f61a69ec00d22d1df04d5bdeececbea4e239e5a5a480679056698b800c8"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2936,7 +2794,7 @@ dependencies = [
  "pingora-proxy",
  "rustix",
  "rustls",
- "socket2 0.6.5",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "zeroize",
@@ -2944,8 +2802,9 @@ dependencies = [
 
 [[package]]
 name = "lo-proxy-pkix"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.0+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "2e47a1811c9ca65272ec1431ddc38236a2299e8a35df1c5e31b19a2fcb4daa6e"
 dependencies = [
  "pingora-core",
  "rustls",
@@ -2954,23 +2813,27 @@ dependencies = [
 
 [[package]]
 name = "lo-routing"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo-commons.git?rev=98f96ff9eacae0f6696897551bcb55a95236d739#98f96ff9eacae0f6696897551bcb55a95236d739"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "12f2c0b0a94c2eaf806a183df00218d201b84f8dc2acfc31548489b9432989a9"
 dependencies = [
  "base64 0.22.1",
- "socket2 0.6.5",
+ "quinn",
+ "socket2",
  "tokio",
 ]
 
 [[package]]
 name = "lo-service-syntax"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.0+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "66133d553313b4ecb2aa132186a02ba5653706847ad15f1f589055e78eed719a"
 
 [[package]]
 name = "lo-sharedlog"
-version = "0.1.1"
-source = "git+https://github.com/f1b0-gh/lo-commons.git?rev=98f96ff9eacae0f6696897551bcb55a95236d739#98f96ff9eacae0f6696897551bcb55a95236d739"
+version = "0.1.2+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "3eca0becb7a28c032567c67c3c04eab8441f72c45b45d246a3d6f6ccfdb17322"
 dependencies = [
  "serde",
  "serde_json",
@@ -2979,8 +2842,9 @@ dependencies = [
 
 [[package]]
 name = "lo-sig"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo-commons.git?rev=98f96ff9eacae0f6696897551bcb55a95236d739#98f96ff9eacae0f6696897551bcb55a95236d739"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "81ce1ab40d1080d85fd2ba9566f3cef9818d72ac8c968de986936f70a0396b56"
 dependencies = [
  "base64 0.22.1",
  "lo-crypto-profiles",
@@ -2990,8 +2854,9 @@ dependencies = [
 
 [[package]]
 name = "lo-sig-appkey"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.2+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "79e09e1a92beeac0be529a0a8f78a1ecdc53a36b785d45ae98be84dcd8bcbc7c"
 dependencies = [
  "lo-appkey",
  "lo-crypto-profiles",
@@ -3003,8 +2868,9 @@ dependencies = [
 
 [[package]]
 name = "lo-storage"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.2+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "af10b1249a67813c6f0dd5bba64d0097d6c1f8170da8ddab22588df26b39f1af"
 dependencies = [
  "lo-kernel",
  "lo-sharedlog",
@@ -3016,16 +2882,18 @@ dependencies = [
 
 [[package]]
 name = "lo-storage-core"
-version = "0.1.1"
-source = "git+https://github.com/f1b0-gh/lo-commons.git?rev=98f96ff9eacae0f6696897551bcb55a95236d739#98f96ff9eacae0f6696897551bcb55a95236d739"
+version = "0.1.2+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "951245ce3b4ae6757f71d421a18371944e1f981b37017efcb15694f2526f536a"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "lo-storage-fs"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.2+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "5aa78a7d116c1d49358a41e49d704dbd2ea5e1106c7d02a3581f718a305cec1e"
 dependencies = [
  "lo-keyset",
  "lo-sharedlog",
@@ -3039,8 +2907,9 @@ dependencies = [
 
 [[package]]
 name = "lo-storage-ha"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo-commons.git?rev=98f96ff9eacae0f6696897551bcb55a95236d739#98f96ff9eacae0f6696897551bcb55a95236d739"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "7c625b60d90a764fe35b6bf3aed082b009e9b0f10239ff4a23ec415d26f378dd"
 dependencies = [
  "lo-storage-core",
  "object_store",
@@ -3052,48 +2921,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "lo-storage-read-lease"
-version = "0.1.0"
-source = "sparse+https://crates.gnappy.org/api/v1/crates/"
-checksum = "762ad52cc83acf199a72ad54b68262d21374fda4f7b4adf3edf0e5efc851035b"
-
-[[package]]
-name = "lo-storage-slate-core"
-version = "0.1.1"
-source = "git+https://github.com/f1b0-gh/lo-commons.git?rev=98f96ff9eacae0f6696897551bcb55a95236d739#98f96ff9eacae0f6696897551bcb55a95236d739"
+name = "lo-storage-host"
+version = "0.1.3+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "e7077b293f47f0d21bb9e8fbf5764eefa293e87dd5e7f0f90d8a5ada7e602278"
 dependencies = [
- "futures-util",
- "lo-sharedlog",
+ "getrandom 0.4.3",
+ "lo-host-input",
+ "lo-ledger-vsr",
  "lo-storage-core",
  "lo-storage-ha",
+ "object_store",
  "serde",
  "serde_json",
- "slatedb",
- "slatedb-txn-obj",
+ "sha2",
  "tokio",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "lo-storage-tikv"
-version = "0.1.0"
-source = "sparse+https://crates.gnappy.org/api/v1/crates/"
-checksum = "b7b5f2ffe6f28459623c9e36b7296fd5466b423567072f7f58f565be9fd9a329"
-dependencies = [
- "lo-host-input",
- "lo-storage-core",
- "rustix",
- "serde",
- "tikv-client",
- "tokio",
- "zeroize",
 ]
 
 [[package]]
 name = "lo-tasks"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/promise.git?rev=5330797d25dcb7c8aaff39c5236ad7afdbbdf281#5330797d25dcb7c8aaff39c5236ad7afdbbdf281"
+source = "git+https://github.com/f1b0-gh/promise.git?rev=ed496e33dddf81ffed47c5574060da781c267301#ed496e33dddf81ffed47c5574060da781c267301"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -3117,7 +2965,7 @@ dependencies = [
 [[package]]
 name = "lo-tasks-core"
 version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/promise.git?rev=5330797d25dcb7c8aaff39c5236ad7afdbbdf281#5330797d25dcb7c8aaff39c5236ad7afdbbdf281"
+source = "git+https://github.com/f1b0-gh/promise.git?rev=ed496e33dddf81ffed47c5574060da781c267301#ed496e33dddf81ffed47c5574060da781c267301"
 dependencies = [
  "jsonschema",
  "lo-host-validation",
@@ -3130,14 +2978,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lo-transaction"
+version = "0.1.1+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "c9b8962a3f7d8a88b846f6d861e98bad39948e34c029946ed0172c9461935bc4"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "lo-wimse-identifier"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.0+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "de986a7df8723cdfe28e9f50211743f60b0144020d6f1f8bd7493f3573668b00"
 
 [[package]]
 name = "lo-x509"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.2+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "d12d9dc17d38bfb7b789c1d13113ba0ab3dd3ebc731b6d9be92c61e043b54b4b"
 dependencies = [
  "lo-crypto-profiles",
  "lo-did",
@@ -3148,8 +3007,9 @@ dependencies = [
 
 [[package]]
 name = "lo-x509-lifecycle"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.2+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "5acad3b92055ca0458a45cd85da968d7388cb979add666a3cc9bc60d3028d097"
 dependencies = [
  "lo-did",
  "lo-kernel",
@@ -3239,22 +3099,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "matchit"
-version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
-
-[[package]]
-name = "md-5"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
-dependencies = [
- "cfg-if",
- "digest 0.11.3",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3297,12 +3141,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[package]]
-name = "mime"
-version = "0.3.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
 name = "minicbor"
@@ -3430,15 +3268,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ntapi"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3b335231dfd352ffb0f8017f3b6027a4917f7df785ea2143d8af2adc66980ae"
-dependencies = [
- "winapi",
-]
-
-[[package]]
 name = "num"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3544,25 +3373,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-core-foundation"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536"
-dependencies = [
- "bitflags",
-]
-
-[[package]]
-name = "objc2-io-kit"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
-dependencies = [
- "libc",
- "objc2-core-foundation",
-]
-
-[[package]]
 name = "object"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3573,8 +3383,9 @@ dependencies = [
 
 [[package]]
 name = "object_store"
-version = "0.14.2"
-source = "git+https://github.com/f1b0-gh/lo-commons.git?rev=98f96ff9eacae0f6696897551bcb55a95236d739#98f96ff9eacae0f6696897551bcb55a95236d739"
+version = "0.14.3+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "e79e2b2dd88e54160c23977f22421880ffe87a95a62a9f860825d2a17eccdce5"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3585,17 +3396,12 @@ dependencies = [
  "http",
  "humantime",
  "itertools 0.15.0",
- "nix",
  "parking_lot 0.12.5",
  "percent-encoding",
  "thiserror 2.0.21",
- "tokio",
- "tracing",
  "url",
- "walkdir",
  "wasm-bindgen-futures",
  "web-time",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3718,7 +3524,7 @@ dependencies = [
  "libc",
  "redox_syscall 0.5.18",
  "smallvec",
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -3730,30 +3536,7 @@ dependencies = [
  "libc",
  "redox_syscall 0.9.5",
  "smallvec",
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "pear"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdeeaa00ce488657faba8ebf44ab9361f9365a97bd39ffb8a60663f57ff4b467"
-dependencies = [
- "inlinable_string",
- "pear_codegen",
- "yansi",
-]
-
-[[package]]
-name = "pear_codegen"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bab5b985dc082b345f812b7df84e1bef27e7207b39e448439ba8bd69c93f147"
-dependencies = [
- "proc-macro2",
- "proc-macro2-diagnostics",
- "quote",
- "syn 2.0.119",
+ "windows-link",
 ]
 
 [[package]]
@@ -3841,26 +3624,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
-name = "pin-project"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6c2123f4708bbd422630a6dae7c03f678b1ce1f1c99e4c4b3beac69c8174cc9"
-dependencies = [
- "pin-project-internal",
-]
-
-[[package]]
-name = "pin-project-internal"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "358938fd6df944c1e44bb328b60fb275f13c804aac47ba26a1165d45a3f87756"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3944,7 +3707,7 @@ dependencies = [
  "serde",
  "serde_yaml",
  "sfv 0.10.4",
- "socket2 0.6.5",
+ "socket2",
  "strum 0.26.3",
  "strum_macros 0.26.4",
  "tokio",
@@ -4024,8 +3787,9 @@ dependencies = [
 
 [[package]]
 name = "pingora-proxy"
-version = "0.9.1"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.9.2+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "8372618a269210e5cdee269fc984b81c06a1424daf6ea1bc74b8520dd6c5e52b"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4208,29 +3972,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prost"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
-dependencies = [
- "bytes",
- "prost-derive",
-]
-
-[[package]]
-name = "prost-derive"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
-dependencies = [
- "anyhow",
- "itertools 0.12.1",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
 name = "psm"
 version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4253,7 +3994,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.6.5",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4292,7 +4033,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -4399,15 +4140,6 @@ name = "rand_pcg"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
-dependencies = [
- "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rand_xoshiro"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "662effc7698e08ea324d3acccf8d9d7f7bf79b9785e270a174ea36e56900c91d"
 dependencies = [
  "rand_core 0.10.1",
 ]
@@ -4524,7 +4256,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
- "tower 0.5.3",
+ "tower",
  "tower-http",
  "tower-service",
  "url",
@@ -4765,9 +4497,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.49"
-source = "sparse+https://crates.gnappy.org/api/v1/crates/"
-checksum = "c30fb2ec7a63bfa5ff2e3b69122f3f1b84a6cb768aa3ce23a80cfa97fe6a5555"
+version = "0.23.50+lo.g9c33d201aacd"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "fe67656218ba4c3c0484b6baa050efcf7ceb407adab67d7be3b033de38f63d91"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -5058,15 +4790,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_spanned"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
-dependencies = [
- "serde",
-]
-
-[[package]]
 name = "serde_with"
 version = "3.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5246,115 +4969,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
-name = "slatedb"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "371b0832486277108a130202eb2ce404e5ac426edd1490b5b973ca2d561b6055"
-dependencies = [
- "async-channel",
- "async-trait",
- "atomic",
- "backon",
- "bitflags",
- "bytes",
- "chrono",
- "crc32fast",
- "crossbeam-skiplist",
- "dotenvy",
- "duration-str",
- "fail-parallel",
- "figment",
- "flatbuffers",
- "futures",
- "log",
- "lru",
- "object_store",
- "ouroboros",
- "parking_lot 0.12.5",
- "rand 0.10.4",
- "serde",
- "serde_json",
- "siphasher",
- "slatedb-common",
- "slatedb-mirror",
- "slatedb-txn-obj",
- "smallvec",
- "sysinfo",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "tracing",
- "ulid",
- "url",
- "uuid",
- "walkdir",
-]
-
-[[package]]
-name = "slatedb-common"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c6758f235603647a9a689d827852222d475e2011b1ea32d62d87d0808881f63"
-dependencies = [
- "async-trait",
- "bytes",
- "chrono",
- "log",
- "lru",
- "object_store",
- "parking_lot 0.12.5",
- "rand 0.10.4",
- "rand_xoshiro",
- "serde",
- "thread_local",
- "tokio",
-]
-
-[[package]]
-name = "slatedb-mirror"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f36b72ff54ab4f3ec6014f9aa316c6953d5c1ea1606534418081d7de76c6cb66"
-dependencies = [
- "async-trait",
- "backon",
- "bytes",
- "chrono",
- "futures",
- "hex",
- "log",
- "md-5",
- "object_store",
- "parking_lot 0.12.5",
- "serde",
- "serde_json",
- "slatedb-common",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "slatedb-txn-obj"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fca84a01520f0ed924133792ece98ac1768be50bb5785db2487c63cf17a12c5"
-dependencies = [
- "async-trait",
- "bytes",
- "chrono",
- "futures",
- "log",
- "object_store",
- "parking_lot 0.12.5",
- "slatedb-common",
- "thiserror 1.0.69",
-]
-
-[[package]]
 name = "slh-dsa"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/lo.git?rev=38ab852c716f93a406f20080818135cd90808880#38ab852c716f93a406f20080818135cd90808880"
+version = "0.1.1+lo.gdcd69b7ae36e"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "d7a14e1f3ee0724786f77ec8e0455639c70cc3c2b5ea189ff5a4efeb430dfcbd"
 dependencies = [
  "digest 0.11.3",
  "hmac",
@@ -5382,16 +5000,6 @@ checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
 dependencies = [
  "borsh",
  "serde_core",
-]
-
-[[package]]
-name = "socket2"
-version = "0.5.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22376abed350d73dd1cd119b57ffccad95b4e585a7cda43e286245ce23c0678"
-dependencies = [
- "libc",
- "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5598,26 +5206,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sysinfo"
-version = "0.35.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c3ffa3e4ff2b324a57f7aeb3c349656c7b127c3c189520251a648102a92496e"
-dependencies = [
- "libc",
- "memchr",
- "ntapi",
- "objc2-core-foundation",
- "objc2-io-kit",
- "windows",
-]
-
-[[package]]
-name = "take_mut"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f764005d11ee5f36500a149ace24e00e3da98b0158b3e2d53a7495660d3f4d60"
-
-[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5695,32 +5283,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tikv-client"
-version = "0.4.0"
-dependencies = [
- "async-recursion",
- "async-trait",
- "derive-new",
- "either",
- "fail",
- "futures",
- "lazy_static",
- "log",
- "pin-project",
- "prost",
- "rand 0.8.8",
- "regex",
- "semver",
- "serde",
- "serde_derive",
- "serde_json",
- "take_mut",
- "thiserror 1.0.69",
- "tokio",
- "tonic",
-]
-
-[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5786,7 +5348,7 @@ dependencies = [
  "mio",
  "pin-project-lite",
  "signal-hook-registry",
- "socket2 0.6.5",
+ "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
 ]
@@ -5843,105 +5405,9 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
- "futures-util",
- "hashbrown 0.15.5",
  "libc",
  "pin-project-lite",
  "tokio",
-]
-
-[[package]]
-name = "toml"
-version = "0.8.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
-dependencies = [
- "serde",
- "serde_spanned",
- "toml_datetime",
- "toml_edit",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.22.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
-dependencies = [
- "indexmap 2.14.2",
- "serde",
- "serde_spanned",
- "toml_datetime",
- "toml_write",
- "winnow 0.7.15",
-]
-
-[[package]]
-name = "toml_write"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
-
-[[package]]
-name = "tonic"
-version = "0.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "877c5b330756d856ffcc4553ab34a5684481ade925ecc54bcd1bf02b1d0d4d52"
-dependencies = [
- "async-stream",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "flate2",
- "h2",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-timeout",
- "hyper-util",
- "percent-encoding",
- "pin-project",
- "prost",
- "rustls-pemfile",
- "socket2 0.5.10",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tower 0.4.13",
- "tower-layer",
- "tower-service",
- "tracing",
-]
-
-[[package]]
-name = "tower"
-version = "0.4.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8fa9be0de6cf49e536ce1851f987bd21a43b771b09473c3549a6c853db37c1c"
-dependencies = [
- "futures-core",
- "futures-util",
- "indexmap 1.9.3",
- "pin-project",
- "pin-project-lite",
- "rand 0.8.8",
- "slab",
- "tokio",
- "tokio-util",
- "tower-layer",
- "tower-service",
- "tracing",
 ]
 
 [[package]]
@@ -5971,7 +5437,7 @@ dependencies = [
  "http",
  "http-body",
  "pin-project-lite",
- "tower 0.5.3",
+ "tower",
  "tower-layer",
  "tower-service",
  "url",
@@ -5995,7 +5461,6 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
- "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",
@@ -6096,26 +5561,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2896d95c02a80c6d6a5d6e953d479f5ddf2dfdb6a244441010e373ac0fb88971"
 
 [[package]]
-name = "ulid"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "470dbf6591da1b39d43c14523b2b469c86879a53e8b758c8e090a470fe7b1fbe"
-dependencies = [
- "rand 0.9.5",
- "serde",
- "web-time",
-]
-
-[[package]]
-name = "uncased"
-version = "0.9.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1b88fcfe09e89d3866a5c11019378088af2d24c3fbd4f0543f96b479ec90697"
-dependencies = [
- "version_check",
-]
-
-[[package]]
 name = "unicase"
 version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6157,6 +5602,12 @@ dependencies = [
  "unicode-normalization",
  "unicode-script",
 ]
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "unicode-width"
@@ -6248,6 +5699,17 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "viewstamp-proto"
+version = "0.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a66e86545a4c95c2aea18cd3ff0fdcbba943320d4efebf7ff6953a4105ac219"
+dependencies = [
+ "bytes",
+ "derive_more",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "vsimd"
@@ -6387,69 +5849,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "winapi"
-version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
-dependencies = [
- "winapi-i686-pc-windows-gnu",
- "winapi-x86_64-pc-windows-gnu",
-]
-
-[[package]]
-name = "winapi-i686-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
-
-[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "winapi-x86_64-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
-
-[[package]]
-name = "windows"
-version = "0.61.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9babd3a767a4c1aef6900409f85f5d53ce2544ccdfaa86dad48c91782c6d6893"
-dependencies = [
- "windows-collections",
- "windows-core 0.61.2",
- "windows-future",
- "windows-link 0.1.3",
- "windows-numerics",
-]
-
-[[package]]
-name = "windows-collections"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3beeceb5e5cfd9eb1d76b381630e82c4241ccd0d27f1a39ed41b2760b255c5e8"
-dependencies = [
- "windows-core 0.61.2",
-]
-
-[[package]]
-name = "windows-core"
-version = "0.61.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0fdd3ddb90610c7638aa2b3a3ab2904fb9e5cdbecc643ddb3647212781c4ae3"
-dependencies = [
- "windows-implement",
- "windows-interface",
- "windows-link 0.1.3",
- "windows-result 0.3.4",
- "windows-strings 0.4.2",
 ]
 
 [[package]]
@@ -6460,20 +5865,9 @@ checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
 dependencies = [
  "windows-implement",
  "windows-interface",
- "windows-link 0.2.1",
- "windows-result 0.4.1",
- "windows-strings 0.5.1",
-]
-
-[[package]]
-name = "windows-future"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc6a41e98427b19fe4b73c550f060b59fa592d7d686537eebf9385621bfbad8e"
-dependencies = [
- "windows-core 0.61.2",
- "windows-link 0.1.3",
- "windows-threading",
+ "windows-link",
+ "windows-result",
+ "windows-strings",
 ]
 
 [[package]]
@@ -6500,34 +5894,9 @@ dependencies = [
 
 [[package]]
 name = "windows-link"
-version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e6ad25900d524eaabdbbb96d20b4311e1e7ae1699af4fb28c17ae66c80d798a"
-
-[[package]]
-name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
-
-[[package]]
-name = "windows-numerics"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9150af68066c4c5c07ddc0ce30421554771e528bde427614c61038bc2c92c2b1"
-dependencies = [
- "windows-core 0.61.2",
- "windows-link 0.1.3",
-]
-
-[[package]]
-name = "windows-result"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56f42bd332cc6c8eac5af113fc0c1fd6a8fd2aa08a0119358686e5160d0586c6"
-dependencies = [
- "windows-link 0.1.3",
-]
 
 [[package]]
 name = "windows-result"
@@ -6535,16 +5904,7 @@ version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
 dependencies = [
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-strings"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56e6c93f3a0c3b36176cb1327a4958a0353d5d166c2a35cb268ace15e91d3b57"
-dependencies = [
- "windows-link 0.1.3",
+ "windows-link",
 ]
 
 [[package]]
@@ -6553,7 +5913,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
 dependencies = [
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -6580,7 +5940,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link 0.2.1",
+ "windows-link",
 ]
 
 [[package]]
@@ -6597,15 +5957,6 @@ dependencies = [
  "windows_x86_64_gnu",
  "windows_x86_64_gnullvm",
  "windows_x86_64_msvc",
-]
-
-[[package]]
-name = "windows-threading"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b66463ad2e0ea3bbf808b7f1d371311c80e115c0b71d60efc142cafbcfb057a6"
-dependencies = [
- "windows-link 0.1.3",
 ]
 
 [[package]]
@@ -6655,24 +6006,6 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
-
-[[package]]
-name = "winnow"
-version = "0.6.26"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e90edd2ac1aa278a5c4599b1d89cf03074b610800f866d4026dc199d7929a28"
-dependencies = [
- "memchr",
-]
-
-[[package]]
-name = "winnow"
-version = "0.7.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "wit-bindgen"
@@ -6938,3 +6271,7 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
+
+[[patch.unused]]
+name = "tikv-client"
+version = "0.4.0"
