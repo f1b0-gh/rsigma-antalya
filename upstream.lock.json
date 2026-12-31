@@ -5,7 +5,7 @@
   "patches": [
     {
       "path": "patches/rsigma/0001-workspace.patch",
-      "sha256": "e57ec32562f98dfd26005a657d170691611653734109ecc2c145ea11ab22d284"
+      "sha256": "6d2b67146b1610fd48412164358c10554f69c104c2e31331281c8859b69b2053"
     },
     {
       "path": "patches/rsigma/0010-parser-and-ir.patch",
@@ -76,5 +76,5 @@
       "sha256": "2a7f46ca7f7288a8b48681c9d9d95c0a44265692241659d458035cbf52089380"
     }
   ],
-  "tree": "10fffec7ed312bbcde3eb90cf5b002b1f7837560"
+  "tree": "66d19f4a4b4da481ed1cc1a047e6b80cd001f515"
 }

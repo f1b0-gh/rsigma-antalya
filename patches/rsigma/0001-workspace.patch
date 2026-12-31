@@ -68,7 +68,7 @@ index 40a7dad4e7c519243577ed6538c4006269dc0f39..0a0796058ffaa6535f11ca4076ea388f
   "thiserror",
   "yaml_serde",
 diff --git a/rust-toolchain.toml b/rust-toolchain.toml
-index 6043162090eeab02647fb43406b13048a1a2a015..1ef9e529ec9ea10426b10de5bd1f6b3691df8e19 100644
+index 6043162090eeab02647fb43406b13048a1a2a015..5c14b5d5907b40da39dce4ae14315d614e34feec 100644
 --- a/rust-toolchain.toml
 +++ b/rust-toolchain.toml
 @@ -8,6 +8,6 @@
@@ -76,6 +76,6 @@ index 6043162090eeab02647fb43406b13048a1a2a015..1ef9e529ec9ea10426b10de5bd1f6b36
  # locally before a PR reaches CI.
  [toolchain]
 -channel = "1.97.1"
-+channel = "1.99.1"
++channel = "1.101.0"
  components = ["rustfmt", "clippy", "rust-analyzer"]
  profile = "minimal"
