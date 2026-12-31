@@ -19,18 +19,34 @@ class DependencyLocks(unittest.TestCase):
         source, patches = read_lock(ADAPTER / "lo-commons.lock.json")
         self.assertTrue(patches)
         manifest = tomllib.loads((ADAPTER / "Cargo.toml").read_text())
-        commons = manifest["patch"]["crates-io"]["object_store"]
-        self.assertEqual(source["repository"], commons["git"])
-        self.assertEqual(source["revision"], commons["rev"])
-
+        # The local checkout supplies the patched TiKV client only.
+        self.assertEqual(source["repository"], "https://github.com/f1b0-gh/lo-commons.git")
+        self.assertRegex(source["revision"], r"^[0-9a-f]{40}$")
+        self.assertEqual(
+            manifest["patch"]["gitea"]["tikv-client"]["path"],
+            "../local/upstream/lo-commons/vendor/tikv-client",
+        )
+        config = tomllib.loads((ROOT / ".cargo/config.toml").read_text())
+        index = config["registries"]["gitea"]["index"]
+        self.assertEqual(index, "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/")
         packages = tomllib.loads((ADAPTER / "Cargo.lock").read_text())["package"]
+        for name, dependency in manifest["patch"]["crates-io"].items():
+            with self.subTest(patch=name):
+                self.assertEqual(dependency["registry"], "gitea")
+                self.assertRegex(dependency["version"], r"^=\d+\.\d+\.\d+$")
+                matches = [p for p in packages if p["name"] == name and p.get("source") == index]
+                self.assertEqual(len(matches), 1)
+                self.assertEqual(matches[0]["version"].split("+")[0], dependency["version"][1:])
+                self.assertRegex(matches[0]["checksum"], r"^[0-9a-f]{64}$")
+        object_store, = [p for p in packages if p["name"] == "object_store"]
+        self.assertEqual(object_store["checksum"], "e79e2b2dd88e54160c23977f22421880ffe87a95a62a9f860825d2a17eccdce5")
         # A current direct dependency can coexist with a vulnerable transitive copy.
         minimum = {"rustls": (0, 23, 46), "rustls-webpki": (0, 103, 13), "rand": (0, 8, 6)}
         for package in packages:
             name = package["name"]
             if name in minimum:
                 with self.subTest(package=name, version=package["version"]):
-                    version = tuple(map(int, package["version"].split(".")))
+                    version = tuple(map(int, package["version"].split("+")[0].split(".")))
                     self.assertGreaterEqual(version, minimum[name])
 
     def test_benchmark_lock_excludes_diskcache(self):
