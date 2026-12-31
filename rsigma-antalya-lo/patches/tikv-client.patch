@@ -1,40 +1,14 @@
-diff --git a/vendor/tikv-client/Cargo.toml b/vendor/tikv-client/Cargo.toml
-index 17f75628cd08cb0f6cd6c8d6329967428313857c..f00a7a2a770b86566b7b41d438e53e0223839513 100644
---- a/vendor/tikv-client/Cargo.toml
-+++ b/vendor/tikv-client/Cargo.toml
-@@ -68,7 +68,7 @@ version = "0.5"
- version = "1.6"
- 
- [dependencies.fail]
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -62 +62 @@
 -version = "0.4"
 +version = "0.5.1"
- 
- [dependencies.futures]
- version = "0.3"
-@@ -88,7 +88,7 @@ optional = true
- default-features = false
- 
- [dependencies.prost]
+@@ -82 +82 @@
 -version = "0.12"
 +version = "0.13"
- 
- [dependencies.rand]
- version = "0.8"
-@@ -123,7 +123,7 @@ features = [
- ]
- 
- [dependencies.tonic]
+@@ -113 +113 @@
 -version = "0.10"
 +version = "0.12.3"
- features = [
-     "tls",
-     "gzip",
-@@ -136,7 +136,7 @@ version = "2"
- version = "0.10"
- 
- [dev-dependencies.fail]
+@@ -123 +123 @@
 -version = "0.4"
 +version = "0.5.1"
- features = ["failpoints"]
- 
- [dev-dependencies.proptest]

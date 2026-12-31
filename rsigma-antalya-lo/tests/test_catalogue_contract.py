@@ -21,8 +21,12 @@ class CatalogueContractTests(unittest.TestCase):
             text=True).stdout)
         packages = [p for p in metadata['packages'] if p['name'] == 'lo-gnap-validation']
         self.assertEqual(len(packages), 1)
-        self.assertTrue(packages[0]['source'].startswith(
-            'git+https://github.com/f1b0-gh/gnap.git?rev='))
+        self.assertEqual(packages[0]['source'],
+                         'sparse+https://git.logusoperandi.org/api/packages/ops/cargo/')
+        release = packages[0]['metadata']['lo-release']
+        self.assertEqual(release['repository'], 'https://github.com/f1b0-gh/gnap')
+        self.assertRegex(release['revision'], r'^[0-9a-f]{40}$')
+        self.assertTrue(packages[0]['version'].endswith('+lo.g' + release['revision'][:12]))
         source = Path(packages[0]['manifest_path']).parent / 'schemas/host-boundaries.schema.json'
         schema = json.loads((source.parent / 'gnap-profile.schema.json').read_text())
         schema['$defs'].update(json.loads(source.read_text())['$defs'])

@@ -5,7 +5,8 @@ import sys
 import unittest
 from pathlib import Path
 
-from scripts.upstream import read_lock
+import hashlib
+import json
 
 ROOT = Path(__file__).resolve().parents[1]
 ADAPTER = ROOT / "rsigma-antalya-lo"
@@ -16,16 +17,16 @@ class DependencyLocks(unittest.TestCase):
     def test_lo_patches_and_resolved_versions(self):
         import tomllib
 
-        source, patches = read_lock(ADAPTER / "lo-commons.lock.json")
-        self.assertTrue(patches)
+        pin = json.loads((ADAPTER / "tikv-client.lock.json").read_text())
+        self.assertEqual(pin["package"], "tikv-client")
+        self.assertEqual(pin["repository"], "https://github.com/f1b0-gh/lo-commons")
+        self.assertRegex(pin["revision"], r"^[0-9a-f]{40}$")
+        self.assertTrue(pin["version"].endswith("+lo.g" + pin["revision"][:12]))
+        self.assertRegex(pin["sha256"], r"^[0-9a-f]{64}$")
+        patch = (ADAPTER / "patches/tikv-client.patch").read_bytes()
+        self.assertEqual(hashlib.sha256(patch).hexdigest(), pin["patch_sha256"])
         manifest = tomllib.loads((ADAPTER / "Cargo.toml").read_text())
-        # The local checkout supplies the patched TiKV client only.
-        self.assertEqual(source["repository"], "https://github.com/f1b0-gh/lo-commons.git")
-        self.assertRegex(source["revision"], r"^[0-9a-f]{40}$")
-        self.assertEqual(
-            manifest["patch"]["gitea"]["tikv-client"]["path"],
-            "../local/upstream/lo-commons/vendor/tikv-client",
-        )
+        self.assertEqual(manifest["patch"]["gitea"]["tikv-client"]["path"], "target/tikv-client")
         config = tomllib.loads((ROOT / ".cargo/config.toml").read_text())
         index = config["registries"]["gitea"]["index"]
         self.assertEqual(index, "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/")
