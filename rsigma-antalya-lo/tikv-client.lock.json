@@ -1,0 +1,8 @@
+{
+  "package": "tikv-client",
+  "patch_sha256": "69554c4fbd425876d008acc88d342b6bbbb87f0d6b9a48997f31ecf48b379dd9",
+  "repository": "https://github.com/f1b0-gh/lo-commons",
+  "revision": "9c33d201aacd4a924d84c1c8bcdc6892b324dbd8",
+  "sha256": "becf9f98c1cdb33d4bdd599c40e7e69641d1d5129da22f670feb0635cd6d4aa2",
+  "version": "0.4.1+lo.g9c33d201aacd"
+}

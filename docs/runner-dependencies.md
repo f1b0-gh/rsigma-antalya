@@ -25,19 +25,22 @@ LO, LO Commons and the LO Rustls provider. Update the adapter manifest and
 lockfile together when changing a dependency.
 
 Run from the root so Cargo finds the [Gitea index](../.cargo/config.toml).
-You need access to those Git revisions and the Gitea registry. Use Cargo's
-token credential provider if authentication is required.
+Supply `CARGO_REGISTRIES_GITEA_TOKEN` through your secret manager as
+`Bearer <read-token>` for Gitea `ops`.
 
-After runner setup, prepare the adapter's [pinned LO Commons checkout](../rsigma-antalya-lo/lo-commons.lock.json).
-GNAP pulls in the TiKV client through its multisite support. The
-[manifest patch](../rsigma-antalya-lo/patches/tikv-client.patch) keeps LO's
-client source and updates Tonic, Prost and fail so the adapter uses one
-Rustls stack and no longer resolves rand 0.7. The public runner skips this step.
+After runner setup, prepare the adapter's [pinned TiKV package](../rsigma-antalya-lo/tikv-client.lock.json).
+GNAP uses this client for multisite support. The
+[manifest patch](../rsigma-antalya-lo/patches/tikv-client.patch) updates Tonic,
+Prost and fail to keep the adapter on one Rustls stack and exclude rand 0.7.
+The public runner skips this step.
 
 ```sh
-python3 scripts/upstream.py prepare --lock rsigma-antalya-lo/lo-commons.lock.json \
-  --destination local/upstream/lo-commons
+python3.12 rsigma-antalya-lo/prepare_tikv.py
 ```
+
+Preparation verifies the archive and patch checksums before creating a local
+copy under `rsigma-antalya-lo/target`. It needs GNU patch. To work offline,
+supply `--archive /path/to/tikv-client.crate` with the cached package.
 
 Cargo applies dependency overrides at the workspace root. Hosts embedding this
 adapter must carry the adapter's patch tables into their root manifest and

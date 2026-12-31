@@ -2339,8 +2339,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-as"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=489d833929d34a024e3d3f7735c2d46f828eb1eb#489d833929d34a024e3d3f7735c2d46f828eb1eb"
+version = "0.1.0+lo.g1f4c488d5b2b"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "020e81125a3d7b3a99fd26535fad926b24038adc2a7c36475e97a1fa8d5f920a"
 dependencies = [
  "base64 0.22.1",
  "lo-appkey",
@@ -2367,8 +2368,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-authority"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=489d833929d34a024e3d3f7735c2d46f828eb1eb#489d833929d34a024e3d3f7735c2d46f828eb1eb"
+version = "0.1.0+lo.g1f4c488d5b2b"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "3a3f5954b66bdf34a67f4a94be20f2c85e3d4a169945b9a535415c9da15d618d"
 dependencies = [
  "bytes",
  "cedar-policy",
@@ -2395,8 +2397,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-client"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/gnap.git?rev=489d833929d34a024e3d3f7735c2d46f828eb1eb#489d833929d34a024e3d3f7735c2d46f828eb1eb"
+version = "0.1.0+lo.g1f4c488d5b2b"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "28e61799ef0135b07f45d4fda28658d44cf16e6374da83af3698e6f97eca90d7"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2744,8 +2747,9 @@ dependencies = [
 
 [[package]]
 name = "lo-promise-runtime"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/promise.git?rev=ed496e33dddf81ffed47c5574060da781c267301#ed496e33dddf81ffed47c5574060da781c267301"
+version = "0.1.0+lo.ged496e33dddf"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "0b443e5e4e3010b9c98bdc6d874409db4ab6eac2f1d4b8f6ff45daf819b39b55"
 dependencies = [
  "chrono",
  "cron",
@@ -2940,8 +2944,9 @@ dependencies = [
 
 [[package]]
 name = "lo-tasks"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/promise.git?rev=ed496e33dddf81ffed47c5574060da781c267301#ed496e33dddf81ffed47c5574060da781c267301"
+version = "0.1.0+lo.ged496e33dddf"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "e9c722e1f795caafafbb9f6b48ce527e40637af76e55a9d154da473084eacc5d"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -2964,8 +2969,9 @@ dependencies = [
 
 [[package]]
 name = "lo-tasks-core"
-version = "0.1.0"
-source = "git+https://github.com/f1b0-gh/promise.git?rev=ed496e33dddf81ffed47c5574060da781c267301#ed496e33dddf81ffed47c5574060da781c267301"
+version = "0.1.0+lo.ged496e33dddf"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "257ceded9acb3188abbe3fe290b5c3ad73ec7ccc593c45f119c371e2c454ee93"
 dependencies = [
  "jsonschema",
  "lo-host-validation",
@@ -6274,4 +6280,4 @@ dependencies = [
 
 [[patch.unused]]
 name = "tikv-client"
-version = "0.4.0"
+version = "0.4.1+lo.g9c33d201aacd"
