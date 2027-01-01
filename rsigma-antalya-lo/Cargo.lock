@@ -2274,18 +2274,18 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lo-accounting"
-version = "0.1.1+lo.g9c33d201aacd"
+version = "0.1.2+lo.gdba00f84fbb2"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "ba8063fac576c482790f4fc6395dff309f77a07674fa643154d480965eb3569c"
+checksum = "04572ef59f0bac1353317aee46843ed4e2c110f119e8ac22ec7208f3c365cc4d"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "lo-appkey"
-version = "0.1.3+lo.gdcd69b7ae36e"
+version = "0.1.4+lo.g1cee439a1a07"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "d79ac66d78e7bd9ebe9a1a625e0f9579f5995d47d1a827c0cac96f8533c21a22"
+checksum = "374757806d23396bb87fe72b6594ff28c3d3b6fb97d0ce984206ee19d1c14fab"
 dependencies = [
  "lo-appkey-crypto",
  "lo-crypto-profiles",
@@ -2304,15 +2304,15 @@ dependencies = [
 
 [[package]]
 name = "lo-crypto-profiles"
-version = "0.1.1+lo.g9c33d201aacd"
+version = "0.1.2+lo.gb404f9ebd54b"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "e180288af40737da956337dcece017e265f44ed8553bedd3a1a2036b0acbe1db"
+checksum = "74266f05547ee20e696855e00491bbc947b8d8da0c1cfddb59bc10922ae06039"
 
 [[package]]
 name = "lo-did"
-version = "0.1.2+lo.gdcd69b7ae36e"
+version = "0.1.3+lo.g1cee439a1a07"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "4f4a743f072788528da0bc920a47568a13d1fdf4cab47d8bcc2e5fbc9dafa034"
+checksum = "ab2ebeba5cbe3ecdbccd838a88a1e282b563ce51fde843666f5094a31f4bd176"
 dependencies = [
  "lo-appkey",
  "lo-kernel",
@@ -2324,9 +2324,9 @@ dependencies = [
 
 [[package]]
 name = "lo-events"
-version = "0.1.2+lo.gdcd69b7ae36e"
+version = "0.1.3+lo.g1cee439a1a07"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "9cd0e0a800f660508fa38ac4cb027ac136c5c93779d9ba6a8dab0b3dfa2f5fcc"
+checksum = "6f27fda081be962c7a517f902a484a931e2958d09bc4ff6c2c6d649872bc1f9e"
 dependencies = [
  "chrono",
  "lo-did",
@@ -2339,9 +2339,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-as"
-version = "0.1.0+lo.g1f4c488d5b2b"
+version = "0.1.1+lo.g714abfa00e57"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "020e81125a3d7b3a99fd26535fad926b24038adc2a7c36475e97a1fa8d5f920a"
+checksum = "4ddfdee4f3fc44be32b2cb8e6a724383817f5296ccd609d3cf7bb136d6d0b6dc"
 dependencies = [
  "base64 0.22.1",
  "lo-appkey",
@@ -2368,9 +2368,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-authority"
-version = "0.1.0+lo.g1f4c488d5b2b"
+version = "0.1.1+lo.g714abfa00e57"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "3a3f5954b66bdf34a67f4a94be20f2c85e3d4a169945b9a535415c9da15d618d"
+checksum = "972b3f98fb5f96828a3b8227b60a4002e26b248085af24f49cbe33a2e2912408"
 dependencies = [
  "bytes",
  "cedar-policy",
@@ -2397,9 +2397,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-client"
-version = "0.1.0+lo.g1f4c488d5b2b"
+version = "0.1.1+lo.g714abfa00e57"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "28e61799ef0135b07f45d4fda28658d44cf16e6374da83af3698e6f97eca90d7"
+checksum = "c369139431d6b850f8e1fb386b0df249381fbc9164775e6575d86c304ef8339f"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2414,6 +2414,7 @@ dependencies = [
  "lo-gnap-jwt",
  "lo-gnap-validation",
  "lo-hop",
+ "lo-https",
  "lo-sig",
  "lo-sig-appkey",
  "lo-x509",
@@ -2445,9 +2446,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-db"
-version = "0.1.3+lo.g8d2bda7bb769"
+version = "0.1.5+lo.g97885d444773"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "e7f8c6e3cdee58d2ece6786547ea4207de5f74b3259755769e7d9d94c75b9d94"
+checksum = "4db339603a82503f91e2e105d3abfce9cb9c2e19a2f28389a8bfb4c507680e4c"
 dependencies = [
  "bytes",
  "futures",
@@ -2473,9 +2474,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-http"
-version = "0.1.0+lo.g8d2bda7bb769"
+version = "0.1.1+lo.g714abfa00e57"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "77ac141377e6f563ab19da5e64da36f692f1fbc717bd636e98a8e3741e5b2f9c"
+checksum = "4f1b1aab5dfb982fcc0b6f95bdbf0b628d6eb09a8b0c38cd634e48d2c6c3d212"
 dependencies = [
  "base64 0.22.1",
  "lo-appkey",
@@ -2502,9 +2503,9 @@ dependencies = [
 
 [[package]]
 name = "lo-gnap-jwt"
-version = "0.1.2+lo.g8d2bda7bb769"
+version = "0.1.3+lo.ga4cfe4b07409"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "4a46bd6f8eb49b7441a022f29e14feb1443300ff03f9f7822b23669bb29813e5"
+checksum = "be19b242eb23cb8b147fed4051d976252d7e7da612f1865a69ed8227dd793c72"
 dependencies = [
  "base64 0.22.1",
  "jsonschema",
@@ -2561,9 +2562,9 @@ dependencies = [
 
 [[package]]
 name = "lo-hop"
-version = "0.1.1+lo.g10f16dd0a593"
+version = "0.1.3+lo.g6e5b213fcb63"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "fec7653a17779fd031d164c8245d5bc98e35406d44238ee62d55f7f600935864"
+checksum = "dbf50cfb7df7260467a45056fa234087b24c5c35819fc8565dbf56573c476c47"
 dependencies = [
  "lo-crypto-profiles",
  "lo-did",
@@ -2599,15 +2600,26 @@ dependencies = [
 
 [[package]]
 name = "lo-hsm"
-version = "0.1.3+lo.gdcd69b7ae36e"
+version = "0.1.4+lo.g1cee439a1a07"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "232e6cc5bc9e6a93f1a1127554d5862fc0f99c0c411558c3f80641abe094bee2"
+checksum = "3dd7f03debee04fafc1126997c629c2bf8ae1634ab0422e92f33642e39246cb7"
+
+[[package]]
+name = "lo-https"
+version = "0.1.4+lo.gb404f9ebd54b"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "0511d6375a1615f76539e80e329d767877717bd321f4712634a100e9daf7f925"
+dependencies = [
+ "rustls",
+ "rustls-webpki",
+ "webpki-roots",
+]
 
 [[package]]
 name = "lo-kernel"
-version = "0.1.3+lo.gdcd69b7ae36e"
+version = "0.1.4+lo.g1cee439a1a07"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "61730f4f3ff96d75fc7eb8d6810f320d60d33e30a458cf5723b9e51eb5fe2227"
+checksum = "a7645480ea58a78538f88ac063cd08057695dc712bfa03350f29092abc84145f"
 dependencies = [
  "lo-crypto-profiles",
  "slh-dsa",
@@ -2617,18 +2629,18 @@ dependencies = [
 
 [[package]]
 name = "lo-keyset"
-version = "0.1.2+lo.gdcd69b7ae36e"
+version = "0.1.3+lo.g1cee439a1a07"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "d047ed68d3d59dc861f3c9dfbd6eae333bce30e140d676d19f96d06a28e700a2"
+checksum = "e839fef7431b7be98940ccd902f9fb347ca8bdb4f241eb60060119ff2ecbdbce"
 dependencies = [
  "lo-kernel",
 ]
 
 [[package]]
 name = "lo-ledger-core"
-version = "0.1.1+lo.g9c33d201aacd"
+version = "0.1.2+lo.gdba00f84fbb2"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "9d8df65df1e1bc37ac2a6c18278ca95614e57ec8545ec5d2786fe1d13ecb713d"
+checksum = "1b03a73d1052e6ce370b791b2915382796efb45f25d585bb939083c69d04dbe5"
 dependencies = [
  "lo-accounting",
  "lo-storage-core",
@@ -2638,9 +2650,9 @@ dependencies = [
 
 [[package]]
 name = "lo-ledger-engine"
-version = "0.1.1+lo.g9c33d201aacd"
+version = "0.1.2+lo.gdba00f84fbb2"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "fb8e36afd7eb121a37b268237e8a365985c6b9d2a838551a910c760e728750cc"
+checksum = "4e6160ffb7e2508b207dda609c27cc78628281b63d7d6a5c6d30060700a7bbe7"
 dependencies = [
  "bytes",
  "lo-accounting",
@@ -2654,15 +2666,16 @@ dependencies = [
 
 [[package]]
 name = "lo-ledger-vsr"
-version = "0.1.1+lo.g9c33d201aacd"
+version = "0.1.3+lo.gdba00f84fbb2"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "0a0f4b350bebcfafcb8019c7229d362813883c6f71562048877be60427037dbc"
+checksum = "71922bf38ffc96778af5f25381bb4d092b55d67ac7e1ae695f1965e39c82a7c6"
 dependencies = [
  "getrandom 0.4.3",
  "lo-ledger-engine",
  "lo-routing",
  "quinn",
  "rustix",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2671,9 +2684,9 @@ dependencies = [
 
 [[package]]
 name = "lo-mtc"
-version = "0.1.2+lo.gdcd69b7ae36e"
+version = "0.1.3+lo.g1cee439a1a07"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "1be7f2dc11f45c2da167996839d0ad8bfd9e7e07eb63744987d06f6a3d34d372"
+checksum = "bc4073dc20ac6ff42574848296af0fdfaa44990f36aa470c7496a5d11c3192d3"
 dependencies = [
  "lo-crypto-profiles",
  "lo-kernel",
@@ -2711,9 +2724,9 @@ dependencies = [
 
 [[package]]
 name = "lo-pdp-sdk"
-version = "0.1.0+lo.g8d2bda7bb769"
+version = "0.1.1+lo.ga4cfe4b07409"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "6a9279d2287c4a5e94ae5e011039576ceee051ff36c6780d2628985aefc3bacc"
+checksum = "8afba457f83b1ae094d56b742515328fbb1fe22a664360f5dd9cfb608b3ca409"
 dependencies = [
  "lo-gnap-policy",
  "lo-parser",
@@ -2736,9 +2749,9 @@ dependencies = [
 
 [[package]]
 name = "lo-promise"
-version = "0.1.2+lo.g7fa7959cd410"
+version = "0.1.3+lo.g57d60b0d793d"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "1d58141b2c05330d3a373856a9f29a9141e08a415710679789569d88f91e426b"
+checksum = "aae00221362e8d5c4725dc90edebe63e0aec164056561edaa74dae6ed1007417"
 dependencies = [
  "lo-sharedlog",
  "rpds",
@@ -2747,9 +2760,9 @@ dependencies = [
 
 [[package]]
 name = "lo-promise-runtime"
-version = "0.1.0+lo.ged496e33dddf"
+version = "0.1.1+lo.g13b30bac19d0"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "0b443e5e4e3010b9c98bdc6d874409db4ab6eac2f1d4b8f6ff45daf819b39b55"
+checksum = "f92607a9d2531ee6ae785fe02b109946baf67962bcfda92886cd2789cd5771e9"
 dependencies = [
  "chrono",
  "cron",
@@ -2770,9 +2783,9 @@ dependencies = [
 
 [[package]]
 name = "lo-proxy"
-version = "0.1.1+lo.gdcd69b7ae36e"
+version = "0.1.2+lo.gf246b5a6afea"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "db286f61a69ec00d22d1df04d5bdeececbea4e239e5a5a480679056698b800c8"
+checksum = "436dbdd26bd9c2d1197a24fc6c286aecb403c036a2e383261dd74a75a03e8eb8"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2790,6 +2803,7 @@ dependencies = [
  "lo-sharedlog",
  "lo-storage",
  "lo-storage-fs",
+ "lo-tls-policy",
  "lo-x509",
  "lo-x509-lifecycle",
  "pingora-cache",
@@ -2806,9 +2820,9 @@ dependencies = [
 
 [[package]]
 name = "lo-proxy-pkix"
-version = "0.1.0+lo.gdcd69b7ae36e"
+version = "0.1.1+lo.g78d553d1021d"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "2e47a1811c9ca65272ec1431ddc38236a2299e8a35df1c5e31b19a2fcb4daa6e"
+checksum = "7b366157ebca4194120e851fc24fe193d77b2b28b54d336893fb2f27b0f3c170"
 dependencies = [
  "pingora-core",
  "rustls",
@@ -2817,9 +2831,9 @@ dependencies = [
 
 [[package]]
 name = "lo-routing"
-version = "0.1.1+lo.g9c33d201aacd"
+version = "0.1.2+lo.gb404f9ebd54b"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "12f2c0b0a94c2eaf806a183df00218d201b84f8dc2acfc31548489b9432989a9"
+checksum = "a7f4352e9a3b007f14b5e0b92f2f7033a0e7d25c90326304bc77caa086ccf1c6"
 dependencies = [
  "base64 0.22.1",
  "quinn",
@@ -2846,9 +2860,9 @@ dependencies = [
 
 [[package]]
 name = "lo-sig"
-version = "0.1.1+lo.g9c33d201aacd"
+version = "0.1.2+lo.gb404f9ebd54b"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "81ce1ab40d1080d85fd2ba9566f3cef9818d72ac8c968de986936f70a0396b56"
+checksum = "f59b256fc3e44828909b5f930ca28389f37ab8f8174272960a8206320770c8ad"
 dependencies = [
  "base64 0.22.1",
  "lo-crypto-profiles",
@@ -2858,9 +2872,9 @@ dependencies = [
 
 [[package]]
 name = "lo-sig-appkey"
-version = "0.1.2+lo.gdcd69b7ae36e"
+version = "0.1.3+lo.g5db5dde4e8f0"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "79e09e1a92beeac0be529a0a8f78a1ecdc53a36b785d45ae98be84dcd8bcbc7c"
+checksum = "90c9fadabca257b549bb2de058f64811dd5072cf1c509a92cf35820acdb17e0f"
 dependencies = [
  "lo-appkey",
  "lo-crypto-profiles",
@@ -2872,9 +2886,9 @@ dependencies = [
 
 [[package]]
 name = "lo-storage"
-version = "0.1.2+lo.gdcd69b7ae36e"
+version = "0.1.3+lo.g1cee439a1a07"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "af10b1249a67813c6f0dd5bba64d0097d6c1f8170da8ddab22588df26b39f1af"
+checksum = "92b93432a60254a6705500a63c7527047864978152d2065c7ce52cb397f71da8"
 dependencies = [
  "lo-kernel",
  "lo-sharedlog",
@@ -2895,9 +2909,9 @@ dependencies = [
 
 [[package]]
 name = "lo-storage-fs"
-version = "0.1.2+lo.gdcd69b7ae36e"
+version = "0.1.3+lo.g1cee439a1a07"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "5aa78a7d116c1d49358a41e49d704dbd2ea5e1106c7d02a3581f718a305cec1e"
+checksum = "499c272350d09b5a63463629455a9e219515d1635a516771a604bb317e0f888b"
 dependencies = [
  "lo-keyset",
  "lo-sharedlog",
@@ -2911,9 +2925,9 @@ dependencies = [
 
 [[package]]
 name = "lo-storage-ha"
-version = "0.1.1+lo.g9c33d201aacd"
+version = "0.1.3+lo.gdba00f84fbb2"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "7c625b60d90a764fe35b6bf3aed082b009e9b0f10239ff4a23ec415d26f378dd"
+checksum = "93fc657cb951817c2f13d8ac39bfe741362da3dd68fdee22fd34b616b4506e2c"
 dependencies = [
  "lo-storage-core",
  "object_store",
@@ -2926,9 +2940,9 @@ dependencies = [
 
 [[package]]
 name = "lo-storage-host"
-version = "0.1.3+lo.g9c33d201aacd"
+version = "0.1.5+lo.gdba00f84fbb2"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "e7077b293f47f0d21bb9e8fbf5764eefa293e87dd5e7f0f90d8a5ada7e602278"
+checksum = "5d1df5d9ddf52bb1f1255097778ef25911d4f2ae685df611f82471b35d229c8f"
 dependencies = [
  "getrandom 0.4.3",
  "lo-host-input",
@@ -2944,9 +2958,9 @@ dependencies = [
 
 [[package]]
 name = "lo-tasks"
-version = "0.1.0+lo.ged496e33dddf"
+version = "0.1.1+lo.g13b30bac19d0"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "e9c722e1f795caafafbb9f6b48ce527e40637af76e55a9d154da473084eacc5d"
+checksum = "4d42ac9bbedcc89139ba75f6a48797b92f031ee68d4c8797cb20dff89b6aac07"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -2969,9 +2983,9 @@ dependencies = [
 
 [[package]]
 name = "lo-tasks-core"
-version = "0.1.0+lo.ged496e33dddf"
+version = "0.1.1+lo.g57d60b0d793d"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "257ceded9acb3188abbe3fe290b5c3ad73ec7ccc593c45f119c371e2c454ee93"
+checksum = "09ce9f68ea842e4d9a48ee0146d8423500123d600da4d5bf98eff854e1e11126"
 dependencies = [
  "jsonschema",
  "lo-host-validation",
@@ -2981,6 +2995,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "url",
+]
+
+[[package]]
+name = "lo-tls-policy"
+version = "0.1.0+lo.g1cee439a1a07"
+source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
+checksum = "1a3300052b9e59a8a0ae5071b541d7700308e4fe41dd5945736a333fde324c3a"
+dependencies = [
+ "rustls",
+ "rustls-webpki",
 ]
 
 [[package]]
@@ -3000,9 +3024,9 @@ checksum = "de986a7df8723cdfe28e9f50211743f60b0144020d6f1f8bd7493f3573668b00"
 
 [[package]]
 name = "lo-x509"
-version = "0.1.2+lo.gdcd69b7ae36e"
+version = "0.1.3+lo.g1cee439a1a07"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "d12d9dc17d38bfb7b789c1d13113ba0ab3dd3ebc731b6d9be92c61e043b54b4b"
+checksum = "2c3eda4f494b572517867c7f256b9d82c0c176c95402f459311b0e9063e4eda4"
 dependencies = [
  "lo-crypto-profiles",
  "lo-did",
@@ -3013,9 +3037,9 @@ dependencies = [
 
 [[package]]
 name = "lo-x509-lifecycle"
-version = "0.1.2+lo.gdcd69b7ae36e"
+version = "0.1.3+lo.g1cee439a1a07"
 source = "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/"
-checksum = "5acad3b92055ca0458a45cd85da968d7388cb979add666a3cc9bc60d3028d097"
+checksum = "256ecdf04d2ce6d56286f3c7dc90e66e9c154acc1b246644cea591c087c14218"
 dependencies = [
  "lo-did",
  "lo-kernel",
@@ -4590,9 +4614,9 @@ checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.17"
+version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5"
+checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -5850,6 +5874,15 @@ name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c1c8e20c8a38fc7d65abfe74eb7280e4aa667e8eec8bc84996d2874810748d9"
 dependencies = [
  "rustls-pki-types",
 ]
