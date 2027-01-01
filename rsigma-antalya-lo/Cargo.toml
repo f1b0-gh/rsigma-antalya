@@ -23,8 +23,8 @@ sha2 = "=0.11.1"
 serde = { version = ">=1.0.229, <=1.0.230", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value"] }
 reqwest = { version = "=0.13.5", default-features = false }
-lo-tasks = { default-features = false, features = ["adaptive-tasks"], version = "=0.1.0", registry = "gitea" }
-lo-gnap-client = { version = "=0.1.0", registry = "gitea" }
+lo-tasks = { default-features = false, features = ["adaptive-tasks"], version = "=0.1.1", registry = "gitea" }
+lo-gnap-client = { version = "=0.1.1", registry = "gitea" }
 
 [dev-dependencies]
 rsigma-data = { path = "../rsigma-data" }
@@ -37,8 +37,8 @@ tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "i
 rustls = { version = "=0.23.50", default-features = false, features = ["std", "aws_lc_rs"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs"] }
 lo-gnap-core = { version = "=0.1.2", registry = "gitea" }
-lo-appkey = { version = "=0.1.3", registry = "gitea" }
-lo-kernel = { version = "=0.1.3", registry = "gitea" }
+lo-appkey = { version = "=0.1.4", registry = "gitea" }
+lo-kernel = { version = "=0.1.4", registry = "gitea" }
 
 [profile.dev]
 debug = 0
