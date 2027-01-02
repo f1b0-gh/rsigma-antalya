@@ -203,8 +203,13 @@ round trips.
 
 [Fixture directory](../rsigma-antalya-runner/tests/fixtures/snapshot-tls)
 
-The snapshot-dispatch test trusts the bundled CA, verifies `localhost` and uses
-TLS 1.3 with HTTP/1.1 and no client certificate. Its receiver records request
-bytes and returns synthetic catalogue responses. The PEMs originate in the
-LO GNAP client's test fixtures. The private key is public test material.
+The [snapshot dispatch test](../rsigma-antalya-runner/tests/snapshot_plan/dispatch.rs)
+uses `lo_https::explicit_roots` and `lo_https::server_config`. It trusts only
+the bundled P-384 CA and verifies the server name `localhost`. The receiver
+checks TLS 1.3, `X25519MLKEM768` and HTTP/1.1 before recording request bytes
+and returning synthetic catalogue responses. GNAP rejects a configuration
+that also offers standalone X25519 or re-enables retired signature schemes.
+
+The P-384 test certificate, CA and public test key come from the LO GNAP
+client fixtures at `714abfa00e57`, the revision in the adapter lockfile.
 Use a separately provisioned CA and identity for deployment.

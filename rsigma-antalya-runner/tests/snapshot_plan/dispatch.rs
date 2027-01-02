@@ -32,6 +32,8 @@ enum TestError {
     #[error(transparent)]
     Tls(#[from] rustls::Error),
     #[error(transparent)]
+    Https(#[from] lo_https::Error),
+    #[error(transparent)]
     Pem(#[from] rustls::pki_types::pem::Error),
     #[error(transparent)]
     Clock(#[from] std::time::SystemTimeError),
@@ -136,21 +138,43 @@ impl task::NetworkProvider for Provider {
     }
 }
 fn client_config() -> Result<Arc<rustls::ClientConfig>, TestError> {
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in
-        CertificateDer::pem_slice_iter(include_bytes!("../fixtures/snapshot-tls/test-only-ca.pem"))
-    {
-        roots.add(cert?)?;
-    }
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(config))
+    let roots = lo_https::pem_roots(include_bytes!("../fixtures/snapshot-tls/test-only-ca.pem"))?;
+    Ok(Arc::new(lo_https::explicit_roots(&roots)?))
 }
+
+#[test]
+fn snapshot_transport_rejects_classical_fallback_and_retired_signatures() -> Result<(), TestError> {
+    let mut fallback = lo_https::provider();
+    fallback
+        .kx_groups
+        .push(rustls::crypto::aws_lc_rs::kx_group::X25519);
+    let mut permissive = lo_https::provider();
+    permissive.signature_verification_algorithms =
+        rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
+    for provider in [fallback, permissive] {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(include_bytes!(
+            "../fixtures/snapshot-tls/test-only-ca.pem"
+        ))?)?;
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        assert!(matches!(
+            HttpsEmissionTransport::new(
+                "https://localhost",
+                Arc::new(tls),
+                ExchangeOptions::default()
+            ),
+            Err(lo_gnap_client::Error::Transport(
+                lo_gnap_client::TransportError::Configuration
+            ))
+        ));
+    }
+    Ok(())
+}
+
 async fn receive(
     listener: tokio::net::TcpListener,
     expected: Vec<u8>,
@@ -165,17 +189,24 @@ async fn receive(
     let key = PrivateKeyDer::from_pem_slice(include_bytes!(
         "../fixtures/snapshot-tls/test-only-server-key.pem"
     ))?;
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)?;
+    let mut tls = lo_https::server_config(certs, key)?;
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let (socket, _) = listener.accept().await?;
     let mut stream = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
         .accept(socket)
         .await?;
+    let session = stream.get_ref().1;
+    assert_eq!(
+        session.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    assert_eq!(
+        session
+            .negotiated_key_exchange_group()
+            .map(|group| group.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+    assert_eq!(session.alpn_protocol(), Some(b"http/1.1".as_slice()));
     let mut wire = Vec::new();
     let mut buf = [0; 1024];
     loop {

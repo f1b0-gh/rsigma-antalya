@@ -5,9 +5,6 @@ import sys
 import unittest
 from pathlib import Path
 
-import hashlib
-import json
-
 ROOT = Path(__file__).resolve().parents[1]
 ADAPTER = ROOT / "rsigma-antalya-lo"
 
@@ -17,20 +14,19 @@ class DependencyLocks(unittest.TestCase):
     def test_lo_patches_and_resolved_versions(self):
         import tomllib
 
-        pin = json.loads((ADAPTER / "tikv-client.lock.json").read_text())
-        self.assertEqual(pin["package"], "tikv-client")
-        self.assertEqual(pin["repository"], "https://github.com/f1b0-gh/lo-commons")
-        self.assertRegex(pin["revision"], r"^[0-9a-f]{40}$")
-        self.assertTrue(pin["version"].endswith("+lo.g" + pin["revision"][:12]))
-        self.assertRegex(pin["sha256"], r"^[0-9a-f]{64}$")
-        patch = (ADAPTER / "patches/tikv-client.patch").read_bytes()
-        self.assertEqual(hashlib.sha256(patch).hexdigest(), pin["patch_sha256"])
         manifest = tomllib.loads((ADAPTER / "Cargo.toml").read_text())
-        self.assertEqual(manifest["patch"]["gitea"]["tikv-client"]["path"], "target/tikv-client")
+        lock = tomllib.loads((ADAPTER / "Cargo.lock").read_text())
+        drivers = {"lo-tikv-commit", "lo-storage-tikv", "lo-ledger-tikv", "tikv-client"}
+        for patches in manifest["patch"].values():
+            self.assertFalse(drivers.intersection(patches), "unexpected TiKV patch")
+        for group in (lock["package"], lock.get("patch", {}).get("unused", [])):
+            names = {package["name"] for package in group}
+            self.assertFalse(names & drivers, sorted(names & drivers))
+        self.assertIn("lo-ledger-vsr", {p["name"] for p in lock["package"]})
         config = tomllib.loads((ROOT / ".cargo/config.toml").read_text())
         index = config["registries"]["gitea"]["index"]
         self.assertEqual(index, "sparse+https://git.logusoperandi.org/api/packages/ops/cargo/")
-        packages = tomllib.loads((ADAPTER / "Cargo.lock").read_text())["package"]
+        packages = lock["package"]
         for name, dependency in manifest["patch"]["crates-io"].items():
             with self.subTest(patch=name):
                 self.assertEqual(dependency["registry"], "gitea")
