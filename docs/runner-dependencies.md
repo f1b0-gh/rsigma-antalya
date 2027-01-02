@@ -28,25 +28,21 @@ Run from the root so Cargo finds the [Gitea index](../.cargo/config.toml).
 Supply `CARGO_REGISTRIES_GITEA_TOKEN` through your secret manager as
 `Bearer <read-token>` for Gitea `ops`.
 
-After runner setup, prepare the adapter's [pinned TiKV package](../rsigma-antalya-lo/tikv-client.lock.json).
-GNAP uses this client for multisite support. The
-[manifest patch](../rsigma-antalya-lo/patches/tikv-client.patch) updates Tonic,
-Prost and fail to keep the adapter on one Rustls stack and exclude rand 0.7.
-The public runner skips this step.
+After runner setup, use the locked adapter directly. GNAP resolves the LO
+Ledger VSR client. The adapter needs no local database package or generated
+dependency under `target/`. Hosts embedding the adapter should preserve the
+four registry overrides from its `[patch.crates-io]` table at the root of
+their workspace. Check the resolved versions and hashes before deployment.
+
+From the repository root, use Python 3.11 or newer for the lockfile checks.
+Once the locked sources are cached, inspect the graph without contacting
+the registry.
 
 ```sh
-python3.12 rsigma-antalya-lo/prepare_tikv.py
+python3 -m unittest discover -s tests -p test_dependency_locks.py
+cargo tree --locked --offline --manifest-path rsigma-antalya-lo/Cargo.toml \
+  --features lo-test --edges normal,build,dev -i lo-ledger-vsr
 ```
-
-Preparation verifies the archive and patch checksums before creating a local
-copy under `rsigma-antalya-lo/target`. It needs GNU patch. To work offline,
-supply `--archive /path/to/tikv-client.crate` with the cached package.
-
-Cargo applies dependency overrides at the workspace root. Hosts embedding this
-adapter must carry the adapter's patch tables into their root manifest and
-adjust the TiKV path. Hosts that connect to TiKV through Tonic must select a
-Rustls process provider before opening TLS connections when both AWS-LC and
-ring are enabled.
 
 Activate a Python virtual environment and run the adapter checks.
 
